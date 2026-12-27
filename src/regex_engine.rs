@@ -464,6 +464,7 @@ pub enum RegexBackend {
         scanned_bytes: std::cell::Cell<usize>,
         unicode_norm: Box<str>,
         fallback: std::cell::RefCell<Option<Utf8Fallback>>,
+        start_first_bytes: Option<[u64; 4]>,
     },
     /// Tier 0.5/1.5: Pure-Rust compact bytecode VM for lookarounds, backreferences,
     /// atomic/possessive groups, and short `(?...)` patterns without `regex`/`fancy_regex` allocation.
@@ -477,6 +478,7 @@ pub enum RegexBackend {
         unicode_norm: Option<Box<str>>,
         fallback: std::cell::RefCell<Option<Utf8Fallback>>,
         has_lazy: bool,
+        start_first_bytes: Option<[u64; 4]>,
     },
     /// Tier 2: Full backtracking engine for backreferences, lookarounds, possessive/atomic groups.
     Fancy {
@@ -1848,6 +1850,60 @@ fn try_compile_anchored_g_bytes(
 /// starts with an unanalyzable atom (`.` / unknown escape / nullable group), never causing
 /// false negatives.
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn has_top_level_alt(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut in_br = false;
+    let mut br_st = 0usize;
+    let mut pdepth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_br {
+            if b == b']' && i > br_st {
+                in_br = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => {
+                in_br = true;
+                br_st = i + 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'^' {
+                    br_st = i + 2;
+                }
+            }
+            b'(' => pdepth += 1,
+            b')' => {
+                if pdepth == 0 {
+                    return true;
+                }
+                pdepth -= 1;
+            }
+            b'|' if pdepth == 0 => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    in_br || pdepth != 0
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn compute_start_first_bytes(pattern: &str, flags: RegexFlags) -> Option<[u64; 4]> {
+    if flags.multiline || flags.extended || !pattern.is_ascii() {
+        return None;
+    }
+    let rest = pattern.strip_prefix('^')?;
+    if rest.is_empty() || rest.contains("(?") || has_top_level_alt(rest.as_bytes()) {
+        return None;
+    }
+    compute_anchored_first_bytes(rest, flags.case_insensitive)
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn compute_anchored_first_bytes(expr: &str, ci: bool) -> Option<[u64; 4]> {
     compute_first_bytes_rec(expr.as_bytes(), ci, 0)
 }
@@ -1870,8 +1926,15 @@ fn is_nullable_quantifier(bytes: &[u8], pos: usize) -> bool {
     match bytes[pos] {
         b'?' | b'*' => true,
         b'{' => {
-            // `{0,...}` or `{0}` is nullable
+            // `{0,...}`, `{0}`, or Perl 5.34+ `{,n}` (== `{0,n}`) is nullable
             let mut j = pos + 1;
+            if j < bytes.len() && bytes[j] == b',' {
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                return k > j + 1 && k < bytes.len() && bytes[k] == b'}';
+            }
             let mut saw_digit = false;
             let mut all_zero = true;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
@@ -16063,6 +16126,7 @@ impl CompiledRegex {
                     || normalized.contains(r"\S")
                     || normalized.contains(r"\b")
                     || normalized.contains(r"\B"));
+            let start_first_bytes = compute_start_first_bytes(pattern, flags);
             if can_ascii_first && non_m_dollar == NonMDollar::Terminal {
                 if let Some(ascii_re) = build_ascii_bytes_re(&normalized) {
                     let capture_names = if perl_capture_names.len() == ascii_re.captures_len().saturating_sub(1) {
@@ -16082,6 +16146,7 @@ impl CompiledRegex {
                             unicode_norm: Some(normalized.into_boxed_str()),
                             fallback: std::cell::RefCell::new(None),
                             has_lazy: has_lazy_quant,
+                            start_first_bytes,
                         },
                         capture_names,
                         literal_needle,
@@ -16118,6 +16183,7 @@ impl CompiledRegex {
                                 scanned_bytes: std::cell::Cell::new(0),
                                 unicode_norm: normalized.into_boxed_str(),
                                 fallback: std::cell::RefCell::new(None),
+                                start_first_bytes,
                             },
                             capture_names,
                             literal_needle,
@@ -16147,6 +16213,7 @@ impl CompiledRegex {
                             scanned_bytes: std::cell::Cell::new(usize::MAX),
                             unicode_norm: normalized.into_boxed_str(),
                             fallback: std::cell::RefCell::new(None),
+                            start_first_bytes,
                         },
                         capture_names,
                         literal_needle,
@@ -16182,6 +16249,7 @@ impl CompiledRegex {
                             unicode_norm: None,
                             fallback: std::cell::RefCell::new(None),
                             has_lazy: has_lazy_quant,
+                            start_first_bytes,
                         }
                     } else {
                         RegexBackend::Fast(fast)
@@ -16237,6 +16305,7 @@ impl CompiledRegex {
                                         unicode_norm: None,
                                         fallback: std::cell::RefCell::new(None),
                                         has_lazy: has_lazy_quant,
+                                        start_first_bytes,
                                     }
                                 } else {
                                     RegexBackend::Fast(fast)
@@ -18491,6 +18560,7 @@ impl CompiledRegex {
                 scanned_bytes,
                 unicode_norm,
                 fallback,
+                start_first_bytes,
             } => {
                 if !check_ascii() {
                     let is_implicit_d = !self.flags.is_unicode_u()
@@ -18564,6 +18634,16 @@ impl CompiledRegex {
                     let mut fb_ref = fallback.borrow_mut();
                     let fb = fb_ref.get_or_insert_with(|| Utf8Fallback::build(unicode_norm));
                     return fb.find_at(text, start_byte, false, &self.capture_names, meta, has_vm_last_closed);
+                }
+                if start_byte == 0 {
+                    if let Some(fb) = start_first_bytes {
+                        let bytes = text.as_bytes();
+                        if bytes.is_empty()
+                            || (fb[(bytes[0] as usize) >> 6] & (1u64 << (bytes[0] & 63))) == 0
+                        {
+                            return None;
+                        }
+                    }
                 }
                 if let Some(prog) = mini.as_deref() {
                     let cur = scanned_bytes.get();
@@ -18684,8 +18764,20 @@ impl CompiledRegex {
                 unicode_norm,
                 fallback,
                 has_lazy,
+                start_first_bytes,
             } => {
                 let run_one = |hay: &str, sb: usize, out_meta: &mut LastMatchMeta, out_vm: &mut bool| -> Option<MatchResult> {
+                    if sb == 0 {
+                        if let Some(fb) = start_first_bytes {
+                            let bytes = hay.as_bytes();
+                            if bytes.is_empty()
+                                || (bytes[0] < 0x80
+                                    && (fb[(bytes[0] as usize) >> 6] & (1u64 << (bytes[0] & 63))) == 0)
+                            {
+                                return None;
+                            }
+                        }
+                    }
                     if unicode_norm.is_some() && !check_ascii() {
                         let is_implicit_d = !self.flags.is_unicode_u()
                             && !self.flags.is_locale()
@@ -23485,20 +23577,83 @@ $x })b"#,
         // 14_markdown hot regexes -> FastTrailingNl::Bytes / AsciiFast(regex::bytes::Regex)
         for pat in [r"^\s*$", r"^(#{1,3})\s+(.+)$", r"^>\s*(.+)$", r"^[-*]\s+(.+)$"] {
             let rx = CompiledRegex::compile(pat, empty).unwrap();
-            assert!(
-                matches!(
-                    &rx.backend,
-                    RegexBackend::FastTrailingNl { re: TrailingNlRe::Bytes(_), .. }
-                ),
-                "expected FastTrailingNl::Bytes for 14_markdown {pat}"
-            );
+            match &rx.backend {
+                RegexBackend::FastTrailingNl {
+                    re: TrailingNlRe::Bytes(_),
+                    start_first_bytes,
+                    ..
+                } => {
+                    if pat == r"^\s*$" {
+                        assert!(start_first_bytes.is_none(), "expected None for {pat}");
+                    } else {
+                        assert!(start_first_bytes.is_some(), "expected Some for {pat}");
+                    }
+                }
+                _ => panic!("expected FastTrailingNl::Bytes for 14_markdown {pat}"),
+            }
         }
         let rx_fence = CompiledRegex::compile(r"^```(\w*)", empty).unwrap();
-        assert!(matches!(&rx_fence.backend, RegexBackend::AsciiFast { .. }));
+        match &rx_fence.backend {
+            RegexBackend::AsciiFast { start_first_bytes, .. } => {
+                assert!(start_first_bytes.is_some(), "expected Some for ^```(\\w*)");
+            }
+            _ => panic!("expected AsciiFast for ^```(\\w*)"),
+        }
         assert!(rx_fence.get_or_upgrade_ascii_bytes_re(4097).is_some());
         let fence_line = "```perl";
         let mf = rx_fence.find_from_ascii(fence_line, 0, Some(true)).unwrap();
         assert_eq!(&fence_line[mf.captures[0].unwrap().0..mf.captures[0].unwrap().1], "perl");
+        assert!(rx_fence.find_from_ascii("plain text", 0, Some(true)).is_none());
+
+        // Soundness guards on compute_start_first_bytes
+        assert!(compute_start_first_bytes(r"^foo|bar", empty).is_none());
+        assert!(compute_start_first_bytes(r"^(?i)foo", empty).is_none());
+        assert!(compute_start_first_bytes(r"^a?b", empty).is_none());
+        assert!(compute_start_first_bytes(r"^a{,2}$", empty).is_none());
+        assert!(compute_start_first_bytes(r"^a", RegexFlags::from_str("m")).is_none());
+        assert!(compute_start_first_bytes(r"^a", RegexFlags::from_str("x")).is_none());
+        let ci_fb = compute_start_first_bytes(r"^abc", RegexFlags::from_str("i")).unwrap();
+        assert!((ci_fb[(b'a' as usize) >> 6] & (1u64 << (b'a' & 63))) != 0);
+        assert!((ci_fb[(b'A' as usize) >> 6] & (1u64 << (b'A' & 63))) != 0);
+        assert!((ci_fb[(b'b' as usize) >> 6] & (1u64 << (b'b' & 63))) == 0);
+
+        // 15_json hot \G regexes -> AnchoredToken(SkipWs) / LiteralG
+        let gc = RegexFlags::from_str("gc");
+        let rx_gws = CompiledRegex::compile(r"\G\s*", gc).unwrap();
+        assert!(matches!(
+            &rx_gws.backend,
+            RegexBackend::AnchoredToken(AnchoredTokenSpec {
+                kind: AnchoredTokenKind::SkipWs,
+                ..
+            })
+        ));
+        assert!(rx_gws.has_g_anchor());
+        assert!(rx_gws.is_fast());
+        for pat in [r"\G\{", r"\G\}", r"\G\[", r"\G\]", r"\G,", r#"\G""#] {
+            let rx = CompiledRegex::compile(pat, gc).unwrap();
+            assert!(
+                matches!(&rx.backend, RegexBackend::LiteralG(_)),
+                "expected LiteralG for 15_json {pat}"
+            );
+            assert!(rx.has_g_anchor());
+            assert!(rx.is_fast());
+        }
+        // \G\s* on non-ASCII \u{00A0} respects /d vs /u
+        struct DefaultUtf8Guard(bool);
+        impl Drop for DefaultUtf8Guard {
+            fn drop(&mut self) {
+                crate::regex_vm::set_default_match_is_utf8(self.0);
+            }
+        }
+        let _utf8_guard = DefaultUtf8Guard(crate::regex_vm::is_default_match_utf8());
+        let rx_gws_d = CompiledRegex::compile(r"\G\s*", RegexFlags::from_str("g")).unwrap();
+        let rx_gws_u = CompiledRegex::compile(r"\G\s*", RegexFlags::from_str("gu")).unwrap();
+        let nbsp = "\u{00A0}x";
+        crate::regex_vm::set_default_match_is_utf8(false);
+        assert_eq!(rx_gws_d.find_from_ascii(nbsp, 0, Some(false)).unwrap().full_span, (0, 0));
+        assert_eq!(rx_gws_u.find_from_ascii(nbsp, 0, Some(false)).unwrap().full_span, (0, 2));
+        crate::regex_vm::set_default_match_is_utf8(true);
+        assert_eq!(rx_gws_d.find_from_ascii(nbsp, 0, Some(false)).unwrap().full_span, (0, 2));
 
         // 23_pathological_fuzz hot regex -> WordAltClass (even faster) or AsciiFast(regex::bytes::Regex)
         let fuzz_pat = r"\b(?:alpha|beta|gamma|delta|epsilon|zeta|eta|theta)\d+\b";

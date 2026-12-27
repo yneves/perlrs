@@ -10740,7 +10740,8 @@ fn regex_needs_default_utf8_flag(rx: &CompiledRegex, is_ascii: Option<bool>) -> 
     match &rx.backend {
         RegexBackend::Mini(_)
         | RegexBackend::AsciiFast { .. }
-        | RegexBackend::FastTrailingNl { .. } => {
+        | RegexBackend::FastTrailingNl { .. }
+        | RegexBackend::AnchoredToken(_) => {
             is_ascii != Some(true)
                 || !rx.pattern.is_ascii()
                 || (rx.pattern.contains('\\')
@@ -12279,8 +12280,8 @@ pub fn exec_match_scalar_borrowed_hot(
                     crate::regex_engine::AnchoredTokenKind::SkipWs => {
                         if !strict_g_zw || pos > start {
                             last_captures.clear();
+                            matched_span = Some((start, pos));
                         }
-                        matched_span = Some((start, pos));
                     }
                     crate::regex_engine::AnchoredTokenKind::Literal {
                         lit,
@@ -12473,6 +12474,19 @@ pub fn exec_match_scalar_borrowed_hot(
                 }
             }
         }
+        crate::regex_engine::RegexBackend::LiteralG(lit) => {
+            handled = true;
+            let hay = text.as_bytes();
+            let hit = if lit.len() == 1 {
+                start < hay.len() && hay[start] == lit[0]
+            } else {
+                hay[start..].starts_with(lit)
+            };
+            if hit {
+                last_captures.clear();
+                matched_span = Some((start, start + lit.len()));
+            }
+        }
         crate::regex_engine::RegexBackend::AnchoredGBytes { re, first_bytes, has_end_anchor, locs, .. }
             if known_ascii.unwrap_or_else(|| text.is_ascii()) =>
         {
@@ -12606,12 +12620,28 @@ pub fn exec_match_scalar_borrowed_hot(
             }
         }
         crate::regex_engine::RegexBackend::FastTrailingNl {
-            re, unicode_norm, ..
+            re,
+            unicode_norm,
+            start_first_bytes,
+            ..
         } if !rx.flags.global
             && !text.ends_with('\n')
             && (unicode_norm.is_none() || known_ascii.unwrap_or_else(|| text.is_ascii())) =>
         {
             handled = true;
+            let skip = if start == 0 {
+                if let Some(fb) = start_first_bytes {
+                    let bytes = text.as_bytes();
+                    bytes.is_empty()
+                        || (bytes[0] < 0x80
+                            && (fb[(bytes[0] as usize) >> 6] & (1u64 << (bytes[0] & 63))) == 0)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !skip {
             match re {
                 crate::regex_engine::TrailingNlRe::Str(re) => {
                     let ncaps = re.captures_len();
@@ -12685,48 +12715,61 @@ pub fn exec_match_scalar_borrowed_hot(
                     }
                 }
             }
+            }
         }
-        crate::regex_engine::RegexBackend::AsciiFast { .. }
-            if known_ascii.unwrap_or_else(|| text.is_ascii())
-                && rx.get_or_upgrade_ascii_bytes_re(0).is_some() =>
-        {
-            let re = rx.get_or_upgrade_ascii_bytes_re(0).unwrap();
-            handled = true;
-            let bytes = text.as_bytes();
-            let ncaps = re.captures_len();
-            if ncaps == 1 && rx.capture_names.is_empty() {
-                if let Some(m) = re.find_at(bytes, start) {
-                    last_captures.clear();
-                    matched_span = Some((m.start(), m.end()));
+        crate::regex_engine::RegexBackend::AsciiFast {
+            start_first_bytes, ..
+        } if known_ascii.unwrap_or_else(|| text.is_ascii()) => {
+            if !rx.flags.global && start == 0 {
+                if let Some(fb) = start_first_bytes {
+                    let bytes = text.as_bytes();
+                    if bytes.is_empty()
+                        || (fb[(bytes[0] as usize) >> 6] & (1u64 << (bytes[0] & 63))) == 0
+                    {
+                        handled = true;
+                    }
                 }
-            } else {
-                let re_ptr = re as *const regex::bytes::Regex as usize;
-                let locs = match bytes_capture_locs {
-                    Some((p, l)) if *p == re_ptr && l.len() == ncaps => l,
-                    slot => {
-                        *slot = Some((re_ptr, re.capture_locations()));
-                        &mut slot.as_mut().unwrap().1
-                    }
-                };
-                if let Some(m) = re.captures_read_at(locs, bytes, start) {
-                    let nc = ncaps.saturating_sub(1);
-                    last_captures.set_len(nc);
-                    for i in 0..nc {
-                        set_capture_in_place(
-                            last_captures,
-                            i,
-                            locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
-                        );
-                    }
-                    for (idx, name_opt) in rx.capture_names.iter().enumerate() {
-                        if let Some(ref name) = name_opt {
-                            named_out.push((
-                                name.clone(),
-                                locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
-                            ));
+            }
+            if !handled {
+                if let Some(re) = rx.get_or_upgrade_ascii_bytes_re(0) {
+                    handled = true;
+                    let bytes = text.as_bytes();
+                    let ncaps = re.captures_len();
+                    if ncaps == 1 && rx.capture_names.is_empty() {
+                        if let Some(m) = re.find_at(bytes, start) {
+                            last_captures.clear();
+                            matched_span = Some((m.start(), m.end()));
+                        }
+                    } else {
+                        let re_ptr = re as *const regex::bytes::Regex as usize;
+                        let locs = match bytes_capture_locs {
+                            Some((p, l)) if *p == re_ptr && l.len() == ncaps => l,
+                            slot => {
+                                *slot = Some((re_ptr, re.capture_locations()));
+                                &mut slot.as_mut().unwrap().1
+                            }
+                        };
+                        if let Some(m) = re.captures_read_at(locs, bytes, start) {
+                            let nc = ncaps.saturating_sub(1);
+                            last_captures.set_len(nc);
+                            for i in 0..nc {
+                                set_capture_in_place(
+                                    last_captures,
+                                    i,
+                                    locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
+                                );
+                            }
+                            for (idx, name_opt) in rx.capture_names.iter().enumerate() {
+                                if let Some(ref name) = name_opt {
+                                    named_out.push((
+                                        name.clone(),
+                                        locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
+                                    ));
+                                }
+                            }
+                            matched_span = Some((m.start(), m.end()));
                         }
                     }
-                    matched_span = Some((m.start(), m.end()));
                 }
             }
         }
