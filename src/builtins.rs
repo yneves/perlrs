@@ -453,14 +453,14 @@ fn alloc_anon_glob_ref_at(vm: &mut Vm, io_id: GcId, arg_idx: Option<usize>) -> V
                 (vm.current_package(), vm.interner.intern(&vname))
             }
         } else {
-            static ANON_GLOB_SEQ: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
+            static ANON_GLOB_SEQ: crate::platform::PortableAtomicU64 =
+                crate::platform::PortableAtomicU64::new(0);
             let n = ANON_GLOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (SymId::MAIN, vm.interner.intern(&format!("_GEN_{}", n)))
         }
     } else {
-        static ANON_GLOB_SEQ: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        static ANON_GLOB_SEQ: crate::platform::PortableAtomicU64 =
+            crate::platform::PortableAtomicU64::new(0);
         let n = ANON_GLOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (SymId::MAIN, vm.interner.intern(&format!("_GEN_{}", n)))
     };
@@ -5612,13 +5612,41 @@ fn call_builtin_ext(
             let id = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
             let semnum = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
             let cmd = args.get(2).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly",
+            ))]
             const CMD_GETALL: i32 = 6;
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly",
+            )))]
             const CMD_GETALL: i32 = 13;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly",
+            ))]
             const CMD_SETALL: i32 = 9;
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly",
+            )))]
             const CMD_SETALL: i32 = 17;
             const CMD_IPC_STAT: i32 = 2;
             const CMD_IPC_SET: i32 = 1;
@@ -5633,7 +5661,8 @@ fn call_builtin_ext(
                     id,
                     semnum,
                     cmd,
-                    arg: raw.as_mut_ptr() as usize,
+                    val: 0,
+                    buf: Some(&mut raw),
                 }) {
                     Ok(IpcOutput::Int(0)) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
                     Ok(IpcOutput::Int(rc)) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
@@ -5644,21 +5673,23 @@ fn call_builtin_ext(
                     }
                 }
             } else if cmd == CMD_GETALL || cmd == CMD_IPC_STAT {
-                let mut stat_buf = [0u8; 256];
+                let ds_len = perlrs_sys::sysops::semid_ds_size();
+                if ds_len == 0 {
+                    set_os_errno(vm, 38);
+                    return Ok(Value::UNDEF);
+                }
+                let mut stat_buf = vec![0u8; ds_len];
                 if cmd == CMD_IPC_STAT {
                     match vm.sysops.sem_op(SemOp::Ctl {
                         id,
                         semnum,
                         cmd,
-                        arg: stat_buf.as_mut_ptr() as usize,
+                        val: 0,
+                        buf: Some(&mut stat_buf),
                     }) {
                         Ok(IpcOutput::Int(rc)) => {
-                            #[cfg(target_os = "macos")]
-                            let ds_len = 72usize;
-                            #[cfg(not(target_os = "macos"))]
-                            let ds_len = 104usize;
                             if let Some(&a3) = args.get(3) {
-                                write_lvalue_cell_str(vm, a3, raw_bytes_to_perl_str(&stat_buf[..ds_len]));
+                                write_lvalue_cell_str(vm, a3, raw_bytes_to_perl_str(&stat_buf));
                             }
                             if rc == 0 {
                                 Ok(vm.heap.alloc_str("0 but true".to_owned()))
@@ -5673,28 +5704,19 @@ fn call_builtin_ext(
                         }
                     }
                 } else {
-                    // Query nsems via IPC_STAT so GETALL returns exact `nsems * 2` bytes
+                    // Query exact nsems via IPC_STAT using `libc::semid_ds` layout.
                     let nsems: usize = if vm
                         .sysops
                         .sem_op(SemOp::Ctl {
                             id,
                             semnum: 0,
                             cmd: CMD_IPC_STAT,
-                            arg: stat_buf.as_mut_ptr() as usize,
+                            val: 0,
+                            buf: Some(&mut stat_buf),
                         })
                         .is_ok()
                     {
-                        #[cfg(target_os = "macos")]
-                        {
-                            u16::from_ne_bytes([stat_buf[28], stat_buf[29]]) as usize
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            u64::from_ne_bytes([
-                                stat_buf[64], stat_buf[65], stat_buf[66], stat_buf[67],
-                                stat_buf[68], stat_buf[69], stat_buf[70], stat_buf[71],
-                            ]) as usize
-                        }
+                        perlrs_sys::sysops::semid_ds_nsems(&stat_buf).unwrap_or(64)
                     } else {
                         64
                     };
@@ -5703,7 +5725,8 @@ fn call_builtin_ext(
                         id,
                         semnum,
                         cmd,
-                        arg: buf.as_mut_ptr() as usize,
+                        val: 0,
+                        buf: Some(&mut buf),
                     }) {
                         Ok(IpcOutput::Int(rc)) => {
                             if let Some(&a3) = args.get(3) {
@@ -5724,8 +5747,14 @@ fn call_builtin_ext(
                 }
             } else {
                 let arg_v = args.get(3).map(|&v| read_lvalue_slot(vm, v)).unwrap_or(Value::UNDEF);
-                let arg = arg_v.to_i64(&vm.heap) as usize;
-                match vm.sysops.sem_op(SemOp::Ctl { id, semnum, cmd, arg }) {
+                let val = arg_v.to_i64(&vm.heap).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                match vm.sysops.sem_op(SemOp::Ctl {
+                    id,
+                    semnum,
+                    cmd,
+                    val,
+                    buf: None,
+                }) {
                     Ok(IpcOutput::Int(0)) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
                     Ok(IpcOutput::Int(rc)) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
                     Ok(_) => Ok(Value::UNDEF),
@@ -7204,13 +7233,10 @@ fn builtin_select4(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
 #[inline(never)]
 pub fn pack_sockaddr_in_bytes(port: u16, ip: [u8; 4]) -> Vec<u8> {
     let mut out = vec![0u8; 16];
-    #[cfg(target_os = "macos")]
-    {
+    if crate::platform::is_bsd_sockaddr() {
         out[0] = 16;
         out[1] = crate::platform::AF_INET as u8;
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
+    } else {
         let fam = (crate::platform::AF_INET as u16).to_ne_bytes();
         out[0] = fam[0];
         out[1] = fam[1];
@@ -7239,14 +7265,11 @@ pub fn pack_sockaddr_un_bytes(path: &str) -> Vec<u8> {
     let pbytes = path.as_bytes();
     let max_len = pbytes.len().min(104);
     let mut out = Vec::with_capacity(2 + max_len + 1);
-    #[cfg(target_os = "macos")]
-    {
+    if crate::platform::is_bsd_sockaddr() {
         let slen = (2 + max_len + 1).min(255) as u8;
         out.push(slen);
         out.push(crate::platform::AF_UNIX as u8);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
+    } else {
         let fam = (crate::platform::AF_UNIX as u16).to_ne_bytes();
         out.push(fam[0]);
         out.push(fam[1]);
@@ -8844,18 +8867,38 @@ fn stat_metadata_to_fields(m: &fs::Metadata) -> [i64; 13] {
     }
     #[cfg(not(unix))]
     {
+        let sys_to_epoch = |res: std::io::Result<std::time::SystemTime>| -> i64 {
+            match res {
+                Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => d.as_secs() as i64,
+                    Err(e) => -(e.duration().as_secs() as i64),
+                },
+                Err(_) => 0,
+            }
+        };
+        let readonly = m.permissions().readonly();
+        let mode = if m.is_dir() {
+            if readonly { 0o040555 } else { 0o040755 }
+        } else if readonly {
+            0o100444
+        } else {
+            0o100644
+        };
+        let atime = sys_to_epoch(m.accessed());
+        let mtime = sys_to_epoch(m.modified());
+        let ctime = sys_to_epoch(m.created());
         [
             0i64,
             0,
-            if m.is_dir() { 0o040755 } else { 0o100644 },
+            mode,
             1,
             0,
             0,
             0,
             m.len() as i64,
-            0,
-            0,
-            0,
+            atime,
+            mtime,
+            ctime,
             4096,
             (m.len() as i64 + 511) / 512,
         ]
@@ -11058,10 +11101,7 @@ fn eval_file_test_core(vm: &mut Vm, flag: char, operand: Value) -> Value {
         #[cfg(all(unix, not(target_arch = "wasm32")))]
         {
             use std::io::IsTerminal;
-            #[cfg(target_os = "macos")]
-            const TIOCGWINSZ_REQ: usize = 0x4008_7468;
-            #[cfg(not(target_os = "macos"))]
-            const TIOCGWINSZ_REQ: usize = 0x5413;
+            const TIOCGWINSZ_REQ: usize = crate::platform::TIOCGWINSZ;
             let io_id_opt = if is_underscore_handle(vm, operand) {
                 vm.ext_state::<LastStatCache>(EXT_LAST_STAT)
                     .and_then(|b| if b.valid { b.last_io_id } else { None })
@@ -11150,14 +11190,7 @@ fn eval_file_test_core(vm: &mut Vm, flag: char, operand: Value) -> Value {
             }
         }
         'w' | 'W' => {
-            #[cfg(unix)]
-            {
-                if mode & 0o222 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) }
-            }
-            #[cfg(not(unix))]
-            {
-                Value::ONE
-            }
+            if mode & 0o222 != 0 { Value::ONE } else { vm.heap.alloc_str(String::new()) }
         }
         'x' | 'X' => {
             #[cfg(unix)]
@@ -11166,33 +11199,37 @@ fn eval_file_test_core(vm: &mut Vm, flag: char, operand: Value) -> Value {
             }
             #[cfg(not(unix))]
             {
-                vm.heap.alloc_str(String::new())
+                if (mode & 0o111 != 0)
+                    || path_opt.as_deref().is_some_and(|p| {
+                        let low = p.to_ascii_lowercase();
+                        low.ends_with(".exe")
+                            || low.ends_with(".bat")
+                            || low.ends_with(".cmd")
+                            || low.ends_with(".com")
+                    })
+                {
+                    Value::ONE
+                } else {
+                    vm.heap.alloc_str(String::new())
+                }
             }
         }
         'M' | 'A' | 'C' => {
-            #[cfg(unix)]
-            {
-                let basetime_sym = vm.interner.intern("^T");
-                let bt_val = vm.get_global_scalar(SymId::MAIN, basetime_sym);
-                let now = if bt_val.is_defined(&vm.heap) {
-                    bt_val.to_f64(&vm.heap)
-                } else {
-                    let secs = crate::platform::unix_time_secs_f64() as i64;
-                    vm.set_global_scalar(SymId::MAIN, basetime_sym, Value::from_i48_unchecked(secs));
-                    secs as f64
-                };
-                let ts = match flag {
-                    'M' => mtime,
-                    'A' => atime,
-                    _ => ctime,
-                };
-                Value::from_f64((now - ts as f64) / 86400.0)
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = (atime, mtime, ctime);
-                Value::ZERO
-            }
+            let basetime_sym = vm.interner.intern("^T");
+            let bt_val = vm.get_global_scalar(SymId::MAIN, basetime_sym);
+            let now = if bt_val.is_defined(&vm.heap) {
+                bt_val.to_f64(&vm.heap)
+            } else {
+                let secs = crate::platform::unix_time_secs_f64() as i64;
+                vm.set_global_scalar(SymId::MAIN, basetime_sym, Value::from_i48_unchecked(secs));
+                secs as f64
+            };
+            let ts = match flag {
+                'M' => mtime,
+                'A' => atime,
+                _ => ctime,
+            };
+            Value::from_f64((now - ts as f64) / 86400.0)
         }
         'p' | 'S' | 'b' | 'c' | 'u' | 'g' | 'k' => {
             #[cfg(unix)]
@@ -20131,7 +20168,7 @@ fn check_opendir_handle_conflict(vm: &Vm, fh_arg: Value) -> VmResult<()> {
     Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(unix, not(target_arch = "wasm32")))]
 #[inline(never)]
 fn validate_pipe_fh_arg(vm: &Vm, a: Value) -> VmResult<()> {
     if a.is_undef() {

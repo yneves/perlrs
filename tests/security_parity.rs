@@ -852,3 +852,68 @@ fn r2_atomic_csprng_temps_regex_g_budget_and_hash_seed_g1_g2_g7_g8() {
         r_dash_s.stderr
     );
 }
+
+#[test]
+fn r4_zero_width_regex_budget_cli_sandbox_clamping_and_semctl_g9_g10_g11() {
+    // G9: Zero-width retry scalar /g, list /g, and s///g MUST share ONE cumulative 1M-step
+    // RegexBudget (no linear 133x reset per chunk on `/|(a+)+\1b/g`).
+    for (label, code) in [
+        ("scalar_zw_g", r#"my $s = join(" ", map { "a" x 25 } 1..15); my $n = 0; $n++ while $s =~ /|(a+)+\1b/g; print "ok\n";"#),
+        ("list_zw_g", r#"my $s = join(" ", map { "a" x 25 } 1..15); my @m = ($s =~ /|(a+)+\1b/g); print "ok\n";"#),
+        ("subst_zw_g", r#"my $s = join(" ", map { "a" x 25 } 1..15); $s =~ s/|(a+)+\1b//g; print "ok\n";"#),
+    ] {
+        let t0 = Instant::now();
+        let r = run_deny_all(code);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "{label} bypassed cumulative RegexBudget: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(r.exit_code, 0, "{label} stderr={}", r.stderr);
+        assert_eq!(r.stdout.trim(), "ok");
+    }
+
+    // G10a: `--sandboxed --max-steps=999999999999` MUST NOT widen above sandboxed 10M step cap.
+    let (_out_cl, err_cl, code_cl) = run_bin_env(
+        &[
+            "--sandboxed",
+            "--max-steps=999999999999",
+            "-e",
+            "my $i = 0; $i++ while $i < 20_000_000; print $i;",
+        ],
+        None,
+        &[],
+    );
+    assert_ne!(code_cl, 0, "expected sandboxed step cap clamp, stderr={err_cl}");
+    assert!(
+        err_cl.contains("Execution step limit exceeded"),
+        "expected step limit exceeded, got stderr={err_cl}"
+    );
+
+    // G10b: `PERL_HASH_SEED_DEBUG=1 --sandboxed` MUST NOT read host env or leak HASH_SEED to stderr.
+    let (_out_hd, err_hd, code_hd) = run_bin_env(
+        &["--sandboxed", "-e", "print 1"],
+        None,
+        &[("PERL_HASH_SEED_DEBUG", Some("1"))],
+    );
+    assert_eq!(code_hd, 0, "stderr={err_hd}");
+    assert!(
+        !err_hd.contains("HASH_SEED"),
+        "sandboxed CLI leaked HASH_SEED via host env: stderr={err_hd}"
+    );
+
+    // G10c: `-V:osname` under execute_captured_sandboxed runs under DenyAllSysOps + sandboxed budgets.
+    let r_v = perlrs::execute_captured_sandboxed(&["-V:osname".to_owned()], b"", Some(4096));
+    assert_eq!(r_v.exit_code, 0, "stderr={}", r_v.stderr);
+    assert!(r_v.stdout.contains("osname="), "stdout={}", r_v.stdout);
+
+    // G11: os_semctl rejects undersized/empty buffers and unknown commands cleanly with EINVAL.
+    let mut empty_buf: Vec<u8> = Vec::new();
+    #[cfg(unix)]
+    {
+        let r_stat = perlrs::perlfunc_ext::os_semctl(0, 0, 2, 0, Some(&mut empty_buf));
+        assert!(r_stat.is_err(), "empty IPC_STAT buffer must fail");
+        let r_bad_cmd = perlrs::perlfunc_ext::os_semctl(0, 0, 99999, 0x1234, None);
+        assert!(r_bad_cmd.is_err(), "unknown semctl cmd must fail");
+    }
+}

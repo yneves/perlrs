@@ -3427,11 +3427,7 @@ impl Vm {
                 SymId::LIST_SEP => Value::from_small_str(" ").unwrap(),
                 SymId::PID => Value::from_i48_unchecked(crate::platform::process_id()),
                 SymId::OSNAME => {
-                    let osname = match std::env::consts::OS {
-                        "macos" => "darwin",
-                        "windows" => "MSWin32",
-                        other => other,
-                    };
+                    let osname = crate::platform::perl_osname();
                     Value::from_small_str(osname).unwrap_or_else(|| self.heap.alloc_str_slice(osname))
                 }
                 SymId::AUTOFLUSH => Value::ZERO,
@@ -3510,11 +3506,7 @@ impl Vm {
                 SymId::LIST_SEP => return Value::from_small_str(" ").unwrap(),
                 SymId::PID => return Value::from_i48_unchecked(crate::platform::process_id()),
                 SymId::OSNAME => {
-                    let osname = match std::env::consts::OS {
-                        "macos" => "darwin",
-                        "windows" => "MSWin32",
-                        other => other,
-                    };
+                    let osname = crate::platform::perl_osname();
                     if let Some(v) = Value::from_small_str(osname) {
                         return v;
                     }
@@ -3784,35 +3776,7 @@ impl Vm {
 
     #[inline(never)]
     fn errno_table() -> &'static [(&'static str, i64)] {
-        #[cfg(target_os = "macos")]
-        {
-            &[
-                ("EPERM", 1), ("ENOENT", 2), ("ESRCH", 3), ("EINTR", 4), ("EIO", 5),
-                ("ENXIO", 6), ("E2BIG", 7), ("ENOEXEC", 8), ("EBADF", 9), ("ECHILD", 10),
-                ("ENOMEM", 12), ("EACCES", 13), ("EFAULT", 14), ("EBUSY", 16), ("EEXIST", 17),
-                ("EXDEV", 18), ("ENODEV", 19), ("ENOTDIR", 20), ("EISDIR", 21), ("EINVAL", 22),
-                ("ENFILE", 23), ("EMFILE", 24), ("ENOTTY", 25), ("EFBIG", 27), ("ENOSPC", 28),
-                ("ESPIPE", 29), ("EROFS", 30), ("EMLINK", 31), ("EPIPE", 32), ("EDOM", 33),
-                ("ERANGE", 34), ("EAGAIN", 35), ("EWOULDBLOCK", 35), ("EOPNOTSUPP", 102),
-                ("EADDRINUSE", 48), ("EADDRNOTAVAIL", 49), ("ECONNRESET", 54), ("ETIMEDOUT", 60),
-                ("ECONNREFUSED", 61), ("ELOOP", 62), ("ENAMETOOLONG", 63), ("ENOTEMPTY", 66),
-                ("ENOSYS", 78),
-            ]
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            &[
-                ("EPERM", 1), ("ENOENT", 2), ("ESRCH", 3), ("EINTR", 4), ("EIO", 5),
-                ("ENXIO", 6), ("E2BIG", 7), ("ENOEXEC", 8), ("EBADF", 9), ("ECHILD", 10),
-                ("EAGAIN", 11), ("EWOULDBLOCK", 11), ("ENOMEM", 12), ("EACCES", 13), ("EFAULT", 14),
-                ("EBUSY", 16), ("EEXIST", 17), ("EXDEV", 18), ("ENODEV", 19), ("ENOTDIR", 20),
-                ("EISDIR", 21), ("EINVAL", 22), ("ENFILE", 23), ("EMFILE", 24), ("ENOTTY", 25),
-                ("EFBIG", 27), ("ENOSPC", 28), ("ESPIPE", 29), ("EROFS", 30), ("EMLINK", 31),
-                ("EPIPE", 32), ("EDOM", 33), ("ERANGE", 34), ("ENAMETOOLONG", 36), ("ENOSYS", 38),
-                ("ENOTEMPTY", 39), ("ELOOP", 40), ("EOPNOTSUPP", 95), ("EADDRINUSE", 98),
-                ("EADDRNOTAVAIL", 99), ("ECONNRESET", 104), ("ETIMEDOUT", 110), ("ECONNREFUSED", 111),
-            ]
-        }
+        crate::platform::errno_table()
     }
 
     #[cold]
@@ -16510,7 +16474,7 @@ impl Vm {
                 if end >= text.len() {
                     break;
                 }
-                if let Some(m2) = find_nonempty_at_cold(rx, text, end) {
+                if let Some(m2) = find_nonempty_at_cold_ctx(rx, text, end, mctx) {
                     let end2 = m2.full_span.1;
                     out.push(m2);
                     start = end2;
@@ -16671,7 +16635,7 @@ impl Vm {
         };
         let zw_retry = rx.flags.global
             && pos_info.is_some_and(|(k, sig)| self.pos_map.zero_width == Some((k, start, sig)));
-        if !rx.flags.global || start == 0 {
+        if !rx.flags.global || (start == 0 && !zw_retry) {
             self.pos_map.g_budget.reset();
         }
         let found = if self.pos_map.g_budget.is_exhausted() {
@@ -18247,13 +18211,14 @@ impl Vm {
                 }
                 // Perl 5 zero-width retry rule: after a zero-width match at `end`,
                 // retry at `end` requiring a non-empty match before advancing past `text[end]`.
-                if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches) {
+                if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches, &mut mctx) {
                     expand_subst_repl_into(&mut out, repl, text, &m2);
                     count += 1;
                     pos = m2.full_span.1;
                     last_m = Some(m2);
                 } else if rx.pattern.contains("\\K")
-                    && rx.find_from(text, end).is_some_and(|mk| mk.full_span.1 > end)
+                    && !mctx.budget.is_exhausted()
+                    && rx.find_from_with_ctx(text, end, &mut mctx).is_some_and(|mk| mk.full_span.1 > end)
                 {
                     pos = end;
                 } else {
@@ -18372,7 +18337,8 @@ impl Vm {
                     break;
                 }
                 if rx.pattern.contains("\\K")
-                    && rx.find_from(text, end).is_some_and(|mk| mk.full_span.1 > end)
+                    && !mctx.budget.is_exhausted()
+                    && rx.find_from_with_ctx(text, end, &mut mctx).is_some_and(|mk| mk.full_span.1 > end)
                 {
                     pos = end;
                 } else {
@@ -36075,7 +36041,19 @@ pub fn find_nonempty_at_cold(
     text: &str,
     pos: usize,
 ) -> Option<crate::regex_engine::MatchResult> {
-    if rx.has_code_eval() || rx.pattern.contains('\x01') {
+    let mut mctx = crate::regex_engine::MatchContext::default();
+    find_nonempty_at_cold_ctx(rx, text, pos, &mut mctx)
+}
+
+#[cold]
+#[inline(never)]
+pub fn find_nonempty_at_cold_ctx(
+    rx: &CompiledRegex,
+    text: &str,
+    pos: usize,
+    mctx: &mut crate::regex_engine::MatchContext,
+) -> Option<crate::regex_engine::MatchResult> {
+    if mctx.budget.is_exhausted() || rx.has_code_eval() || rx.pattern.contains('\x01') {
         return None;
     }
     let mut retry_flags = rx.flags;
@@ -36087,7 +36065,7 @@ pub fn find_nonempty_at_cold(
     };
     let retry_rx = CompiledRegex::compile_with_eval(&retry_pat, retry_flags, true).ok()?;
     let mut hook = NonEmptyRetryHook { min_end: pos + 1 };
-    if let Ok((Some(mm), _)) = retry_rx.exec_mini_with_eval(text, pos, &mut hook) {
+    if let Ok((Some(mm), _)) = retry_rx.exec_mini_with_eval_ctx(text, pos, &mut hook, mctx) {
         if mm.full_span.0 == pos && mm.full_span.1 > pos {
             return Some(crate::regex_engine::MatchResult {
                 full_span: mm.full_span,
@@ -36126,10 +36104,10 @@ pub fn find_global_nonempty_retry_cold_ctx(
         return match rx.find_from_ascii_with_ctx(text, start, known_ascii, mctx) {
             None => None,
             Some(m) if m.full_span.1 > start => Some(m),
-            Some(_) => find_nonempty_at_cold(rx, text, start),
+            Some(_) => find_nonempty_at_cold_ctx(rx, text, start, mctx),
         };
     }
-    if let Some(m) = find_nonempty_at_cold(rx, text, start) {
+    if let Some(m) = find_nonempty_at_cold_ctx(rx, text, start, mctx) {
         return Some(m);
     }
     if start >= text.len() || mctx.budget.is_exhausted() {
@@ -36635,13 +36613,14 @@ fn exec_subst_pure_from(
                 pos = text.len();
                 break;
             }
-            if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches) {
+            if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches, mctx) {
                 expand_subst_repl_into(buf, repl, text, &m2);
                 count += 1;
                 pos = m2.full_span.1;
                 last_m = Some(m2);
             } else if rx.pattern.contains("\\K")
-                && rx.find_from(text, end).is_some_and(|mk| mk.full_span.1 > end)
+                && !mctx.budget.is_exhausted()
+                && rx.find_from_with_ctx(text, end, mctx).is_some_and(|mk| mk.full_span.1 > end)
             {
                 pos = end;
             } else {
@@ -37127,13 +37106,14 @@ pub fn exec_subst_pure_ctx(
                 pos = text.len();
                 break;
             }
-            if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches) {
+            if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches, mctx) {
                 expand_subst_repl_into(buf, repl, text, &m2);
                 count += 1;
                 pos = m2.full_span.1;
                 last_m = Some(m2);
             } else if rx.pattern.contains("\\K")
-                && rx.find_from(text, end).is_some_and(|mk| mk.full_span.1 > end)
+                && !mctx.budget.is_exhausted()
+                && rx.find_from_with_ctx(text, end, mctx).is_some_and(|mk| mk.full_span.1 > end)
             {
                 pos = end;
             } else {
@@ -37598,14 +37578,18 @@ fn try_zero_width_alt_retry(
     text: &str,
     end: usize,
     alt_branches: &mut Option<Vec<CompiledRegex>>,
+    mctx: &mut crate::regex_engine::MatchContext,
 ) -> Option<crate::regex_engine::MatchResult> {
-    if !rx.pattern.contains('|') {
+    if mctx.budget.is_exhausted() || !rx.pattern.contains('|') {
         return None;
     }
     let branches = alt_branches.get_or_insert_with(|| compile_top_level_alt_branches(rx));
     let tail = &text[end..];
     for br in branches.iter() {
-        if let Some(mut m2) = br.find_from(tail, 0) {
+        if mctx.budget.is_exhausted() {
+            return None;
+        }
+        if let Some(mut m2) = br.find_from_with_ctx(tail, 0, mctx) {
             if m2.full_span.0 == 0 && m2.full_span.1 > 0 {
                 m2.full_span.0 += end;
                 m2.full_span.1 += end;
@@ -39316,6 +39300,7 @@ impl Vm {
                 matches!(self.heap.get(id), Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _)))
             })
         });
+        let mut mctx = self.make_match_context();
         let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_info, target_is_ref)
             .with_rx_meta(rx);
         hook.owned_closures = owned;
@@ -39323,13 +39308,13 @@ impl Vm {
         let run_res: Result<(), String> = (|| {
             hook.precompile_phase_blocks_cold(&raw_code_meta)?;
             loop {
-                if start > text.len() {
+                if start > text.len() || mctx.budget.is_exhausted() {
                     break;
                 }
                 let (m_opt, fail_mark) = if has_g {
-                    exec_mini_with_eval_gpos_vm(rx, text, 0, start, &mut hook)?
+                    exec_mini_with_eval_gpos_vm(rx, text, 0, start, &mut hook, &mut mctx)?
                 } else {
-                    rx.exec_mini_with_eval(text, start, &mut hook)?
+                    rx.exec_mini_with_eval_ctx(text, start, &mut hook, &mut mctx)?
                 };
                 if let Some(mk) = fail_mark {
                     hook.vm.set_reg_verb_pair("REGERROR", "REGMARK", &mk);
@@ -39925,16 +39910,17 @@ impl Vm {
         let mut count = 0usize;
         let mut last_match_res: Option<crate::regex_engine::MatchResult> = None;
         let mut last_reg_val_id: Option<usize> = None;
+        let mut mctx = self.make_match_context();
         let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_info, false)
             .with_rx_meta(rx);
         hook.owned_closures = owned;
         let mut g_pos = pos;
         let run_res: Result<(), String> = (|| {
-            while pos <= text.len() {
+            while pos <= text.len() && !mctx.budget.is_exhausted() {
                 let (m_opt, _) = if has_g {
-                    exec_mini_with_eval_gpos_vm(rx, text, 0, g_pos, &mut hook)?
+                    exec_mini_with_eval_gpos_vm(rx, text, 0, g_pos, &mut hook, &mut mctx)?
                 } else {
-                    rx.exec_mini_with_eval(text, pos, &mut hook)?
+                    rx.exec_mini_with_eval_ctx(text, pos, &mut hook, &mut mctx)?
                 };
                 let Some(mm) = m_opt else {
                     break;
@@ -40039,16 +40025,17 @@ impl Vm {
         let mut count = 0usize;
         let mut any_repl_tainted = false;
         let mut last_reg_val_id: Option<usize> = None;
+        let mut mctx = self.make_match_context();
         let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, pos_ctx, false)
             .with_rx_meta(rx);
         hook.owned_closures = owned;
         let mut g_pos = pos;
         let run_res: Result<(), String> = (|| {
-            while pos <= text.len() {
+            while pos <= text.len() && !mctx.budget.is_exhausted() {
                 let (m_opt, _) = if has_g {
-                    exec_mini_with_eval_gpos_vm(rx, text, 0, g_pos, &mut hook)?
+                    exec_mini_with_eval_gpos_vm(rx, text, 0, g_pos, &mut hook, &mut mctx)?
                 } else {
-                    rx.exec_mini_with_eval(text, pos, &mut hook)?
+                    rx.exec_mini_with_eval_ctx(text, pos, &mut hook, &mut mctx)?
                 };
                 let Some(mm) = m_opt else {
                     break;
@@ -40156,12 +40143,13 @@ impl Vm {
         let max_parts = if limit > 0 { limit as usize } else { usize::MAX };
         let mut any_match = false;
         let mut last_reg_val_id: Option<usize> = None;
+        let mut mctx = self.make_match_context();
         let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, None, false)
             .with_rx_meta(rx);
         hook.owned_closures = owned;
         let run_res: Result<(), String> = (|| {
-            while parts.len() + 1 < max_parts && search_pos <= text.len() {
-                let (m_opt, _) = rx.exec_mini_with_eval(text, search_pos, &mut hook)?;
+            while parts.len() + 1 < max_parts && search_pos <= text.len() && !mctx.budget.is_exhausted() {
+                let (m_opt, _) = rx.exec_mini_with_eval_ctx(text, search_pos, &mut hook, &mut mctx)?;
                 let Some(mm) = m_opt else {
                     break;
                 };
@@ -40235,11 +40223,12 @@ fn exec_mini_with_eval_gpos_vm(
     start_byte: usize,
     g_pos: usize,
     hook: &mut dyn crate::regex_vm::ReEvalHook,
+    mctx: &mut crate::regex_engine::MatchContext,
 ) -> Result<(Option<crate::regex_vm::MiniMatch>, Option<String>), String> {
     if let RegexBackend::Mini(prog) = &rx.backend {
-        prog.find_from_with_eval_gpos(text, start_byte, g_pos, &rx.capture_names, hook)
+        prog.find_from_with_eval_gpos_ctx(text, start_byte, g_pos, &rx.capture_names, hook, mctx)
     } else {
-        rx.exec_mini_with_eval(text, g_pos, hook)
+        rx.exec_mini_with_eval_ctx(text, g_pos, hook, mctx)
     }
 }
 

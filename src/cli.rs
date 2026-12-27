@@ -842,24 +842,54 @@ fn parse_long_switch_cold(
     };
     match flag {
         "--max-steps" => {
-            cfg.budget.max_steps = parse_long_flag_u64("--max-steps", inline_val, args, i)?;
+            let v = parse_long_flag_u64("--max-steps", inline_val, args, i)?;
+            cfg.budget.max_steps = if cfg.hardened {
+                cfg.budget.max_steps.min(v)
+            } else {
+                v
+            };
             Ok(true)
         }
         "--max-str-bytes" => {
-            cfg.budget.max_str_bytes =
-                parse_long_flag_usize("--max-str-bytes", inline_val, args, i)?;
+            let v = parse_long_flag_usize("--max-str-bytes", inline_val, args, i)?;
+            cfg.budget.max_str_bytes = if cfg.hardened {
+                cfg.budget.max_str_bytes.min(v)
+            } else {
+                v
+            };
             Ok(true)
         }
         "--max-arr-len" => {
-            cfg.budget.max_arr_len = parse_long_flag_usize("--max-arr-len", inline_val, args, i)?;
+            let v = parse_long_flag_usize("--max-arr-len", inline_val, args, i)?;
+            cfg.budget.max_arr_len = if cfg.hardened {
+                cfg.budget.max_arr_len.min(v)
+            } else {
+                v
+            };
             Ok(true)
         }
         "--max-depth" => {
-            cfg.budget.max_depth = parse_long_flag_usize("--max-depth", inline_val, args, i)?;
+            let v = parse_long_flag_usize("--max-depth", inline_val, args, i)?;
+            cfg.budget.max_depth = if cfg.hardened {
+                cfg.budget.max_depth.min(v)
+            } else {
+                v
+            };
             Ok(true)
         }
         "--max-heap-bytes" => {
-            cfg.max_heap_bytes = parse_long_flag_usize("--max-heap-bytes", inline_val, args, i)?;
+            let v = parse_long_flag_usize("--max-heap-bytes", inline_val, args, i)?;
+            cfg.max_heap_bytes = if cfg.hardened {
+                if v == 0 {
+                    cfg.max_heap_bytes
+                } else if cfg.max_heap_bytes == 0 {
+                    v
+                } else {
+                    cfg.max_heap_bytes.min(v)
+                }
+            } else {
+                v
+            };
             Ok(true)
         }
         _ => Ok(false),
@@ -1901,61 +1931,64 @@ fn apply_env_to_config(cfg: &mut RunConfig) -> Result<(), String> {
         cfg.taint_mode = 1;
     }
 
-    // 1. PERL5OPT (ignored when -T or -t taint mode is active on CLI;
+    // 1. PERL5OPT (ignored when -T/-t taint mode is active or denied by SysOps;
     //    processed before PERL_UNICODE so PERL5OPT -C overrides PERL_UNICODE)
-    if cfg.taint_mode == 0 && std::env::var_os("PERL5OPT").is_some() {
-        if let Ok(opt_str) = std::env::var("PERL5OPT") {
+    if cfg.taint_mode == 0 {
+        if let Ok(Some(opt_str)) = cfg.sysops.env_var("PERL5OPT") {
             apply_perl5opt_str(cfg, &opt_str)?;
         }
     }
 
-    // 2. PERL_UNICODE (honored even under -T unless -C was already given on CLI or PERL5OPT)
-    if cfg.unicode_flags.is_none() && std::env::var_os("PERL_UNICODE").is_some() {
-        if let Ok(val) = std::env::var("PERL_UNICODE") {
+    // 2. PERL_UNICODE (honored even under -T unless denied by SysOps or -C already set)
+    if cfg.unicode_flags.is_none() {
+        if let Ok(Some(val)) = cfg.sysops.env_var("PERL_UNICODE") {
             let mask = parse_unicode_switch(&val)?;
             cfg.unicode_flags = Some(mask);
             cfg.unicode_raw = Some(format!("C{}", val));
         }
     }
 
-    // 3. PERL5LIB / PERLLIB (ignored under -T or -t)
-    if cfg.taint_mode == 0
-        && (std::env::var_os("PERL5LIB").is_some() || std::env::var_os("PERLLIB").is_some())
-    {
-        apply_env_lib_dirs_cold(cfg);
+    // 3. PERL5LIB / PERLLIB (ignored under -T/-t or when denied by SysOps)
+    if cfg.taint_mode == 0 {
+        if let Some(lib_str) = cfg
+            .sysops
+            .env_var("PERL5LIB")
+            .ok()
+            .flatten()
+            .or_else(|| cfg.sysops.env_var("PERLLIB").ok().flatten())
+        {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            for dir in lib_str.split(sep) {
+                if !dir.is_empty() {
+                    cfg.env_inc_dirs.push(dir.to_owned());
+                }
+            }
+        }
     }
 
-    // 4. Sync hash seed configuration lazily: only touch cold hash-seed init at startup
-    //    when PERL_HASH_SEED, PERL_PERTURB_KEYS, or PERL_HASH_SEED_DEBUG is set.
-    if std::env::var_os("PERL_HASH_SEED").is_some()
-        || std::env::var_os("PERL_PERTURB_KEYS").is_some()
-    {
+    // 4. Sync hash seed configuration lazily only when permitted by SysOps.
+    let has_hash_env = cfg
+        .sysops
+        .env_var("PERL_HASH_SEED")
+        .ok()
+        .flatten()
+        .is_some()
+        || cfg
+            .sysops
+            .env_var("PERL_PERTURB_KEYS")
+            .ok()
+            .flatten()
+            .is_some();
+    if has_hash_env {
         let _ = active_hash_seed_config();
     }
-    if let Some(dbg) = std::env::var_os("PERL_HASH_SEED_DEBUG") {
+    if let Ok(Some(dbg)) = cfg.sysops.env_var("PERL_HASH_SEED_DEBUG") {
         if !dbg.is_empty() && dbg != "0" {
             emit_hash_seed_debug();
         }
     }
 
     Ok(())
-}
-
-#[cold]
-#[inline(never)]
-fn apply_env_lib_dirs_cold(cfg: &mut RunConfig) {
-    let lib_env = match std::env::var("PERL5LIB") {
-        Ok(v) => Some(v),
-        Err(_) => std::env::var("PERLLIB").ok(),
-    };
-    if let Some(lib_str) = lib_env {
-        let sep = if cfg!(windows) { ';' } else { ':' };
-        for dir in lib_str.split(sep) {
-            if !dir.is_empty() {
-                cfg.env_inc_dirs.push(dir.to_owned());
-            }
-        }
-    }
 }
 
 #[cold]
@@ -2158,9 +2191,22 @@ fn format_version_short() -> String {
 
 #[cold]
 #[inline(never)]
-fn format_version_long(query: Option<&str>, inc_dirs: &[String]) -> String {
+fn format_version_long(cfg: &RunConfig, max_output_bytes: Option<usize>) -> String {
+    let query = cfg.version_query.as_deref();
+    let inc_dirs = &cfg.inc_dirs;
     if let Some(pat) = query {
-        let mut vm = Vm::new();
+        let mut vm = Vm::new_with_sysops(Interner::new(), cfg.sysops.clone(), cfg.taint_mode);
+        vm.budget = cfg.budget.clone();
+        vm.disable_jit = cfg.disable_jit;
+        if cfg.max_heap_bytes != 0 {
+            vm.heap.max_heap_bytes = cfg.max_heap_bytes;
+        }
+        vm.max_output_bytes = match (max_output_bytes, cfg.budget.max_output_bytes) {
+            (Some(a), b) if b != usize::MAX => Some(a.min(b)),
+            (Some(a), _) => Some(a),
+            (None, b) if b != usize::MAX => Some(b),
+            (None, _) => None,
+        };
         vm.capture_stdout = Some(Vec::new());
         vm.capture_stderr = Some(Vec::new());
         let escaped = pat.replace('\\', "\\\\").replace('\'', "\\'");
@@ -2182,12 +2228,16 @@ fn format_version_long(query: Option<&str>, inc_dirs: &[String]) -> String {
         return String::from_utf8_lossy(&vm.capture_stdout.take().unwrap_or_default()).into_owned();
     }
 
-    let osname = match std::env::consts::OS {
-        "macos" => "darwin",
-        "windows" => "MSWin32",
-        other => other,
-    };
+    let osname = crate::platform::perl_osname();
     let arch = std::env::consts::ARCH;
+    let ptrsize = crate::platform::perl_ptrsize();
+    let use64all = if ptrsize == 8 { "define" } else { "undef" };
+    let opt64all = if ptrsize == 8 {
+        "      USE_64_BIT_ALL\n"
+    } else {
+        ""
+    };
+    let byteorder = crate::platform::perl_byteorder();
     let mut out = format!(
         "Summary of my perl5 (revision 5 version 34 subversion 1) configuration:\n\
          \n\
@@ -2201,21 +2251,21 @@ fn format_version_long(query: Option<&str>, inc_dirs: &[String]) -> String {
          \x20   useposix=true\n\
          \x20   useperlio=define\n\
          \x20   use64bitint=define\n\
-         \x20   use64bitall=define\n\
+         \x20   use64bitall={use64all}\n\
          \x20 Compiler:\n\
          \x20   cc='rustc'\n\
          \x20   intsize=4\n\
-         \x20   longsize=8\n\
-         \x20   ptrsize=8\n\
+         \x20   longsize={ptrsize}\n\
+         \x20   ptrsize={ptrsize}\n\
          \x20   doublesize=8\n\
-         \x20   byteorder=12345678\n\
+         \x20   byteorder={byteorder}\n\
          \x20   ivtype='long'\n\
          \x20   ivsize=8\n\
          \x20   nvtype='double'\n\
          \x20   nvsize=8\n\
          \x20 Characteristics of this binary (from perlrs {pkg}):\n\
          \x20   Compile-time options:\n\
-         \x20     USE_64_BIT_ALL\n\
+         {opt64all}\
          \x20     USE_64_BIT_INT\n\
          \x20     USE_LARGE_FILES\n\
          \x20     USE_PERLIO\n\
@@ -2223,6 +2273,10 @@ fn format_version_long(query: Option<&str>, inc_dirs: &[String]) -> String {
          \x20 @INC:\n",
         osname = osname,
         arch = arch,
+        ptrsize = ptrsize,
+        use64all = use64all,
+        opt64all = opt64all,
+        byteorder = byteorder,
         pkg = env!("CARGO_PKG_VERSION"),
     );
     for d in inc_dirs {
@@ -3020,7 +3074,7 @@ pub fn execute_captured_with_config(
     }
     if cfg.show_version_long {
         return CapturedRun {
-            stdout: format_version_long(cfg.version_query.as_deref(), &cfg.inc_dirs),
+            stdout: format_version_long(&cfg, max_output_bytes),
             exit_code: 0,
             ..Default::default()
         };
@@ -3193,7 +3247,7 @@ fn cli_show_info_cold(cfg: &RunConfig) -> i32 {
     } else if cfg.show_version {
         print!("{}", format_version_short());
     } else {
-        print!("{}", format_version_long(cfg.version_query.as_deref(), &cfg.inc_dirs));
+        print!("{}", format_version_long(cfg, None));
     }
     0
 }

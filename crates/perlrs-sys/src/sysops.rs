@@ -21,7 +21,8 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::platform::PortableAtomicU64;
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -199,8 +200,20 @@ pub enum ShmOp<'a> {
 
 pub enum SemOp<'a> {
     Get { key: i32, nsems: i32, flags: i32 },
-    Ctl { id: i32, semnum: i32, cmd: i32, arg: usize },
+    Ctl { id: i32, semnum: i32, cmd: i32, val: i32, buf: Option<&'a mut [u8]> },
     Op { id: i32, ops_bytes: &'a mut [u8] },
+}
+
+/// Returns `size_of::<libc::semid_ds>()` on supported Unix platforms (or `0` elsewhere).
+#[inline]
+pub fn semid_ds_size() -> usize {
+    crate::perlfunc_ext::os_semid_ds_size()
+}
+
+/// Safely extracts `sem_nsems` from a `libc::semid_ds` byte slice without hardcoded offsets.
+#[inline]
+pub fn semid_ds_nsems(buf: &[u8]) -> Option<usize> {
+    crate::perlfunc_ext::os_semid_ds_nsems(buf)
 }
 
 pub enum MsgOp<'a> {
@@ -396,7 +409,7 @@ thread_local! {
     };
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+static TEMP_COUNTER: PortableAtomicU64 = PortableAtomicU64::new(1);
 
 fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     let parts: Vec<&str> = s.split('.').collect();
@@ -1089,8 +1102,8 @@ impl SysOps for HostSysOps {
             SemOp::Get { key, nsems, flags } => crate::perlfunc_ext::os_semget(key, nsems, flags)
                 .map(IpcOutput::Int)
                 .map_err(SysError::from_errno),
-            SemOp::Ctl { id, semnum, cmd, arg } => {
-                crate::perlfunc_ext::os_semctl(id, semnum, cmd, arg)
+            SemOp::Ctl { id, semnum, cmd, val, buf } => {
+                crate::perlfunc_ext::os_semctl(id, semnum, cmd, val, buf)
                     .map(IpcOutput::Int)
                     .map_err(SysError::from_errno)
             }

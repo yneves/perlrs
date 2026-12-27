@@ -489,11 +489,32 @@ mod unix_sys {
     // Compile-time ABI layout guards on `libc` process & SysV IPC structs.
     const _: () = {
         assert!(std::mem::size_of::<libc::tms>() >= 4 * std::mem::size_of::<libc::clock_t>());
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
         assert!(std::mem::size_of::<libc::shmid_ds>() > 0);
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+        ))]
         assert!(std::mem::size_of::<libc::sembuf>() == 3 * std::mem::size_of::<u16>());
     };
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
     extern "C" {
         fn msgget(key: libc::key_t, msgflg: libc::c_int) -> libc::c_int;
         fn msgctl(msqid: libc::c_int, cmd: libc::c_int, buf: *mut c_void) -> libc::c_int;
@@ -597,7 +618,14 @@ mod unix_sys {
             return Err(libc::EINVAL);
         }
         // Validate encoded parameter size when ioctl request encodes read/write direction bits.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
         let encoded_size = {
             const IOC_OUT: usize = 0x4000_0000;
             const IOC_IN: usize = 0x8000_0000;
@@ -608,7 +636,14 @@ mod unix_sys {
                 0
             }
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        )))]
         let encoded_size = {
             let dir = (req >> 30) & 0x3;
             if dir != 0 {
@@ -727,8 +762,8 @@ mod unix_sys {
             let sec_f = v.floor();
             let usec = ((v - sec_f) * 1_000_000.0).round().clamp(0.0, 999_999.0);
             let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
-            tv.tv_sec = sec_f as libc::time_t;
-            tv.tv_usec = usec as libc::suseconds_t;
+            tv.tv_sec = sec_f as crate::platform::OsTimeT;
+            tv.tv_usec = usec as crate::platform::OsSusecondsT;
             Ok(tv)
         };
         let rc = match (atime, mtime) {
@@ -746,26 +781,50 @@ mod unix_sys {
     }
 
     pub fn os_syscall(num: isize, args: &[usize]) -> Result<isize, i32> {
-        if num < 0 || args.len() > 6 {
-            return Err(libc::EINVAL);
-        }
-        let a = |i: usize| args.get(i).copied().unwrap_or(0);
-        #[allow(deprecated)]
-        let rc = unsafe {
-            match args.len() {
-                0 => libc::syscall(num as _),
-                1 => libc::syscall(num as _, a(0)),
-                2 => libc::syscall(num as _, a(0), a(1)),
-                3 => libc::syscall(num as _, a(0), a(1), a(2)),
-                4 => libc::syscall(num as _, a(0), a(1), a(2), a(3)),
-                5 => libc::syscall(num as _, a(0), a(1), a(2), a(3), a(4)),
-                _ => libc::syscall(num as _, a(0), a(1), a(2), a(3), a(4), a(5)),
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "android",
+        ))]
+        {
+            if num < 0 || args.len() > 6 {
+                return Err(libc::EINVAL);
             }
-        } as isize;
-        if rc == -1 {
-            Err(crate::platform::os_last_errno())
-        } else {
-            Ok(rc)
+            let a = |i: usize| args.get(i).copied().unwrap_or(0);
+            #[allow(deprecated)]
+            let rc = unsafe {
+                match args.len() {
+                    0 => libc::syscall(num as _),
+                    1 => libc::syscall(num as _, a(0)),
+                    2 => libc::syscall(num as _, a(0), a(1)),
+                    3 => libc::syscall(num as _, a(0), a(1), a(2)),
+                    4 => libc::syscall(num as _, a(0), a(1), a(2), a(3)),
+                    5 => libc::syscall(num as _, a(0), a(1), a(2), a(3), a(4)),
+                    _ => libc::syscall(num as _, a(0), a(1), a(2), a(3), a(4), a(5)),
+                }
+            } as isize;
+            if rc == -1 {
+                Err(crate::platform::os_last_errno())
+            } else {
+                Ok(rc)
+            }
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "android",
+        )))]
+        {
+            let _ = (num, args);
+            Err(libc::ENOSYS)
         }
     }
 
@@ -773,6 +832,14 @@ mod unix_sys {
         unsafe { libc::abort() }
     }
 
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
     pub fn os_shmget(key: i32, size: usize, flags: i32) -> Result<i32, i32> {
         let rc = unsafe { libc::shmget(key as libc::key_t, size, flags) };
         if rc < 0 {
@@ -782,6 +849,26 @@ mod unix_sys {
         }
     }
 
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_shmget(_key: i32, _size: usize, _flags: i32) -> Result<i32, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
     pub fn os_shmctl(id: i32, cmd: i32, buf: Option<&mut [u8]>) -> Result<i32, i32> {
         let ds_sz = std::mem::size_of::<libc::shmid_ds>();
         if cmd == libc::IPC_RMID {
@@ -841,6 +928,26 @@ mod unix_sys {
         }
     }
 
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_shmctl(_id: i32, _cmd: i32, _buf: Option<&mut [u8]>) -> Result<i32, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
     fn os_shm_segsz(id: i32) -> Result<usize, i32> {
         let mut ds: libc::shmid_ds = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::shmctl(id, libc::IPC_STAT, &mut ds as *mut libc::shmid_ds) };
@@ -850,6 +957,14 @@ mod unix_sys {
         Ok(ds.shm_segsz as usize)
     }
 
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
     pub fn os_shmread(id: i32, pos: usize, size: usize) -> Result<Vec<u8>, i32> {
         if size > 16 * 1024 * 1024 {
             return Err(libc::EINVAL);
@@ -875,6 +990,26 @@ mod unix_sys {
         Ok(out)
     }
 
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_shmread(_id: i32, _pos: usize, _size: usize) -> Result<Vec<u8>, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
     pub fn os_shmwrite(id: i32, data: &[u8], pos: usize, size: usize) -> Result<(), i32> {
         if size > 16 * 1024 * 1024 {
             return Err(libc::EINVAL);
@@ -904,6 +1039,25 @@ mod unix_sys {
         Ok(())
     }
 
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_shmwrite(_id: i32, _data: &[u8], _pos: usize, _size: usize) -> Result<(), i32> {
+        Err(libc::ENOSYS)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
     pub fn os_semget(key: i32, nsems: i32, flags: i32) -> Result<i32, i32> {
         let rc = unsafe { libc::semget(key as libc::key_t, nsems, flags) };
         if rc < 0 {
@@ -913,18 +1067,146 @@ mod unix_sys {
         }
     }
 
-    pub fn os_semctl(id: i32, semnum: i32, cmd: i32, arg: usize) -> Result<i32, i32> {
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_semget(_key: i32, _nsems: i32, _flags: i32) -> Result<i32, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    pub fn os_semid_ds_size() -> usize {
+        std::mem::size_of::<libc::semid_ds>()
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_semid_ds_size() -> usize {
+        0
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    pub fn os_semid_ds_nsems(buf: &[u8]) -> Option<usize> {
+        let ds_size = std::mem::size_of::<libc::semid_ds>();
+        if buf.len() < ds_size {
+            return None;
+        }
+        // SAFETY: `buf.len() >= size_of::<libc::semid_ds>()`; unaligned read copies raw bytes
+        // into an owned `libc::semid_ds` struct without alignment UB.
+        let ds: libc::semid_ds =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const libc::semid_ds) };
+        let n = ds.sem_nsems as i128;
+        if n < 0 {
+            None
+        } else {
+            usize::try_from(n as u128).ok()
+        }
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_semid_ds_nsems(_buf: &[u8]) -> Option<usize> {
+        None
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    pub fn os_semctl(
+        id: i32,
+        semnum: i32,
+        cmd: i32,
+        val: i32,
+        buf: Option<&mut [u8]>,
+    ) -> Result<i32, i32> {
         if semnum < 0 {
             return Err(libc::EINVAL);
         }
-        if matches!(
+        let ds_size = std::mem::size_of::<libc::semid_ds>();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        const CMD_GETALL_OS: i32 = libc::GETALL;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const CMD_GETALL_OS: i32 = 6;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        const CMD_SETALL_OS: i32 = libc::SETALL;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const CMD_SETALL_OS: i32 = 9;
+
+        let rc = if cmd == libc::IPC_STAT || cmd == libc::IPC_SET {
+            let Some(b) = buf else {
+                return Err(libc::EINVAL);
+            };
+            if b.len() < ds_size {
+                return Err(libc::EINVAL);
+            }
+            unsafe { libc::semctl(id, semnum, cmd, b.as_mut_ptr()) }
+        } else if cmd == CMD_GETALL_OS || cmd == CMD_SETALL_OS {
+            let Some(b) = buf else {
+                return Err(libc::EINVAL);
+            };
+            // Query exact semaphore count via IPC_STAT before passing caller buffer to kernel.
+            let mut ds: libc::semid_ds = unsafe { std::mem::zeroed() };
+            let stat_rc = unsafe { libc::semctl(id, 0, libc::IPC_STAT, &mut ds as *mut libc::semid_ds) };
+            if stat_rc < 0 {
+                return Err(crate::platform::os_last_errno());
+            }
+            let n_raw = ds.sem_nsems as i128;
+            if n_raw <= 0 {
+                return Err(libc::EINVAL);
+            }
+            let Ok(nsems) = usize::try_from(n_raw as u128) else {
+                return Err(libc::EINVAL);
+            };
+            let Some(req_bytes) = nsems.checked_mul(std::mem::size_of::<libc::c_ushort>()) else {
+                return Err(libc::EINVAL);
+            };
+            if req_bytes == 0 || b.len() < req_bytes {
+                return Err(libc::EINVAL);
+            }
+            unsafe { libc::semctl(id, semnum, cmd, b.as_mut_ptr()) }
+        } else if matches!(
             cmd,
-            libc::IPC_STAT | libc::IPC_SET | libc::GETALL | libc::SETALL
-        ) && arg == 0
-        {
+            libc::IPC_RMID
+                | libc::GETVAL
+                | libc::SETVAL
+                | libc::GETPID
+                | libc::GETNCNT
+                | libc::GETZCNT
+        ) {
+            unsafe { libc::semctl(id, semnum, cmd, val as libc::c_int) }
+        } else {
             return Err(libc::EINVAL);
-        }
-        let rc = unsafe { libc::semctl(id, semnum, cmd, arg) };
+        };
         if rc < 0 {
             Err(crate::platform::os_last_errno())
         } else {
@@ -932,6 +1214,30 @@ mod unix_sys {
         }
     }
 
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_semctl(
+        _id: i32,
+        _semnum: i32,
+        _cmd: i32,
+        _val: i32,
+        _buf: Option<&mut [u8]>,
+    ) -> Result<i32, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
     pub fn os_semop(id: i32, ops_bytes: &mut [u8]) -> Result<(), i32> {
         let elem_sz = std::mem::size_of::<libc::sembuf>();
         let nsops = ops_bytes.len() / elem_sz;
@@ -954,6 +1260,25 @@ mod unix_sys {
         }
     }
 
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_semop(_id: i32, _ops_bytes: &mut [u8]) -> Result<(), i32> {
+        Err(libc::ENOSYS)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
     pub fn os_msgget(key: i32, flags: i32) -> Result<i32, i32> {
         #[cfg(target_os = "linux")]
         let rc = unsafe { libc::msgget(key as libc::key_t, flags) };
@@ -966,6 +1291,26 @@ mod unix_sys {
         }
     }
 
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_msgget(_key: i32, _flags: i32) -> Result<i32, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
     pub fn os_msgctl(id: i32, cmd: i32, buf: Option<&mut [u8]>) -> Result<i32, i32> {
         #[cfg(target_os = "linux")]
         {
@@ -1089,6 +1434,26 @@ mod unix_sys {
         }
     }
 
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_msgctl(_id: i32, _cmd: i32, _buf: Option<&mut [u8]>) -> Result<i32, i32> {
+        Err(libc::ENOSYS)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
     pub fn os_msgsnd(id: i32, msg: &[u8], flags: i32) -> Result<(), i32> {
         let long_sz = std::mem::size_of::<isize>();
         if msg.len() < long_sz {
@@ -1106,6 +1471,26 @@ mod unix_sys {
         }
     }
 
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_msgsnd(_id: i32, _msg: &[u8], _flags: i32) -> Result<(), i32> {
+        Err(libc::ENOSYS)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
     pub fn os_msgrcv(id: i32, size: usize, mtype: isize, flags: i32) -> Result<Vec<u8>, i32> {
         if size > 16 * 1024 * 1024 {
             return Err(libc::EINVAL);
@@ -1142,6 +1527,18 @@ mod unix_sys {
             Ok(buf)
         }
     }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    pub fn os_msgrcv(_id: i32, _size: usize, _mtype: isize, _flags: i32) -> Result<Vec<u8>, i32> {
+        Err(libc::ENOSYS)
+    }
 }
 
 #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
@@ -1173,7 +1570,9 @@ mod unix_sys {
     pub fn os_shmread(_id: i32, _pos: usize, _size: usize) -> Result<Vec<u8>, i32> { Err(ENOSYS) }
     pub fn os_shmwrite(_id: i32, _data: &[u8], _pos: usize, _size: usize) -> Result<(), i32> { Err(ENOSYS) }
     pub fn os_semget(_key: i32, _nsems: i32, _flags: i32) -> Result<i32, i32> { Err(ENOSYS) }
-    pub fn os_semctl(_id: i32, _semnum: i32, _cmd: i32, _arg: usize) -> Result<i32, i32> { Err(ENOSYS) }
+    pub fn os_semid_ds_size() -> usize { 0 }
+    pub fn os_semid_ds_nsems(_buf: &[u8]) -> Option<usize> { None }
+    pub fn os_semctl(_id: i32, _semnum: i32, _cmd: i32, _val: i32, _buf: Option<&mut [u8]>) -> Result<i32, i32> { Err(ENOSYS) }
     pub fn os_semop(_id: i32, _ops_bytes: &mut [u8]) -> Result<(), i32> { Err(ENOSYS) }
     pub fn os_msgget(_key: i32, _flags: i32) -> Result<i32, i32> { Err(ENOSYS) }
     pub fn os_msgctl(_id: i32, _cmd: i32, _buf: Option<&mut [u8]>) -> Result<i32, i32> { Err(ENOSYS) }
@@ -1184,7 +1583,7 @@ mod unix_sys {
 pub use unix_sys::{
     os_abort, os_chown, os_chroot, os_fcntl_buf, os_fcntl_int, os_ftruncate_fd, os_getlogin,
     os_getpgrp, os_getpriority, os_ioctl, os_ioctl_int, os_link, os_msgctl, os_msgget, os_msgrcv,
-    os_msgsnd, os_readlink, os_semctl, os_semget, os_semop, os_setpgrp, os_setpriority, os_shmctl,
+    os_msgsnd, os_readlink, os_semctl, os_semget, os_semid_ds_nsems, os_semid_ds_size, os_semop, os_setpgrp, os_setpriority, os_shmctl,
     os_shmget, os_shmread, os_shmwrite, os_symlink, os_syscall, os_times, os_truncate_path,
     os_umask, os_utime,
 };

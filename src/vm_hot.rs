@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(unix, not(target_arch = "wasm32")))]
 use std::path::Path;
 use std::rc::Rc;
 
@@ -6555,8 +6555,14 @@ fn check_qx_env_taint_cold(vm: &mut Vm, cmd_v: Value) -> VmResult<()> {
                 } else {
                     let ps = pv.to_perl_string(&vm.heap, &vm.interner).into_owned();
                     if !ps.is_empty() {
-                        for seg in ps.split(':') {
-                            if seg.is_empty() || !seg.starts_with('/') {
+                        let sep = if cfg!(windows) { ';' } else { ':' };
+                        for seg in ps.split(sep) {
+                            let is_abs = if cfg!(windows) {
+                                std::path::Path::new(seg).is_absolute()
+                            } else {
+                                seg.starts_with('/')
+                            };
+                            if seg.is_empty() || !is_abs {
                                 insecure_env = Some("$ENV{PATH}".to_owned());
                                 break;
                             }
@@ -12664,7 +12670,24 @@ fn exec_match_scalar_borrowed_hot_inner(
     let strict_g_zw = zw_retry && has_any_g && !has_floating_g;
     if zw_retry && !strict_g_zw {
         handled = true;
-        if let Some(m) = crate::vm::find_global_nonempty_retry_cold(rx, text, start, known_ascii) {
+        let m_opt = if pos_map.g_budget.is_exhausted() {
+            None
+        } else {
+            let mut mctx = crate::regex_engine::MatchContext::new()
+                .with_utf8(pos_map.default_match_is_utf8)
+                .with_locale_utf8(pos_map.locale_is_utf8)
+                .with_budget(std::mem::take(&mut pos_map.g_budget));
+            let res = crate::vm::find_global_nonempty_retry_cold_ctx(
+                rx,
+                text,
+                start,
+                known_ascii,
+                &mut mctx,
+            );
+            pos_map.g_budget = mctx.budget;
+            res
+        };
+        if let Some(m) = m_opt {
             let nc = m.captures.len();
             last_captures.set_len(nc);
             for (i, c) in m.captures.iter().enumerate() {
@@ -13220,7 +13243,7 @@ fn exec_match_scalar_borrowed_hot_inner(
     }
 
     if !handled {
-        if !rx.flags.global || start == 0 {
+        if !rx.flags.global || (start == 0 && !zw_retry) {
             pos_map.g_budget.reset();
         }
         let m_opt = if pos_map.g_budget.is_exhausted() {
@@ -13256,7 +13279,18 @@ fn exec_match_scalar_borrowed_hot_inner(
         if let Some((s, e)) = matched_span {
             if s == e || e <= start {
                 matched_span = None;
-                if let Some(m) = crate::vm::find_nonempty_at_cold(rx, text, start) {
+                let m_opt = if pos_map.g_budget.is_exhausted() {
+                    None
+                } else {
+                    let mut mctx = crate::regex_engine::MatchContext::new()
+                        .with_utf8(pos_map.default_match_is_utf8)
+                        .with_locale_utf8(pos_map.locale_is_utf8)
+                        .with_budget(std::mem::take(&mut pos_map.g_budget));
+                    let res = crate::vm::find_nonempty_at_cold_ctx(rx, text, start, &mut mctx);
+                    pos_map.g_budget = mctx.budget;
+                    res
+                };
+                if let Some(m) = m_opt {
                     let nc = m.captures.len();
                     last_captures.set_len(nc);
                     for (i, c) in m.captures.iter().enumerate() {
