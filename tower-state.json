@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:11:16.522Z",
-  "seq": 324,
-  "clearances": [
-    {
-      "id": "clr-f211a53d1a30",
-      "flightId": "land-r2-vmhot-cold-budget",
-      "flightName": "land-r2-vmhot-cold-budget",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T16:11:16.522Z",
-      "initialAcquiredAtMs": 1798387876522,
-      "renewCount": 0,
-      "ownerPid": 23056,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T16:16:16.522Z",
-      "expiresAtMs": 1798388176522,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T16:11:33.420Z",
+  "seq": 325,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -681,6 +660,17 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-r2-vm-wasm-tests landed 5e18348e touching zones [src/cli.rs, src/lib.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, src/wasm.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-3a2279af13",
+      "ts": "2026-12-27T16:11:33.420Z",
+      "kind": "LANDED",
+      "flightId": "land-r2-vmhot-cold-budget",
+      "headSha": "3a404f29fa57801469cbe35c0f525af0eeafab6e",
+      "zones": [
+        "src/vm_hot.rs"
+      ],
+      "summary": "Flight land-r2-vmhot-cold-budget landed 3a404f29 touching zones [src/vm_hot.rs]"
     }
   ],
   "waiters": []
