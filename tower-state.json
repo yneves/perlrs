@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:56:37.491Z",
-  "seq": 426,
+  "updatedAt": "2026-12-27T18:56:46.832Z",
+  "seq": 427,
   "clearances": [
-    {
-      "id": "clr-455eebaf52cb",
-      "flightId": "land-verus-formal-proof-fix",
-      "flightName": "land-verus-formal-proof-fix",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "proofs/verus/gc_slot_invariants.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T18:56:36.009Z",
-      "initialAcquiredAtMs": 1798397796009,
-      "renewCount": 0,
-      "ownerPid": 14374,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T19:01:36.009Z",
-      "expiresAtMs": 1798398096009,
-      "missionId": null
-    },
     {
       "id": "clr-b4111ec97372",
       "flightId": "video-studio-v2",
@@ -945,6 +925,17 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-final-g5-g6-g7 landed 81fb76fb touching zones [crates/perlrs-sys/src/sysops.rs, src/builtins.rs, src/gc.rs, src/regex_engine.rs, src/regex_vm.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-ad213e3a76",
+      "ts": "2026-12-27T18:56:46.832Z",
+      "kind": "LANDED",
+      "flightId": "land-verus-formal-proof-fix",
+      "headSha": "4d6feb098902bc92d67179e87682b44faace37b0",
+      "zones": [
+        "proofs/verus/gc_slot_invariants.rs"
+      ],
+      "summary": "Flight land-verus-formal-proof-fix landed 4d6feb09 touching zones [proofs/verus/gc_slot_invariants.rs]"
     }
   ],
   "waiters": []
