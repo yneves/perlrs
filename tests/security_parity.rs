@@ -677,3 +677,144 @@ fn hashdos_seeded_and_redos_cumulative_budget_parity() {
     assert_eq!(r_re.exit_code, 0, "stderr={}", r_re.stderr);
     assert_eq!(r_re.stdout.trim(), "redos_bounded");
 }
+
+// ============================================================================
+// 6. Round-2 Closure Regression Tests (G1-G8)
+// ============================================================================
+
+#[test]
+fn r2_runtime_step_and_heap_budget_enforcement_g3() {
+    // G3a: ResourceBudget::max_steps MUST terminate `while (1) {}` cleanly.
+    let mut cfg = RunConfig::sandboxed().with_eval("while (1) {}");
+    cfg.budget.max_steps = 5_000;
+    let t0 = Instant::now();
+    let r_step = execute_captured_with_config(cfg, b"", Some(4096));
+    assert!(t0.elapsed() < Duration::from_secs(2), "step limit hung: {:?}", t0.elapsed());
+    assert_ne!(r_step.exit_code, 0);
+    assert!(
+        r_step.stderr.contains("Execution step limit exceeded"),
+        "expected step limit error, got stderr={}",
+        r_step.stderr
+    );
+
+    // G3b: Heap::max_heap_bytes MUST terminate runaway heap allocation cleanly.
+    let mut hcfg =
+        RunConfig::sandboxed().with_eval(r#"my @a; my $i = 0; push @a, ("x" x 4096) . (++$i) while 1;"#);
+    hcfg.max_heap_bytes = 256 * 1024;
+    hcfg.budget.max_steps = 1_000_000;
+    let t1 = Instant::now();
+    let r_heap = execute_captured_with_config(hcfg, b"", Some(4096));
+    assert!(t1.elapsed() < Duration::from_secs(2), "heap limit hung: {:?}", t1.elapsed());
+    assert_ne!(r_heap.exit_code, 0);
+    assert!(
+        r_heap.stderr.contains("heap byte limit exceeded"),
+        "expected heap limit error, got stderr={}",
+        r_heap.stderr
+    );
+}
+
+#[test]
+fn r2_sandboxed_capture_host_env_isolation_and_inc_g4_g5_g6() {
+    // G4: execute_captured_sandboxed enforces DenyAllSysOps, step limits, and taint mode.
+    let r_sb = perlrs::execute_captured_sandboxed(
+        &[
+            "-e".to_owned(),
+            r#"my $o = open(my $fh, '<', '/etc/hosts') ? 1 : 0; my $e = scalar(keys %ENV); my $d = (grep { $_ eq '.' } @INC) ? 1 : 0; print "$o:$e:$d:${^TAINT}\n";"#.to_owned(),
+        ],
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r_sb.exit_code, 0, "stderr={}", r_sb.stderr);
+    assert_eq!(r_sb.stdout.trim(), "0:0:0:1");
+
+    // G5: Vm::hardened() constructs with DenyAllSysOps + taint_mode=1 BEFORE init_globals(),
+    // so even with PERL_USE_UNSAFE_INC=1 on the host CLI, '.' never leaks into @INC.
+    let mut vm_h = Vm::hardened();
+    vm_h.capture_stdout = Some(Vec::new());
+    let res = vm_h.run_source(r#"print((grep { $_ eq '.' } @INC) ? "LEAK" : "CLEAN");"#, "-e");
+    assert!(res.is_ok(), "err={res:?}");
+    let out = String::from_utf8_lossy(&vm_h.capture_stdout.take().unwrap_or_default()).into_owned();
+    assert_eq!(out, "CLEAN");
+
+    // G6: Mutating %ENV under HostSysOps MUST NOT mutate host process environ (no set_var UB),
+    // yet spawned children MUST still observe the per-VM %ENV override via CommandSpawnRequest.
+    let key = "PERLRS_G6_HOST_NO_SETVAR_CANARY";
+    assert!(std::env::var_os(key).is_none());
+    let cfg = RunConfig::default().with_eval(&format!(
+        "$ENV{{{key}}} = 'child_only_val'; my $c = qx/printenv {key}/; chomp($c); print \"vm=$ENV{{{key}}}:child=$c\\n\";"
+    ));
+    let r_env = execute_captured_with_config(cfg, b"", Some(4096));
+    assert_eq!(r_env.exit_code, 0, "stderr={}", r_env.stderr);
+    assert!(
+        std::env::var_os(key).is_none(),
+        "HostSysOps mutated host process environ via std::env::set_var!"
+    );
+    #[cfg(unix)]
+    assert_eq!(r_env.stdout.trim(), "vm=child_only_val:child=child_only_val");
+}
+
+#[test]
+fn r2_atomic_csprng_temps_regex_g_budget_and_hash_seed_g1_g2_g7_g8() {
+    use perlrs::sysops::SysOps;
+
+    // G1: Safe const ASCII small-str constructor + checked small-bytes reject invalid UTF-8 / >6 bytes.
+    let v = perlrs::Value::from_ascii_small_str_const(b"ARRAY");
+    assert_eq!(v.as_small_str().map(|(b, l)| b[..l].to_vec()), Some(b"ARRAY".to_vec()));
+    assert!(perlrs::Value::from_small_bytes(&[0xFF, 0xFE]).is_none());
+    assert!(perlrs::Value::from_small_bytes(b"1234567").is_none());
+
+    // G2: HostSysOps::create_temp_dir & create_temp_file use 32-hex CSPRNG suffix + atomic 0700/0600.
+    let ops = perlrs::HostSysOps;
+    let d = ops.create_temp_dir("r2g2").expect("create_temp_dir");
+    let (f_path, f_handle) = ops.create_temp_file("r2g2").expect("create_temp_file");
+    drop(f_handle);
+    let d_name = d.file_name().unwrap().to_str().unwrap();
+    let f_name = f_path.file_name().unwrap().to_str().unwrap();
+    let d_suffix = d_name.strip_prefix("r2g2_").expect("dir prefix");
+    let f_suffix = f_name
+        .strip_prefix("r2g2_")
+        .and_then(|s| s.strip_suffix(".tmp"))
+        .expect("file prefix/suffix");
+    assert_eq!(d_suffix.len(), 32, "expected 128-bit hex suffix, got {d_name}");
+    assert!(d_suffix.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(f_suffix.len(), 32, "expected 128-bit hex suffix, got {f_name}");
+    assert!(f_suffix.chars().all(|c| c.is_ascii_hexdigit()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&f_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let _ = std::fs::remove_file(&f_path);
+    let _ = std::fs::remove_dir(&d);
+
+    // G7: Cumulative RegexBudget bounds /g and s///g loops across iterations.
+    let t0 = Instant::now();
+    let r_g = run_deny_all(
+        r#"
+            my $s = join(" ", map { ("a" x 22) . "b" } 1..8);
+            my @m = ($s =~ /(a+)+c/g);
+            my $copy = $s;
+            my $cnt = ($copy =~ s/(a+)+c/X/g);
+            print "g=", scalar(@m), ":s=", ($cnt || 0), "\n";
+        "#,
+    );
+    assert!(t0.elapsed() < Duration::from_secs(3), "/g ReDoS exceeded budget: {:?}", t0.elapsed());
+    assert_eq!(r_g.exit_code, 0, "stderr={}", r_g.stderr);
+    assert_eq!(r_g.stdout.trim(), "g=0:s=0");
+
+    // G8: PERL_HASH_SEED deterministically controls table hash seed (and PerlHash iteration/lookup).
+    let (out1, err1, c1) = run_bin_env(
+        &["-e", "my %h = map { (\"k_$_\" => $_) } 1..20; print join(',', keys %h), \"\\n\";"],
+        None,
+        &[("PERL_HASH_SEED", Some("0x12345678")), ("PERL_PERTURB_KEYS", Some("2"))],
+    );
+    let (out2, err2, c2) = run_bin_env(
+        &["-e", "my %h = map { (\"k_$_\" => $_) } 1..20; print join(',', keys %h), \"\\n\";"],
+        None,
+        &[("PERL_HASH_SEED", Some("0x12345678")), ("PERL_PERTURB_KEYS", Some("2"))],
+    );
+    assert_eq!(c1, 0, "err1={err1}");
+    assert_eq!(c2, 0, "err2={err2}");
+    assert_eq!(out1, out2, "PERL_HASH_SEED must be deterministic");
+}

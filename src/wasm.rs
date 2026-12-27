@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
 
-use crate::cli::execute_captured;
+use crate::cli::execute_captured_sandboxed;
 
 /// Maximum single allocation allowed through `wasm_alloc` (16 MiB).
 pub const MAX_WASM_ALLOC_BYTES: usize = 16 * 1024 * 1024;
@@ -219,12 +219,12 @@ pub unsafe extern "C" fn wasm_run(
         }
     }
 
-    let mut run = execute_captured(&args, &stdin_bytes, Some(MAX_CAPTURE_BYTES));
+    let mut run = execute_captured_sandboxed(&args, &stdin_bytes, Some(MAX_CAPTURE_BYTES));
     if with_disasm && run.disasm.is_none() {
         let mut dis_args = Vec::with_capacity(args.len() + 1);
         dis_args.push("--disasm".to_owned());
         dis_args.extend(args.iter().cloned());
-        let dis_run = execute_captured(&dis_args, &[], Some(MAX_CAPTURE_BYTES));
+        let dis_run = execute_captured_sandboxed(&dis_args, &[], Some(MAX_CAPTURE_BYTES));
         if let Some(d) = dis_run.disasm {
             run.disasm = Some(d);
         } else if !dis_run.stdout.is_empty() {
@@ -461,5 +461,27 @@ mod tests {
         assert_eq!(code, 1);
         let json = copy_result_string();
         assert!(json.contains("not a valid live wasm_alloc"), "json={json}");
+    }
+
+    #[test]
+    fn wasm_run_enforces_sandbox_sysops_and_step_budget() {
+        let _guard = lock_result_tests();
+
+        // DenyAllSysOps: host FS & %ENV must be denied inside wasm_run.
+        let (args_ptr, args_len) =
+            alloc_copy(b"-e\0my $o = open(my $fh, '<', '/etc/hosts') ? 1 : 0; my $e = scalar(keys %ENV); print \"$o:$e\"");
+        let code = unsafe { wasm_run(args_ptr, args_len, std::ptr::null(), 0) };
+        unsafe { wasm_dealloc(args_ptr, args_len) };
+        assert_eq!(code, 0);
+        let json = copy_result_string();
+        assert!(json.contains("\"stdout\":\"0:0\""), "json={json}");
+
+        // Bounded step budget: infinite loop must terminate cleanly under --max-steps.
+        let (loop_ptr, loop_len) = alloc_copy(b"--max-steps\0500\0-e\0while (1) {}");
+        let code = unsafe { wasm_run(loop_ptr, loop_len, std::ptr::null(), 0) };
+        unsafe { wasm_dealloc(loop_ptr, loop_len) };
+        assert_ne!(code, 0);
+        let json = copy_result_string();
+        assert!(json.contains("step limit exceeded"), "json={json}");
     }
 }

@@ -2936,6 +2936,51 @@ pub fn execute_captured(
     execute_captured_with_config(cfg, stdin, max_output_bytes)
 }
 
+/// Executes `perlrs` fully in-memory under mandatory pure-compute sandbox constraints
+/// (`DenyAllSysOps`, [`sandboxed_resource_budget()`], [`SANDBOXED_MAX_HEAP_BYTES`],
+/// JIT disabled, taint mode enabled, and zero host `PERL5OPT`/`PERL5LIB`/`PERLLIB`
+/// environment parsing). Used by `wasm_run` and untrusted embedded execution.
+#[cold]
+#[inline(never)]
+pub fn execute_captured_sandboxed(
+    args: &[String],
+    stdin: &[u8],
+    max_output_bytes: Option<usize>,
+) -> CapturedRun {
+    let mut cfg = match RunConfig::parse(args) {
+        Ok(c) => c,
+        Err(e) => {
+            return CapturedRun {
+                stderr: format!("{}\n", e),
+                exit_code: 2,
+                ..Default::default()
+            };
+        }
+    };
+    let sb = sandboxed_resource_budget();
+    cfg.sysops = Arc::new(DenyAllSysOps);
+    cfg.budget = ResourceBudget {
+        max_steps: cfg.budget.max_steps.min(sb.max_steps),
+        max_str_bytes: cfg.budget.max_str_bytes.min(sb.max_str_bytes),
+        max_arr_len: cfg.budget.max_arr_len.min(sb.max_arr_len),
+        max_depth: cfg.budget.max_depth.min(sb.max_depth),
+        max_threads: 0,
+        max_output_bytes: cfg.budget.max_output_bytes.min(sb.max_output_bytes),
+    };
+    cfg.max_heap_bytes = if cfg.max_heap_bytes == 0 {
+        SANDBOXED_MAX_HEAP_BYTES
+    } else {
+        cfg.max_heap_bytes.min(SANDBOXED_MAX_HEAP_BYTES)
+    };
+    cfg.disable_jit = true;
+    cfg.hardened = true;
+    if cfg.taint_mode <= 0 {
+        cfg.taint_mode = 1;
+    }
+    cfg.env_inc_dirs.clear();
+    execute_captured_with_config(cfg, stdin, max_output_bytes)
+}
+
 /// Executes a pre-built [`RunConfig`] (such as [`RunConfig::hardened()`],
 /// [`RunConfig::sandboxed()`], or [`RunConfig::restricted()`]) fully in-memory.
 #[cold]
@@ -3028,7 +3073,7 @@ pub fn execute_captured_with_config(
     }
 
     if cfg.check_only {
-        let mut vm = Vm::new();
+        let mut vm = Vm::new_with_sysops(Interner::new(), cfg.sysops.clone(), cfg.taint_mode);
         vm.set_program_name(&file_name);
         vm.set_stdin_bytes(stdin.to_vec());
         vm.capture_stdout = Some(Vec::new());
@@ -3074,7 +3119,7 @@ pub fn execute_captured_with_config(
         };
     }
 
-    let mut vm = Vm::new();
+    let mut vm = Vm::new_with_sysops(Interner::new(), cfg.sysops.clone(), cfg.taint_mode);
     vm.set_program_name(&file_name);
     vm.set_stdin_bytes(stdin.to_vec());
     vm.capture_stdout = Some(Vec::new());
@@ -3215,7 +3260,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
             }
             Err(_) => None,
         };
-        let mut vm = Vm::new_with_interner(interner);
+        let mut vm = Vm::new_with_sysops(interner, cfg.sysops.clone(), cfg.taint_mode);
         vm.skip_exit_gc = !cfg.gc_stats;
         vm.set_program_name(&file_name);
         vm.inplace_ext = cfg.inplace_ext.clone();
@@ -3260,7 +3305,7 @@ fn execute_cli_non_precompile_cold(
     source: &str,
     file_name: &str,
 ) -> Result<(Vm, crate::vm::VmResult<crate::value::Value>), i32> {
-    let mut vm = Vm::new();
+    let mut vm = Vm::new_with_sysops(Interner::new(), cfg.sysops.clone(), cfg.taint_mode);
     vm.skip_exit_gc = !cfg.gc_stats;
     vm.set_program_name(file_name);
     vm.inplace_ext = cfg.inplace_ext.clone();
@@ -3391,7 +3436,7 @@ fn apply_taint_startup_cold(vm: &mut Vm, taint_mode: i8, switch_syms: &[SymId]) 
 #[cold]
 #[inline(never)]
 fn execute_cli_stdin_with_preloads_cold(cfg: &mut RunConfig) -> i32 {
-    let mut vm = Vm::new();
+    let mut vm = Vm::new_with_sysops(Interner::new(), cfg.sysops.clone(), cfg.taint_mode);
     vm.skip_exit_gc = !cfg.gc_stats;
     vm.set_program_name("-");
     vm.inplace_ext = cfg.inplace_ext.clone();
@@ -3533,7 +3578,7 @@ fn execute_cli_disasm(source: &str, file_name: &str, emit_debug_lines: bool) -> 
 #[cold]
 #[inline(never)]
 fn execute_cli_check_only(cfg: &RunConfig, source: &str, file_name: &str) -> i32 {
-    let mut vm = Vm::new();
+    let mut vm = Vm::new_with_sysops(Interner::new(), cfg.sysops.clone(), cfg.taint_mode);
     vm.set_program_name(file_name);
     vm.inplace_ext = cfg.inplace_ext.clone();
     if let Err(e) = apply_config_to_vm(&mut vm, cfg) {

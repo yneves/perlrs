@@ -4186,8 +4186,8 @@ fn posix_setlocale(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
             if cat == 0 || cat == 2 {
                 let lower = new_loc.to_ascii_lowercase();
                 let is_utf8 = lower.contains("utf-8") || lower.contains("utf8");
-                crate::regex_engine::set_locale_is_utf8(is_utf8);
                 vm.posix_ctype_locale = new_loc.clone();
+                vm.pos_map.locale_is_utf8 = is_utf8;
             }
             Ok(vm.heap.alloc_str(new_loc))
         }

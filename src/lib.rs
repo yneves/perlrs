@@ -11,9 +11,10 @@ pub mod stdlib;
 pub mod wasm;
 
 pub use cli::{
-    actual_hash_name, execute, execute_captured, execute_captured_with_config, execute_cli,
-    hardened_resource_budget, sandboxed_resource_budget, should_auto_enable_taint, CapturedRun,
-    RunConfig, HARDENED_MAX_HEAP_BYTES, SANDBOXED_MAX_HEAP_BYTES,
+    actual_hash_name, execute, execute_captured, execute_captured_sandboxed,
+    execute_captured_with_config, execute_cli, hardened_resource_budget,
+    sandboxed_resource_budget, should_auto_enable_taint, CapturedRun, RunConfig,
+    HARDENED_MAX_HEAP_BYTES, SANDBOXED_MAX_HEAP_BYTES,
 };
 pub use gc::{GcId, GcStats, Heap, HeapObj};
 pub use intern::{Interner, SymId};
@@ -34,20 +35,27 @@ impl Vm {
     /// Construct a fail-closed hardened VM (`DenyAllSysOps`, conservative `ResourceBudget`,
     /// capped heap bytes, JIT disabled, and taint mode enabled).
     pub fn hardened() -> Self {
-        let mut vm = Self::new();
-        vm.0.set_sysops(Arc::new(DenyAllSysOps));
+        stdlib::ensure_hooks();
+        let mut vm = Self(vm::Vm::new_with_sysops(
+            Interner::new(),
+            Arc::new(DenyAllSysOps),
+            1,
+        ));
         vm.0.budget = hardened_resource_budget();
         vm.0.heap.max_heap_bytes = HARDENED_MAX_HEAP_BYTES;
         vm.0.disable_jit = true;
-        vm.0.taint_mode = 1;
         vm
     }
 
     /// Construct a restricted VM (`RestrictedSysOps`, conservative `ResourceBudget`,
     /// capped heap bytes, and JIT disabled).
     pub fn restricted() -> Self {
-        let mut vm = Self::new();
-        vm.0.set_sysops(Arc::new(RestrictedSysOps));
+        stdlib::ensure_hooks();
+        let mut vm = Self(vm::Vm::new_with_sysops(
+            Interner::new(),
+            Arc::new(RestrictedSysOps),
+            0,
+        ));
         vm.0.budget = hardened_resource_budget();
         vm.0.heap.max_heap_bytes = HARDENED_MAX_HEAP_BYTES;
         vm.0.disable_jit = true;

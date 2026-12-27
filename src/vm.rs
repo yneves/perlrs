@@ -174,7 +174,6 @@ pub enum PosKey {
     CallSite(u32, u32),
 }
 
-#[derive(Default)]
 pub struct PosTable {
     pub map: HashMap<PosKey, (usize, u64)>,
     pub last: Option<(PosKey, usize, u64)>,
@@ -186,6 +185,27 @@ pub struct PosTable {
     pub char_cache: Option<(PosKey, u64, usize, usize)>,
     /// Incremented on every successful regex match to invalidate capture `$1..$N` pos entries.
     pub capture_gen: u32,
+    /// Cumulative `RegexBudget` shared across scalar `/g` match loop iterations.
+    pub g_budget: crate::regex_engine::RegexBudget,
+    /// Per-VM default UTF-8 semantics forwarded to `MatchContext` in hot regex paths.
+    pub default_match_is_utf8: bool,
+    /// Per-VM POSIX locale UTF-8 flag forwarded to `MatchContext` in hot regex paths.
+    pub locale_is_utf8: bool,
+}
+
+impl Default for PosTable {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            last: None,
+            zero_width: None,
+            char_cache: None,
+            capture_gen: 0,
+            g_budget: crate::regex_engine::RegexBudget::default(),
+            default_match_is_utf8: true,
+            locale_is_utf8: false,
+        }
+    }
 }
 
 impl PosTable {
@@ -1151,6 +1171,8 @@ pub struct Vm {
     pub sysops: Arc<dyn SysOps>,
     /// Resource limits for strings, arrays, recursion depth, threads, and output.
     pub budget: ResourceBudget,
+    /// Cumulative bytecode steps executed when `budget.max_steps != u64::MAX`.
+    pub steps_executed: u64,
     /// Zero-hot-cost taint side-table for `-T`/`-t` propagation.
     pub taint_table: TaintTable,
     /// Per-VM state slots for Wave-3 consumers (`builtins`, `stdlib`, `vm_hot`).
@@ -1202,7 +1224,14 @@ impl Vm {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn new_with_interner(interner: Interner) -> Self {
-        let sysops: Arc<dyn SysOps> = Arc::new(HostSysOps);
+        Self::new_with_sysops(interner, Arc::new(HostSysOps), 0)
+    }
+
+    /// Construct a `Vm` with explicit OS capability provider (`SysOps`) and taint mode
+    /// installed *before* `init_globals()` runs, preventing host `PERL_USE_UNSAFE_INC`
+    /// or `PERLRS_NO_JIT` leakage into hardened/sandboxed instances.
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
+    pub fn new_with_sysops(interner: Interner, sysops: Arc<dyn SysOps>, taint_mode: i8) -> Self {
         let disable_jit = sysops
             .env_var("PERLRS_NO_JIT")
             .ok()
@@ -1256,7 +1285,7 @@ impl Vm {
             pkg_gens: HashMap::default(),
             isa_array_pkgs: HashMap::default(),
             cached_split_arr: None,
-            taint_mode: 0,
+            taint_mode,
             unicode_flags: 0,
             main_file_name: String::new(),
             disable_jit,
@@ -1375,6 +1404,7 @@ impl Vm {
             rare_state: None,
             sysops,
             budget: ResourceBudget::default(),
+            steps_executed: 0,
             taint_table: TaintTable::default(),
             pack_ptr_table: Vec::new(),
             sysread_buf: Vec::new(),
@@ -1405,12 +1435,52 @@ impl Vm {
     }
 
     pub fn with_sysops(mut self, sysops: Arc<dyn SysOps>) -> Self {
-        self.sysops = sysops;
+        self.set_sysops(sysops);
         self
     }
 
     pub fn set_sysops(&mut self, sysops: Arc<dyn SysOps>) {
         self.sysops = sysops;
+        if self.taint_mode != 0
+            || self
+                .sysops
+                .env_var("PERL_USE_UNSAFE_INC")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some("1")
+        {
+            self.strip_dot_from_inc();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn strip_dot_from_inc(&mut self) {
+        let inc_id = self.get_global_array(SymId::MAIN, SymId::INC);
+        let cur_items: Vec<Value> = match self.heap.get(inc_id) {
+            Some(HeapObj::Array(a)) => a.clone(),
+            _ => return,
+        };
+        let mut keep_vals: Vec<Value> = Vec::with_capacity(cur_items.len());
+        let mut drop_vals: Vec<Value> = Vec::new();
+        for v in cur_items {
+            if v.to_perl_string(&self.heap, &self.interner) == "." {
+                drop_vals.push(v);
+            } else {
+                keep_vals.push(v);
+            }
+        }
+        if !drop_vals.is_empty() {
+            if let Some(HeapObj::Array(a)) = self.heap.get_mut(inc_id) {
+                *a = keep_vals;
+            }
+            for v in drop_vals {
+                if v.is_heap() {
+                    self.heap.release(v);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -15278,7 +15348,7 @@ impl Vm {
                     let text_s = text_owned
                         .unwrap_or_else(|| tv.to_perl_string(&self.heap, &self.interner).into_owned());
                     let default_utf8 = self.match_default_is_utf8_in_sub(fid, &rx, tv, None);
-                    Self::set_default_match_is_utf8_hook(default_utf8);
+                    self.sync_pos_match_flags(default_utf8);
                     let res = self.exec_match_with_eval_cold(
                         fidx,
                         fid,
@@ -15292,7 +15362,7 @@ impl Vm {
                         pos_info,
                         Some(tv),
                     );
-                    Self::set_default_match_is_utf8_hook(true);
+                    self.sync_pos_match_flags(true);
                     let res = res?;
                     let matched_hit = res.is_truthy(&self.heap) ^ negated;
                     if self.taint_mode != 0 && matched_hit {
@@ -15312,7 +15382,7 @@ impl Vm {
                     None
                 };
                 let default_utf8 = self.match_default_is_utf8_in_sub(fid, &rx, tv, None);
-                Self::set_default_match_is_utf8_hook(default_utf8);
+                self.sync_pos_match_flags(default_utf8);
                 let res = if let Some(ref text) = text_owned {
                     self.exec_match(&rx, text, negated, ctx, pos_info)
                 } else {
@@ -15360,7 +15430,7 @@ impl Vm {
                         self.heap.alloc_str_val("")
                     }
                 };
-                Self::set_default_match_is_utf8_hook(true);
+                self.sync_pos_match_flags(true);
                 self.drain_regex_match_warnings()?;
                 let matched_hit = res.is_truthy(&self.heap) ^ negated;
                 if self.taint_mode != 0 && matched_hit {
@@ -16089,8 +16159,23 @@ impl Vm {
     }
 
     #[inline]
-    fn set_default_match_is_utf8_hook(is_utf8: bool) {
-        crate::regex_engine::set_default_match_is_utf8(is_utf8);
+    pub fn is_posix_locale_utf8(&self) -> bool {
+        let lower = self.posix_ctype_locale.to_ascii_lowercase();
+        lower.contains("utf-8") || lower.contains("utf8")
+    }
+
+    #[inline]
+    pub fn make_match_context(&self) -> crate::regex_engine::MatchContext {
+        crate::regex_engine::MatchContext::new()
+            .with_utf8(self.default_match_is_utf8)
+            .with_locale_utf8(self.is_posix_locale_utf8())
+    }
+
+    #[inline]
+    pub fn sync_pos_match_flags(&mut self, default_utf8: bool) {
+        self.default_match_is_utf8 = default_utf8;
+        self.pos_map.default_match_is_utf8 = default_utf8;
+        self.pos_map.locale_is_utf8 = self.is_posix_locale_utf8();
     }
 
     #[inline]
@@ -16394,16 +16479,24 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn find_all_from(rx: &CompiledRegex, text: &str, mut start: usize) -> Vec<crate::regex_engine::MatchResult> {
+    fn find_all_from(
+        rx: &CompiledRegex,
+        text: &str,
+        mut start: usize,
+        mctx: &mut crate::regex_engine::MatchContext,
+    ) -> Vec<crate::regex_engine::MatchResult> {
         let mut out = Vec::new();
         let has_floating_g = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
         let has_any_g = rx.has_g_anchor() || matches!(&rx.backend, RegexBackend::AnchoredGMini(_));
         let known_ascii = Some(text.is_ascii());
         while start <= text.len() {
+            if mctx.budget.is_exhausted() {
+                break;
+            }
             let Some(m) = (if has_floating_g {
-                rx.find_from_with_gpos_ascii(text, 0, start, known_ascii)
+                rx.find_from_with_gpos_ctx(text, 0, start, known_ascii, mctx)
             } else {
-                rx.find_from_ascii(text, start, known_ascii)
+                rx.find_from_ascii_with_ctx(text, start, known_ascii, mctx)
             }) else {
                 break;
             };
@@ -16502,6 +16595,7 @@ impl Vm {
         pos_info: Option<(PosKey, u64)>,
     ) -> Value {
         if rx.flags.global && ctx == Context::List {
+            let mut mctx = self.make_match_context();
             let matches = if rx.flags.keep_pos || !self.pos_map.is_empty() {
                 let start = if let Some((k, sig)) = pos_info {
                     match self.pos_map.get_copied(&k) {
@@ -16512,14 +16606,14 @@ impl Vm {
                     self.last_match_pos.min(text.len())
                 };
                 if start > 0 || rx.has_g_anchor() || Self::regex_may_match_empty_hint(rx) {
-                    Self::find_all_from(rx, text, start)
+                    Self::find_all_from(rx, text, start, &mut mctx)
                 } else {
-                    rx.find_all(text)
+                    rx.find_all_with_ctx(text, &mut mctx)
                 }
             } else if rx.has_g_anchor() || Self::regex_may_match_empty_hint(rx) {
-                Self::find_all_from(rx, text, 0)
+                Self::find_all_from(rx, text, 0, &mut mctx)
             } else {
-                rx.find_all(text)
+                rx.find_all_with_ctx(text, &mut mctx)
             };
             for old in self.list_buf.drain(..) {
                 self.heap.release(old);
@@ -18112,9 +18206,13 @@ impl Vm {
         let mut count = 0usize;
         let mut last_m: Option<crate::regex_engine::MatchResult> = None;
         let mut alt_branches: Option<Vec<CompiledRegex>> = None;
+        let mut mctx = self.make_match_context();
 
         loop {
-            let Some(m) = rx.find_from(text, pos) else {
+            if mctx.budget.is_exhausted() {
+                break;
+            }
+            let Some(m) = rx.find_from_with_ctx(text, pos, &mut mctx) else {
                 break;
             };
             out.push_str(&text[pos..m.full_span.0]);
@@ -18203,15 +18301,19 @@ impl Vm {
         let mut g_pos = if g_rx_owned.is_some() { 0 } else { orig_pos };
         let mut count = 0usize;
         let mut any_repl_tainted = false;
+        let mut mctx = self.make_match_context();
 
         loop {
             if g_rx_owned.is_some() && pos > orig_pos {
                 break;
             }
+            if mctx.budget.is_exhausted() {
+                break;
+            }
             let Some(m) = (if use_native_gpos {
-                active_rx.find_from_with_gpos_ascii(text, 0, g_pos, None)
+                active_rx.find_from_with_gpos_ctx(text, 0, g_pos, None, &mut mctx)
             } else {
-                active_rx.find_from(text, pos)
+                active_rx.find_from_with_ctx(text, pos, &mut mctx)
             }) else {
                 break;
             };
@@ -24127,7 +24229,7 @@ impl Vm {
                 .and_then(|s| s.const_strs.get(flags_str as usize))
                 .and_then(|fs| split_recode_flags(fs).0);
             let default_utf8 = self.match_default_is_utf8(&rx, tv, Some(eff_pat_val));
-            Self::set_default_match_is_utf8_hook(default_utf8);
+            self.sync_pos_match_flags(default_utf8);
             let res = self.exec_match_with_eval_cold(
                 fidx,
                 fid,
@@ -24141,7 +24243,7 @@ impl Vm {
                 pos_info,
                 Some(tv),
             );
-            Self::set_default_match_is_utf8_hook(true);
+            self.sync_pos_match_flags(true);
             if let Some(ov) = ov_qr_val {
                 if ov.is_heap() {
                     self.heap.release(ov);
@@ -24171,7 +24273,7 @@ impl Vm {
             }
         }
         let default_utf8 = self.match_default_is_utf8(&rx, tv, Some(pv_for_utf8));
-        Self::set_default_match_is_utf8_hook(default_utf8);
+        self.sync_pos_match_flags(default_utf8);
         let res = if let Some(ref text) = text_owned {
             self.exec_match(&rx, text, negated, ctx, pos_info)
         } else {
@@ -24214,7 +24316,7 @@ impl Vm {
                 self.heap.alloc_str_val("")
             }
         };
-        Self::set_default_match_is_utf8_hook(true);
+        self.sync_pos_match_flags(true);
         let matched_hit = res.is_truthy(&self.heap) ^ negated;
         let cur_ip = ip.saturating_sub(1);
         if matched_hit {
@@ -24595,7 +24697,7 @@ impl Vm {
             (false, false, false, false)
         };
         let default_utf8 = self.match_default_is_utf8(&rx, tv_in, Some(pv_for_utf8));
-        Self::set_default_match_is_utf8_hook(default_utf8);
+        self.sync_pos_match_flags(default_utf8);
         let (new_text, count) = if rx.has_code_eval() {
             let qr_id = pv_for_utf8
                 .as_blessable_or_target(&self.heap)
@@ -24619,13 +24721,14 @@ impl Vm {
                 None
             };
             let r = self.exec_subst_with_eval_cold(fidx, fid, recode_rx_idx, qr_id, Some(pv_for_utf8), &rx, &text, &repl, pos_info, None);
-            Self::set_default_match_is_utf8_hook(true);
+            self.sync_pos_match_flags(true);
             r?
         } else if subst_start_pos > 0 {
             let start_pos = subst_start_pos.min(text.len());
             let need_match_vars = self.uses_match_vars;
+            let mut mctx = self.make_match_context();
             let mut last_caps = std::mem::take(&mut self.last_captures);
-            let (new_opt, cnt, match_info) = exec_subst_pure_from(&rx, &text, &repl, start_pos, need_match_vars, &mut last_caps);
+            let (new_opt, cnt, match_info) = exec_subst_pure_from(&rx, &text, &repl, start_pos, need_match_vars, &mut last_caps, &mut mctx);
             self.last_captures = last_caps;
             if let Some(info) = match_info {
                 self.apply_match_info(info);
@@ -24634,7 +24737,7 @@ impl Vm {
         } else {
             self.exec_subst(&rx, &text, &repl)
         };
-        Self::set_default_match_is_utf8_hook(true);
+        self.sync_pos_match_flags(true);
         if count > 0 {
             self.last_successful_regex = Some(Rc::clone(&rx));
             if self.taint_mode != 0 && cap_tainted {
@@ -24756,7 +24859,7 @@ impl Vm {
             None
         };
         let default_utf8 = self.match_default_is_utf8(&rx, tv_in, None);
-        Self::set_default_match_is_utf8_hook(default_utf8);
+        self.sync_pos_match_flags(default_utf8);
         let subst_res = if rx.has_code_eval() {
             self.exec_subst_eval_with_code_cold(
                 fidx,
@@ -24774,7 +24877,7 @@ impl Vm {
         } else {
             self.exec_subst_eval(&rx, &text, eval_fid, &upvals, pos_ctx, taint_ctx)
         };
-        Self::set_default_match_is_utf8_hook(true);
+        self.sync_pos_match_flags(true);
         let (new_text, count, repl_tainted) = subst_res?;
         if count > 0 {
             self.last_successful_regex = Some(Rc::clone(&rx));
@@ -24894,7 +24997,7 @@ impl Vm {
             None
         };
         let default_utf8 = self.match_default_is_utf8(&rx, tv_in, None);
-        Self::set_default_match_is_utf8_hook(default_utf8);
+        self.sync_pos_match_flags(default_utf8);
         let subst_res = if rx.has_code_eval() {
             let qr_id = pv_in
                 .as_blessable_or_target(&self.heap)
@@ -24920,7 +25023,7 @@ impl Vm {
         } else {
             self.exec_subst_eval(&rx, &text, eval_fid, &upvals, pos_ctx, taint_ctx)
         };
-        Self::set_default_match_is_utf8_hook(true);
+        self.sync_pos_match_flags(true);
         let (new_text, count, repl_tainted) = subst_res?;
         if count > 0 {
             self.last_successful_regex = Some(Rc::clone(&rx));
@@ -26074,7 +26177,10 @@ impl Vm {
         };
         let need_match_vars = self.uses_match_vars;
         let default_utf8 = self.match_default_is_utf8(&rx, tv_in, None);
-        Self::set_default_match_is_utf8_hook(default_utf8);
+        let locale_utf8 = self.is_posix_locale_utf8();
+        self.default_match_is_utf8 = default_utf8;
+        self.pos_map.default_match_is_utf8 = default_utf8;
+        self.pos_map.locale_is_utf8 = locale_utf8;
         let tied_hash_repl = if !rx.has_code_eval() && !self.tied_hashes.is_empty() && repl_ov_str.is_none() && cap_alias_repl.is_none() {
             self.resolve_subst_tied_hash_repl_cold(fid, ip, base, repl_reg)
         } else {
@@ -26113,7 +26219,7 @@ impl Vm {
                 pos_info,
                 repl_global,
             );
-            Self::set_default_match_is_utf8_hook(true);
+            self.sync_pos_match_flags(true);
             let (nt, cnt) = r?;
             (if cnt > 0 { Some(nt) } else { None }, cnt, None)
         } else if let Some((tie_obj, key_val)) = tied_hash_repl {
@@ -26122,17 +26228,23 @@ impl Vm {
             r
         } else if subst_start_pos > 0 {
             let start_pos = subst_start_pos.min(text_ref.len());
+            let mut mctx = crate::regex_engine::MatchContext::new()
+                .with_utf8(default_utf8)
+                .with_locale_utf8(locale_utf8);
             let mut last_caps = std::mem::take(&mut self.last_captures);
-            let r = exec_subst_pure_from(&rx, text_ref, repl_ref, start_pos, need_match_vars, &mut last_caps);
+            let r = exec_subst_pure_from(&rx, text_ref, repl_ref, start_pos, need_match_vars, &mut last_caps, &mut mctx);
             self.last_captures = last_caps;
             r
         } else {
+            let mut mctx = crate::regex_engine::MatchContext::new()
+                .with_utf8(default_utf8)
+                .with_locale_utf8(locale_utf8);
             let mut last_caps = std::mem::take(&mut self.last_captures);
-            let r = exec_subst_pure(&rx, text_ref, repl_ref, need_match_vars, &mut last_caps);
+            let r = exec_subst_pure_ctx(&rx, text_ref, repl_ref, need_match_vars, &mut last_caps, &mut mctx);
             self.last_captures = last_caps;
             r
         };
-        Self::set_default_match_is_utf8_hook(true);
+        self.sync_pos_match_flags(true);
         if count > 0 {
             self.last_successful_regex = Some(Rc::clone(&rx));
         }
@@ -28107,9 +28219,10 @@ impl Vm {
             target.to_perl_string(&self.heap, &self.interner).into_owned()
         };
         let is_utf8 = self.match_default_is_utf8(rx, target, Some(rx_val));
-        Self::set_default_match_is_utf8_hook(is_utf8);
-        let hit = rx.find_from(&s, 0).is_some();
-        Self::set_default_match_is_utf8_hook(true);
+        self.sync_pos_match_flags(is_utf8);
+        let mut mctx = self.make_match_context();
+        let hit = rx.find_from_with_ctx(&s, 0, &mut mctx).is_some();
+        self.sync_pos_match_flags(true);
         Ok(hit)
     }
 
@@ -33805,6 +33918,7 @@ impl Vm {
                 FileOpenOptions {
                     write: true,
                     create_new: true,
+                    mode: Some(0o600),
                     ..Default::default()
                 },
             ) {
@@ -36441,6 +36555,7 @@ fn exec_subst_pure_from(
     start_pos: usize,
     need_match_vars: bool,
     last_captures: &mut CaptureBuf,
+    mctx: &mut crate::regex_engine::MatchContext,
 ) -> (Option<String>, usize, Option<MatchInfo>) {
     let orig_pos = start_pos.min(text.len());
     let use_native_gpos = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
@@ -36463,10 +36578,13 @@ fn exec_subst_pure_from(
         if g_rx_owned.is_some() && pos > orig_pos {
             break;
         }
+        if mctx.budget.is_exhausted() {
+            break;
+        }
         let Some(m) = (if use_native_gpos {
-            active_rx.find_from_with_gpos_ascii(text, 0, g_pos, known_ascii)
+            active_rx.find_from_with_gpos_ctx(text, 0, g_pos, known_ascii, mctx)
         } else {
-            active_rx.find_from_ascii(text, pos, known_ascii)
+            active_rx.find_from_ascii_with_ctx(text, pos, known_ascii, mctx)
         }) else {
             break;
         };
@@ -36560,6 +36678,19 @@ pub fn exec_subst_pure(
     repl: &str,
     need_match_vars: bool,
     last_captures: &mut CaptureBuf,
+) -> (Option<String>, usize, Option<MatchInfo>) {
+    let mut mctx = crate::regex_engine::MatchContext::default();
+    exec_subst_pure_ctx(rx, text, repl, need_match_vars, last_captures, &mut mctx)
+}
+
+#[inline(never)]
+pub fn exec_subst_pure_ctx(
+    rx: &CompiledRegex,
+    text: &str,
+    repl: &str,
+    need_match_vars: bool,
+    last_captures: &mut CaptureBuf,
+    mctx: &mut crate::regex_engine::MatchContext,
 ) -> (Option<String>, usize, Option<MatchInfo>) {
     let need_alt_retry = rx.flags.global && rx.pattern.contains('|');
     // Fast O(N) zero-clone path for global literal replacements on the linear-time DFA engine.
@@ -36938,10 +37069,13 @@ pub fn exec_subst_pure(
     let mut alt_branches: Option<Vec<CompiledRegex>> = None;
 
     loop {
+        if mctx.budget.is_exhausted() {
+            break;
+        }
         let Some(m) = (if use_native_gpos {
-            rx.find_from_with_gpos_ascii(text, 0, g_pos, None)
+            rx.find_from_with_gpos_ctx(text, 0, g_pos, None, mctx)
         } else {
-            rx.find_from(text, pos)
+            rx.find_from_with_ctx(text, pos, mctx)
         }) else {
             break;
         };

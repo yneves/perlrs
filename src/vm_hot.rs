@@ -172,6 +172,11 @@ impl VmHotExt for Vm {
             let mut arg_base_out = self.frame_at(fidx).arg_base;
             let mut arg_len_out = self.frame_at(fidx).arg_len;
             let mut list_written_out = self.list_written;
+            let max_steps = self.budget.max_steps;
+            let max_heap_bytes = self.heap.max_heap_bytes;
+            let enforce_limits = max_steps != u64::MAX || max_heap_bytes != 0;
+            let mut local_steps = self.steps_executed;
+            let mut budget_err: Option<&'static str> = None;
             let op = {
                 let subs = &self.subs;
                 let mut sub = &subs[self.frame_at(fidx).func_id as usize];
@@ -225,7 +230,7 @@ impl VmHotExt for Vm {
                 let local_undo = &mut self.local_undo;
                 let local_marks = &mut self.local_marks;
                 let match_saved_depth = self.match_saved_depth;
-                let disable_jit = self.disable_jit;
+                let disable_jit = self.disable_jit || enforce_limits;
                 let isa_epoch = self.isa_epoch;
                 let has_overloads = !self.overloads.is_empty() || self.taint_mode != 0;
                 let has_malformed_utf8 = Self::has_malformed_utf8_strs();
@@ -252,6 +257,17 @@ impl VmHotExt for Vm {
                 loop {
                     if ip >= ops_len {
                         break None;
+                    }
+                    if enforce_limits {
+                        local_steps = local_steps.saturating_add(1);
+                        if local_steps > max_steps {
+                            budget_err = Some("Execution step limit exceeded\n");
+                            break None;
+                        }
+                        if max_heap_bytes != 0 && heap.is_heap_limit_exceeded() {
+                            budget_err = Some("Out of memory: heap byte limit exceeded\n");
+                            break None;
+                        }
                     }
                     let cur_op = ops[ip];
                     ip += 1;
@@ -3380,6 +3396,13 @@ impl VmHotExt for Vm {
             self.frames[fidx].arg_base = arg_base_out;
             self.frames[fidx].arg_len = arg_len_out;
             self.list_written = list_written_out;
+            if enforce_limits {
+                self.steps_executed = local_steps;
+                if let Some(msg) = budget_err {
+                    self.frames[fidx].ip = ip;
+                    return Err(msg.to_owned());
+                }
+            }
             let op = match op {
                 None => {
                     self.frames[fidx].ip = ip;
@@ -13182,10 +13205,23 @@ fn exec_match_scalar_borrowed_hot_inner(
     }
 
     if !handled {
-        let m_opt = if has_floating_g {
-            rx.find_from_with_gpos_ascii(text, 0, start, known_ascii)
+        if !rx.flags.global || start == 0 {
+            pos_map.g_budget.reset();
+        }
+        let m_opt = if pos_map.g_budget.is_exhausted() {
+            None
         } else {
-            rx.find_from_ascii(text, start, known_ascii)
+            let mut mctx = crate::regex_engine::MatchContext::new()
+                .with_utf8(pos_map.default_match_is_utf8)
+                .with_locale_utf8(pos_map.locale_is_utf8)
+                .with_budget(std::mem::take(&mut pos_map.g_budget));
+            let res = if has_floating_g {
+                rx.find_from_with_gpos_ctx(text, 0, start, known_ascii, &mut mctx)
+            } else {
+                rx.find_from_ascii_with_ctx(text, start, known_ascii, &mut mctx)
+            };
+            pos_map.g_budget = mctx.budget;
+            res
         };
         if let Some(m) = m_opt {
             let nc = m.captures.len();
