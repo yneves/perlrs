@@ -313,7 +313,7 @@ def is_supported_capture_expr(expr):
     return bool(CAPTURE_EXPR_OK.match(expr))
 
 if os.path.exists(re_tests_path):
-    skip_tokens = ("(?{", "(??{", "\\p{", "\\P{", "\\N{", "(?[", "\\o{", "(?|", "\\g{", "\\k<", "(?&", "(?P")
+    skip_tokens = ()
     raw_cases = []
     with open(re_tests_path, "r", errors="replace") as fh:
         for raw in fh:
@@ -327,7 +327,6 @@ if os.path.exists(re_tests_path):
             if expected not in ("y", "n"):
                 continue
             re_table_summary["raw_total_yn"] += 1
-            # Skip non-ASCII or Perl-only regex syntax outside PCRE/fancy-regex subset
             if any(ord(c) > 127 for c in pat + subj):
                 re_table_summary["skip_unsupported"] += 1
                 continue
