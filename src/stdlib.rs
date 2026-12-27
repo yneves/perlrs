@@ -4257,6 +4257,41 @@ fn push_i64_dec(n: i64, out: &mut String) {
     out.push_str(std::str::from_utf8(&buf[pos..20]).unwrap_or(""));
 }
 
+#[inline]
+fn stdlib_try_push_str(out: &mut String, s: &str, max_str_bytes: usize) -> VmResult<()> {
+    let new_len = out
+        .len()
+        .checked_add(s.len())
+        .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+    if new_len > max_str_bytes {
+        return Err("Out of memory during string extend\n".to_owned());
+    }
+    if out.capacity() - out.len() < s.len() {
+        out.try_reserve(s.len())
+            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+#[inline]
+fn stdlib_try_push_char(out: &mut String, ch: char, max_str_bytes: usize) -> VmResult<()> {
+    let clen = ch.len_utf8();
+    let new_len = out
+        .len()
+        .checked_add(clen)
+        .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+    if new_len > max_str_bytes {
+        return Err("Out of memory during string extend\n".to_owned());
+    }
+    if out.capacity() - out.len() < clen {
+        out.try_reserve(clen)
+            .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+    }
+    out.push(ch);
+    Ok(())
+}
+
 fn write_json(
     vm: &Vm,
     v: Value,
@@ -4267,38 +4302,43 @@ fn write_json(
     seen: &mut HashSet<GcId>,
 ) -> VmResult<()> {
     let max_depth = vm.budget.max_depth;
+    let max_str_bytes = vm.budget.max_str_bytes;
     if depth > max_depth {
         return Err("JSON encoding exceeded maximum nesting depth\n".to_owned());
     }
     vm.check_str_budget(out.len())?;
     if v.is_undef() {
-        out.push_str("null");
+        stdlib_try_push_str(out, "null", max_str_bytes)?;
         return Ok(());
     }
     if let Some((b, l)) = v.as_small_str() {
         let s = String::from_utf8_lossy(&b[..l]);
-        write_json_str(&s, out);
+        write_json_str(&s, out, max_str_bytes)?;
         return Ok(());
     }
     if let Some(i) = v.as_inline_int() {
+        let before = out.len();
         push_i64_dec(i, out);
+        if out.len() > max_str_bytes {
+            out.truncate(before);
+            return Err("Out of memory during string extend\n".to_owned());
+        }
         return Ok(());
     }
     if let Some(f) = v.as_float() {
-        out.push_str(&crate::value::format_perl_float(f));
+        stdlib_try_push_str(out, &crate::value::format_perl_float(f), max_str_bytes)?;
         return Ok(());
     }
     if let Some(id) = v.as_heap() {
         match vm.heap.get(id) {
             Some(HeapObj::BigInt(i)) => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "{}", i.get());
+                stdlib_try_push_str(out, &i.get().to_string(), max_str_bytes)?;
             }
             Some(HeapObj::ScalarCell(inner)) => {
                 write_json(vm, *inner, out, canonical, pretty, depth + 1, seen)?;
             }
-            Some(HeapObj::Str(s)) => write_json_str(s, out),
-            Some(HeapObj::DualVar(dv)) => write_json_str(&dv.str_val, out),
+            Some(HeapObj::Str(s)) => write_json_str(s, out, max_str_bytes)?,
+            Some(HeapObj::DualVar(dv)) => write_json_str(&dv.str_val, out, max_str_bytes)?,
             Some(HeapObj::Ref(t)) => {
                 if !seen.insert(*t) {
                     return Err("Circular reference encountered in JSON encoding\n".to_owned());
@@ -4315,7 +4355,7 @@ fn write_json(
                 seen.remove(t);
                 res?;
             }
-            _ => out.push_str("null"),
+            _ => stdlib_try_push_str(out, "null", max_str_bytes)?,
         }
     }
     Ok(())
@@ -4332,42 +4372,43 @@ fn write_json_container(
     depth: usize,
     seen: &mut HashSet<GcId>,
 ) -> VmResult<()> {
+    let max_str_bytes = vm.budget.max_str_bytes;
     match vm.heap.get(id) {
         Some(HeapObj::Array(arr)) => {
-            out.push('[');
+            stdlib_try_push_char(out, '[', max_str_bytes)?;
             for (i, &item) in arr.iter().enumerate() {
-                if i > 0 { out.push(','); }
+                if i > 0 { stdlib_try_push_char(out, ',', max_str_bytes)?; }
                 if pretty {
-                    out.push('\n');
-                    for _ in 0..depth + 1 { out.push_str("   "); }
+                    stdlib_try_push_char(out, '\n', max_str_bytes)?;
+                    for _ in 0..depth + 1 { stdlib_try_push_str(out, "   ", max_str_bytes)?; }
                 }
                 write_json(vm, item, out, canonical, pretty, depth + 1, seen)?;
             }
             if pretty && !arr.is_empty() {
-                out.push('\n');
-                for _ in 0..depth { out.push_str("   "); }
+                stdlib_try_push_char(out, '\n', max_str_bytes)?;
+                for _ in 0..depth { stdlib_try_push_str(out, "   ", max_str_bytes)?; }
             }
-            out.push(']');
+            stdlib_try_push_char(out, ']', max_str_bytes)?;
         }
         Some(HeapObj::Hash(map)) => {
-            out.push('{');
+            stdlib_try_push_char(out, '{', max_str_bytes)?;
             if canonical {
                 let mut entries = map.entries_vec();
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
                 for (i, (k, val)) in entries.iter().enumerate() {
-                    if i > 0 { out.push(','); }
+                    if i > 0 { stdlib_try_push_char(out, ',', max_str_bytes)?; }
                     if pretty {
-                        out.push('\n');
-                        for _ in 0..depth + 1 { out.push_str("   "); }
+                        stdlib_try_push_char(out, '\n', max_str_bytes)?;
+                        for _ in 0..depth + 1 { stdlib_try_push_str(out, "   ", max_str_bytes)?; }
                     }
-                    write_json_str(k, out);
-                    out.push(':');
-                    if pretty { out.push(' '); }
+                    write_json_str(k, out, max_str_bytes)?;
+                    stdlib_try_push_char(out, ':', max_str_bytes)?;
+                    if pretty { stdlib_try_push_char(out, ' ', max_str_bytes)?; }
                     write_json(vm, *val, out, canonical, pretty, depth + 1, seen)?;
                 }
                 if pretty && !entries.is_empty() {
-                    out.push('\n');
-                    for _ in 0..depth { out.push_str("   "); }
+                    stdlib_try_push_char(out, '\n', max_str_bytes)?;
+                    for _ in 0..depth { stdlib_try_push_str(out, "   ", max_str_bytes)?; }
                 }
             } else {
                 let mut count = 0usize;
@@ -4376,16 +4417,30 @@ fn write_json_container(
                     if err.is_some() {
                         return;
                     }
-                    if count > 0 { out.push(','); }
+                    if count > 0 {
+                        if let Err(e) = stdlib_try_push_char(out, ',', max_str_bytes) {
+                            err = Some(e);
+                            return;
+                        }
+                    }
                     count += 1;
                     if pretty {
-                        out.push('\n');
-                        for _ in 0..depth + 1 { out.push_str("   "); }
+                        if let Err(e) = stdlib_try_push_char(out, '\n', max_str_bytes) {
+                            err = Some(e);
+                            return;
+                        }
+                        for _ in 0..depth + 1 {
+                            if let Err(e) = stdlib_try_push_str(out, "   ", max_str_bytes) {
+                                err = Some(e);
+                                return;
+                            }
+                        }
                     }
-                    write_json_str(k, out);
-                    out.push(':');
-                    if pretty { out.push(' '); }
-                    if let Err(e) = write_json(vm, val, out, false, pretty, depth + 1, seen) {
+                    if let Err(e) = write_json_str(k, out, max_str_bytes)
+                        .and_then(|()| stdlib_try_push_char(out, ':', max_str_bytes))
+                        .and_then(|()| if pretty { stdlib_try_push_char(out, ' ', max_str_bytes) } else { Ok(()) })
+                        .and_then(|()| write_json(vm, val, out, false, pretty, depth + 1, seen))
+                    {
                         err = Some(e);
                     }
                 });
@@ -4393,49 +4448,49 @@ fn write_json_container(
                     return Err(e);
                 }
                 if pretty && count > 0 {
-                    out.push('\n');
-                    for _ in 0..depth { out.push_str("   "); }
+                    stdlib_try_push_char(out, '\n', max_str_bytes)?;
+                    for _ in 0..depth { stdlib_try_push_str(out, "   ", max_str_bytes)?; }
                 }
             }
-            out.push('}');
+            stdlib_try_push_char(out, '}', max_str_bytes)?;
         }
-        _ => out.push_str("null"),
+        _ => stdlib_try_push_str(out, "null", max_str_bytes)?,
     }
     Ok(())
 }
 
 #[inline]
-fn write_json_str(s: &str, out: &mut String) {
-    out.push('"');
+fn write_json_str(s: &str, out: &mut String, max_str_bytes: usize) -> VmResult<()> {
+    stdlib_try_push_char(out, '"', max_str_bytes)?;
     let bytes = s.as_bytes();
     let mut last = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         if b < 0x20 || b == b'"' || b == b'\\' {
             if i > last {
-                out.push_str(&s[last..i]);
+                stdlib_try_push_str(out, &s[last..i], max_str_bytes)?;
             }
             match b {
-                b'"' => out.push_str("\\\""),
-                b'\\' => out.push_str("\\\\"),
-                b'\n' => out.push_str("\\n"),
-                b'\r' => out.push_str("\\r"),
-                b'\t' => out.push_str("\\t"),
-                0x08 => out.push_str("\\b"),
-                0x0c => out.push_str("\\f"),
+                b'"' => stdlib_try_push_str(out, "\\\"", max_str_bytes)?,
+                b'\\' => stdlib_try_push_str(out, "\\\\", max_str_bytes)?,
+                b'\n' => stdlib_try_push_str(out, "\\n", max_str_bytes)?,
+                b'\r' => stdlib_try_push_str(out, "\\r", max_str_bytes)?,
+                b'\t' => stdlib_try_push_str(out, "\\t", max_str_bytes)?,
+                0x08 => stdlib_try_push_str(out, "\\b", max_str_bytes)?,
+                0x0c => stdlib_try_push_str(out, "\\f", max_str_bytes)?,
                 other => {
                     const HEX: &[u8; 16] = b"0123456789abcdef";
-                    out.push_str("\\u00");
-                    out.push(HEX[(other >> 4) as usize] as char);
-                    out.push(HEX[(other & 0x0f) as usize] as char);
+                    let esc = [b'\\', b'u', b'0', b'0', HEX[(other >> 4) as usize], HEX[(other & 0x0f) as usize]];
+                    stdlib_try_push_str(out, std::str::from_utf8(&esc).unwrap_or(""), max_str_bytes)?;
                 }
             }
             last = i + 1;
         }
     }
     if last < bytes.len() {
-        out.push_str(&s[last..]);
+        stdlib_try_push_str(out, &s[last..], max_str_bytes)?;
     }
-    out.push('"');
+    stdlib_try_push_char(out, '"', max_str_bytes)?;
+    Ok(())
 }
 
 fn json_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
@@ -5002,92 +5057,104 @@ fn cwd_abs_path(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 }
 
 fn dd_dumper(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let max_str_bytes = vm.budget.max_str_bytes;
     let mut out = String::new();
     for (i, &v) in args.iter().enumerate() {
-        out.push_str(&format!("$VAR{} = ", i + 1));
+        stdlib_try_push_str(&mut out, &format!("$VAR{} = ", i + 1), max_str_bytes)?;
         let mut seen = HashSet::new();
-        format_dump(vm, v, &mut out, 0, &mut seen);
-        out.push_str(";\n");
+        format_dump(vm, v, &mut out, 0, &mut seen)?;
+        stdlib_try_push_str(&mut out, ";\n", max_str_bytes)?;
     }
     Ok(vm.heap.alloc_str(out))
 }
 
+#[inline]
+fn format_dump_quoted_str(s: &str, out: &mut String, max_str_bytes: usize) -> VmResult<()> {
+    stdlib_try_push_char(out, '\'', max_str_bytes)?;
+    let mut last = 0usize;
+    for (i, b) in s.bytes().enumerate() {
+        if b == b'\\' || b == b'\'' {
+            if i > last {
+                stdlib_try_push_str(out, &s[last..i], max_str_bytes)?;
+            }
+            stdlib_try_push_str(out, if b == b'\\' { "\\\\" } else { "\\'" }, max_str_bytes)?;
+            last = i + 1;
+        }
+    }
+    if last < s.len() {
+        stdlib_try_push_str(out, &s[last..], max_str_bytes)?;
+    }
+    stdlib_try_push_char(out, '\'', max_str_bytes)
+}
+
 #[cold]
 #[inline(never)]
-fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize, seen: &mut HashSet<GcId>) {
+fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize, seen: &mut HashSet<GcId>) -> VmResult<()> {
     let max_depth = vm.budget.max_depth;
+    let max_str_bytes = vm.budget.max_str_bytes;
     if indent > max_depth {
-        out.push_str("'...'");
-        return;
+        return stdlib_try_push_str(out, "'...'", max_str_bytes);
     }
+    vm.check_str_budget(out.len())?;
     if v.is_undef() {
-        out.push_str("undef");
-        return;
+        return stdlib_try_push_str(out, "undef", max_str_bytes);
     }
     if let Some((b, l)) = v.as_small_str() {
         let s = String::from_utf8_lossy(&b[..l]);
-        out.push('\'');
-        out.push_str(&s.replace('\\', "\\\\").replace('\'', "\\'"));
-        out.push('\'');
-        return;
+        return format_dump_quoted_str(&s, out, max_str_bytes);
     }
     if let Some(i) = v.as_inline_int() {
-        out.push_str(&i.to_string());
-        return;
+        return stdlib_try_push_str(out, &i.to_string(), max_str_bytes);
     }
     if let Some(f) = v.as_float() {
-        out.push_str(&crate::value::format_perl_float(f));
-        return;
+        return stdlib_try_push_str(out, &crate::value::format_perl_float(f), max_str_bytes);
     }
     if let Some(id) = v.as_heap() {
         match vm.heap.get(id) {
-            Some(HeapObj::Str(s)) => {
-                out.push('\'');
-                out.push_str(&s.replace('\\', "\\\\").replace('\'', "\\'"));
-                out.push('\'');
-            }
-            Some(HeapObj::BigInt(i)) => out.push_str(&i.get().to_string()),
-            Some(HeapObj::ScalarCell(inner)) => format_dump(vm, *inner, out, indent + 1, seen),
+            Some(HeapObj::Str(s)) => format_dump_quoted_str(s, out, max_str_bytes)?,
+            Some(HeapObj::BigInt(i)) => stdlib_try_push_str(out, &i.get().to_string(), max_str_bytes)?,
+            Some(HeapObj::ScalarCell(inner)) => format_dump(vm, *inner, out, indent + 1, seen)?,
             Some(HeapObj::Ref(t)) => {
                 if !seen.insert(*t) {
-                    out.push_str("$VAR_CYCLE");
-                    return;
+                    return stdlib_try_push_str(out, "$VAR_CYCLE", max_str_bytes);
                 }
                 let pad = "  ".repeat(indent + 1);
                 let end_pad = "  ".repeat(indent);
-                match vm.heap.get(*t) {
-                    Some(HeapObj::Array(a)) => {
-                        out.push_str("[\n");
+                let res = match vm.heap.get(*t) {
+                    Some(HeapObj::Array(a)) => (|| -> VmResult<()> {
+                        stdlib_try_push_str(out, "[\n", max_str_bytes)?;
                         for &item in a {
-                            out.push_str(&pad);
-                            format_dump(vm, item, out, indent + 1, seen);
-                            out.push_str(",\n");
+                            stdlib_try_push_str(out, &pad, max_str_bytes)?;
+                            format_dump(vm, item, out, indent + 1, seen)?;
+                            stdlib_try_push_str(out, ",\n", max_str_bytes)?;
                         }
-                        out.push_str(&end_pad);
-                        out.push(']');
-                    }
-                    Some(HeapObj::Hash(m)) => {
+                        stdlib_try_push_str(out, &end_pad, max_str_bytes)?;
+                        stdlib_try_push_char(out, ']', max_str_bytes)
+                    })(),
+                    Some(HeapObj::Hash(m)) => (|| -> VmResult<()> {
                         let mut entries = m.entries_vec();
                         entries.sort_by(|a, b| a.0.cmp(&b.0));
-                        out.push_str("{\n");
+                        stdlib_try_push_str(out, "{\n", max_str_bytes)?;
                         for (k, val) in entries {
-                            out.push_str(&pad);
-                            out.push('\'');
-                            out.push_str(&k);
-                            out.push_str("' => ");
-                            format_dump(vm, val, out, indent + 1, seen);
-                            out.push_str(",\n");
+                            stdlib_try_push_str(out, &pad, max_str_bytes)?;
+                            stdlib_try_push_char(out, '\'', max_str_bytes)?;
+                            stdlib_try_push_str(out, &k, max_str_bytes)?;
+                            stdlib_try_push_str(out, "' => ", max_str_bytes)?;
+                            format_dump(vm, val, out, indent + 1, seen)?;
+                            stdlib_try_push_str(out, ",\n", max_str_bytes)?;
                         }
-                        out.push_str(&end_pad);
-                        out.push('}');
-                    }
-                    _ => out.push_str(&v.to_perl_string(&vm.heap, &vm.interner)),
-                }
+                        stdlib_try_push_str(out, &end_pad, max_str_bytes)?;
+                        stdlib_try_push_char(out, '}', max_str_bytes)
+                    })(),
+                    _ => stdlib_try_push_str(out, &v.to_perl_string(&vm.heap, &vm.interner), max_str_bytes),
+                };
                 seen.remove(t);
+                res?;
             }
-            _ => out.push_str(&v.to_perl_string(&vm.heap, &vm.interner)),
+            _ => stdlib_try_push_str(out, &v.to_perl_string(&vm.heap, &vm.interner), max_str_bytes)?,
         }
     }
+    Ok(())
 }
 
 // =========================================================================

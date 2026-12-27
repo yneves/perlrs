@@ -5812,6 +5812,16 @@ impl Vm {
                 };
                 let repl_chars = repl.chars().count() as i64;
                 let removed_chars = (end - start) as i64;
+                let new_len = s
+                    .len()
+                    .saturating_sub(byte_end - byte_start)
+                    .checked_add(repl.len())
+                    .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+                self.check_str_budget(new_len)?;
+                if new_len > s.capacity() {
+                    s.try_reserve(new_len - s.len())
+                        .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+                }
                 s.replace_range(byte_start..byte_end, &repl);
                 let nv = self.heap.alloc_str(s);
                 let nv = if was_tainted || (self.taint_mode != 0 && self.is_value_tainted(new_val)) {
@@ -12172,24 +12182,41 @@ impl Vm {
                                 return Ok(());
                             }
                         }
+                        let max_str_bytes = self.budget.max_str_bytes;
                         for i in 0..len {
                             if i > 0 {
-                                out.push_str(&sep);
+                                if let Err(e) = subst_try_push_str(&mut out, &sep, max_str_bytes) {
+                                    if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                    return Err(e);
+                                }
                             }
                             let iv = Value::from_i64(i as i64, &mut self.heap);
                             let elem = match self.call_tied_container_method(tie_obj, SymId::FETCH, &[iv], Context::Scalar) {
-                                Some(res) => res?,
+                                Some(res) => match res {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        self.heap.release(iv);
+                                        if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                        return Err(e);
+                                    }
+                                },
                                 None => Value::UNDEF,
                             };
                             self.heap.release(iv);
-                            out.push_str(&elem.to_perl_string(&self.heap, &self.interner));
+                            let piece = elem.to_perl_string(&self.heap, &self.interner);
+                            let push_res = subst_try_push_str(&mut out, &piece, max_str_bytes);
                             self.heap.release(elem);
+                            if let Err(e) = push_res {
+                                if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                return Err(e);
+                            }
                         }
                     } else if let Some(HeapObj::Array(a)) = self.heap.get(id) {
                         if check_qr && a.iter().any(|&item| self.val_has_qr_closures(item)) {
                             let items = a.clone();
                             qr_joined = self.join_slice_qr_cold(&items, &sep)?;
                         } else {
+                            let max_str_bytes = self.budget.max_str_bytes;
                             let has_lv = a.iter().any(|item| {
                                 item.as_heap().is_some_and(|eid| {
                                     matches!(
@@ -12203,27 +12230,65 @@ impl Vm {
                                 for &it in &items {
                                     self.heap.retain(it);
                                 }
+                                let mut loop_err: Option<String> = None;
                                 for (idx, item) in items.into_iter().enumerate() {
-                                    if idx > 0 {
-                                        out.push_str(&sep);
+                                    if loop_err.is_some() {
+                                        self.heap.release(item);
+                                        continue;
                                     }
-                                    let v = self.deref_lvalue_owned(item)?;
+                                    if idx > 0 {
+                                        if let Err(e) = subst_try_push_str(&mut out, &sep, max_str_bytes) {
+                                            self.heap.release(item);
+                                            loop_err = Some(e);
+                                            continue;
+                                        }
+                                    }
+                                    let v = match self.deref_lvalue_owned(item) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            self.heap.release(item);
+                                            loop_err = Some(e);
+                                            continue;
+                                        }
+                                    };
                                     self.heap.release(item);
                                     if !self.overloads.is_empty() && self.is_overloaded(v) {
                                         let s = self.overload_to_perl_string(v);
                                         self.heap.release(v);
-                                        out.push_str(&s?);
+                                        match s {
+                                            Ok(sv) => {
+                                                if let Err(e) = subst_try_push_str(&mut out, &sv, max_str_bytes) {
+                                                    loop_err = Some(e);
+                                                }
+                                            }
+                                            Err(e) => loop_err = Some(e),
+                                        }
                                     } else {
-                                        out.push_str(&v.to_perl_string(&self.heap, &self.interner));
+                                        let piece = v.to_perl_string(&self.heap, &self.interner);
+                                        let r = subst_try_push_str(&mut out, &piece, max_str_bytes);
                                         self.heap.release(v);
+                                        if let Err(e) = r {
+                                            loop_err = Some(e);
+                                        }
                                     }
+                                }
+                                if let Some(e) = loop_err {
+                                    if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                    return Err(e);
                                 }
                             } else {
                                 for (idx, item) in a.iter().enumerate() {
                                     if idx > 0 {
-                                        out.push_str(&sep);
+                                        if let Err(e) = subst_try_push_str(&mut out, &sep, max_str_bytes) {
+                                            if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                            return Err(e);
+                                        }
                                     }
-                                    out.push_str(&item.to_perl_string(&self.heap, &self.interner));
+                                    let piece = item.to_perl_string(&self.heap, &self.interner);
+                                    if let Err(e) = subst_try_push_str(&mut out, &piece, max_str_bytes) {
+                                        if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                        return Err(e);
+                                    }
                                 }
                             }
                         }
@@ -34464,9 +34529,20 @@ impl Vm {
             let ib = self.value_to_range_i64(b, is_foreach)?;
             if ia <= ib {
                 let count = (ib as i128) - (ia as i128) + 1;
-                if count > 100_000_000 {
-                    return Err("Out of memory!\n".to_owned());
+                let max_len = self.budget.max_arr_len.min(100_000_000) as i128;
+                if count > max_len {
+                    return Err("Out of memory during array extend\n".to_owned());
                 }
+                let count_usize = count as usize;
+                let total_buf = self
+                    .list_buf
+                    .len()
+                    .checked_add(count_usize)
+                    .ok_or_else(|| "Out of memory during array extend\n".to_owned())?;
+                self.check_arr_budget(total_buf)?;
+                self.list_buf
+                    .try_reserve(count_usize)
+                    .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                 for n in ia..=ib {
                     self.list_buf.push(Value::from_i64(n, &mut self.heap));
                 }
@@ -34500,7 +34576,8 @@ impl Vm {
         }
         let mut cur = sa;
         let mut guard = 0usize;
-        while cur.chars().count() <= sb_chars && guard < 100_000 {
+        let max_str_range = self.budget.max_arr_len.min(100_000);
+        while cur.chars().count() <= sb_chars && guard < max_str_range {
             let sv = self.heap.alloc_str(cur.clone());
             self.list_buf.push(sv);
             if cur == sb {

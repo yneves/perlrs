@@ -1313,3 +1313,120 @@ fn final_regex_set_depth_str_budget_and_lseek_sysops_g5_to_g7() {
     assert!(!gc_src.contains("os_lseek_fd"), "src/gc.rs must route lseek via SysOps");
     assert!(!gc_src.contains("os_flush_stdio"), "src/gc.rs must not flush host stdio directly");
 }
+
+#[test]
+fn final_r4_regex_set_flat_chain_budget_sinks_and_glob_recursion_g5_g8_g9() {
+    // G5: flat binary-operator chains inside (?[...]) must evaluate & drop in O(1) stack.
+    {
+        let code = r#"no warnings 'experimental::regex_sets'; my $p = "(?[" . ("\\d^" x 60000) . "\\d])"; my $m = ("5" =~ /$p/) ? 1 : 0; print "M=$m\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "flat (?[...]) chain failed: {}", run.stderr);
+        assert_eq!(run.stdout, "M=1\n");
+    }
+
+    // G8: sibling ResourceBudget sinks must fail catchably under 16 MiB str / 1M arr sandbox caps.
+    for (label, code, expected_err) in [
+        (
+            "join_array_list_sep",
+            r#"local $" = "a" x 15000000; my @a = (1..200); my $r = "@a"; print length($r);"#,
+            "Out of memory during string extend",
+        ),
+        (
+            "glob_brace_bomb",
+            r#"my @g = glob("{a,b}" x 22); print scalar(@g);"#,
+            "Out of memory during glob expansion",
+        ),
+        (
+            "unpack_B_star",
+            r#"my $s = unpack("B*", "a" x 15000000); print length($s);"#,
+            "Out of memory during string extend",
+        ),
+        (
+            "unpack_H_star",
+            r#"my $s = unpack("H*", "a" x 15000000); print length($s);"#,
+            "Out of memory during string extend",
+        ),
+        (
+            "data_dumper",
+            r#"use Data::Dumper; my $s = "a" x 10000000; my $d = Dumper([$s, $s]); print length($d);"#,
+            "Out of memory during string extend",
+        ),
+        (
+            "json_pp_encode",
+            r#"use JSON::PP; my $j = encode_json(['"' x 10000000]); print length($j);"#,
+            "Out of memory during string extend",
+        ),
+        (
+            "range_list_cap",
+            r#"my @a = (1..2000000); print scalar(@a);"#,
+            "Out of memory during array extend",
+        ),
+        (
+            "substr_4arg",
+            r#"my $s = "a" x 10000000; substr($s, 0, 0, "b" x 10000000); print length($s);"#,
+            "Out of memory during string extend",
+        ),
+        (
+            "substr_lvalue",
+            r#"my $s = "a" x 10000000; substr($s, 0, 0) = "b" x 10000000; print length($s);"#,
+            "Out of memory during string extend",
+        ),
+        (
+            "quotemeta",
+            r#"my $s = quotemeta("!" x 10000000); print length($s);"#,
+            "Out of memory during string extend",
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(
+            run.exit_code, 0,
+            "{label} must fail cleanly under sandbox budget (stdout={})",
+            run.stdout
+        );
+        assert!(
+            run.stderr.contains(expected_err),
+            "{label} expected `{expected_err}`, got stderr: {}",
+            run.stderr
+        );
+    }
+
+    // G9(1): deeply nested glob braces must not overflow native stack.
+    {
+        let code = r#"my $g = ("{" x 60000) . "a" . ("}" x 60000); my @x = glob($g); print "GLOB_OK\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "deep glob braces failed: {}", run.stderr);
+        assert_eq!(run.stdout, "GLOB_OK\n");
+    }
+
+    // G9(2): HOME='~' with glob('~') must not recurse infinitely.
+    {
+        let out = Command::new(PERLRS_BIN)
+            .env("HOME", "~")
+            .args(["-e", r#"my @x = glob("~"); print "TILDE_OK:", scalar(@x), "\n";"#])
+            .output()
+            .expect("spawn perlrs for tilde glob");
+        assert!(
+            out.status.success(),
+            "HOME='~' glob('~') failed (status={:?}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).starts_with("TILDE_OK:"),
+            "unexpected stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}

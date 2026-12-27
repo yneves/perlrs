@@ -2642,6 +2642,7 @@ fn call_builtin_rest(
                 if let Some(sid) = inner_str_id {
                     let is_ascii = matches!(vm.heap.get(sid), Some(HeapObj::Str(s)) if s.is_ascii());
                     if is_ascii {
+                        let max_str_bytes = vm.budget.max_str_bytes;
                         let (slice_opt, oc, nc) = {
                             let Some(HeapObj::Str(ref mut existing)) = vm.heap.get_mut(sid) else {
                                 unreachable!()
@@ -2659,6 +2660,19 @@ fn call_builtin_rest(
                             }
                             let start = start_raw.clamp(0, total) as usize;
                             let end = end_raw.clamp(start as i64, total) as usize;
+                            let new_len = existing
+                                .len()
+                                .saturating_sub(end - start)
+                                .checked_add(repl_len)
+                                .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+                            if new_len > max_str_bytes {
+                                return Err("Out of memory during string extend\n".to_owned());
+                            }
+                            if new_len > existing.capacity() {
+                                existing
+                                    .try_reserve(new_len - existing.len())
+                                    .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+                            }
                             let slice_opt = if ctx == Context::Void {
                                 None
                             } else if let Some(ss) = Value::from_small_str(&existing[start..end]) {
@@ -2753,6 +2767,16 @@ fn call_builtin_rest(
                 };
                 (bs, be)
             };
+            let new_len = s
+                .len()
+                .saturating_sub(byte_end - byte_start)
+                .checked_add(repl_str.len())
+                .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+            vm.check_str_budget(new_len)?;
+            if new_len > s.capacity() {
+                s.try_reserve(new_len - s.len())
+                    .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+            }
             let slice = if ctx == Context::Void {
                 String::new()
             } else {
@@ -3758,7 +3782,11 @@ fn call_builtin_rest(
             let use_unicode = is_utf8 || vm.cur_unicode_strings();
             let in_locale = vm.cur_use_locale();
             let s = v.to_perl_string(&vm.heap, &vm.interner);
-            let mut out = String::with_capacity(s.len());
+            let max_str_bytes = vm.budget.max_str_bytes;
+            vm.check_str_budget(s.len())?;
+            let mut out = String::new();
+            out.try_reserve(s.len())
+                .map_err(|_| "Out of memory during string extend\n".to_owned())?;
             for c in s.chars() {
                 let is_word = if in_locale {
                     if c.is_ascii() {
@@ -3773,6 +3801,18 @@ fn call_builtin_rest(
                 } else {
                     c.is_ascii_alphanumeric() || c == '_'
                 };
+                let add = c.len_utf8() + usize::from(!is_word);
+                let next_len = out
+                    .len()
+                    .checked_add(add)
+                    .ok_or_else(|| "Out of memory during string extend\n".to_owned())?;
+                if next_len > max_str_bytes {
+                    return Err("Out of memory during string extend\n".to_owned());
+                }
+                if out.capacity() - out.len() < add {
+                    out.try_reserve(add)
+                        .map_err(|_| "Out of memory during string extend\n".to_owned())?;
+                }
                 if !is_word {
                     out.push('\\');
                 }
@@ -5230,7 +5270,12 @@ fn call_builtin_rest(
                 return Ok(Value::UNDEF);
             }
             if ctx == Context::List {
-                let results = simple_glob(vm.sysops.as_ref(), &pat);
+                let results = simple_glob(
+                    vm.sysops.as_ref(),
+                    &pat,
+                    vm.budget.max_arr_len,
+                    vm.budget.max_str_bytes,
+                )?;
                 let n = results.len() as i64;
                 vm.list_buf.clear();
                 for r in results {
@@ -5242,7 +5287,12 @@ fn call_builtin_rest(
             } else {
                 let key = vm.current_callsite_key();
                 if !vm.glob_iters.contains_key(&key) {
-                    let results = simple_glob(vm.sysops.as_ref(), &pat);
+                    let results = simple_glob(
+                        vm.sysops.as_ref(),
+                        &pat,
+                        vm.budget.max_arr_len,
+                        vm.budget.max_str_bytes,
+                    )?;
                     vm.glob_iters.insert(key, results.into_iter());
                 }
                 let next_item = vm.glob_iters.get_mut(&key).and_then(|it| it.next());
@@ -15601,35 +15651,43 @@ fn perl_unpack_slice(
             }
             'u' => {
                 let decoded = uudecode_bytes(bytes, pos);
+                vm.check_str_budget(decoded.len())?;
                 let s = raw_bytes_to_perl_str(&decoded);
+                vm.check_str_budget(s.len())?;
                 out.push(vm.heap.alloc_str(s));
             }
             'H' | 'h' => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let avail_nibs = bytes.len().saturating_sub(*pos).saturating_mul(2);
+                let n = if star { avail_nibs } else { count.min(avail_nibs) };
+                vm.check_str_budget(n)?;
                 let mut hex = String::new();
-                let n = if star {
-                    bytes.len().saturating_sub(*pos) * 2
-                } else {
-                    count
-                };
+                hex.try_reserve(n)
+                    .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                 while hex.len() < n && *pos < bytes.len() {
                     let b = bytes[*pos];
                     *pos += 1;
                     if ch == 'H' {
-                        hex.push_str(&format!("{:02x}", b));
+                        hex.push(HEX[(b >> 4) as usize] as char);
+                        if hex.len() < n {
+                            hex.push(HEX[(b & 0x0F) as usize] as char);
+                        }
                     } else {
-                        hex.push_str(&format!("{:x}{:x}", b & 0x0F, b >> 4));
+                        hex.push(HEX[(b & 0x0F) as usize] as char);
+                        if hex.len() < n {
+                            hex.push(HEX[(b >> 4) as usize] as char);
+                        }
                     }
                 }
-                hex.truncate(n);
                 out.push(vm.heap.alloc_str(hex));
             }
             'B' | 'b' => {
+                let avail_bits = bytes.len().saturating_sub(*pos).saturating_mul(8);
+                let n = if star { avail_bits } else { count.min(avail_bits) };
+                vm.check_str_budget(n)?;
                 let mut bits = String::new();
-                let n = if star {
-                    bytes.len().saturating_sub(*pos) * 8
-                } else {
-                    count
-                };
+                bits.try_reserve(n)
+                    .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                 while bits.len() < n && *pos < bytes.len() {
                     let byte = bytes[*pos];
                     *pos += 1;
@@ -15801,7 +15859,23 @@ fn split_glob_words(pat: &str) -> Vec<String> {
 
 #[cold]
 #[inline(never)]
-fn expand_glob_braces(pat: &str, out: &mut Vec<String>) {
+fn expand_glob_braces(
+    pat: &str,
+    out: &mut Vec<String>,
+    rec_depth: usize,
+    max_items: usize,
+    max_bytes: usize,
+    total_bytes: &mut usize,
+) -> VmResult<()> {
+    const MAX_GLOB_BRACE_DEPTH: usize = 64;
+    if rec_depth >= MAX_GLOB_BRACE_DEPTH {
+        if out.len() >= max_items || total_bytes.saturating_add(pat.len()) > max_bytes {
+            return Err("Out of memory during glob expansion\n".to_owned());
+        }
+        *total_bytes += pat.len();
+        out.push(pat.to_owned());
+        return Ok(());
+    }
     let bytes = pat.as_bytes();
     let mut i = 0usize;
     let mut open_idx = None;
@@ -15817,8 +15891,12 @@ fn expand_glob_braces(pat: &str, out: &mut Vec<String>) {
         i += 1;
     }
     let Some(start) = open_idx else {
+        if out.len() >= max_items || total_bytes.saturating_add(pat.len()) > max_bytes {
+            return Err("Out of memory during glob expansion\n".to_owned());
+        }
+        *total_bytes += pat.len();
         out.push(pat.to_owned());
-        return;
+        return Ok(());
     };
     let mut depth = 0usize;
     let mut parts: Vec<(usize, usize)> = Vec::new();
@@ -15849,18 +15927,33 @@ fn expand_glob_braces(pat: &str, out: &mut Vec<String>) {
         j += 1;
     }
     let Some(end) = close_idx else {
+        if out.len() >= max_items || total_bytes.saturating_add(pat.len()) > max_bytes {
+            return Err("Out of memory during glob expansion\n".to_owned());
+        }
+        *total_bytes += pat.len();
         out.push(pat.to_owned());
-        return;
+        return Ok(());
     };
     let prefix = &pat[..start];
     let suffix = &pat[end + 1..];
     for (ps, pe) in parts {
-        let mut combined = String::with_capacity(prefix.len() + (pe - ps) + suffix.len());
+        if out.len() >= max_items {
+            return Err("Out of memory during glob expansion\n".to_owned());
+        }
+        let need = prefix.len().saturating_add(pe - ps).saturating_add(suffix.len());
+        if need > max_bytes {
+            return Err("Out of memory during glob expansion\n".to_owned());
+        }
+        let mut combined = String::new();
+        combined
+            .try_reserve(need)
+            .map_err(|_| "Out of memory during glob expansion\n".to_owned())?;
         combined.push_str(prefix);
         combined.push_str(&pat[ps..pe]);
         combined.push_str(suffix);
-        expand_glob_braces(&combined, out);
+        expand_glob_braces(&combined, out, rec_depth + 1, max_items, max_bytes, total_bytes)?;
     }
+    Ok(())
 }
 
 #[cold]
@@ -15888,15 +15981,15 @@ fn glob_unescape_and_has_meta(pat: &str) -> (String, bool) {
 
 #[cold]
 #[inline(never)]
-fn simple_glob_one(sysops: &dyn SysOps, pat: &str) -> Vec<String> {
-    if pat == "~" || pat.starts_with("~/") {
+fn simple_glob_one(sysops: &dyn SysOps, pat: &str, allow_tilde: bool) -> Vec<String> {
+    if allow_tilde && (pat == "~" || pat.starts_with("~/")) {
         if let Ok(Some(home)) = sysops.env_var("HOME") {
             let expanded = if pat == "~" {
                 home
             } else {
                 format!("{}{}", home.trim_end_matches('/'), &pat[1..])
             };
-            return simple_glob_one(sysops, &expanded);
+            return simple_glob_one(sysops, &expanded, false);
         }
     }
     let (unescaped, has_meta) = glob_unescape_and_has_meta(pat);
@@ -15986,17 +16079,28 @@ fn simple_glob_one(sysops: &dyn SysOps, pat: &str) -> Vec<String> {
 
 #[cold]
 #[inline(never)]
-fn simple_glob(sysops: &dyn SysOps, pat: &str) -> Vec<String> {
+fn simple_glob(
+    sysops: &dyn SysOps,
+    pat: &str,
+    max_items: usize,
+    max_bytes: usize,
+) -> VmResult<Vec<String>> {
     let words = split_glob_words(pat);
     let mut out = Vec::new();
+    let mut total_bytes = 0usize;
     for word in words {
         let mut expanded = Vec::new();
-        expand_glob_braces(&word, &mut expanded);
+        expand_glob_braces(&word, &mut expanded, 0, max_items, max_bytes, &mut total_bytes)?;
         for item in expanded {
-            out.extend(simple_glob_one(sysops, &item));
+            for res in simple_glob_one(sysops, &item, true) {
+                if out.len() >= max_items {
+                    return Err("Out of memory during glob expansion\n".to_owned());
+                }
+                out.push(res);
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Convert Unix epoch seconds to UTC broken-down time (Howard Hinnant civil-from-days).

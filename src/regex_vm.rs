@@ -2063,10 +2063,10 @@ fn simple_casefold_peers(cp: u32) -> &'static [u32] {
 enum MiniSetExpr {
     Class(Box<MiniClass>),
     Not(Box<MiniSetExpr>),
-    Union(Box<MiniSetExpr>, Box<MiniSetExpr>),
-    Intersect(Box<MiniSetExpr>, Box<MiniSetExpr>),
-    Sub(Box<MiniSetExpr>, Box<MiniSetExpr>),
-    SymDiff(Box<MiniSetExpr>, Box<MiniSetExpr>),
+    /// Flat left-associative binary operator chain (`b'+'` = union, `b'-'` = sub,
+    /// `b'^'` = symdiff, `b'&'` = intersect) so arbitrarily long chains use O(1)
+    /// call-stack depth during both evaluation and `Drop`.
+    Chain(Box<MiniSetExpr>, Vec<(u8, MiniSetExpr)>),
 }
 
 impl MiniSetExpr {
@@ -2075,10 +2075,19 @@ impl MiniSetExpr {
         match self {
             MiniSetExpr::Class(c) => c.matches_char(ch, ctx),
             MiniSetExpr::Not(e) => !e.matches_char(ch, ctx),
-            MiniSetExpr::Union(a, b) => a.matches_char(ch, ctx) || b.matches_char(ch, ctx),
-            MiniSetExpr::Intersect(a, b) => a.matches_char(ch, ctx) && b.matches_char(ch, ctx),
-            MiniSetExpr::Sub(a, b) => a.matches_char(ch, ctx) && !b.matches_char(ch, ctx),
-            MiniSetExpr::SymDiff(a, b) => a.matches_char(ch, ctx) ^ b.matches_char(ch, ctx),
+            MiniSetExpr::Chain(head, ops) => {
+                let mut acc = head.matches_char(ch, ctx);
+                for (op, rhs) in ops {
+                    match *op {
+                        b'+' => acc = acc || rhs.matches_char(ch, ctx),
+                        b'&' => acc = acc && rhs.matches_char(ch, ctx),
+                        b'-' => acc = acc && !rhs.matches_char(ch, ctx),
+                        b'^' => acc ^= rhs.matches_char(ch, ctx),
+                        _ => unreachable!(),
+                    }
+                }
+                acc
+            }
         }
     }
 
@@ -2087,10 +2096,19 @@ impl MiniSetExpr {
         match self {
             MiniSetExpr::Class(c) => c.matches_cp(cp, ctx),
             MiniSetExpr::Not(e) => !e.matches_cp(cp, ctx),
-            MiniSetExpr::Union(a, b) => a.matches_cp(cp, ctx) || b.matches_cp(cp, ctx),
-            MiniSetExpr::Intersect(a, b) => a.matches_cp(cp, ctx) && b.matches_cp(cp, ctx),
-            MiniSetExpr::Sub(a, b) => a.matches_cp(cp, ctx) && !b.matches_cp(cp, ctx),
-            MiniSetExpr::SymDiff(a, b) => a.matches_cp(cp, ctx) ^ b.matches_cp(cp, ctx),
+            MiniSetExpr::Chain(head, ops) => {
+                let mut acc = head.matches_cp(cp, ctx);
+                for (op, rhs) in ops {
+                    match *op {
+                        b'+' => acc = acc || rhs.matches_cp(cp, ctx),
+                        b'&' => acc = acc && rhs.matches_cp(cp, ctx),
+                        b'-' => acc = acc && !rhs.matches_cp(cp, ctx),
+                        b'^' => acc ^= rhs.matches_cp(cp, ctx),
+                        _ => unreachable!(),
+                    }
+                }
+                acc
+            }
         }
     }
 }
@@ -3513,7 +3531,8 @@ impl<'a> MiniCompiler<'a> {
         }
         self.depth += 1;
         let res = (|| {
-            let mut lhs = self.parse_set_inter()?;
+            let head = self.parse_set_inter()?;
+            let mut ops: Vec<(u8, MiniSetExpr)> = Vec::new();
             loop {
                 self.skip_set_ws();
                 let op = match self.bytes.get(self.pos).copied() {
@@ -3524,14 +3543,13 @@ impl<'a> MiniCompiler<'a> {
                 };
                 self.pos += 1;
                 let rhs = self.parse_set_inter()?;
-                lhs = match op {
-                    b'+' => MiniSetExpr::Union(Box::new(lhs), Box::new(rhs)),
-                    b'-' => MiniSetExpr::Sub(Box::new(lhs), Box::new(rhs)),
-                    b'^' => MiniSetExpr::SymDiff(Box::new(lhs), Box::new(rhs)),
-                    _ => unreachable!(),
-                };
+                ops.push((op, rhs));
             }
-            Some(lhs)
+            if ops.is_empty() {
+                Some(head)
+            } else {
+                Some(MiniSetExpr::Chain(Box::new(head), ops))
+            }
         })();
         self.depth -= 1;
         res
@@ -3540,18 +3558,23 @@ impl<'a> MiniCompiler<'a> {
     #[cold]
     #[inline(never)]
     fn parse_set_inter(&mut self) -> Option<MiniSetExpr> {
-        let mut lhs = self.parse_set_unary()?;
+        let head = self.parse_set_unary()?;
+        let mut ops: Vec<(u8, MiniSetExpr)> = Vec::new();
         loop {
             self.skip_set_ws();
             if self.bytes.get(self.pos) == Some(&b'&') {
                 self.pos += 1;
                 let rhs = self.parse_set_unary()?;
-                lhs = MiniSetExpr::Intersect(Box::new(lhs), Box::new(rhs));
+                ops.push((b'&', rhs));
             } else {
                 break;
             }
         }
-        Some(lhs)
+        if ops.is_empty() {
+            Some(head)
+        } else {
+            Some(MiniSetExpr::Chain(Box::new(head), ops))
+        }
     }
 
     #[cold]
