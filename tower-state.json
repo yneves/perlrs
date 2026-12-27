@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:30:02.465Z",
-  "seq": 221,
+  "updatedAt": "2026-12-27T14:30:08.846Z",
+  "seq": 222,
   "clearances": [
     {
       "id": "clr-bbe426e40b9e",
@@ -86,26 +86,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:38:06.561Z",
       "expiresAtMs": 1798382286561,
-      "missionId": null
-    },
-    {
-      "id": "clr-59daa240850b",
-      "flightId": "sec-05",
-      "flightName": "sec-05",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "f85ce8ed6c12adc0a683b78dc258bd1e48073e87",
-      "zones": [
-        "src/lib.rs",
-        "src/wasm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:30:02.465Z",
-      "initialAcquiredAtMs": 1798381459739,
-      "renewCount": 1,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:35:02.465Z",
-      "expiresAtMs": 1798382102465,
       "missionId": null
     }
   ],
@@ -417,6 +397,18 @@
         "src/value.rs"
       ],
       "summary": "Flight sec-02 landed 246b114a touching zones [src/bytecode.rs, src/value.rs]"
+    },
+    {
+      "id": "ntm-3e0a8ed162",
+      "ts": "2026-12-27T14:30:08.846Z",
+      "kind": "LANDED",
+      "flightId": "sec-05",
+      "headSha": "c53557580335a9dc7e696a8d22fad950271a956b",
+      "zones": [
+        "src/lib.rs",
+        "src/wasm.rs"
+      ],
+      "summary": "Flight sec-05 landed c5355758 touching zones [src/lib.rs, src/wasm.rs]"
     }
   ],
   "waiters": []
