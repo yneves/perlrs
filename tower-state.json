@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:36:48.779Z",
-  "seq": 237,
+  "updatedAt": "2026-12-27T14:36:55.224Z",
+  "seq": 238,
   "clearances": [
     {
       "id": "clr-ed90183767e2",
@@ -68,29 +68,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:41:34.878Z",
       "expiresAtMs": 1798382494878,
-      "missionId": null
-    },
-    {
-      "id": "clr-5d52d3788318",
-      "flightId": "sec-06",
-      "flightName": "sec-06",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "f85ce8ed6c12adc0a683b78dc258bd1e48073e87",
-      "zones": [
-        "crates/perlrs-sys/Cargo.toml",
-        "crates/perlrs-sys/src/lib.rs",
-        "crates/perlrs-sys/src/sysops.rs",
-        "src/perlfunc_ext.rs",
-        "src/platform.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:36:48.779Z",
-      "initialAcquiredAtMs": 1798381464147,
-      "renewCount": 2,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:41:48.779Z",
-      "expiresAtMs": 1798382508779,
       "missionId": null
     }
   ],
@@ -441,6 +418,21 @@
         "src/jit.rs"
       ],
       "summary": "Flight sec-03 landed e1ad2dcf touching zones [crates/perlrs-core/Cargo.toml, crates/perlrs-core/src/lib.rs, src/jit.rs]"
+    },
+    {
+      "id": "ntm-492358c462",
+      "ts": "2026-12-27T14:36:55.224Z",
+      "kind": "LANDED",
+      "flightId": "sec-06",
+      "headSha": "19ea6dfe75bd647aff1a1f6de98f05c9f9bb54c2",
+      "zones": [
+        "crates/perlrs-sys/Cargo.toml",
+        "crates/perlrs-sys/src/lib.rs",
+        "crates/perlrs-sys/src/sysops.rs",
+        "src/perlfunc_ext.rs",
+        "src/platform.rs"
+      ],
+      "summary": "Flight sec-06 landed 19ea6dfe touching zones [crates/perlrs-sys/Cargo.toml, crates/perlrs-sys/src/lib.rs, crates/perlrs-sys/src/sysops.rs, src/perlfunc_ext.rs, src/platform.rs]"
     }
   ],
   "waiters": []
