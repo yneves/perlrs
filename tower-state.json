@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:37:59.329Z",
-  "seq": 357,
+  "updatedAt": "2026-12-27T16:39:17.114Z",
+  "seq": 358,
   "clearances": [
     {
       "id": "clr-20e84b95f3c5",
@@ -27,6 +27,27 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T16:46:11.336Z",
       "expiresAtMs": 1798389971336,
+      "missionId": null
+    },
+    {
+      "id": "clr-a53ac539a6a9",
+      "flightId": "portability-ci-docs",
+      "flightName": "portability-ci-docs",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "README.md"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T16:39:17.114Z",
+      "initialAcquiredAtMs": 1798389557114,
+      "renewCount": 0,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T16:44:17.114Z",
+      "expiresAtMs": 1798389857114,
       "missionId": null
     }
   ],
