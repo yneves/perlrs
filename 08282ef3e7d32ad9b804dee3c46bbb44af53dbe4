@@ -1,0 +1,17 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-r3-g7-g8",
+  "clearanceId": "clr-a262d5610090",
+  "zones": [
+    "src/vm.rs",
+    "src/builtins.rs",
+    "src/cli.rs",
+    "tests/security_parity.rs"
+  ],
+  "mapHash": "46af217f212341e2eb2b9f19ebe2245bef5c943b4eafc0b8ebbaaa08f037a2e3",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T16:25:48.435Z"
+}
