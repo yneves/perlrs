@@ -5,7 +5,7 @@ pub use perlrs_sys::{perlfunc_ext, platform};
 pub use perlrs_vm::{builtins, vm};
 pub mod cli;
 pub mod stdlib;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 pub mod wasm;
 
 pub use cli::{execute_captured, execute_cli, CapturedRun, RunConfig};
