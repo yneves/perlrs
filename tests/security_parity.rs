@@ -1069,8 +1069,8 @@ fn structural_tcb_and_isolation_invariants_enforced_in_code() {
 
     // Security vulnerabilities are enforced in code/tests, not kept as open plan docs.
     assert!(
-        !root.join("docs/security").exists(),
-        "docs/security/ must not exist; enforce security invariants in code and tests"
+        !root.join("docs").join("security").exists(),
+        "security plan directory must not exist; enforce security invariants in code and tests"
     );
 
     // 1. `#![forbid(unsafe_code)]` on every safe crate and module.
