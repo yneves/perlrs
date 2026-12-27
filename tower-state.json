@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:30:07.751Z",
-  "seq": 407,
+  "updatedAt": "2026-12-27T18:30:14.156Z",
+  "seq": 408,
   "clearances": [
-    {
-      "id": "clr-ba993c122f22",
-      "flightId": "land-video-studio",
-      "flightName": "land-video-studio",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".gitignore",
-        "research/scripts/render_trajectory.py"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T18:29:47.345Z",
-      "initialAcquiredAtMs": 1798396187345,
-      "renewCount": 0,
-      "ownerPid": 92980,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T18:34:47.345Z",
-      "expiresAtMs": 1798396487345,
-      "missionId": null
-    },
     {
       "id": "clr-798747b390db",
       "flightId": "land-remove-docs-security",
@@ -905,6 +884,18 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-final-g1-g5 landed bf4b1713 touching zones [crates/perlrs-sys/src/sysops.rs, src/builtins.rs, src/gc.rs, src/perlfunc_ext.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, src/wasm.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-2d4f225a7b",
+      "ts": "2026-12-27T18:30:14.156Z",
+      "kind": "LANDED",
+      "flightId": "land-video-studio",
+      "headSha": "fe8085853eb8d6276f2de3058d7719e6b4474c95",
+      "zones": [
+        ".gitignore",
+        "research/scripts/render_trajectory.py"
+      ],
+      "summary": "Flight land-video-studio landed fe808585 touching zones [.gitignore, research/scripts/render_trajectory.py]"
     }
   ],
   "waiters": []
