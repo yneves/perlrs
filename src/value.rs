@@ -73,6 +73,16 @@ impl Value {
     pub const ZERO: Value = Value(TAG_INT);
     pub const ONE: Value = Value(TAG_INT | 1);
 
+    #[inline(always)]
+    pub const fn to_bits(self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub const fn from_raw_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
     #[inline]
     pub const fn from_undef() -> Self {
         Self::UNDEF
@@ -100,14 +110,27 @@ impl Value {
     }
 
     #[inline]
+    pub const fn from_i48(i: i64) -> Option<Self> {
+        if i >= INT48_MIN && i <= INT48_MAX {
+            Some(Value(TAG_INT | ((i as u64) & PAYLOAD_MASK)))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub fn from_i48_unchecked(i: i64) -> Self {
+        debug_assert!(
+            (INT48_MIN..=INT48_MAX).contains(&i),
+            "from_i48_unchecked out of 48-bit range: {i}"
+        );
         Value(TAG_INT | ((i as u64) & PAYLOAD_MASK))
     }
 
     #[inline]
     pub fn from_i64(i: i64, heap: &mut Heap) -> Self {
-        if (INT48_MIN..=INT48_MAX).contains(&i) {
-            Self::from_i48_unchecked(i)
+        if let Some(v) = Self::from_i48(i) {
+            v
         } else {
             let id = heap.alloc(HeapObj::BigInt(crate::gc::PackedI128::new(i as i128)));
             Self::from_heap(id)
@@ -126,8 +149,8 @@ impl Value {
 
     #[inline]
     pub fn from_i64_or_f64(i: i64) -> Self {
-        if (INT48_MIN..=INT48_MAX).contains(&i) {
-            Self::from_i48_unchecked(i)
+        if let Some(v) = Self::from_i48(i) {
+            v
         } else {
             Self::from_f64(i as f64)
         }
@@ -141,20 +164,31 @@ impl Value {
     #[inline]
     pub fn from_small_str(s: &str) -> Option<Self> {
         let bytes = s.as_bytes();
-        let len = bytes.len();
-        if len > 6 {
+        if bytes.len() > 6 {
             return None;
         }
         Some(unsafe { Self::from_small_bytes_unchecked(bytes) })
     }
 
+    /// Pack 0..=6 valid UTF-8 bytes into an inline `TAG_SSTR` `Value`.
+    /// Returns `None` if `bytes.len() > 6` or `bytes` is not valid UTF-8.
+    #[inline]
+    pub fn from_small_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > 6 {
+            return None;
+        }
+        std::str::from_utf8(bytes).ok()?;
+        Some(unsafe { Self::from_small_bytes_unchecked(bytes) })
+    }
+
     /// Pack 0..=6 UTF-8 bytes directly into an inline `TAG_SSTR` `Value`.
-    /// Caller must ensure `bytes.len() <= 6` and valid UTF-8.
+    /// Caller must ensure `bytes` is valid UTF-8; panics in all build profiles if `bytes.len() > 6`.
     #[inline]
     pub unsafe fn from_small_bytes_unchecked(bytes: &[u8]) -> Self {
+        assert!(bytes.len() <= 6);
         let mut raw = [0u8; 8];
         let len = bytes.len();
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), raw.as_mut_ptr(), len);
+        raw[..len].copy_from_slice(bytes);
         let tag = (TAG_SSTR_TOP_BASE as u16) + (len as u16);
         let tb = tag.to_le_bytes();
         raw[6] = tb[0];
@@ -1353,3 +1387,32 @@ pub fn perl_str_bitwise_checked(
 }
 
 pub use perlrs_regex_vm::perl_fc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_bits_and_i48_bounds() {
+        assert_eq!(Value::from_raw_bits(Value::ONE.to_bits()), Value::ONE);
+        assert_eq!(Value::from_i48(INT48_MIN).and_then(Value::as_inline_int), Some(INT48_MIN));
+        assert_eq!(Value::from_i48(INT48_MAX).and_then(Value::as_inline_int), Some(INT48_MAX));
+        assert_eq!(Value::from_i48(INT48_MIN - 1), None);
+        assert_eq!(Value::from_i48(INT48_MAX + 1), None);
+    }
+
+    #[test]
+    fn small_bytes_checked() {
+        let v = Value::from_small_bytes(b"abcdef").expect("6 bytes fits");
+        let (buf, len) = v.as_small_str().expect("small str");
+        assert_eq!(&buf[..len], b"abcdef");
+        assert_eq!(Value::from_small_bytes(b"abcdefg"), None);
+        assert_eq!(Value::from_small_bytes(&[0xFF]), None);
+    }
+
+    #[test]
+    #[should_panic]
+    fn small_bytes_unchecked_rejects_overflow() {
+        let _ = unsafe { Value::from_small_bytes_unchecked(b"1234567") };
+    }
+}

@@ -1,6 +1,7 @@
-use std::rc::Rc;
+#![forbid(unsafe_code)]
 
-use rustc_hash::FxHashMap;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::intern::{Interner, SymId};
 use crate::regex_engine::CompiledRegex;
@@ -510,11 +511,212 @@ impl BuiltinId {
     #[inline]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn from_u16(v: u16) -> Option<Self> {
-        if v <= Self::Utime as u16 {
-            Some(unsafe { std::mem::transmute(v) })
-        } else {
-            None
+        macro_rules! builtin_from_u16 {
+            ($val:expr; $($variant:ident),+ $(,)?) => {{
+                const _: fn(BuiltinId) = |b| match b {
+                    $(BuiltinId::$variant => {},)+
+                };
+                #[allow(non_upper_case_globals)]
+                mod disc {
+                    use super::BuiltinId;
+                    $(pub const $variant: u16 = BuiltinId::$variant as u16;)+
+                }
+                match $val {
+                    $(disc::$variant => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }};
         }
+        builtin_from_u16!(
+            v;
+            Print,
+            Say,
+            Printf,
+            Sprintf,
+            Open,
+            Close,
+            Read,
+            Seek,
+            Tell,
+            Eof,
+            Binmode,
+            Select,
+            Getc,
+            Chomp,
+            Chop,
+            Length,
+            Substr,
+            Index,
+            Rindex,
+            Lc,
+            Uc,
+            Lcfirst,
+            Ucfirst,
+            Fc,
+            Chr,
+            Ord,
+            Hex,
+            Oct,
+            Reverse,
+            Join,
+            Split,
+            Quotemeta,
+            Pack,
+            Unpack,
+            Push,
+            Pop,
+            Shift,
+            Unshift,
+            Splice,
+            Scalar,
+            Keys,
+            Values,
+            Each,
+            Exists,
+            Delete,
+            Abs,
+            Int,
+            Sqrt,
+            Sin,
+            Cos,
+            Atan2,
+            Exp,
+            Log,
+            Rand,
+            Srand,
+            Defined,
+            Ref,
+            Bless,
+            Wantarray,
+            Caller,
+            Die,
+            Warn,
+            Exit,
+            Sleep,
+            Time,
+            Localtime,
+            Gmtime,
+            System,
+            Exec,
+            Stat,
+            Lstat,
+            Unlink,
+            Rename,
+            Mkdir,
+            Rmdir,
+            Chdir,
+            Chmod,
+            Opendir,
+            Readdir,
+            Closedir,
+            Glob,
+            Pos,
+            Vec,
+            Tie,
+            Untie,
+            Tied,
+            Fork,
+            Wait,
+            Waitpid,
+            Pipe,
+            Kill,
+            Alarm,
+            Fileno,
+            Sysread,
+            Syswrite,
+            Sysseek,
+            Sysopen,
+            Select4,
+            Socket,
+            Bind,
+            Listen,
+            Accept,
+            Connect,
+            Setsockopt,
+            Getsockopt,
+            Getsockname,
+            Getpeername,
+            Shutdown,
+            Send,
+            Recv,
+            Socketpair,
+            Prototype,
+            Getppid,
+            Flock,
+            Rewinddir,
+            Seekdir,
+            Telldir,
+            Times,
+            Getlogin,
+            Getpgrp,
+            Setpgrp,
+            Getpriority,
+            Setpriority,
+            Chroot,
+            Crypt,
+            Ioctl,
+            Syscall,
+            Getpwent,
+            Getpwnam,
+            Getpwuid,
+            Setpwent,
+            Endpwent,
+            Getgrent,
+            Getgrnam,
+            Getgrgid,
+            Setgrent,
+            Endgrent,
+            Gethostent,
+            Gethostbyname,
+            Gethostbyaddr,
+            Sethostent,
+            Endhostent,
+            Getnetent,
+            Getnetbyname,
+            Getnetbyaddr,
+            Setnetent,
+            Endnetent,
+            Getprotoent,
+            Getprotobyname,
+            Getprotobynumber,
+            Setprotoent,
+            Endprotoent,
+            Getservent,
+            Getservbyname,
+            Getservbyport,
+            Setservent,
+            Endservent,
+            Shmget,
+            Shmctl,
+            Shmread,
+            Shmwrite,
+            Semget,
+            Semctl,
+            Semop,
+            Msgget,
+            Msgctl,
+            Msgsnd,
+            Msgrcv,
+            Format,
+            Formline,
+            Write,
+            Dbmopen,
+            Dbmclose,
+            Readpipe,
+            Reset,
+            Study,
+            Lock,
+            Dump,
+            Import,
+            Chown,
+            Fcntl,
+            Link,
+            Readlink,
+            Symlink,
+            Truncate,
+            Umask,
+            Utime,
+        )
     }
 }
 
@@ -941,8 +1143,8 @@ pub enum CompileHintEvent {
 
 #[derive(Clone, Default)]
 pub struct ConstDedup {
-    pub vals: FxHashMap<u64, u32>,
-    pub strs: FxHashMap<String, u32>,
+    pub vals: HashMap<u64, u32>,
+    pub strs: HashMap<String, u32>,
 }
 
 /// `Send` snapshot of a `CompiledSub` (dropping non-`Send` `Rc<CompiledRegex>` cache entries)
@@ -2180,15 +2382,15 @@ impl CompiledSub {
         if dedup.vals.is_empty() {
             dedup.vals.reserve(self.const_vals.len() + 16);
             for (i, &existing) in self.const_vals.iter().enumerate() {
-                dedup.vals.insert(existing.0, i as u32);
+                dedup.vals.insert(existing.to_bits(), i as u32);
             }
         }
-        if let Some(&idx) = dedup.vals.get(&v.0) {
+        if let Some(&idx) = dedup.vals.get(&v.to_bits()) {
             return idx;
         }
         let idx = self.const_vals.len() as u32;
         self.const_vals.push(v);
-        dedup.vals.insert(v.0, idx);
+        dedup.vals.insert(v.to_bits(), idx);
         idx
     }
 
@@ -2708,7 +2910,12 @@ mod tests {
             BuiltinId::from_u16(BuiltinId::Utime as u16),
             Some(BuiltinId::Utime)
         );
+        for raw in 0..=(BuiltinId::Utime as u16) {
+            let id = BuiltinId::from_u16(raw).expect("valid builtin discriminant");
+            assert_eq!(id as u16, raw);
+        }
         assert_eq!(BuiltinId::from_u16(BuiltinId::Utime as u16 + 1), None);
+        assert_eq!(BuiltinId::from_u16(u16::MAX), None);
         assert_eq!(BuiltinId::from_name("flock"), Some(BuiltinId::Flock));
         assert_eq!(BuiltinId::from_name("fork"), Some(BuiltinId::Fork));
         assert_eq!(BuiltinId::from_name("prototype"), Some(BuiltinId::Prototype));
