@@ -374,6 +374,7 @@ mod posix_imp {
     pub fn os_flush_stdio() {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
+        #[cfg(not(miri))]
         unsafe {
             libc::fflush(std::ptr::null_mut());
         }
