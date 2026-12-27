@@ -3672,9 +3672,7 @@ impl Lexer {
                 if pattern.as_bytes().iter().any(|&b| matches!(b, b'$' | b'@' | b'\\')) {
                     check_regex_pattern_syntax_cold(&pattern, &flags, m_line, open)?;
                 }
-                if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'g' | b'c' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
-                    return Err(format!("Unknown regexp modifier in '{}'", flags));
-                }
+                validate_regex_flags_cold(&flags, RegexFlagsOp::Match, m_line)?;
                 if open == '?' {
                     flags.push('?');
                 }
@@ -3698,9 +3696,7 @@ impl Lexer {
                 if pattern.as_bytes().iter().any(|&b| matches!(b, b'$' | b'@' | b'\\')) {
                     check_regex_pattern_syntax_cold(&pattern, &flags, qr_line, open)?;
                 }
-                if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
-                    return Err(format!("Unknown regexp modifier in '{}'", flags));
-                }
+                validate_regex_flags_cold(&flags, RegexFlagsOp::Qr, qr_line)?;
                 Ok(TokenKind::Qr(Box::new(RegexTok {
                     pattern,
                     interpolate,
@@ -3726,6 +3722,7 @@ impl Lexer {
                     (r, interpolate)
                 };
                 let flags = self.read_regex_flags();
+                validate_regex_flags_cold(&flags, RegexFlagsOp::Subst, s_line)?;
                 if flags.contains('r') && self.prev_token_is_not_match_cold() {
                     return Err(format!(
                         "Using !~ with s///r doesn't make sense at - line {}.",
@@ -3777,6 +3774,7 @@ impl Lexer {
                     self.check_tr_malformed_utf8_cold(replace_start, replace_end, tr_line)?;
                 }
                 let flags = self.read_regex_flags();
+                validate_regex_flags_cold(&flags, RegexFlagsOp::Translit, tr_line)?;
                 if flags.contains('r') && self.prev_token_is_not_match_cold() {
                     return Err(format!(
                         "Using !~ with tr///r doesn't make sense at - line {}.",
@@ -4174,6 +4172,7 @@ impl Lexer {
             "m" => {
                 let pattern = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
                 let flags = self.read_regex_flags();
+                validate_regex_flags_cold(&flags, RegexFlagsOp::Match, start_line)?;
                 Ok(TokenKind::Regex(Box::new(RegexTok {
                     pattern,
                     interpolate: true,
@@ -4184,6 +4183,7 @@ impl Lexer {
             "qr" => {
                 let pattern = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
                 let flags = self.read_regex_flags();
+                validate_regex_flags_cold(&flags, RegexFlagsOp::Qr, start_line)?;
                 Ok(TokenKind::Qr(Box::new(RegexTok {
                     pattern,
                     interpolate: true,
@@ -4195,6 +4195,7 @@ impl Lexer {
                 let pattern = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
                 let replace = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
                 let flags = self.read_regex_flags();
+                validate_regex_flags_cold(&flags, RegexFlagsOp::Subst, start_line)?;
                 if flags.contains('r') && self.prev_token_is_not_match_cold() {
                     return Err(format!(
                         "Using !~ with s///r doesn't make sense at - line {}.",
@@ -4213,6 +4214,7 @@ impl Lexer {
                 let raw_search = self.read_ext_delimited_body_cold(&delim, false, start_line)?;
                 let raw_replace = self.read_ext_delimited_body_cold(&delim, false, start_line)?;
                 let flags = self.read_regex_flags();
+                validate_regex_flags_cold(&flags, RegexFlagsOp::Translit, start_line)?;
                 if flags.contains('r') && self.prev_token_is_not_match_cold() {
                     return Err(format!(
                         "Using !~ with tr///r doesn't make sense at - line {}.",
@@ -4949,6 +4951,7 @@ impl Lexer {
         if pattern.as_bytes().iter().any(|&b| matches!(b, b'$' | b'@' | b'\\')) {
             check_regex_pattern_syntax_cold(&pattern, &flags, rx_line, '/')?;
         }
+        validate_regex_flags_cold(&flags, RegexFlagsOp::Match, rx_line)?;
         Ok((pattern, flags))
     }
 
@@ -4957,7 +4960,7 @@ impl Lexer {
     fn read_regex_flags(&mut self) -> String {
         let mut flags = String::new();
         while let Some(ch) = self.peek() {
-            if ch.is_ascii_alphabetic() {
+            if self.is_ident_cont(ch) {
                 flags.push(ch);
                 self.bump();
             } else {
@@ -7083,6 +7086,91 @@ fn is_regex_quantifier_brace(body: &str) -> bool {
             && max.bytes().all(|b| b.is_ascii_digit())
     } else {
         s.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RegexFlagsOp {
+    Match,
+    Qr,
+    Subst,
+    Translit,
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn validate_regex_flags_cold(flags: &str, op: RegexFlagsOp, line: u32) -> Result<(), String> {
+    if flags.is_empty() {
+        return Ok(());
+    }
+    let mut charset_seen: Option<char> = None;
+    let mut a_count: u8 = 0;
+    let mut errors: Vec<String> = Vec::new();
+    let is_tr = matches!(op, RegexFlagsOp::Translit);
+    for ch in flags.chars() {
+        if !is_tr && matches!(ch, 'a' | 'd' | 'l' | 'u') {
+            match charset_seen {
+                None => {
+                    charset_seen = Some(ch);
+                    if ch == 'a' {
+                        a_count = 1;
+                    }
+                }
+                Some(prev) if prev == ch => {
+                    if ch == 'a' {
+                        if a_count < 2 {
+                            a_count += 1;
+                        } else {
+                            errors.push(format!(
+                                "Regexp modifier \"/a\" may appear a maximum of twice at - line {}, at end of line",
+                                line
+                            ));
+                        }
+                    } else {
+                        errors.push(format!(
+                            "Regexp modifier \"/{}\" may not appear twice at - line {}, at end of line",
+                            ch, line
+                        ));
+                    }
+                }
+                Some(prev) => {
+                    errors.push(format!(
+                        "Regexp modifiers \"/{}\" and \"/{}\" are mutually exclusive at - line {}, at end of line",
+                        prev, ch, line
+                    ));
+                }
+            }
+        } else {
+            let ok = match op {
+                RegexFlagsOp::Match => {
+                    matches!(ch, 'i' | 'm' | 's' | 'x' | 'p' | 'g' | 'c' | 'o' | 'n')
+                }
+                RegexFlagsOp::Qr => {
+                    matches!(ch, 'i' | 'm' | 's' | 'x' | 'p' | 'o' | 'n')
+                }
+                RegexFlagsOp::Subst => matches!(
+                    ch,
+                    'i' | 'm' | 's' | 'x' | 'p' | 'g' | 'c' | 'o' | 'n' | 'e' | 'r'
+                ),
+                RegexFlagsOp::Translit => matches!(ch, 'c' | 'd' | 'r' | 's'),
+            };
+            if !ok {
+                errors.push(format!(
+                    "Unknown regexp modifier \"/{}\" at - line {}, at end of line",
+                    ch, line
+                ));
+            }
+        }
+        if errors.len() >= 10 {
+            errors.push("- has too many errors.".to_owned());
+            return Err(errors.join("\n"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
     }
 }
 
@@ -10713,5 +10801,100 @@ mod re_code_block_tests {
             panic!("expected Regex token");
         };
         assert!(rx2.pattern.contains("ok 69 - here-doc in re-eval"), "got: {:?}", rx2.pattern);
+    }
+
+    #[test]
+    fn validates_regex_modifiers_perl534() {
+        let japh_err = Lexer::new(r#""" =~ //rekcaH_lreP_rehtona_tsuJ"#)
+            .tokenize_all()
+            .unwrap_err();
+        assert_eq!(
+            japh_err,
+            concat!(
+                "Unknown regexp modifier \"/r\" at - line 1, at end of line\n",
+                "Unknown regexp modifier \"/e\" at - line 1, at end of line\n",
+                "Unknown regexp modifier \"/k\" at - line 1, at end of line\n",
+                "Unknown regexp modifier \"/H\" at - line 1, at end of line\n",
+                "Unknown regexp modifier \"/_\" at - line 1, at end of line\n",
+                "Regexp modifiers \"/a\" and \"/l\" are mutually exclusive at - line 1, at end of line\n",
+                "Unknown regexp modifier \"/r\" at - line 1, at end of line\n",
+                "Unknown regexp modifier \"/e\" at - line 1, at end of line\n",
+                "Unknown regexp modifier \"/P\" at - line 1, at end of line\n",
+                "Unknown regexp modifier \"/_\" at - line 1, at end of line\n",
+                "- has too many errors."
+            )
+        );
+
+        let err_cases = [
+            (r#""" =~ //_a"#, "Unknown regexp modifier \"/_\" at - line 1, at end of line"),
+            (r#""" =~ //1"#, "Unknown regexp modifier \"/1\" at - line 1, at end of line"),
+            (r#""" =~ //foo"#, "Unknown regexp modifier \"/f\" at - line 1, at end of line"),
+            (r#""" =~ m//foo"#, "Unknown regexp modifier \"/f\" at - line 1, at end of line"),
+            (r#""" =~ qr//g"#, "Unknown regexp modifier \"/g\" at - line 1, at end of line"),
+            (r#""" =~ qr//c"#, "Unknown regexp modifier \"/c\" at - line 1, at end of line"),
+            (r#""" =~ s///z"#, "Unknown regexp modifier \"/z\" at - line 1, at end of line"),
+            (r#""" =~ tr///z"#, "Unknown regexp modifier \"/z\" at - line 1, at end of line"),
+            (r#""" =~ y///z"#, "Unknown regexp modifier \"/z\" at - line 1, at end of line"),
+            (r#""" =~ m?x?z"#, "Unknown regexp modifier \"/z\" at - line 1, at end of line"),
+            (r#""" =~ /x/z"#, "Unknown regexp modifier \"/z\" at - line 1, at end of line"),
+            (
+                r#""" =~ //al"#,
+                "Regexp modifiers \"/a\" and \"/l\" are mutually exclusive at - line 1, at end of line",
+            ),
+            (
+                r#""" =~ //du"#,
+                "Regexp modifiers \"/d\" and \"/u\" are mutually exclusive at - line 1, at end of line",
+            ),
+            (
+                r#""" =~ //au"#,
+                "Regexp modifiers \"/a\" and \"/u\" are mutually exclusive at - line 1, at end of line",
+            ),
+            (
+                r#""" =~ //aaa"#,
+                "Regexp modifier \"/a\" may appear a maximum of twice at - line 1, at end of line",
+            ),
+            (
+                r#""" =~ //dd"#,
+                "Regexp modifier \"/d\" may not appear twice at - line 1, at end of line",
+            ),
+            (
+                r#""" =~ //ll"#,
+                "Regexp modifier \"/l\" may not appear twice at - line 1, at end of line",
+            ),
+            (
+                r#""" =~ //uu"#,
+                "Regexp modifier \"/u\" may not appear twice at - line 1, at end of line",
+            ),
+        ];
+        for (src, expected) in err_cases {
+            let err = Lexer::new(src)
+                .tokenize_all()
+                .expect_err(&format!("expected error for: {src}"));
+            assert_eq!(err, expected, "src={src}");
+        }
+
+        // Nine errors must not emit the "too many errors" line.
+        let nine = Lexer::new(r#""" =~ //zzzzzzzzz"#).tokenize_all().unwrap_err();
+        assert_eq!(nine.lines().count(), 9);
+        assert!(!nine.contains("too many errors"));
+
+        // Valid cases must keep lexing cleanly.
+        let ok_cases = [
+            r#""" =~ //aa"#,
+            r#""" =~ m//cgimnopsxaa"#,
+            r#""" =~ m?x?g"#,
+            r#""" =~ m?x?c"#,
+            r#""" =~ qr//imsxponaa"#,
+            r#""" =~ s///cgimnoprsxeaa"#,
+            r#""" =~ tr///cdsr"#,
+            r#""" =~ tr///ccddssrr"#,
+            r#"my $x = 1 / 2;"#,
+            r#"my $a = 1; my $b = 2; $a // $b"#,
+        ];
+        for src in ok_cases {
+            Lexer::new(src)
+                .tokenize_all()
+                .unwrap_or_else(|e| panic!("unexpected error for {src}: {e}"));
+        }
     }
 }
