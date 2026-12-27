@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:45:32.242Z",
-  "seq": 412,
-  "clearances": [],
+  "updatedAt": "2026-12-27T18:45:50.853Z",
+  "seq": 413,
+  "clearances": [
+    {
+      "id": "clr-b126bb5be342",
+      "flightId": "sec-g7-fix",
+      "flightName": "sec-g7-fix",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/gc.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T18:45:50.853Z",
+      "initialAcquiredAtMs": 1798397150853,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T18:50:50.853Z",
+      "expiresAtMs": 1798397450853,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
