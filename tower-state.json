@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:23:18.590Z",
-  "seq": 378,
-  "clearances": [
-    {
-      "id": "clr-97e95339ed3a",
-      "flightId": "land-web-wasm-urls",
-      "flightName": "land-web-wasm-urls",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "web/app.js",
-        "web/pkg/perlrs.wasm"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T17:22:52.031Z",
-      "initialAcquiredAtMs": 1798392172031,
-      "renewCount": 0,
-      "ownerPid": 57905,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T17:27:52.031Z",
-      "expiresAtMs": 1798392472031,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T17:23:21.609Z",
+  "seq": 379,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -811,6 +789,18 @@
         "tests/differential.rs"
       ],
       "summary": "Flight land-fix-linux-diff-tests landed d4afeca8 touching zones [tests/differential.rs]"
+    },
+    {
+      "id": "ntm-0136c7a0db",
+      "ts": "2026-12-27T17:23:21.609Z",
+      "kind": "LANDED",
+      "flightId": "land-web-wasm-urls",
+      "headSha": "952a5a4decf7f71e9d5bdd8fd75a52efc83d24de",
+      "zones": [
+        "web/app.js",
+        "web/pkg/perlrs.wasm"
+      ],
+      "summary": "Flight land-web-wasm-urls landed 952a5a4d touching zones [web/app.js, web/pkg/perlrs.wasm]"
     }
   ],
   "waiters": []
