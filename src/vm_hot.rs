@@ -11247,6 +11247,56 @@ fn fast_match_regex_op(
                 if is_ascii && anchored_ascii_prefilter_rejects(rx, s) {
                     return Some(if negated { Value::ONE } else { Value::FALSE });
                 }
+                if !rx.flags.global && !rx.flags.multiline && is_ascii && rx.pattern == r"^\s*$" {
+                    let m = s
+                        .as_bytes()
+                        .iter()
+                        .all(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x0b));
+                    if m {
+                        last_captures.clear();
+                    }
+                    return Some(if m ^ negated { Value::ONE } else { Value::FALSE });
+                }
+                if !rx.flags.global && is_ascii {
+                    let bytes = s.as_bytes();
+                    let bytes_re_opt = match &rx.backend {
+                        RegexBackend::FastTrailingNl {
+                            re: crate::regex_engine::TrailingNlRe::Bytes(re),
+                            ..
+                        } if !bytes.ends_with(b"\n") => Some(re),
+                        RegexBackend::AsciiFast { .. } => rx.get_or_upgrade_ascii_bytes_re(bytes.len()),
+                        _ => None,
+                    };
+                    if let Some(re) = bytes_re_opt {
+                        let ncaps = re.captures_len();
+                        let m = if ncaps == 1 {
+                            let ok = re.is_match(bytes);
+                            if ok {
+                                last_captures.clear();
+                            }
+                            ok
+                        } else {
+                            let re_ptr = re as *const regex::bytes::Regex as usize;
+                            let locs = match &mut *bytes_capture_locs {
+                                Some((p, l)) if *p == re_ptr && l.len() == ncaps => l,
+                                slot => {
+                                    *slot = Some((re_ptr, re.capture_locations()));
+                                    &mut slot.as_mut().unwrap().1
+                                }
+                            };
+                            let ok = re.captures_read(locs, bytes).is_some();
+                            if ok {
+                                let nc = ncaps - 1;
+                                last_captures.set_len(nc);
+                                for i in 0..nc {
+                                    last_captures.set(i, locs.get(i + 1).map(|(cs, ce)| &s[cs..ce]));
+                                }
+                            }
+                            ok
+                        };
+                        return Some(if m ^ negated { Value::ONE } else { Value::FALSE });
+                    }
+                }
                 if let Some(m) = rx.find_from_ascii(s, 0, Some(is_ascii)) {
                     let nc = m.captures.len();
                     if nc > 0 {
