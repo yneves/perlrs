@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T03:55:45.387Z",
-  "seq": 8,
-  "clearances": [],
+  "updatedAt": "2026-12-27T04:08:34.134Z",
+  "seq": 9,
+  "clearances": [
+    {
+      "id": "clr-da157d6e20ae",
+      "flightId": "r8b-lane-b-vm",
+      "flightName": "r8b-lane-b-vm",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T04:08:34.134Z",
+      "initialAcquiredAtMs": 1798344514134,
+      "renewCount": 0,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T04:13:34.134Z",
+      "expiresAtMs": 1798344814134,
+      "missionId": null
+    }
+  ],
   "notams": [],
   "waiters": []
 }
