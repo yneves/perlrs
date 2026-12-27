@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:29:47.345Z",
-  "seq": 406,
+  "updatedAt": "2026-12-27T18:30:07.751Z",
+  "seq": 407,
   "clearances": [
     {
       "id": "clr-ba993c122f22",
@@ -23,6 +23,28 @@
       "ownerHost": "host-664a173f0b81",
       "expiresAt": "2026-12-27T18:34:47.345Z",
       "expiresAtMs": 1798396487345,
+      "missionId": null
+    },
+    {
+      "id": "clr-798747b390db",
+      "flightId": "land-remove-docs-security",
+      "flightName": "land-remove-docs-security",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "docs/security/MASTER_PLAN.md",
+        "docs/security/tasks.jsonl",
+        "tests/security_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T18:30:07.751Z",
+      "initialAcquiredAtMs": 1798396207751,
+      "renewCount": 0,
+      "ownerPid": 93682,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T18:35:07.751Z",
+      "expiresAtMs": 1798396507751,
       "missionId": null
     }
   ],
