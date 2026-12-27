@@ -96,13 +96,15 @@ impl VmHotExt for Vm {
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     fn run_loop_inner_impl(&mut self, stop_depth: usize) -> VmResult<Value> {
         let mut last_ret = Value::UNDEF;
-        if self.has_arg_lvalue_writer && !vm_actually_may_write_arg_lvalue_cold(self) {
-            self.has_arg_lvalue_writer = false;
-            self.has_perl_arg_lvalue_writer = false;
-            detect_forward_methods_for_safe_args_cold(self);
-        } else if self.has_perl_arg_lvalue_writer && !vm_perl_subs_may_write_arg_lvalue_cold(self) {
-            self.has_perl_arg_lvalue_writer = false;
-            detect_forward_methods_for_safe_args_cold(self);
+        if stop_depth == 0 {
+            if self.has_arg_lvalue_writer && !vm_actually_may_write_arg_lvalue_cold(self) {
+                self.has_arg_lvalue_writer = false;
+                self.has_perl_arg_lvalue_writer = false;
+                detect_forward_methods_for_safe_args_cold(self);
+            } else if self.has_perl_arg_lvalue_writer && !vm_perl_subs_may_write_arg_lvalue_cold(self) {
+                self.has_perl_arg_lvalue_writer = false;
+                detect_forward_methods_for_safe_args_cold(self);
+            }
         }
 
         loop {

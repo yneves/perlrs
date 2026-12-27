@@ -8223,10 +8223,14 @@ impl Vm {
                         }
                         _ => self.heap.alloc_ref(pending.id),
                     };
-                    let ro_cell = self.heap.alloc_cell(obj_ref);
-                    self.heap.release(obj_ref);
-                    self.set_readonly(ro_cell, true);
-                    let arg0 = Value::from_heap(ro_cell);
+                    let arg0 = if !self.has_perl_arg_lvalue_writer && matches!(callee, DestroyCallee::Perl { .. }) {
+                        obj_ref
+                    } else {
+                        let ro_cell = self.heap.alloc_cell(obj_ref);
+                        self.heap.release(obj_ref);
+                        self.set_readonly(ro_cell, true);
+                        Value::from_heap(ro_cell)
+                    };
                     let mut dying_wm = self.frames.last().map(|f| f.warnings_mask).unwrap_or(warn_flags::NONE);
                     let res = match callee {
                         DestroyCallee::Perl { fid, code_cid, .. } => {
@@ -37102,6 +37106,9 @@ pub fn exec_subst_pure(
         }
     };
     if let Some(re) = fast_cap_re {
+        if !re.is_match(text) {
+            return (None, 0, None);
+        }
         let parsed = parse_subst_repl(repl);
         let parts = parsed.as_slice();
         let mut locs_ref = rx.capture_locs.borrow_mut();
@@ -37195,10 +37202,13 @@ pub fn exec_subst_pure(
             _ => None,
         };
         if let Some(re) = fast_cap_bytes_re {
+            let bytes = text.as_bytes();
+            if !re.is_match(bytes) {
+                return (None, 0, None);
+            }
             let parsed = parse_subst_repl(repl);
             let parts = parsed.as_slice();
             let mut locs = re.capture_locations();
-            let bytes = text.as_bytes();
             let mut pos = 0usize;
             let mut count = 0usize;
             let mut last_full: Option<(usize, usize)> = None;
