@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:25:38.235Z",
-  "seq": 337,
+  "updatedAt": "2026-12-27T16:25:48.450Z",
+  "seq": 338,
   "clearances": [
     {
       "id": "clr-29b7ae17195e",
@@ -47,29 +47,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T16:29:21.259Z",
       "expiresAtMs": 1798388961259,
-      "missionId": null
-    },
-    {
-      "id": "clr-a262d5610090",
-      "flightId": "land-r3-g7-g8",
-      "flightName": "land-r3-g7-g8",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/cli.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T16:25:38.235Z",
-      "initialAcquiredAtMs": 1798388738235,
-      "renewCount": 0,
-      "ownerPid": 73602,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T16:30:38.235Z",
-      "expiresAtMs": 1798389038235,
       "missionId": null
     }
   ],
@@ -775,6 +752,20 @@
         "web/data/research.json"
       ],
       "summary": "Flight land-erase-api-token-mention landed 712be6b1 touching zones [research/REDACTION_AUDIT.md, research/data/summary_metrics.json, research/paper.md, research/report.md, research/scripts/build_corpus.py, web/data/research.json]"
+    },
+    {
+      "id": "ntm-a8b1b50c44",
+      "ts": "2026-12-27T16:25:48.450Z",
+      "kind": "LANDED",
+      "flightId": "land-r3-g7-g8",
+      "headSha": "08282ef3e7d32ad9b804dee3c46bbb44af53dbe4",
+      "zones": [
+        "src/builtins.rs",
+        "src/cli.rs",
+        "src/vm.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-r3-g7-g8 landed 08282ef3 touching zones [src/builtins.rs, src/cli.rs, src/vm.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
