@@ -5,6 +5,7 @@ pub struct RegexTok {
     pub pattern: String,
     pub interpolate: bool,
     pub flags: String,
+    pub display_pattern: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -167,6 +168,7 @@ pub struct Lexer {
     pending_heredocs: Vec<PendingHeredoc>,
     collected_heredocs: Vec<TokenKind>,
     collected_heredoc_raw: Vec<(String, bool, u32)>,
+    rx_heredoc_displays: Vec<(usize, String)>,
     next_heredoc_id: usize,
     tokens: Vec<Token>,
     /// Tracks whether the previous token was a word that accepts a bare quote/etc.
@@ -235,6 +237,7 @@ impl Lexer {
             pending_heredocs: Vec::new(),
             collected_heredocs: Vec::new(),
             collected_heredoc_raw: Vec::new(),
+            rx_heredoc_displays: Vec::new(),
             next_heredoc_id: 0,
             tokens: Vec::new(),
             prev_word: None,
@@ -459,6 +462,15 @@ impl Lexer {
                     }
                 }
                 TokenKind::Regex(rx) => {
+                    patch_str_placeholders(&mut rx.pattern, tok_line, true);
+                }
+                TokenKind::Qr(rx) => {
+                    if rx.pattern.contains("\x00HEREDOC:") && !self.rx_heredoc_displays.is_empty() {
+                        rx.display_pattern = Some(replace_heredoc_displays_cold(
+                            &rx.pattern,
+                            &self.rx_heredoc_displays,
+                        ));
+                    }
                     patch_str_placeholders(&mut rx.pattern, tok_line, true);
                 }
                 TokenKind::Subst(st) => {
@@ -1470,6 +1482,7 @@ impl Lexer {
                         pattern,
                         interpolate: true,
                         flags,
+                        display_pattern: None,
                     }))
                 } else {
                     self.bump();
@@ -3576,6 +3589,7 @@ impl Lexer {
                     pattern,
                     interpolate,
                     flags,
+                    display_pattern: None,
                 })))
             }
             "qr" => {
@@ -3596,6 +3610,7 @@ impl Lexer {
                     pattern,
                     interpolate,
                     flags,
+                    display_pattern: None,
                 })))
             }
             "s" => {
@@ -4067,6 +4082,7 @@ impl Lexer {
                     pattern,
                     interpolate: true,
                     flags,
+                    display_pattern: None,
                 })))
             }
             "qr" => {
@@ -4076,6 +4092,7 @@ impl Lexer {
                     pattern,
                     interpolate: true,
                     flags,
+                    display_pattern: None,
                 })))
             }
             "s" => {
@@ -4306,10 +4323,19 @@ impl Lexer {
                 if delim_ok {
                     let delim: String = self.chars[d_start..i].iter().collect();
                     let end_pos = if q.is_some() { i + 1 } else { i };
-                    let idx = self.collected_heredocs.len();
-                    self.collected_heredocs.push(TokenKind::Str(String::new()));
-                    self.collected_heredoc_raw
-                        .push((String::new(), false, self.line));
+                    let idx = self.next_heredoc_id;
+                    self.next_heredoc_id += 1;
+                    while self.collected_heredocs.len() <= idx {
+                        self.collected_heredocs.push(TokenKind::Str(String::new()));
+                        self.collected_heredoc_raw
+                            .push((String::new(), false, self.line));
+                    }
+                    let mut raw_syntax = String::with_capacity(end_pos - self.pos + 1);
+                    raw_syntax.push('<');
+                    for &c in &self.chars[self.pos..end_pos] {
+                        raw_syntax.push(c);
+                    }
+                    self.rx_heredoc_displays.push((idx, raw_syntax));
                     rx_heredocs.push((
                         self.line,
                         PendingHeredoc {
@@ -4511,6 +4537,16 @@ impl Lexer {
                         }
                     }
                 }
+            }
+            if ch == '\n' && !rx_heredocs.is_empty() {
+                out.push('\n');
+                let pending_rx: Vec<PendingHeredoc> =
+                    rx_heredocs.drain(..).map(|(_, hd)| hd).collect();
+                let saved = std::mem::replace(&mut self.pending_heredocs, pending_rx);
+                let res = self.collect_heredocs();
+                self.pending_heredocs = saved;
+                res?;
+                continue;
             }
             if ch == '{' {
                 code_brace_depth += 1;
@@ -5243,6 +5279,7 @@ fn looks_like_regex_char_class(inner: &[char]) -> bool {
         return true;
     }
     let mut prev_bs = false;
+    let mut has_sigil = false;
     for &c in inner {
         if prev_bs {
             prev_bs = false;
@@ -5253,8 +5290,19 @@ fn looks_like_regex_char_class(inner: &[char]) -> bool {
             continue;
         }
         if matches!(c, '$' | '@') {
-            return false;
+            has_sigil = true;
+            break;
         }
+    }
+    if has_sigil {
+        // Perl 5 treats `/$foo[$A-Z]/` (single-letter `$X` range to an ASCII letter)
+        // as a character class rather than array subscripting `$foo[$A - Z]`.
+        return inner.windows(4).any(|w| {
+            w[0] == '$'
+                && w[1].is_ascii_alphabetic()
+                && w[2] == '-'
+                && w[3].is_ascii_alphabetic()
+        });
     }
     let digits = inner.strip_prefix(&['-']).unwrap_or(inner);
     if !digits.is_empty() && digits.iter().all(|c| c.is_ascii_digit()) {
@@ -9549,6 +9597,87 @@ fn scan_re_balanced_brace(bytes: &[u8], brace_pos: usize) -> Option<usize> {
 /// Scans a balanced `(?{ ... })` or `(??{ ... })` Perl code block starting at the
 /// opening `{` byte offset `brace_pos`. Returns `Ok((close_brace, close_paren))`
 /// where `close_paren == close_brace + 1` and `bytes[close_paren] == b')'`.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn replace_heredoc_displays_cold(s: &str, displays: &[(usize, String)]) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(p) = rest.find("\x00HEREDOC:") {
+        out.push_str(&rest[..p]);
+        let after = &rest[p + 9..];
+        let dlen = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if dlen > 0 {
+            if let Ok(idx) = after[..dlen].parse::<usize>() {
+                if let Some((_, disp)) = displays.iter().find(|(id, _)| *id == idx) {
+                    out.push_str(disp);
+                    rest = &after[dlen..];
+                    continue;
+                }
+            }
+        }
+        out.push_str("\x00HEREDOC:");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+pub fn check_unclosed_dollar_brace_cold(raw: &str, line: u32) -> Result<(), String> {
+    if !raw.contains("${") {
+        return Ok(());
+    }
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if let Some(&nb) = bytes.get(i + 1) {
+                i += if nb.is_ascii() { 2 } else { 1 };
+                continue;
+            }
+            break;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            let mut k = i + 2;
+            if k < bytes.len()
+                && (bytes[k].is_ascii_alphanumeric()
+                    || bytes[k] == b'_'
+                    || bytes[k] == b':'
+                    || bytes[k] == b'\''
+                    || bytes[k] == b'^')
+            {
+                let is_caret = bytes[k] == b'^';
+                k += 1;
+                while k < bytes.len()
+                    && (bytes[k].is_ascii_alphanumeric()
+                        || bytes[k] == b'_'
+                        || (!is_caret && (bytes[k] == b':' || bytes[k] == b'\'')))
+                {
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b'}') {
+                    i = k + 1;
+                    continue;
+                }
+            }
+            if let Some(close) = scan_re_balanced_brace(bytes, i + 1) {
+                i = close + 1;
+                continue;
+            }
+            return Err(format!(
+                "Missing right curly or square bracket at - line {}, within pattern\nsyntax error at - line {}, at EOF\nExecution of - aborted due to compilation errors.",
+                line, line
+            ));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn scan_re_code_block_brace(
@@ -10336,5 +10465,37 @@ mod re_code_block_tests {
         ] {
             assert!(Lexer::new(ok_src).tokenize_all().is_ok(), "unexpected error for {ok_src}");
         }
+    }
+
+    #[test]
+    fn lex_t_regression_guards() {
+        // $^foo[$A-Z]$ must treat [$A-Z] as a char class, while [$A] stays a subscript.
+        let parts_cc = tokenize_interp_regex(r"^$foo[$A-Z]$");
+        assert!(matches!(&parts_cc[1], RawInterpPart::VarScalar(n) if n == "foo"));
+        let parts_sub = tokenize_interp_regex(r"^$foo[$A]$");
+        assert!(matches!(&parts_sub[1], RawInterpPart::ExprCode(c) if c == "$foo[$A]"));
+
+        // ${s} must not trigger quote-like `s}` scanning; ${foo#} must error.
+        assert!(check_unclosed_dollar_brace_cold(r"(?:a${s}t|a${m}f)", 1).is_ok());
+        assert!(check_unclosed_dollar_brace_cold(r"${foo#}", 1).is_err());
+
+        // Single-line qr/(?{<<END})/ preserves display syntax while expanding body for execution.
+        let (toks, _) = Lexer::new("qr/(?{<<END})/;\nfoo\nEND\n")
+            .tokenize_all()
+            .expect("qr heredoc");
+        let Some(TokenKind::Qr(rx)) = toks.first().map(|t| &t.kind) else {
+            panic!("expected Qr token");
+        };
+        assert_eq!(rx.display_pattern.as_deref(), Some("(?{<<END})"));
+        assert!(rx.pattern.contains("foo\n"), "got pattern: {:?}", rx.pattern);
+
+        // Multiline (?{print <<END\n...\nEND\n}) collects heredoc inside code block.
+        let (toks2, _) = Lexer::new("/(?{print <<END\nok 69 - here-doc in re-eval\nEND\n})/;")
+            .tokenize_all()
+            .expect("multiline re-eval heredoc");
+        let Some(TokenKind::Regex(rx2)) = toks2.first().map(|t| &t.kind) else {
+            panic!("expected Regex token");
+        };
+        assert!(rx2.pattern.contains("ok 69 - here-doc in re-eval"), "got: {:?}", rx2.pattern);
     }
 }

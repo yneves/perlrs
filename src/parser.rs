@@ -4146,7 +4146,7 @@ impl Parser {
                     TokenKind::Regex(rt) => {
                         self.bump();
                         let followed_by_rparen = self.at(&TokenKind::RParen);
-                        let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen)?;
+                        let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
                         lhs = Expr {
                             kind: ExprKind::Match {
                                 target: Some(Box::new(lhs)),
@@ -5657,7 +5657,7 @@ impl Parser {
             TokenKind::Regex(rt) => {
                 self.bump();
                 let followed_by_rparen = self.at(&TokenKind::RParen);
-                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen)?;
+                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
                 Ok(Expr {
                     kind: ExprKind::Match {
                         target: None,
@@ -5670,7 +5670,7 @@ impl Parser {
             TokenKind::Qr(rt) => {
                 self.bump();
                 let followed_by_rparen = self.at(&TokenKind::RParen);
-                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen)?;
+                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
                 Ok(Expr {
                     kind: ExprKind::Qr(Box::new(lit)),
                     line,
@@ -10881,6 +10881,7 @@ impl Parser {
         // Literal `(?{...})` / `(??{...})` / `(?(?{...})...)` blocks have already been
         // replaced with inert `\x01REEVAL:<idx>\x01` / `\x01REPOST:<idx>\x01` /
         // `\x01RECOND:<idx>\x01` placeholders before interpolation tokenization.
+        crate::lexer::check_unclosed_dollar_brace_cold(pat, base_line)?;
         let raw = crate::lexer::tokenize_interp_regex(pat);
         self.convert_raw_interp_regex_ctx(raw, base_line)
     }
@@ -10918,6 +10919,7 @@ impl Parser {
         interpolate: bool,
         flags: &str,
         base_line: u32,
+        display_pattern: Option<&str>,
     ) -> Result<(String, Vec<ReCodeBlock>), String> {
         if !pattern.contains("(?{") && !pattern.contains("(??{") {
             return Ok((pattern.to_owned(), Vec::new()));
@@ -10938,10 +10940,15 @@ impl Parser {
         if spans.is_empty() {
             return Ok((pattern.to_owned(), Vec::new()));
         }
+        let display_spans = display_pattern.and_then(|dp| {
+            crate::lexer::find_re_code_blocks(dp, flags, interpolate, base_line)
+                .ok()
+                .filter(|ds| ds.len() == spans.len())
+        });
         let mut new_pattern = String::with_capacity(pattern.len());
         let mut code_blocks = Vec::with_capacity(spans.len());
         let mut cursor = 0usize;
-        for sp in spans {
+        for (sp_idx, sp) in spans.into_iter().enumerate() {
             let raw_code = &pattern[sp.code_start..sp.code_end];
             let block_line = base_line.saturating_add(sp.line_offset);
             let stmts = match self.parse_sub_source_with_context(raw_code, block_line) {
@@ -10970,12 +10977,16 @@ impl Parser {
                 crate::lexer::ReCodeBlockKind::CondEval => (false, true, "RECOND"),
                 crate::lexer::ReCodeBlockKind::CondPost => unreachable!(),
             };
+            let display_code = match (&display_spans, display_pattern) {
+                (Some(ds), Some(dp)) => dp[ds[sp_idx].code_start..ds[sp_idx].code_end].to_owned(),
+                _ => raw_code.to_owned(),
+            };
             code_blocks.push(ReCodeBlock {
                 stmts,
                 is_postponed,
                 is_cond,
                 line: block_line,
-                raw_code: raw_code.to_owned(),
+                raw_code: display_code,
                 from_literal: true,
             });
             new_pattern.push_str(&pattern[cursor..sp.start]);
@@ -11549,11 +11560,17 @@ impl Parser {
         flags: String,
         base_line: u32,
         followed_by_rparen: bool,
+        display_pattern: Option<&str>,
     ) -> Result<RegexLit, String> {
         let had_explicit_charset = flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l'));
         let flags = self.apply_locale_regex_flag(flags);
-        let (pattern, code_blocks) =
-            self.extract_and_parse_re_code_blocks(&pattern, interpolate, &flags, base_line)?;
+        let (pattern, code_blocks) = self.extract_and_parse_re_code_blocks(
+            &pattern,
+            interpolate,
+            &flags,
+            base_line,
+            display_pattern,
+        )?;
         let flags =
             self.promote_unicode_charset_flag(had_explicit_charset, flags, &pattern, interpolate);
         let interp_parts = if interpolate && has_var_interp(&pattern) {
@@ -11611,7 +11628,7 @@ impl Parser {
         let had_explicit_charset = flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l'));
         let flags = self.apply_locale_regex_flag(flags);
         let (pattern, code_blocks) =
-            self.extract_and_parse_re_code_blocks(&pattern, pattern_interp, &flags, base_line)?;
+            self.extract_and_parse_re_code_blocks(&pattern, pattern_interp, &flags, base_line, None)?;
         let flags = self.promote_unicode_charset_flag(
             had_explicit_charset,
             flags,
