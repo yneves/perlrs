@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:36:31.780Z",
-  "seq": 304,
-  "clearances": [
-    {
-      "id": "clr-c31221696ac5",
-      "flightId": "sec-09",
-      "flightName": "sec-09",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "6cc559f3a229c23ee54b2fa8acd7de83252430ae",
-      "zones": [
-        "src/builtins.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:36:31.780Z",
-      "initialAcquiredAtMs": 1798384422629,
-      "renewCount": 3,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:41:31.780Z",
-      "expiresAtMs": 1798386091780,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T15:36:38.094Z",
+  "seq": 305,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -594,6 +574,17 @@
         "src/stdlib.rs"
       ],
       "summary": "Flight land-stdlib-fn-cast landed e0b889f2 touching zones [src/stdlib.rs]"
+    },
+    {
+      "id": "ntm-ddf8d21e00",
+      "ts": "2026-12-27T15:36:38.094Z",
+      "kind": "LANDED",
+      "flightId": "sec-09",
+      "headSha": "ed9776227d1c3588d9a3cefe6a467036945be23b",
+      "zones": [
+        "src/builtins.rs"
+      ],
+      "summary": "Flight sec-09 landed ed977622 touching zones [src/builtins.rs]"
     }
   ],
   "waiters": []
