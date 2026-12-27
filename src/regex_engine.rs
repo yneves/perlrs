@@ -7601,15 +7601,25 @@ fn posix_edit_dist_le1(a: &[u8], b: &[u8]) -> bool {
 #[inline(never)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_posix_name_or_typo(lower_compact: &str) -> bool {
-    const NAMES: [&str; 14] = [
-        "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct",
-        "space", "upper", "word", "xdigit",
-    ];
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
+    static POSIX_NAMES_PACKED: [u8; 84] = *b"\
+\x05alnum\x05alpha\x05ascii\x05blank\x05cntrl\x05digit\x05graph\
+\x05lower\x05print\x05punct\x05space\x05upper\x04word\x06xdigit";
     if lower_compact.len() < 3 {
         return false;
     }
     let b = lower_compact.as_bytes();
-    NAMES.iter().any(|&n| posix_edit_dist_le1(b, n.as_bytes()))
+    let mut i = 0;
+    while i < POSIX_NAMES_PACKED.len() {
+        let len = POSIX_NAMES_PACKED[i] as usize;
+        let start = i + 1;
+        let end = start + len;
+        if posix_edit_dist_le1(b, &POSIX_NAMES_PACKED[start..end]) {
+            return true;
+        }
+        i = end;
+    }
+    false
 }
 
 enum PosixScanResult {
