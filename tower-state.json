@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:18:15.587Z",
-  "seq": 198,
-  "clearances": [
-    {
-      "id": "clr-5acf54b58c7a",
-      "flightId": "land-perl-bg-colors",
-      "flightName": "land-perl-bg-colors",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "docs/design/manifest.json",
-        "docs/design/variations.html",
-        "web/index.html",
-        "web/style.css"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:18:15.587Z",
-      "initialAcquiredAtMs": 1798381095587,
-      "renewCount": 0,
-      "ownerPid": 78602,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:23:15.587Z",
-      "expiresAtMs": 1798381395587,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T14:18:35.841Z",
+  "seq": 199,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -287,6 +263,20 @@
         "web/style.css"
       ],
       "summary": "Flight land-iso-monograph landed ba9b0a0c touching zones [README.md, docs/design/manifest.json, docs/design/variations.html, docs/iso/README.md, docs/iso/accessibility.json, docs/iso/ai-safety.json, docs/iso/architecture.json, docs/iso/glossary.json, docs/iso/plain-writing.json, docs/iso/requirements.json, docs/iso/risk.json, docs/iso/software-quality.json, docs/iso/test-design.json, docs/iso/usability.json, docs/iso/user-docs.json, scripts/export-web-benchmarks.mjs, scripts/verify-iso.sh, web/app.js, web/data/benchmarks.json, web/index.html, web/style.css]"
+    },
+    {
+      "id": "ntm-2b0a29c09e",
+      "ts": "2026-12-27T14:18:35.841Z",
+      "kind": "LANDED",
+      "flightId": "land-perl-bg-colors",
+      "headSha": "8f85a6fcc510177d7eb09f7d219fac3ce9d41467",
+      "zones": [
+        "docs/design/manifest.json",
+        "docs/design/variations.html",
+        "web/index.html",
+        "web/style.css"
+      ],
+      "summary": "Flight land-perl-bg-colors landed 8f85a6fc touching zones [docs/design/manifest.json, docs/design/variations.html, web/index.html, web/style.css]"
     }
   ],
   "waiters": []
