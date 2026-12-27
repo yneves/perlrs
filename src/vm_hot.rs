@@ -12544,7 +12544,7 @@ pub fn exec_match_scalar_borrowed_hot(
             } else {
                 let re_ptr = re as *const regex::bytes::Regex as usize;
                 let locs = match bytes_capture_locs {
-                    Some((p, l)) if *p == re_ptr => l,
+                    Some((p, l)) if *p == re_ptr && l.len() == ncaps => l,
                     slot => {
                         *slot = Some((re_ptr, re.capture_locations()));
                         &mut slot.as_mut().unwrap().1
@@ -12605,22 +12605,110 @@ pub fn exec_match_scalar_borrowed_hot(
                 }
             }
         }
+        crate::regex_engine::RegexBackend::FastTrailingNl {
+            re, unicode_norm, ..
+        } if !rx.flags.global
+            && !text.ends_with('\n')
+            && (unicode_norm.is_none() || known_ascii.unwrap_or_else(|| text.is_ascii())) =>
+        {
+            handled = true;
+            match re {
+                crate::regex_engine::TrailingNlRe::Str(re) => {
+                    let ncaps = re.captures_len();
+                    if ncaps == 1 && rx.capture_names.is_empty() {
+                        if let Some(m) = re.find_at(text, start) {
+                            last_captures.clear();
+                            matched_span = Some((m.start(), m.end()));
+                        }
+                    } else {
+                        let mut locs_ref = rx.capture_locs.borrow_mut();
+                        let locs = locs_ref.get_or_insert_with(|| re.capture_locations());
+                        if let Some(m) = re.captures_read_at(locs, text, start) {
+                            let nc = ncaps.saturating_sub(1);
+                            last_captures.set_len(nc);
+                            for i in 0..nc {
+                                set_capture_in_place(
+                                    last_captures,
+                                    i,
+                                    locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
+                                );
+                            }
+                            for (idx, name_opt) in rx.capture_names.iter().enumerate() {
+                                if let Some(ref name) = name_opt {
+                                    named_out.push((
+                                        name.clone(),
+                                        locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
+                                    ));
+                                }
+                            }
+                            matched_span = Some((m.start(), m.end()));
+                        }
+                    }
+                }
+                crate::regex_engine::TrailingNlRe::Bytes(re) => {
+                    let bytes = text.as_bytes();
+                    let ncaps = re.captures_len();
+                    if ncaps == 1 && rx.capture_names.is_empty() {
+                        if let Some(m) = re.find_at(bytes, start) {
+                            last_captures.clear();
+                            matched_span = Some((m.start(), m.end()));
+                        }
+                    } else {
+                        let re_ptr = re as *const regex::bytes::Regex as usize;
+                        let locs = match bytes_capture_locs {
+                            Some((p, l)) if *p == re_ptr && l.len() == ncaps => l,
+                            slot => {
+                                *slot = Some((re_ptr, re.capture_locations()));
+                                &mut slot.as_mut().unwrap().1
+                            }
+                        };
+                        if let Some(m) = re.captures_read_at(locs, bytes, start) {
+                            let nc = ncaps.saturating_sub(1);
+                            last_captures.set_len(nc);
+                            for i in 0..nc {
+                                set_capture_in_place(
+                                    last_captures,
+                                    i,
+                                    locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
+                                );
+                            }
+                            for (idx, name_opt) in rx.capture_names.iter().enumerate() {
+                                if let Some(ref name) = name_opt {
+                                    named_out.push((
+                                        name.clone(),
+                                        locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
+                                    ));
+                                }
+                            }
+                            matched_span = Some((m.start(), m.end()));
+                        }
+                    }
+                }
+            }
+        }
         crate::regex_engine::RegexBackend::AsciiFast { .. }
             if known_ascii.unwrap_or_else(|| text.is_ascii())
-                && rx.get_or_upgrade_ascii_re(text.len().saturating_sub(start)).is_some() =>
+                && rx.get_or_upgrade_ascii_bytes_re(0).is_some() =>
         {
-            let re = rx.get_or_upgrade_ascii_re(text.len().saturating_sub(start)).unwrap();
+            let re = rx.get_or_upgrade_ascii_bytes_re(0).unwrap();
             handled = true;
+            let bytes = text.as_bytes();
             let ncaps = re.captures_len();
             if ncaps == 1 && rx.capture_names.is_empty() {
-                if let Some(m) = re.find_at(text, start) {
+                if let Some(m) = re.find_at(bytes, start) {
                     last_captures.clear();
                     matched_span = Some((m.start(), m.end()));
                 }
             } else {
-                let mut locs_ref = rx.capture_locs.borrow_mut();
-                let locs = locs_ref.get_or_insert_with(|| re.capture_locations());
-                if let Some(m) = re.captures_read_at(locs, text, start) {
+                let re_ptr = re as *const regex::bytes::Regex as usize;
+                let locs = match bytes_capture_locs {
+                    Some((p, l)) if *p == re_ptr && l.len() == ncaps => l,
+                    slot => {
+                        *slot = Some((re_ptr, re.capture_locations()));
+                        &mut slot.as_mut().unwrap().1
+                    }
+                };
+                if let Some(m) = re.captures_read_at(locs, bytes, start) {
                     let nc = ncaps.saturating_sub(1);
                     last_captures.set_len(nc);
                     for i in 0..nc {

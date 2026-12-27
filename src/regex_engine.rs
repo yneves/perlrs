@@ -282,6 +282,12 @@ impl Utf8Fallback {
     }
 }
 
+/// Compiled linear-time regex for `RegexBackend::FastTrailingNl`.
+pub enum TrailingNlRe {
+    Str(regex::Regex),
+    Bytes(regex::bytes::Regex),
+}
+
 pub enum RegexBackend {
     /// Tier 0: Pure case-sensitive literal substring (`memchr::memmem::Finder`, zero DFA compile).
     Literal(memchr::memmem::Finder<'static>),
@@ -449,11 +455,11 @@ pub enum RegexBackend {
         normalized: Box<str>,
         fallback: std::cell::RefCell<Option<Utf8Fallback>>,
     },
-    /// Tier 1 (ASCII fast path): Linear-time `regex::Regex` with ASCII-expanded shorthands;
-    /// lazily tiers up from compact `MiniProg` (~5us compile) to `regex::Regex` after 4 KiB
+    /// Tier 1 (ASCII fast path): Linear-time `regex::bytes::Regex` with `unicode(false)`;
+    /// lazily tiers up from compact `MiniProg` (~5us compile) to `regex::bytes::Regex` after 4 KiB
     /// scanned so short CLI scripts pay zero DFA build cost, and lazily upgrades on UTF-8.
     AsciiFast {
-        re: std::cell::OnceCell<Option<regex::Regex>>,
+        re: std::cell::OnceCell<Option<regex::bytes::Regex>>,
         mini: Option<Box<MiniProg>>,
         scanned_bytes: std::cell::Cell<usize>,
         unicode_norm: Box<str>,
@@ -467,7 +473,7 @@ pub enum RegexBackend {
     /// Tier 1: Linear-time DFA / SIMD engine with Perl non-`/m` `$` semantics
     /// (matches at end-of-string OR immediately before a trailing `\n`).
     FastTrailingNl {
-        re: regex::Regex,
+        re: TrailingNlRe,
         unicode_norm: Option<Box<str>>,
         fallback: std::cell::RefCell<Option<Utf8Fallback>>,
         has_lazy: bool,
@@ -3267,33 +3273,134 @@ fn extract_literal_needle(pattern: &str, flags: RegexFlags) -> Option<Box<[u8]>>
 }
 
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
-fn build_ascii_fast_re(unicode_norm: &str) -> Option<regex::Regex> {
-    let ascii_cow: std::borrow::Cow<'_, str> = if unicode_norm.contains(r"\u{200C}") {
-        std::borrow::Cow::Owned(unicode_norm.replace(r"[\w\u{200C}\u{200D}]", r"\w"))
+fn strip_charset_flags_for_ascii_bytes(norm: &str) -> std::borrow::Cow<'_, str> {
+    if !norm.contains("(?")
+        || (!norm.contains('a') && !norm.contains('d') && !norm.contains('u'))
+    {
+        return std::borrow::Cow::Borrowed(norm);
+    }
+    let bytes = norm.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_start = 0usize;
+    let mut out = String::new();
+    let mut last = 0usize;
+    let mut changed = false;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(len);
+            continue;
+        }
+        if in_class {
+            if b == b']'
+                && i > class_start + 1
+                && !(bytes[class_start + 1] == b'^' && i == class_start + 2)
+            {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            class_start = i;
+            i += 1;
+            continue;
+        }
+        if b == b'(' && i + 1 < len && bytes[i + 1] == b'?' {
+            let mut j = i + 2;
+            let mut in_off = false;
+            let mut saw_charset = false;
+            let mut kept = Vec::new();
+            let mut valid = true;
+            while j < len {
+                let c = bytes[j];
+                if c == b'-' && !in_off {
+                    in_off = true;
+                    kept.push(c);
+                    j += 1;
+                } else if matches!(c, b'i' | b'm' | b's' | b'x' | b'U') {
+                    kept.push(c);
+                    j += 1;
+                } else if matches!(c, b'a' | b'd' | b'u') {
+                    if in_off {
+                        valid = false;
+                        break;
+                    }
+                    saw_charset = true;
+                    j += 1;
+                } else if c == b':' || c == b')' {
+                    break;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && saw_charset && j < len && (bytes[j] == b':' || bytes[j] == b')') {
+                if !changed {
+                    out.reserve(len);
+                    changed = true;
+                }
+                out.push_str(&norm[last..i]);
+                while kept.last() == Some(&b'-') {
+                    kept.pop();
+                }
+                if bytes[j] == b':' {
+                    out.push_str("(?");
+                    for &f in &kept {
+                        out.push(f as char);
+                    }
+                    out.push(':');
+                } else if !kept.is_empty() {
+                    out.push_str("(?");
+                    for &f in &kept {
+                        out.push(f as char);
+                    }
+                    out.push(')');
+                }
+                i = j + 1;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(norm);
+    }
+    out.push_str(&norm[last..]);
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn build_ascii_bytes_re(unicode_norm: &str) -> Option<regex::bytes::Regex> {
+    let stripped_zw: std::borrow::Cow<'_, str> = if unicode_norm.contains(r"\u{200C}") {
+        let mut s = unicode_norm.replace(r"[^\w\u{200C}\u{200D}]", r"\W");
+        if s.contains(r"\u{200C}") {
+            s = s.replace(r"[\w\u{200C}\u{200D}]", r"\w");
+        }
+        std::borrow::Cow::Owned(s)
     } else {
         std::borrow::Cow::Borrowed(unicode_norm)
     };
-    if let Ok(r) = regex::RegexBuilder::new(&ascii_cow)
+    let ascii_cow = strip_charset_flags_for_ascii_bytes(stripped_zw.as_ref());
+    match regex::bytes::RegexBuilder::new(&ascii_cow)
         .unicode(false)
         .dfa_size_limit(2 * 1024)
         .size_limit(64 * 1024)
         .build()
     {
-        return Some(r);
+        Ok(r) => Some(r),
+        Err(regex::Error::CompiledTooBig(_)) => regex::bytes::RegexBuilder::new(&ascii_cow)
+            .unicode(false)
+            .dfa_size_limit(32 * 1024)
+            .size_limit(256 * 1024)
+            .build()
+            .ok(),
+        Err(_) => None,
     }
-    if let Ok(r) = regex::RegexBuilder::new(&ascii_cow)
-        .unicode(false)
-        .dfa_size_limit(32 * 1024)
-        .size_limit(256 * 1024)
-        .build()
-    {
-        return Some(r);
-    }
-    regex::RegexBuilder::new(unicode_norm)
-        .dfa_size_limit(32 * 1024)
-        .size_limit(256 * 1024)
-        .build()
-        .ok()
 }
 
 /// Returns `(kind, literal)` where `kind`: 0 = suffix (`lit$`), 1 = prefix (`^lit`), 2 = exact (`^lit$`).
@@ -15947,6 +16054,7 @@ impl CompiledRegex {
                 && !normalized.contains(r"\p{")
                 && !normalized.contains(r"\P{")
                 && (flags.case_insensitive
+                    || flags.is_ascii_a()
                     || normalized.contains(r"\w")
                     || normalized.contains(r"\W")
                     || normalized.contains(r"\d")
@@ -15956,20 +16064,7 @@ impl CompiledRegex {
                     || normalized.contains(r"\b")
                     || normalized.contains(r"\B"));
             if can_ascii_first && non_m_dollar == NonMDollar::Terminal {
-                let ascii_res = match regex::RegexBuilder::new(&normalized)
-                    .unicode(false)
-                    .dfa_size_limit(2 * 1024)
-                    .size_limit(64 * 1024)
-                    .build()
-                {
-                    Err(regex::Error::CompiledTooBig(_)) => regex::RegexBuilder::new(&normalized)
-                        .unicode(false)
-                        .dfa_size_limit(32 * 1024)
-                        .size_limit(256 * 1024)
-                        .build(),
-                    other => other,
-                };
-                if let Ok(ascii_re) = ascii_res {
+                if let Some(ascii_re) = build_ascii_bytes_re(&normalized) {
                     let capture_names = if perl_capture_names.len() == ascii_re.captures_len().saturating_sub(1) {
                         perl_capture_names
                     } else {
@@ -15983,7 +16078,7 @@ impl CompiledRegex {
                         pattern: pattern.to_owned(),
                         flags,
                         backend: RegexBackend::FastTrailingNl {
-                            re: ascii_re,
+                            re: TrailingNlRe::Bytes(ascii_re),
                             unicode_norm: Some(normalized.into_boxed_str()),
                             fallback: std::cell::RefCell::new(None),
                             has_lazy: has_lazy_quant,
@@ -15996,7 +16091,7 @@ impl CompiledRegex {
                 }
             } else if can_ascii_first {
                 // Lazy tier-up: for short ASCII patterns (<=160B normalized), compile a ~5us MiniProg first
-                // and only build `regex::Regex` if cumulative scanned bytes exceed 4 KiB.
+                // and only build `regex::bytes::Regex` if cumulative scanned bytes exceed 4 KiB.
                 if normalized.len() <= 160 && !pattern.starts_with(r"\G") {
                     if let Some(mini) = try_compile_mini(
                         &normalized,
@@ -16031,12 +16126,7 @@ impl CompiledRegex {
                         });
                     }
                 }
-                if let Ok(ascii_re) = regex::RegexBuilder::new(&normalized)
-                    .unicode(false)
-                    .dfa_size_limit(2 * 1024)
-                    .size_limit(64 * 1024)
-                    .build()
-                {
+                if let Some(ascii_re) = build_ascii_bytes_re(&normalized) {
                     let capture_names = if perl_capture_names.len() == ascii_re.captures_len().saturating_sub(1) {
                         perl_capture_names
                     } else {
@@ -16088,7 +16178,7 @@ impl CompiledRegex {
                     };
                     let backend = if non_m_dollar == NonMDollar::Terminal {
                         RegexBackend::FastTrailingNl {
-                            re: fast,
+                            re: TrailingNlRe::Str(fast),
                             unicode_norm: None,
                             fallback: std::cell::RefCell::new(None),
                             has_lazy: has_lazy_quant,
@@ -16143,7 +16233,7 @@ impl CompiledRegex {
                                 };
                                 let backend = if non_m_dollar == NonMDollar::Terminal {
                                     RegexBackend::FastTrailingNl {
-                                        re: fast,
+                                        re: TrailingNlRe::Str(fast),
                                         unicode_norm: None,
                                         fallback: std::cell::RefCell::new(None),
                                         has_lazy: has_lazy_quant,
@@ -18500,7 +18590,7 @@ impl CompiledRegex {
                         scanned_bytes.set(usize::MAX);
                     }
                 }
-                let built_opt = re.get_or_init(|| build_ascii_fast_re(unicode_norm));
+                let built_opt = re.get_or_init(|| build_ascii_bytes_re(unicode_norm));
                 let Some(active_re) = built_opt.as_ref() else {
                     if let Some(prog) = mini.as_deref() {
                         *has_vm_last_closed = true;
@@ -18522,14 +18612,14 @@ impl CompiledRegex {
                     return None;
                 };
                 if active_re.captures_len() == 1 {
-                    let m = active_re.find_at(text, start_byte)?;
+                    let m = active_re.find_at(text.as_bytes(), start_byte)?;
                     return Some(MatchResult {
                         full_span: (m.start(), m.end()),
                         captures: Vec::new(),
                         named: Vec::new(),
                     });
                 }
-                let caps = active_re.captures_at(text, start_byte)?;
+                let caps = active_re.captures_at(text.as_bytes(), start_byte)?;
                 let m0 = caps.get(0)?;
                 let mut captures = Vec::with_capacity(caps.len().saturating_sub(1));
                 let mut named = Vec::new();
@@ -18645,30 +18735,67 @@ impl CompiledRegex {
                         });
                         return fb.find_at(hay, sb, false, &self.capture_names, out_meta, out_vm);
                     }
-                    if re.captures_len() == 1 {
-                        let m = re.find_at(hay, sb)?;
-                        return Some(MatchResult {
-                            full_span: (m.start(), m.end()),
-                            captures: Vec::new(),
-                            named: Vec::new(),
-                        });
-                    }
-                    let caps = re.captures_at(hay, sb)?;
-                    let m0 = caps.get(0)?;
-                    let mut captures = Vec::with_capacity(caps.len().saturating_sub(1));
-                    let mut named = Vec::new();
-                    for i in 1..caps.len() {
-                        let span = caps.get(i).map(|m| (m.start(), m.end()));
-                        if let Some(Some(name)) = self.capture_names.get(i - 1) {
-                            named.push((name.clone(), span.map(|sp| hay[sp.0..sp.1].to_owned())));
+                    match re {
+                        TrailingNlRe::Str(r) => {
+                            if r.captures_len() == 1 {
+                                let m = r.find_at(hay, sb)?;
+                                return Some(MatchResult {
+                                    full_span: (m.start(), m.end()),
+                                    captures: Vec::new(),
+                                    named: Vec::new(),
+                                });
+                            }
+                            let caps = r.captures_at(hay, sb)?;
+                            let m0 = caps.get(0)?;
+                            let mut captures = Vec::with_capacity(caps.len().saturating_sub(1));
+                            let mut named = Vec::new();
+                            for i in 1..caps.len() {
+                                let span = caps.get(i).map(|m| (m.start(), m.end()));
+                                if let Some(Some(name)) = self.capture_names.get(i - 1) {
+                                    named.push((
+                                        name.clone(),
+                                        span.map(|sp| hay[sp.0..sp.1].to_owned()),
+                                    ));
+                                }
+                                captures.push(span);
+                            }
+                            Some(MatchResult {
+                                full_span: (m0.start(), m0.end()),
+                                captures,
+                                named,
+                            })
                         }
-                        captures.push(span);
+                        TrailingNlRe::Bytes(r) => {
+                            let bytes = hay.as_bytes();
+                            if r.captures_len() == 1 {
+                                let m = r.find_at(bytes, sb)?;
+                                return Some(MatchResult {
+                                    full_span: (m.start(), m.end()),
+                                    captures: Vec::new(),
+                                    named: Vec::new(),
+                                });
+                            }
+                            let caps = r.captures_at(bytes, sb)?;
+                            let m0 = caps.get(0)?;
+                            let mut captures = Vec::with_capacity(caps.len().saturating_sub(1));
+                            let mut named = Vec::new();
+                            for i in 1..caps.len() {
+                                let span = caps.get(i).map(|m| (m.start(), m.end()));
+                                if let Some(Some(name)) = self.capture_names.get(i - 1) {
+                                    named.push((
+                                        name.clone(),
+                                        span.map(|sp| hay[sp.0..sp.1].to_owned()),
+                                    ));
+                                }
+                                captures.push(span);
+                            }
+                            Some(MatchResult {
+                                full_span: (m0.start(), m0.end()),
+                                captures,
+                                named,
+                            })
+                        }
                     }
-                    Some(MatchResult {
-                        full_span: (m0.start(), m0.end()),
-                        captures,
-                        named,
-                    })
                 };
                 if !text.ends_with('\n') || start_byte >= text.len() {
                     return run_one(text, start_byte, meta, has_vm_last_closed);
@@ -18955,11 +19082,23 @@ impl CompiledRegex {
     }
 
     /// Find all non-overlapping matches (for list-context `m//g`).
+    /// Kept for `src/vm.rs` UTF-8 `regex::Regex` substitution fast paths.
     #[inline]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
-    pub fn get_or_upgrade_ascii_re(&self, text_len: usize) -> Option<&regex::Regex> {
+    pub fn get_or_upgrade_ascii_re(&self, _text_len: usize) -> Option<&regex::Regex> {
         match &self.backend {
             RegexBackend::Fast(re) => Some(re),
+            _ => None,
+        }
+    }
+
+    /// Return the ASCII-only `regex::bytes::Regex` for `BytesFast` / `AsciiFast`,
+    /// lazily upgrading `AsciiFast` from `MiniProg` once >4 KiB has been scanned.
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    pub fn get_or_upgrade_ascii_bytes_re(&self, text_len: usize) -> Option<&regex::bytes::Regex> {
+        match &self.backend {
+            RegexBackend::BytesFast { re, .. } => Some(re),
             RegexBackend::AsciiFast {
                 re,
                 mini,
@@ -18981,7 +19120,7 @@ impl CompiledRegex {
                     }
                 }
                 scanned_bytes.set(usize::MAX);
-                re.get_or_init(|| build_ascii_fast_re(unicode_norm)).as_ref()
+                re.get_or_init(|| build_ascii_bytes_re(unicode_norm)).as_ref()
             }
             _ => None,
         }
@@ -19170,11 +19309,11 @@ impl CompiledRegex {
                     .collect();
             }
             RegexBackend::AsciiFast { .. } if text.is_ascii() => {
-                if let Some(active_re) = self.get_or_upgrade_ascii_re(text.len()) {
+                if let Some(active_re) = self.get_or_upgrade_ascii_bytes_re(text.len()) {
                     if active_re.captures_len() == 1 {
                         LAST_MATCH_META.with(|slot| *slot.borrow_mut() = LastMatchMeta::default());
                         return active_re
-                            .find_iter(text)
+                            .find_iter(text.as_bytes())
                             .map(|m| MatchResult {
                                 full_span: (m.start(), m.end()),
                                 captures: Vec::new(),
@@ -23312,5 +23451,110 @@ $x })b"#,
             e.contains(r#"Unicode property wildcard not terminated "nv=\\\""#),
             "got: {e}"
         );
+    }
+
+    #[test]
+    fn r8_lane2_ascii_bytes_backends() {
+        let empty = RegexFlags::default();
+        let g = RegexFlags::from_str("g");
+        let a = RegexFlags::from_str("a");
+
+        // 05_apache hot regex -> FastTrailingNl(TrailingNlRe::Bytes)
+        let apache_pat = r#"^(\S+) - - \[[^\]]+\] "([A-Z]+) (\S+) HTTP\/1\.1" (\d{3}) (\d+) (\d+)ms$"#;
+        let rx_apache = CompiledRegex::compile(apache_pat, empty).unwrap();
+        assert!(
+            matches!(
+                &rx_apache.backend,
+                RegexBackend::FastTrailingNl { re: TrailingNlRe::Bytes(_), .. }
+            ),
+            "expected FastTrailingNl::Bytes for 05_apache"
+        );
+        let line = r#"10.0.0.1 - - [24/Dec/2026:12:00:00 +0000] "GET /api/v1/users HTTP/1.1" 200 1024 12ms"#;
+        let m = rx_apache.find_from_ascii(line, 0, Some(true)).unwrap();
+        assert_eq!(m.captures.len(), 6);
+        assert_eq!(&line[m.captures[0].unwrap().0..m.captures[0].unwrap().1], "10.0.0.1");
+        assert_eq!(&line[m.captures[1].unwrap().0..m.captures[1].unwrap().1], "GET");
+        assert_eq!(&line[m.captures[2].unwrap().0..m.captures[2].unwrap().1], "/api/v1/users");
+        assert_eq!(&line[m.captures[3].unwrap().0..m.captures[3].unwrap().1], "200");
+        assert_eq!(&line[m.captures[4].unwrap().0..m.captures[4].unwrap().1], "1024");
+        assert_eq!(&line[m.captures[5].unwrap().0..m.captures[5].unwrap().1], "12");
+        let line_nl = format!("{line}\n");
+        let m_nl = rx_apache.find_from_ascii(&line_nl, 0, Some(true)).unwrap();
+        assert_eq!(&line_nl[m_nl.full_span.0..m_nl.full_span.1], line);
+
+        // 14_markdown hot regexes -> FastTrailingNl::Bytes / AsciiFast(regex::bytes::Regex)
+        for pat in [r"^\s*$", r"^(#{1,3})\s+(.+)$", r"^>\s*(.+)$", r"^[-*]\s+(.+)$"] {
+            let rx = CompiledRegex::compile(pat, empty).unwrap();
+            assert!(
+                matches!(
+                    &rx.backend,
+                    RegexBackend::FastTrailingNl { re: TrailingNlRe::Bytes(_), .. }
+                ),
+                "expected FastTrailingNl::Bytes for 14_markdown {pat}"
+            );
+        }
+        let rx_fence = CompiledRegex::compile(r"^```(\w*)", empty).unwrap();
+        assert!(matches!(&rx_fence.backend, RegexBackend::AsciiFast { .. }));
+        assert!(rx_fence.get_or_upgrade_ascii_bytes_re(4097).is_some());
+        let fence_line = "```perl";
+        let mf = rx_fence.find_from_ascii(fence_line, 0, Some(true)).unwrap();
+        assert_eq!(&fence_line[mf.captures[0].unwrap().0..mf.captures[0].unwrap().1], "perl");
+
+        // 23_pathological_fuzz hot regex -> WordAltClass (even faster) or AsciiFast(regex::bytes::Regex)
+        let fuzz_pat = r"\b(?:alpha|beta|gamma|delta|epsilon|zeta|eta|theta)\d+\b";
+        let rx_fuzz = CompiledRegex::compile(fuzz_pat, g).unwrap();
+        assert!(
+            matches!(
+                &rx_fuzz.backend,
+                RegexBackend::WordAltClass { .. } | RegexBackend::AsciiFast { .. }
+            ),
+            "expected WordAltClass or AsciiFast for 23_pathological_fuzz"
+        );
+        if matches!(&rx_fuzz.backend, RegexBackend::AsciiFast { .. }) {
+            assert!(rx_fuzz.get_or_upgrade_ascii_bytes_re(4097).is_some());
+        }
+        assert!(rx_fuzz.is_fast());
+        let fuzz_hits = rx_fuzz.find_all("alpha12 beta34 xgamma56 delta78");
+        assert_eq!(fuzz_hits.len(), 3);
+
+        // 14_markdown inline_md s///g patterns -> never Fancy/Mini
+        for pat in [
+            r"`([^`]+)`",
+            r"\*\*([^*]+)\*\*",
+            r"\*([^*]+)\*",
+            r"\[([^\]]+)\]\(([^)]+)\)",
+        ] {
+            let rx = CompiledRegex::compile(pat, g).unwrap();
+            assert!(
+                !matches!(&rx.backend, RegexBackend::Fancy { .. } | RegexBackend::Mini(_)),
+                "unexpected slow backend for 14_markdown inline pattern {pat}"
+            );
+            assert!(rx.is_fast(), "expected fast backend for 14_markdown inline pattern {pat}");
+        }
+
+        // /a, /ia, /d, /u charset flag stripping for build_ascii_bytes_re
+        assert_eq!(strip_charset_flags_for_ascii_bytes("(?a)foo"), "foo");
+        assert_eq!(strip_charset_flags_for_ascii_bytes("(?ia)foo"), "(?i)foo");
+        assert_eq!(strip_charset_flags_for_ascii_bytes("(?am)foo"), "(?m)foo");
+        assert_eq!(strip_charset_flags_for_ascii_bytes("(?a-i)foo"), "(?-i)foo");
+        assert_eq!(strip_charset_flags_for_ascii_bytes("(?a:foo)(?d:bar)(?u:baz)"), "(?:foo)(?:bar)(?:baz)");
+        assert_eq!(strip_charset_flags_for_ascii_bytes("[(?a)]"), "[(?a)]");
+        assert!(build_ascii_bytes_re(r"(?a)\b\w+\b").is_some());
+
+        // Non-WordAltClass \b...\d+\b -> AsciiFast upgrading to regex::bytes::Regex
+        let rx_wb = CompiledRegex::compile(r"\b[a-z]+\d+\b", g).unwrap();
+        assert!(matches!(&rx_wb.backend, RegexBackend::AsciiFast { .. }));
+        assert!(rx_wb.get_or_upgrade_ascii_bytes_re(4097).is_some());
+        assert_eq!(rx_wb.find_all("abc12 x_y3 def45").len(), 2);
+
+        // /a flag pattern still matches accurately
+        let rx_a = CompiledRegex::compile(r"\b\w+\b", a).unwrap();
+        assert_eq!(rx_a.find_all("abc 123_x").len(), 2);
+
+        // Word ZWNJ/ZWJ stripping & non-ASCII rejection in build_ascii_bytes_re
+        assert!(build_ascii_bytes_re(r"[\w\u{200C}\u{200D}]+").is_some());
+        assert!(build_ascii_bytes_re(r"[^\w\u{200C}\u{200D}]+").is_some());
+        assert!(build_ascii_bytes_re(r"\p{Letter}").is_none());
+        assert!(build_ascii_bytes_re(r"(?l)\w+").is_none());
     }
 }
