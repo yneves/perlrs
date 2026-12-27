@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:31:53.357Z",
-  "seq": 296,
+  "updatedAt": "2026-12-27T15:31:59.765Z",
+  "seq": 297,
   "clearances": [
     {
       "id": "clr-86790f20350d",
@@ -21,25 +21,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T15:44:20.597Z",
       "expiresAtMs": 1798386260597,
-      "missionId": null
-    },
-    {
-      "id": "clr-ee0cdb6e4ec1",
-      "flightId": "sec-15",
-      "flightName": "sec-15",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "6cc559f3a229c23ee54b2fa8acd7de83252430ae",
-      "zones": [
-        "src/stdlib.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:31:53.357Z",
-      "initialAcquiredAtMs": 1798384427005,
-      "renewCount": 3,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:36:53.357Z",
-      "expiresAtMs": 1798385813357,
       "missionId": null
     }
   ],
@@ -579,6 +560,17 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight sec-17 landed 2ffe35e4 touching zones [crates/perlrs-vm-hot/Cargo.toml, src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-86a22b57d9",
+      "ts": "2026-12-27T15:31:59.765Z",
+      "kind": "LANDED",
+      "flightId": "sec-15",
+      "headSha": "4eb6e3c7f187113a0f87410591df16fc2ce79480",
+      "zones": [
+        "src/stdlib.rs"
+      ],
+      "summary": "Flight sec-15 landed 4eb6e3c7 touching zones [src/stdlib.rs]"
     }
   ],
   "waiters": []
