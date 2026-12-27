@@ -656,9 +656,9 @@ fn estimate_fast_tier1_bytes(pattern: &str) -> usize {
     }
     pattern
         .len()
-        .saturating_mul(16)
+        .saturating_mul(160)
         .saturating_add(quant_weight.saturating_mul(2048))
-        .clamp(16 * 1024, 192 * 1024)
+        .clamp(16 * 1024, 256 * 1024)
 }
 
 impl Utf8Fallback {
@@ -692,7 +692,7 @@ impl CompiledRegex {
         let tier_fast_bytes = if (self.pat_flags & PAT_FLAG_TIER_4M) != 0 {
             4 * 1024 * 1024
         } else if (self.pat_flags & PAT_FLAG_TIER_256K) != 0 {
-            256 * 1024
+            512 * 1024
         } else {
             estimate_fast_tier1_bytes(&self.pattern)
         };
@@ -710,7 +710,7 @@ impl CompiledRegex {
                         .saturating_add(match cell.get() {
                             Some(Some((_, tf))) => {
                                 if (*tf & PAT_FLAG_TIER_256K) != 0 {
-                                    256 * 1024
+                                    512 * 1024
                                 } else {
                                     tier_fast_bytes
                                 }
@@ -764,7 +764,7 @@ impl CompiledRegex {
                 .saturating_add(match re.get() {
                     Some(Some((_, tf))) => {
                         if (*tf & PAT_FLAG_TIER_256K) != 0 {
-                            256 * 1024
+                            512 * 1024
                         } else {
                             tier_fast_bytes
                         }
@@ -18960,7 +18960,7 @@ impl CompiledRegex {
                 if was_uninit {
                     if let Some((_, tf)) = built_opt.as_ref() {
                         let added = if (*tf & PAT_FLAG_TIER_256K) != 0 {
-                            256 * 1024
+                            512 * 1024
                         } else {
                             estimate_fast_tier1_bytes(&self.pattern)
                         };
@@ -19241,7 +19241,7 @@ impl CompiledRegex {
                             if was_uninit {
                                 if let Some((_, tf)) = built_opt.as_ref() {
                                     let added = if (*tf & PAT_FLAG_TIER_256K) != 0 {
-                                        256 * 1024
+                                        512 * 1024
                                     } else {
                                         estimate_fast_tier1_bytes(&self.pattern)
                                     };
@@ -19598,10 +19598,36 @@ impl CompiledRegex {
         }
     }
 
+    /// Returns `true` when this regex has an uninitialized lazy ASCII DFA cell
+    /// (`AsciiFast` or `FastTrailingNl::LazyBytes`) that could allocate on first match.
+    #[inline]
+    pub fn has_uninit_lazy_ascii_re(&self) -> bool {
+        match &self.backend {
+            RegexBackend::AsciiFast { re, .. } => re.get().is_none(),
+            RegexBackend::FastTrailingNl {
+                re: TrailingNlRe::LazyBytes { re, .. },
+                ..
+            } => re.get().is_none(),
+            _ => false,
+        }
+    }
+
     /// Return the ASCII-only `regex::bytes::Regex` for `BytesFast` / `AsciiFast`,
-    /// lazily upgrading `AsciiFast` from `MiniProg` once >4 KiB has been scanned.
+    /// lazily upgrading `AsciiFast` from `MiniProg` once >512B has been scanned.
     #[inline]
     pub fn get_or_upgrade_ascii_bytes_re(&self, text_len: usize) -> Option<&regex::bytes::Regex> {
+        let mut ignored = 0usize;
+        self.get_or_upgrade_ascii_bytes_re_tracked(text_len, &mut ignored)
+    }
+
+    /// Like `get_or_upgrade_ascii_bytes_re`, recording any newly allocated DFA tier bytes
+    /// into `added_bytes` when an uninitialized `OnceCell` transitions to `Some(...)`.
+    #[inline]
+    pub fn get_or_upgrade_ascii_bytes_re_tracked(
+        &self,
+        text_len: usize,
+        added_bytes: &mut usize,
+    ) -> Option<&regex::bytes::Regex> {
         match &self.backend {
             RegexBackend::BytesFast { re, .. } => Some(re),
             RegexBackend::AsciiFast {
@@ -19625,20 +19651,41 @@ impl CompiledRegex {
                     }
                 }
                 scanned_bytes.set(usize::MAX);
-                re.get_or_init(|| build_ascii_bytes_re(unicode_norm))
-                    .as_ref()
-                    .map(|(r, _)| r)
+                let built = re.get_or_init(|| build_ascii_bytes_re(unicode_norm));
+                if let Some((r, tf)) = built.as_ref() {
+                    let added = if (*tf & PAT_FLAG_TIER_256K) != 0 {
+                        512 * 1024
+                    } else {
+                        estimate_fast_tier1_bytes(&self.pattern)
+                    };
+                    *added_bytes = added_bytes.saturating_add(added);
+                    Some(r)
+                } else {
+                    None
+                }
             }
             _ => None,
         }
     }
 
     /// Return the ASCII-only `regex::bytes::Regex` for `FastTrailingNl`,
-    /// lazily upgrading `TrailingNlRe::LazyBytes` from `MiniProg` once >4 KiB has been scanned.
+    /// lazily upgrading `TrailingNlRe::LazyBytes` from `MiniProg` once >512B has been scanned.
     #[inline]
     pub fn get_or_upgrade_trailing_nl_bytes_re(
         &self,
         text_len: usize,
+    ) -> Option<&regex::bytes::Regex> {
+        let mut ignored = 0usize;
+        self.get_or_upgrade_trailing_nl_bytes_re_tracked(text_len, &mut ignored)
+    }
+
+    /// Like `get_or_upgrade_trailing_nl_bytes_re`, recording any newly allocated DFA tier bytes
+    /// into `added_bytes` when an uninitialized `OnceCell` transitions to `Some(...)`.
+    #[inline]
+    pub fn get_or_upgrade_trailing_nl_bytes_re_tracked(
+        &self,
+        text_len: usize,
+        added_bytes: &mut usize,
     ) -> Option<&regex::bytes::Regex> {
         match &self.backend {
             RegexBackend::FastTrailingNl {
@@ -19667,13 +19714,22 @@ impl CompiledRegex {
                     }
                 }
                 scanned_bytes.set(usize::MAX);
-                re.get_or_init(|| {
+                let built = re.get_or_init(|| {
                     unicode_norm
                         .as_deref()
                         .and_then(build_ascii_bytes_re)
-                })
-                .as_ref()
-                .map(|(r, _)| r)
+                });
+                if let Some((r, tf)) = built.as_ref() {
+                    let added = if (*tf & PAT_FLAG_TIER_256K) != 0 {
+                        512 * 1024
+                    } else {
+                        estimate_fast_tier1_bytes(&self.pattern)
+                    };
+                    *added_bytes = added_bytes.saturating_add(added);
+                    Some(r)
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -19881,7 +19937,9 @@ impl CompiledRegex {
                     .collect();
             }
             RegexBackend::AsciiFast { .. } if text.is_ascii() => {
-                if let Some(active_re) = self.get_or_upgrade_ascii_bytes_re(text.len()) {
+                if let Some(active_re) =
+                    self.get_or_upgrade_ascii_bytes_re_tracked(text.len(), &mut ctx.fallback_bytes_added)
+                {
                     if active_re.captures_len() == 1 {
                         ctx.last_closed_capture = None;
                         ctx.regmark = None;

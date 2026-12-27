@@ -2134,3 +2134,110 @@ fn final_closure_r4_lazy_utf8_regex_vm_tables_and_eval_dos_g22_g23_g24() {
         run_rx_u16.stderr
     );
 }
+
+#[test]
+fn final_closure_r5_lazy_ascii_dfa_pinned_sub_regex_eval_budget_and_amortized_hash_utf8_g22_g24_g25_g26() {
+    // G22: Lazy ASCII DFA upgrade & Tier-1a medium/long pattern accounting for AsciiFast & FastTrailingNl.
+    for (label, code) in [
+        (
+            "qr_ascii_fast_400",
+            r#"my @a; my $s = ("x" x 5000) . "a" . ("b" x 1000); my $ws = q(\w) x 600; for my $i (1..400) { my $p = "a$ws(?:z|$i)?"; push @a, qr/$p/; } for my $r (@a) { $s =~ $r; } die "DONE_400\n";"#,
+        ),
+        (
+            "qr_trailing_nl_400",
+            r#"my @a; my $s = ("x" x 5000) . "a" . ("b" x 1000) . "\n"; my $ws = q(\w) x 600; for my $i (1..400) { my $p = "a$ws(?:z|$i)?\$"; push @a, qr/$p/; } for my $r (@a) { $s =~ $r; } die "DONE_400\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G22 {label} bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G22 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G24(1): Dead-code heavy regex eval validation charges step budget instead of stalling in 1 step.
+    {
+        let dead_rx = r#"my $s = "if (0) { " . join(";", map { "/[\\x{0}-\\x{ffff}]{200}$_/" } 1..8000) . " }"; eval $s; die "DONE:$@\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(dead_rx),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G24(1) dead-code regex eval bypassed step/heap budget");
+        assert!(
+            run.stderr.contains("Execution step limit exceeded")
+                || run.stderr.contains("Out of memory"),
+            "G24(1) unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G24(2): Dense ';'-/'{'-free qw(...) eval amplification is bounded before lexing.
+    {
+        let qw_bomb = r#"eval ("qw(" . ("a " x 300000) . ")"); die "DONE:$@\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(qw_bomb),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G24(2) qw(...) eval bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G24(2) unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G25: CompiledSub::regexes static regex pinning & lazy Utf8Fallback resync are budgeted.
+    for (label, code) in [
+        (
+            "single_eval_3000_static_rx",
+            r#"my $s = join(";", map { "/[\\x{0}-\\x{ffff}]{200}$_/" } 1..3000); eval $s; die "DONE:$@\n";"#,
+        ),
+        (
+            "loop_eval_static_rx",
+            r#"for my $i (1..1000) { eval "my \$x=\"a\"; \$x =~ /[\\x{0}-\\x{ffff}]{200}$i/;"; } die "DONE\n";"#,
+        ),
+        (
+            "loop_eval_static_rx_utf8_fallback",
+            r#"my $u = "a" . ("\x{100}" x 1000); my $ws = q(\W) x 1000; for my $i (1..400) { eval "my \$p = q(a+$ws(?:z|$i)?); \$u =~ /a+$ws(?:z|$i)?/ui;"; } die "DONE\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G25 {label} bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory")
+                || run.stderr.contains("Execution step limit exceeded"),
+            "G25 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G26: Amortized O(1) high-water pruning keeps 50k utf8-upgraded hash key inserts fast (no O(N^2)).
+    {
+        let t0 = std::time::Instant::now();
+        let code = r#"my %h; my $big = "a" x 66000; utf8::upgrade($big); $h{$big} = 1; for my $i (1..20000) { my $k = "k$i"; utf8::upgrade($k); $h{$k} = 1; } print scalar(keys %h), "\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(run.exit_code, 0, "G26 live hash_utf8_keys failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "20001\n");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "G26 hash_utf8_keys regressed to O(N^2): elapsed={elapsed:?}"
+        );
+    }
+}

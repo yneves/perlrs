@@ -1105,7 +1105,10 @@ pub struct Vm {
     pub hint_snapshots_bytes: usize,
     pub glob_iters_bytes: usize,
     pub hash_utf8_keys_bytes: usize,
+    pub hash_utf8_keys_next_prune: usize,
     pub once_regex_cache_bytes: usize,
+    pub sub_pinned_regexes_bytes: usize,
+    pub sub_pinned_regex_locs: Vec<(usize, usize)>,
     pub mro_c3_pkgs: HashSet<SymId>,
     pub is_forked_child: bool,
     pub regex_scalars: HashMap<GcId, Value>,
@@ -1125,6 +1128,7 @@ pub struct Vm {
     pub readonly_ids: HashMap<GcId, u32>,
     pub readonly_hash_keys: HashSet<(GcId, u32, String)>,
     pub readonly_hash_keys_bytes: usize,
+    pub readonly_hash_keys_next_prune: usize,
     pub os_err_hash_id: GcId,
     pub match_saved_depth: usize,
     pub sv_yes_cell: Option<GcId>,
@@ -1354,7 +1358,10 @@ impl Vm {
             hint_snapshots_bytes: 0,
             glob_iters_bytes: 0,
             hash_utf8_keys_bytes: 0,
+            hash_utf8_keys_next_prune: 64 * 1024,
             once_regex_cache_bytes: 0,
+            sub_pinned_regexes_bytes: 0,
+            sub_pinned_regex_locs: Vec::new(),
             mro_c3_pkgs: HashSet::default(),
             is_forked_child: false,
             regex_scalars: HashMap::default(),
@@ -1374,6 +1381,7 @@ impl Vm {
             readonly_ids: HashMap::default(),
             readonly_hash_keys: HashSet::default(),
             readonly_hash_keys_bytes: 0,
+            readonly_hash_keys_next_prune: 64 * 1024,
             os_err_hash_id: GcId(u32::MAX),
             match_saved_depth: 0,
             sv_yes_cell: None,
@@ -1749,6 +1757,7 @@ impl Vm {
             .saturating_add(self.hash_utf8_keys_bytes)
             .saturating_add(self.hint_snapshots_bytes)
             .saturating_add(self.once_regex_cache_bytes)
+            .saturating_add(self.sub_pinned_regexes_bytes)
     }
 
     #[cold]
@@ -1791,6 +1800,25 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
+    pub fn resync_sub_pinned_regexes_bytes(&mut self) {
+        if self.sub_pinned_regex_locs.is_empty() {
+            self.sub_pinned_regexes_bytes = 0;
+            return;
+        }
+        let mut total = self
+            .sub_pinned_regex_locs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(usize, usize)>());
+        for &(fid, rx_idx) in &self.sub_pinned_regex_locs {
+            if let Some(Some(rx)) = self.subs.get(fid).and_then(|s| s.regexes.get(rx_idx)) {
+                total = total.saturating_add(rx.estimated_bytes());
+            }
+        }
+        self.sub_pinned_regexes_bytes = total;
+    }
+
+    #[cold]
+    #[inline(never)]
     pub fn sync_lazy_regex_budget(&mut self) -> VmResult<()> {
         self.pos_map.lazy_regex_bytes_added = 0;
         self.regex_cache.resync_and_evict();
@@ -1801,6 +1829,9 @@ impl Vm {
         {
             self.resync_once_regex_cache_bytes();
         }
+        if !self.sub_pinned_regex_locs.is_empty() {
+            self.resync_sub_pinned_regexes_bytes();
+        }
         if self.heap.max_heap_bytes != 0 {
             self.heap.resync_container_bytes();
             self.check_heap_budget_add(0)?;
@@ -1809,7 +1840,7 @@ impl Vm {
     }
 
     /// Reclaim stale `(GcId, gen)` entries in `readonly_hash_keys` for freed hashes and
-    /// resync `readonly_hash_keys_bytes`.
+    /// resync `readonly_hash_keys_bytes` with amortized O(1) high-water scheduling.
     #[cold]
     #[inline(never)]
     pub fn prune_readonly_hash_keys(&mut self) {
@@ -1821,12 +1852,13 @@ impl Vm {
             total = total.saturating_add(k.capacity().saturating_add(64));
         }
         self.readonly_hash_keys_bytes = total;
+        self.readonly_hash_keys_next_prune = total.saturating_mul(2).max(64 * 1024);
     }
 
     #[inline(never)]
     pub fn insert_readonly_hash_key(&mut self, hid: GcId, gen: u32, key: String) -> VmResult<()> {
         let add = key.capacity().saturating_add(64);
-        if self.readonly_hash_keys_bytes.saturating_add(add) > 64 * 1024 {
+        if self.readonly_hash_keys_bytes.saturating_add(add) > self.readonly_hash_keys_next_prune {
             self.prune_readonly_hash_keys();
         }
         self.check_heap_budget_add(add)?;
@@ -3044,18 +3076,32 @@ impl Vm {
     ) -> VmResult<u32> {
         if self.heap.max_heap_bytes != 0 {
             // Bound transient lex/parse/compile amplification (Tokens + AST + bytecode +
-            // closure subs can expand sharply on dense statement/block sequences like
-            // `sub{}` or `1;` repeats) before allocating token/AST vectors.
+            // closure subs + qw/list items can expand sharply on dense token sequences)
+            // before allocating token/AST vectors.
             let mut stmt_or_block = 0usize;
+            let mut sep_tokens = 0usize;
+            let mut prev_ws = true;
             for &b in code.as_bytes() {
                 if b == b';' || b == b'{' {
                     stmt_or_block += 1;
+                    prev_ws = false;
+                } else if b == b',' {
+                    sep_tokens += 1;
+                    prev_ws = false;
+                } else if b.is_ascii_whitespace() {
+                    if !prev_ws {
+                        sep_tokens += 1;
+                    }
+                    prev_ws = true;
+                } else {
+                    prev_ws = false;
                 }
             }
             let compile_peak = code
                 .len()
                 .saturating_mul(48)
-                .saturating_add(stmt_or_block.saturating_mul(256));
+                .saturating_add(stmt_or_block.saturating_mul(256))
+                .saturating_add(sep_tokens.saturating_mul(128));
             self.check_heap_budget_add(compile_peak)?;
         }
         let mut extra_subs = Vec::new();
@@ -3234,19 +3280,47 @@ impl Vm {
         None
     }
 
+    #[inline]
+    fn eval_regex_compile_step_cost(pat: &str) -> u64 {
+        let bytes = pat.as_bytes();
+        let mut quant_weight = 0u64;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                let mut j = i + 1;
+                let mut n = 0u64;
+                let mut has_digit = false;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    has_digit = true;
+                    n = n.saturating_mul(10).saturating_add((bytes[j] - b'0') as u64);
+                    j += 1;
+                }
+                if has_digit && j < bytes.len() && (bytes[j] == b'}' || bytes[j] == b',') {
+                    quant_weight = quant_weight.saturating_add(n.min(2048));
+                }
+            }
+            i += 1;
+        }
+        2_000u64
+            .saturating_add((pat.len() as u64).saturating_mul(200))
+            .saturating_add(quant_weight.saturating_mul(4_000))
+    }
+
     #[inline(never)]
-    fn validate_eval_sub_regexes_cold(&self, start_fid: usize, eval_name: &str) -> VmResult<()> {
-        let mut validated_static: HashSet<(&str, &str)> = HashSet::default();
-        for fid in start_fid..self.subs.len() {
-            let sub = &self.subs[fid];
-            if sub.regex_specs.len() > u16::MAX as usize {
+    fn validate_eval_sub_regexes_cold(&mut self, start_fid: usize, eval_name: &str) -> VmResult<()> {
+        let mut validated_static: HashSet<(String, String)> = HashSet::default();
+        let has_charname_hook = self.active_charname_resolver_cb().is_some();
+        let num_subs = self.subs.len();
+        for fid in start_fid..num_subs {
+            if self.subs[fid].regex_specs.len() > u16::MAX as usize {
                 return Err(format!(
                     "Too many regular expressions in single subroutine (> 65535) at {eval_name} line 1.\n"
                 ));
             }
-            if !sub.regex_specs.is_empty() {
-                let mut first_op_for_rx: Vec<Option<usize>> = vec![None; sub.regex_specs.len()];
-                for (oi, op) in sub.ops.iter().enumerate() {
+            if !self.subs[fid].regex_specs.is_empty() {
+                let spec_len = self.subs[fid].regex_specs.len();
+                let mut first_op_for_rx: Vec<Option<usize>> = vec![None; spec_len];
+                for (oi, op) in self.subs[fid].ops.iter().enumerate() {
                     let r = match *op {
                         Op::MakeQr { rx_idx, .. }
                         | Op::MatchRegex { rx_idx, .. }
@@ -3260,44 +3334,57 @@ impl Vm {
                         }
                     }
                 }
-                let default_line = sub.lines.first().copied().unwrap_or(1);
-                for (rx_idx, (pat, flags_s)) in sub.regex_specs.iter().enumerate() {
-                    if pat.is_empty()
-                        || pat.contains("(?{")
-                        || pat.contains("(??{")
-                        || pat.contains("\\p{")
-                        || pat.contains("\\P{")
-                        || (pat.contains("\\N{") && self.active_charname_resolver_cb().is_some())
-                        || crate::regex_vm::has_code_eval_sentinel(pat)
-                    {
-                        continue;
-                    }
+                let default_line = self.subs[fid].lines.first().copied().unwrap_or(1);
+                for rx_idx in 0..spec_len {
+                    let (pat, flags_s) = {
+                        let (p, f) = &self.subs[fid].regex_specs[rx_idx];
+                        if p.is_empty()
+                            || p.contains("(?{")
+                            || p.contains("(??{")
+                            || p.contains("\\p{")
+                            || p.contains("\\P{")
+                            || (p.contains("\\N{") && has_charname_hook)
+                            || crate::regex_vm::has_code_eval_sentinel(p)
+                        {
+                            continue;
+                        }
+                        (p.clone(), f.clone())
+                    };
                     let ref_oi = first_op_for_rx[rx_idx].unwrap_or(0);
-                    let line = sub.lines.get(ref_oi).copied().unwrap_or(default_line);
-                    let flags = RegexFlags::from_str(flags_s);
-                    if validated_static.insert((pat.as_str(), flags_s.as_str())) {
-                        if let Err(e) = CompiledRegex::compile_static(pat, flags) {
+                    let line = self.subs[fid].lines.get(ref_oi).copied().unwrap_or(default_line);
+                    let flags = RegexFlags::from_str(&flags_s);
+                    if validated_static.insert((pat.clone(), flags_s)) {
+                        if self.budget.max_steps != u64::MAX {
+                            self.steps_executed = self
+                                .steps_executed
+                                .saturating_add(Self::eval_regex_compile_step_cost(&pat));
+                            if self.steps_executed > self.budget.max_steps {
+                                return Err("Execution step limit exceeded\n".to_owned());
+                            }
+                        }
+                        if let Err(e) = CompiledRegex::compile_static(&pat, flags) {
                             let msg = e.trim_end_matches('\n');
                             return Err(format!("{msg} at {eval_name} line {line}.\n"));
                         }
                     }
-                    if let Some(err) = self.fatal_eval_sub_regex_warn_cold(sub, pat, flags, eval_name, ref_oi, line) {
+                    if let Some(err) = self.fatal_eval_sub_regex_warn_cold(&self.subs[fid], &pat, flags, eval_name, ref_oi, line) {
                         return Err(err);
                     }
                 }
             }
             // Also validate `Op::MakeQrDyn` whose pattern comes directly from a constant `LoadStr`
             // (e.g. `qr/\N{U+}/` which skips static `regex_specs`).
-            for (oi, op) in sub.ops.iter().enumerate() {
-                let (pat_reg, flags_str) = match *op {
+            let ops_len = self.subs[fid].ops.len();
+            for oi in 0..ops_len {
+                let (pat_reg, flags_str) = match self.subs[fid].ops[oi] {
                     Op::MakeQrDyn { pat_reg, flags_str, .. } => (pat_reg, flags_str),
                     _ => continue,
                 };
                 let mut str_idx_opt: Option<usize> = None;
                 let lo = oi.saturating_sub(8);
                 for j in (lo..oi).rev() {
-                    if Self::op_writes_reg(&sub.ops[j], pat_reg) {
-                        if let Op::LoadStr { dst, idx } = sub.ops[j] {
+                    if Self::op_writes_reg(&self.subs[fid].ops[j], pat_reg) {
+                        if let Op::LoadStr { dst, idx } = self.subs[fid].ops[j] {
                             if dst == pat_reg {
                                 str_idx_opt = Some(idx as usize);
                             }
@@ -3306,26 +3393,39 @@ impl Vm {
                     }
                 }
                 let Some(sidx) = str_idx_opt else { continue };
-                let Some(pat) = sub.const_strs.get(sidx) else { continue };
+                let Some(pat) = self.subs[fid].const_strs.get(sidx).cloned() else { continue };
                 if pat.is_empty()
                     || pat.contains("(?{")
                     || pat.contains("(??{")
                     || pat.contains("\\p{")
                     || pat.contains("\\P{")
-                    || (pat.contains("\\N{") && self.active_charname_resolver_cb().is_some())
-                    || crate::regex_vm::has_code_eval_sentinel(pat)
+                    || (pat.contains("\\N{") && has_charname_hook)
+                    || crate::regex_vm::has_code_eval_sentinel(&pat)
                 {
                     continue;
                 }
-                let raw_fs = sub.const_strs.get(flags_str as usize).map(String::as_str).unwrap_or("");
-                let (_, real_fs) = split_recode_flags(raw_fs);
-                let flags = RegexFlags::from_str(real_fs);
-                let line = sub.lines.get(oi).copied().unwrap_or(1);
-                if let Err(e) = CompiledRegex::compile_static(pat, flags) {
-                    let msg = e.trim_end_matches('\n');
-                    return Err(format!("{msg} at {eval_name} line {line}.\n"));
+                let real_fs = self.subs[fid]
+                    .const_strs
+                    .get(flags_str as usize)
+                    .map(|s| split_recode_flags(s.as_str()).1.to_owned())
+                    .unwrap_or_default();
+                let flags = RegexFlags::from_str(&real_fs);
+                let line = self.subs[fid].lines.get(oi).copied().unwrap_or(1);
+                if validated_static.insert((pat.clone(), real_fs)) {
+                    if self.budget.max_steps != u64::MAX {
+                        self.steps_executed = self
+                            .steps_executed
+                            .saturating_add(Self::eval_regex_compile_step_cost(&pat));
+                        if self.steps_executed > self.budget.max_steps {
+                            return Err("Execution step limit exceeded\n".to_owned());
+                        }
+                    }
+                    if let Err(e) = CompiledRegex::compile_static(&pat, flags) {
+                        let msg = e.trim_end_matches('\n');
+                        return Err(format!("{msg} at {eval_name} line {line}.\n"));
+                    }
                 }
-                if let Some(err) = self.fatal_eval_sub_regex_warn_cold(sub, pat, flags, eval_name, oi, line) {
+                if let Some(err) = self.fatal_eval_sub_regex_warn_cold(&self.subs[fid], &pat, flags, eval_name, oi, line) {
                     return Err(err);
                 }
             }
@@ -16608,7 +16708,17 @@ impl Vm {
             self.emit_re_debug(&pat, flags, is_utf8, false);
         }
         if expanded_opt.is_none() && rx.deferred_user_props().is_empty() {
+            let rx_bytes = rx
+                .estimated_bytes()
+                .saturating_add(std::mem::size_of::<(usize, usize)>());
+            self.check_heap_budget_add(rx_bytes)?;
+            let was_none = self.subs[fid].regexes[rx_idx as usize].is_none();
             self.subs[fid].regexes[rx_idx as usize] = Some(Rc::clone(&rx));
+            if was_none {
+                self.sub_pinned_regex_locs.push((fid, rx_idx as usize));
+                self.sub_pinned_regexes_bytes =
+                    self.sub_pinned_regexes_bytes.saturating_add(rx_bytes);
+            }
         }
         Ok(rx)
     }
@@ -17010,6 +17120,7 @@ impl Vm {
     pub fn prune_hash_utf8_keys(&mut self) {
         let Some(map) = self.hash_utf8_keys.as_mut() else {
             self.hash_utf8_keys_bytes = 0;
+            self.hash_utf8_keys_next_prune = 64 * 1024;
             return;
         };
         let heap = &self.heap;
@@ -17025,13 +17136,14 @@ impl Vm {
             }
         }
         self.hash_utf8_keys_bytes = total;
+        self.hash_utf8_keys_next_prune = total.saturating_mul(2).max(64 * 1024);
     }
 
     #[inline]
     pub fn set_hash_key_utf8_flag(&mut self, hid: GcId, key_str: &str, key_is_flagged: bool) {
         if key_is_flagged {
             let add_est = key_str.len().saturating_add(64);
-            if self.hash_utf8_keys_bytes.saturating_add(add_est) > 64 * 1024 {
+            if self.hash_utf8_keys_bytes.saturating_add(add_est) > self.hash_utf8_keys_next_prune {
                 self.prune_hash_utf8_keys();
             }
             let gen = self.heap.gen_of(hid);
@@ -19167,12 +19279,13 @@ impl Vm {
                 }
                 return Ok((out, count));
             }
+            let mut lazy_ascii_added = 0usize;
             let fast_bytes_re: Option<&regex::bytes::Regex> = match &rx.backend {
                 crate::regex_engine::RegexBackend::BytesFast { re, .. } if text.is_ascii() => {
                     Some(re)
                 }
                 crate::regex_engine::RegexBackend::AsciiFast { .. } if text.is_ascii() => {
-                    rx.get_or_upgrade_ascii_bytes_re(text.len())
+                    rx.get_or_upgrade_ascii_bytes_re_tracked(text.len(), &mut lazy_ascii_added)
                 }
                 _ => None,
             };
@@ -19202,6 +19315,9 @@ impl Vm {
                         };
                         self.record_match(text, &m, rx.flags.preserve_match);
                     }
+                }
+                if lazy_ascii_added != 0 {
+                    self.sync_lazy_regex_budget()?;
                 }
                 return Ok((out, count));
             }
@@ -27524,7 +27640,11 @@ impl Vm {
             let mut last_caps = std::mem::take(&mut self.last_captures);
             let r = exec_subst_pure_from(&rx, text_ref, repl_ref, start_pos, need_match_vars, &mut last_caps, &mut mctx, max_str_bytes);
             self.last_captures = last_caps;
-            r?
+            let out = r?;
+            if mctx.fallback_bytes_added != 0 {
+                self.sync_lazy_regex_budget()?;
+            }
+            out
         } else {
             let max_str_bytes = self.budget.max_str_bytes;
             let mut mctx = crate::regex_engine::MatchContext::new()
@@ -27533,7 +27653,11 @@ impl Vm {
             let mut last_caps = std::mem::take(&mut self.last_captures);
             let r = exec_subst_pure_ctx(&rx, text_ref, repl_ref, need_match_vars, &mut last_caps, &mut mctx, max_str_bytes);
             self.last_captures = last_caps;
-            r?
+            let out = r?;
+            if mctx.fallback_bytes_added != 0 {
+                self.sync_lazy_regex_budget()?;
+            }
+            out
         };
         self.sync_pos_match_flags(true);
         if count > 0 {
@@ -38292,7 +38416,7 @@ pub fn exec_subst_pure_ctx(
         let fast_bytes_re: Option<&regex::bytes::Regex> = match &rx.backend {
             crate::regex_engine::RegexBackend::BytesFast { re, .. } if text.is_ascii() => Some(re),
             crate::regex_engine::RegexBackend::AsciiFast { .. } if text.is_ascii() => {
-                rx.get_or_upgrade_ascii_bytes_re(text.len())
+                rx.get_or_upgrade_ascii_bytes_re_tracked(text.len(), &mut mctx.fallback_bytes_added)
             }
             _ => None,
         };
@@ -38545,7 +38669,7 @@ pub fn exec_subst_pure_ctx(
         let fast_cap_bytes_re: Option<&regex::bytes::Regex> = match &rx.backend {
             crate::regex_engine::RegexBackend::BytesFast { re, .. } if text.is_ascii() => Some(re),
             crate::regex_engine::RegexBackend::AsciiFast { .. } if text.is_ascii() => {
-                rx.get_or_upgrade_ascii_bytes_re(text.len())
+                rx.get_or_upgrade_ascii_bytes_re_tracked(text.len(), &mut mctx.fallback_bytes_added)
             }
             _ => None,
         };

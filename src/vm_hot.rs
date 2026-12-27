@@ -268,6 +268,7 @@ impl VmHotExt for Vm {
                         .saturating_add(self.hash_utf8_keys_bytes)
                         .saturating_add(self.hint_snapshots_bytes)
                         .saturating_add(self.once_regex_cache_bytes)
+                        .saturating_add(self.sub_pinned_regexes_bytes)
                         .saturating_add(
                             self.local_undo
                                 .capacity()
@@ -11013,7 +11014,9 @@ fn fast_match_regex_op(
                 if regex_needs_default_utf8_flag(rx, known_ascii) {
                     return None;
                 }
-                if heap.max_heap_bytes != 0 && known_ascii != Some(true) {
+                if heap.max_heap_bytes != 0
+                    && (known_ascii != Some(true) || rx.has_uninit_lazy_ascii_re())
+                {
                     return None;
                 }
                 if let Some(pos_info) = resolve_fast_pos_key(
@@ -11360,6 +11363,9 @@ fn fast_match_regex_op(
                     return Some(if m ^ negated { Value::ONE } else { Value::FALSE });
                 }
                 if !rx.flags.global && is_ascii {
+                    if heap.max_heap_bytes != 0 && rx.has_uninit_lazy_ascii_re() {
+                        return None;
+                    }
                     let bytes = s.as_bytes();
                     let bytes_re_opt = match &rx.backend {
                         RegexBackend::FastTrailingNl {
@@ -11484,6 +11490,9 @@ fn fast_subst_regex_op(
     };
     let is_ascii = text_known_ascii.unwrap_or_else(|| text_ref.is_ascii());
     if regex_needs_default_utf8_flag(rx, Some(is_ascii)) {
+        return false;
+    }
+    if heap.max_heap_bytes != 0 && (!is_ascii || rx.has_uninit_lazy_ascii_re()) {
         return false;
     }
     let Ok((new_text_opt, count, _)) =
@@ -12344,6 +12353,9 @@ fn try_fast_match_regex_with_vars(
             };
             if let Some(text) = s_opt {
                 let bytes = text.as_bytes();
+                if heap.max_heap_bytes != 0 && rx.has_uninit_lazy_ascii_re() {
+                    return None;
+                }
                 let is_trailing_nl = matches!(&rx.backend, RegexBackend::FastTrailingNl { .. });
                 let bytes_re_opt = if is_trailing_nl && bytes.ends_with(b"\n") {
                     None
@@ -13222,7 +13234,10 @@ fn exec_match_scalar_borrowed_hot_inner(
                 }
                 crate::regex_engine::TrailingNlRe::Bytes(_)
                 | crate::regex_engine::TrailingNlRe::LazyBytes { .. } => {
-                    if let Some(re) = rx.get_or_upgrade_trailing_nl_bytes_re(0) {
+                    if let Some(re) = rx.get_or_upgrade_trailing_nl_bytes_re_tracked(
+                        0,
+                        &mut pos_map.lazy_regex_bytes_added,
+                    ) {
                     handled = true;
                     let bytes = text.as_bytes();
                     let ncaps = re.captures_len();
@@ -13277,7 +13292,10 @@ fn exec_match_scalar_borrowed_hot_inner(
                 }
             }
             if !handled {
-                if let Some(re) = rx.get_or_upgrade_ascii_bytes_re(0) {
+                if let Some(re) = rx.get_or_upgrade_ascii_bytes_re_tracked(
+                    0,
+                    &mut pos_map.lazy_regex_bytes_added,
+                ) {
                     handled = true;
                     let bytes = text.as_bytes();
                     let ncaps = re.captures_len();
