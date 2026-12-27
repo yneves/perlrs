@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:24:04.736Z",
-  "seq": 335,
+  "updatedAt": "2026-12-27T16:24:21.259Z",
+  "seq": 336,
   "clearances": [
     {
       "id": "clr-29b7ae17195e",
@@ -45,6 +45,30 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T16:34:04.736Z",
       "expiresAtMs": 1798389244736,
+      "missionId": null
+    },
+    {
+      "id": "clr-a16e51b945ed",
+      "flightId": "reputation-opsec-scrub",
+      "flightName": "reputation-opsec-scrub",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "research/REDACTION_AUDIT.md",
+        "research/data",
+        "research/paper.md",
+        "research/report.md",
+        "research/scripts/build_corpus.py",
+        "web/data/research.json"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T16:24:21.259Z",
+      "initialAcquiredAtMs": 1798388661259,
+      "renewCount": 0,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T16:29:21.259Z",
+      "expiresAtMs": 1798388961259,
       "missionId": null
     }
   ],
