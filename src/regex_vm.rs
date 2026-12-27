@@ -862,7 +862,7 @@ fn match_mini_prop_cp(cp: u64, kind: MiniPropKind, ci: bool) -> bool {
 
 #[inline]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
-fn match_shorthand_cp(cp: u64, sh: u8, perl_d: bool) -> bool {
+pub fn match_shorthand_cp(cp: u64, sh: u8, perl_d: bool) -> bool {
     if cp < 0x80 {
         let b0 = cp as u8;
         return match sh {
@@ -4301,7 +4301,7 @@ impl<'a> MiniCompiler<'a> {
                         };
                         if is_valid_posix_name(pname) {
                             if cur.perl_d && pname != "ascii"
-                                || (!cur.ascii_a && matches!(pname, "cntrl" | "punct"))
+                                || (!cur.ascii_a && !cur.perl_l && matches!(pname, "cntrl" | "punct"))
                             {
                                 let pos_cls = self.build_posix_class(
                                     pname,
@@ -4311,6 +4311,15 @@ impl<'a> MiniCompiler<'a> {
                                     cur_fm,
                                 )?;
                                 atoms.push(MiniClassAtom::DefaultGuard(Box::new(pos_cls), pneg));
+                            } else if cur.perl_l && pname != "ascii" && is_locale_utf8() {
+                                let pos_cls = self.build_posix_class(
+                                    pname,
+                                    pneg,
+                                    cur_i,
+                                    false,
+                                    cur_fm,
+                                )?;
+                                atoms.push(MiniClassAtom::Nested(Box::new(pos_cls)));
                             } else {
                                 let mut sub_tbl = Box::new([false; 256]);
                                 for c in 0u8..=127u8 {
@@ -10666,7 +10675,10 @@ pub fn normalize_perl_regex(
                             } else if new_charset == CharsetMode::Unicode && saw_u {
                                 on.push('u');
                             } else if new_charset == CharsetMode::Locale
-                                && (on.contains('i') || pattern.contains("(?i") || has_locale_sensitive)
+                                && (on.contains('i')
+                                    || pattern.contains("(?i")
+                                    || has_locale_sensitive
+                                    || pattern.contains("[:"))
                             {
                                 needs_perl_vm = true;
                                 on.push('l');
@@ -10967,7 +10979,10 @@ pub fn normalize_perl_regex(
                                 } else if new_charset == CharsetMode::Unicode && saw_u {
                                     on.push('u');
                                 } else if new_charset == CharsetMode::Locale
-                                    && (eff_i || pattern.contains("(?i") || has_locale_sensitive)
+                                    && (eff_i
+                                        || pattern.contains("(?i")
+                                        || has_locale_sensitive
+                                        || pattern.contains("[:"))
                                 {
                                     needs_perl_vm = true;
                                     on.push('l');

@@ -1,10 +1,10 @@
 use crate::regex_vm::{
     contains_ext_utf8_sentinel, decode_perl_cp_at, encode_perl_cp, is_deferred_user_prop,
-    try_compile_standalone_uniprop, StandaloneUniProp,
+    match_shorthand_cp, try_compile_standalone_uniprop, StandaloneUniProp,
 };
 use crate::{
     expand_ascii_shorthands, is_perl_space_char, is_perl_word_char, is_unicode_ll, is_unicode_lu,
-    is_unicode_nd, match_shorthand_char, normalize_perl_regex, try_compile_mini, MiniProg,
+    is_unicode_nd, normalize_perl_regex, try_compile_mini, MiniProg,
 };
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -559,6 +559,64 @@ fn match_unicode_prop(ch: char, kind: UnicodePropKind) -> bool {
         UnicodePropKind::Word => is_perl_word_char(ch),
         UnicodePropKind::Space => is_perl_space_char(ch),
     }
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn match_unicode_prop_mode(ch: char, kind: UnicodePropKind, perl_d: bool) -> bool {
+    if perl_d && (0x80..=0xFF).contains(&(ch as u32)) && !crate::regex_vm::is_default_match_utf8() {
+        return match kind {
+            UnicodePropKind::Word | UnicodePropKind::Space => false,
+            _ => match_unicode_prop(ch, kind),
+        };
+    }
+    match_unicode_prop(ch, kind)
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn is_perl_space_mode(ch: char, perl_d: bool) -> bool {
+    if perl_d && (0x80..=0xFF).contains(&(ch as u32)) && !crate::regex_vm::is_default_match_utf8() {
+        return false;
+    }
+    is_perl_space_char(ch)
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn is_perl_word_mode(ch: char, perl_d: bool) -> bool {
+    if perl_d && (0x80..=0xFF).contains(&(ch as u32)) && !crate::regex_vm::is_default_match_utf8() {
+        return false;
+    }
+    is_perl_word_char(ch)
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn flags_is_d_mode(flags: RegexFlags) -> bool {
+    !flags.is_unicode_u()
+        && !flags.is_locale()
+        && !flags.is_ascii_a()
+        && !flags.is_ascii_aa()
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+fn starts_with_charset_modifier(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("(?") else {
+        return false;
+    };
+    if rest.starts_with('@') {
+        return true;
+    }
+    for &c in rest.as_bytes() {
+        match c {
+            b'd' | b'u' | b'l' | b'a' | b'^' => return true,
+            b'i' | b'm' | b's' | b'x' | b'n' | b'p' | b'-' => continue,
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[cold]
@@ -1325,10 +1383,11 @@ fn extract_unicode_prop(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
     let kind = match prop_s {
         r"\p{Lu}" => UnicodePropKind::Lu,
         r"\p{Ll}" => UnicodePropKind::Ll,
-        r"\p{Nd}" | r"\d" => UnicodePropKind::Nd,
+        r"\p{Nd}" => UnicodePropKind::Nd,
         r"\p{Alphabetic}" => UnicodePropKind::Alphabetic,
-        r"\w" => UnicodePropKind::Word,
-        r"\s" => UnicodePropKind::Space,
+        r"\d" if !flags_is_d_mode(flags) => UnicodePropKind::Nd,
+        r"\w" if !flags_is_d_mode(flags) => UnicodePropKind::Word,
+        r"\s" if !flags_is_d_mode(flags) => UnicodePropKind::Space,
         _ => return None,
     };
     let caps = if capture { vec![None] } else { Vec::new() };
@@ -3104,7 +3163,7 @@ fn extract_single_class(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
                 (inner, false)
             };
             if let Some((class, shorthand, neg_bracket)) = build_ascii_class_meta(cls_slice) {
-                if !flags.case_insensitive {
+                if !flags.case_insensitive && !(shorthand.is_some() && flags_is_d_mode(flags)) {
                     return Some((
                         RegexBackend::SingleClassCapture {
                             class,
@@ -3130,7 +3189,10 @@ fn extract_single_class(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
                     build_ascii_class_meta(cls_slice),
                     unescape_literal_bytes(suffix_str),
                 ) {
-                    if !suffix.is_empty() && !class[suffix[0] as usize] {
+                    if !suffix.is_empty()
+                        && !class[suffix[0] as usize]
+                        && !(shorthand.is_some() && flags_is_d_mode(flags))
+                    {
                         return Some((
                             RegexBackend::SingleClass {
                                 class,
@@ -3158,7 +3220,7 @@ fn extract_single_class(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
         (rest, false)
     };
     let (mut class, shorthand, neg_bracket) = build_ascii_class_meta(cls_slice)?;
-    if flags.case_insensitive && shorthand.is_some() {
+    if shorthand.is_some() && (flags.case_insensitive || flags_is_d_mode(flags)) {
         return None;
     }
     if !apply_ci(&mut class, neg_bracket) {
@@ -3307,6 +3369,7 @@ fn match_class_at(
     class: &[bool; 256],
     shorthand: Option<u8>,
     neg_bracket: bool,
+    perl_d: bool,
 ) -> Option<usize> {
     if pos >= hay.len() {
         return None;
@@ -3323,7 +3386,7 @@ fn match_class_at(
     } else {
         let ch = text[pos..].chars().next()?;
         let ok = if let Some(sh) = shorthand {
-            match_shorthand_char(ch, sh)
+            match_shorthand_cp(ch as u64, sh, perl_d)
         } else {
             true
         };
@@ -3344,8 +3407,9 @@ fn scan_class_plus(
     class: &[bool; 256],
     shorthand: Option<u8>,
     neg_bracket: bool,
+    perl_d: bool,
 ) -> Option<usize> {
-    let mut cur = match_class_at(text, hay, start, class, shorthand, neg_bracket)?;
+    let mut cur = match_class_at(text, hay, start, class, shorthand, neg_bracket, perl_d)?;
     while cur < hay.len() {
         let b = hay[cur];
         if b < 0x80 {
@@ -3356,7 +3420,7 @@ fn scan_class_plus(
             }
         } else if shorthand.is_none() && !neg_bracket {
             break;
-        } else if let Some(next) = match_class_at(text, hay, cur, class, shorthand, neg_bracket) {
+        } else if let Some(next) = match_class_at(text, hay, cur, class, shorthand, neg_bracket, perl_d) {
             cur = next;
         } else {
             break;
@@ -3955,6 +4019,7 @@ fn match_bounded_seq_from(
     atoms: &[BoundedSeqAtom],
     atom_idx: usize,
     pos: usize,
+    perl_d: bool,
 ) -> Option<usize> {
     if atom_idx >= atoms.len() {
         return Some(pos);
@@ -3962,7 +4027,7 @@ fn match_bounded_seq_from(
     match &atoms[atom_idx] {
         BoundedSeqAtom::Lit(lit) => {
             if hay.get(pos..)?.starts_with(lit) {
-                match_bounded_seq_from(text, hay, atoms, atom_idx + 1, pos + lit.len())
+                match_bounded_seq_from(text, hay, atoms, atom_idx + 1, pos + lit.len(), perl_d)
             } else {
                 None
             }
@@ -3981,7 +4046,8 @@ fn match_bounded_seq_from(
                 positions.push(cur);
             }
             while count < *max && cur < hay.len() {
-                let Some(next_cur) = match_class_at(text, hay, cur, class, *shorthand, *neg_bracket)
+                let Some(next_cur) =
+                    match_class_at(text, hay, cur, class, *shorthand, *neg_bracket, perl_d)
                 else {
                     break;
                 };
@@ -4001,11 +4067,13 @@ fn match_bounded_seq_from(
                     && (next_lit[0] < 0x80 || shorthand.is_none())
                 {
                     let end = *positions.last().unwrap();
-                    return match_bounded_seq_from(text, hay, atoms, atom_idx + 1, end);
+                    return match_bounded_seq_from(text, hay, atoms, atom_idx + 1, end, perl_d);
                 }
             }
             for &cand in positions.iter().rev() {
-                if let Some(end) = match_bounded_seq_from(text, hay, atoms, atom_idx + 1, cand) {
+                if let Some(end) =
+                    match_bounded_seq_from(text, hay, atoms, atom_idx + 1, cand, perl_d)
+                {
                     return Some(end);
                 }
             }
@@ -11519,6 +11587,15 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
                                 let d0 = rhs.as_bytes()[0];
                                 if d0 == b':' && rhs.as_bytes()[rhs.len() - 1] == b':' {
                                     validate_uniprop_wildcard_subpat(&rhs[1..rhs.len() - 1])?;
+                                } else if d0 == b'\\' && rhs.bytes().all(|b| b == b'\\') {
+                                    return Err(perl_re_err(
+                                        &format!(
+                                            "Unicode property wildcard not terminated \"{}\"",
+                                            inner
+                                        ),
+                                        pattern,
+                                        i + 3 + rel + 1,
+                                    ));
                                 }
                             } else if sep == b':' && rhs.len() >= 2 && rhs.starts_with('(') && rhs.ends_with(')') {
                                 return Err(perl_re_err(
@@ -15644,8 +15721,15 @@ impl CompiledRegex {
                     || pattern.contains(r"\p{Nd}")
                     || pattern.contains(r"\p{Alphabetic}")));
         if is_simple_unicode_prop {
+            let mini_p: std::borrow::Cow<'_, str> = if flags_is_d_mode(flags)
+                && matches!(pattern, r"(\w+)" | r"(\d+)" | r"(\s+)")
+            {
+                std::borrow::Cow::Owned(format!("(?d){}", pattern))
+            } else {
+                std::borrow::Cow::Borrowed(pattern)
+            };
             if let Some(mini) = try_compile_mini(
-                pattern,
+                mini_p.as_ref(),
                 (flags.case_insensitive, flags.multiline, flags.singleline, flags.extended, flags.is_ascii_aa()),
                 true,
             ) {
@@ -15782,7 +15866,7 @@ impl CompiledRegex {
                 || normalized.contains(r"\W")
                 || normalized.contains(r"\b")
                 || normalized.contains(r"\B");
-            if is_implicit_d && has_d_shorthand && !normalized.starts_with("(?") {
+            if is_implicit_d && has_d_shorthand && !starts_with_charset_modifier(&normalized) {
                 std::borrow::Cow::Owned(format!("(?d){}", normalized))
             } else {
                 std::borrow::Cow::Borrowed(&normalized)
@@ -16853,16 +16937,17 @@ impl CompiledRegex {
                 plus,
                 capture,
             } => {
+                let perl_d = flags_is_d_mode(self.flags);
                 let mut iter = text[start_byte..].char_indices();
                 let mut hit_start = None;
                 let mut hit_end = 0usize;
                 while let Some((off, ch)) = iter.next() {
-                    if match_unicode_prop(ch, *kind) {
+                    if match_unicode_prop_mode(ch, *kind, perl_d) {
                         hit_start = Some(start_byte + off);
                         hit_end = start_byte + off + ch.len_utf8();
                         if *plus {
                             for (off2, ch2) in iter {
-                                if match_unicode_prop(ch2, *kind) {
+                                if match_unicode_prop_mode(ch2, *kind, perl_d) {
                                     hit_end = start_byte + off2 + ch2.len_utf8();
                                 } else {
                                     break;
@@ -17015,6 +17100,7 @@ impl CompiledRegex {
                 None
             }
             RegexBackend::AnchoredToken(spec) => {
+                let perl_d = flags_is_d_mode(self.flags);
                 let hay = text.as_bytes();
                 let pos = if spec.skip_ws {
                     let mut p = start_byte;
@@ -17027,7 +17113,7 @@ impl CompiledRegex {
                                 break;
                             }
                         } else if let Some(ch) = text[p..].chars().next() {
-                            if is_perl_space_char(ch) {
+                            if is_perl_space_mode(ch, perl_d) {
                                 p += ch.len_utf8();
                             } else {
                                 break;
@@ -17085,7 +17171,7 @@ impl CompiledRegex {
                                     break;
                                 }
                             } else if let Some(ch) = text[end..].chars().next() {
-                                if is_perl_word_char(ch) {
+                                if is_perl_word_mode(ch, perl_d) {
                                     end += ch.len_utf8();
                                 } else {
                                     break;
@@ -17281,7 +17367,7 @@ impl CompiledRegex {
                                     return None;
                                 }
                             } else if let Some(ch) = text[end..].chars().next() {
-                                if is_perl_word_char(ch) {
+                                if is_perl_word_mode(ch, perl_d) {
                                     return None;
                                 }
                             }
@@ -17296,7 +17382,7 @@ impl CompiledRegex {
                                         break;
                                     }
                                 } else if let Some(ch) = text[end..].chars().next() {
-                                    if is_perl_space_char(ch) {
+                                    if is_perl_space_mode(ch, perl_d) {
                                         end += ch.len_utf8();
                                     } else {
                                         break;
@@ -17356,9 +17442,9 @@ impl CompiledRegex {
                         neg_bracket,
                     } => {
                         let end = if *plus {
-                            scan_class_plus(text, hay, pos, class, *shorthand, *neg_bracket)?
+                            scan_class_plus(text, hay, pos, class, *shorthand, *neg_bracket, perl_d)?
                         } else {
-                            match_class_at(text, hay, pos, class, *shorthand, *neg_bracket)?
+                            match_class_at(text, hay, pos, class, *shorthand, *neg_bracket, perl_d)?
                         };
                         Some(MatchResult {
                             full_span: (start_byte, end),
@@ -17394,8 +17480,8 @@ impl CompiledRegex {
                         sh1,
                         sh2,
                     } => {
-                        let c1_end = scan_class_plus(text, hay, pos, class1, *sh1, false)?;
-                        let c2_end = scan_class_plus(text, hay, c1_end, class2, *sh2, false)?;
+                        let c1_end = scan_class_plus(text, hay, pos, class1, *sh1, false, perl_d)?;
+                        let c2_end = scan_class_plus(text, hay, c1_end, class2, *sh2, false, perl_d)?;
                         Some(MatchResult {
                             full_span: (start_byte, c2_end),
                             captures: vec![Some((pos, c1_end)), Some((c1_end, c2_end))],
@@ -17424,7 +17510,7 @@ impl CompiledRegex {
                                             break;
                                         }
                                     } else if let Some(ch) = text[end..].chars().next() {
-                                        if is_perl_space_char(ch) {
+                                        if is_perl_space_mode(ch, perl_d) {
                                             end += ch.len_utf8();
                                         } else {
                                             break;
@@ -17440,7 +17526,7 @@ impl CompiledRegex {
                                 });
                             }
                             if class1[b0 as usize] {
-                                let end = scan_class_plus(text, hay, pos, class1, *sh1, false)
+                                let end = scan_class_plus(text, hay, pos, class1, *sh1, false, perl_d)
                                     .unwrap_or(pos + 1);
                                 return Some(MatchResult {
                                     full_span: (start_byte, end),
@@ -17459,7 +17545,7 @@ impl CompiledRegex {
                             None
                         } else {
                             let ch0 = text[pos..].chars().next()?;
-                            if is_perl_space_char(ch0) {
+                            if is_perl_space_mode(ch0, perl_d) {
                                 let mut end = pos + ch0.len_utf8();
                                 while end < hay.len() {
                                     let b = hay[end];
@@ -17470,7 +17556,7 @@ impl CompiledRegex {
                                             break;
                                         }
                                     } else if let Some(ch) = text[end..].chars().next() {
-                                        if is_perl_space_char(ch) {
+                                        if is_perl_space_mode(ch, perl_d) {
                                             end += ch.len_utf8();
                                         } else {
                                             break;
@@ -17485,14 +17571,14 @@ impl CompiledRegex {
                                     named: Vec::new(),
                                 });
                             }
-                            if let Some(end) = scan_class_plus(text, hay, pos, class1, *sh1, false) {
+                            if let Some(end) = scan_class_plus(text, hay, pos, class1, *sh1, false, perl_d) {
                                 return Some(MatchResult {
                                     full_span: (start_byte, end),
                                     captures: vec![Some((pos, end)), None],
                                     named: Vec::new(),
                                 });
                             }
-                            if let Some(end) = match_class_at(text, hay, pos, class2, *sh2, false) {
+                            if let Some(end) = match_class_at(text, hay, pos, class2, *sh2, false, perl_d) {
                                 return Some(MatchResult {
                                     full_span: (start_byte, end),
                                     captures: vec![None, Some((pos, end))],
@@ -17541,6 +17627,7 @@ impl CompiledRegex {
                 ci,
                 fallback,
             } => {
+                let perl_d = flags_is_d_mode(self.flags);
                 let hay = text.as_bytes();
                 let check_end = |end: usize| -> Option<usize> {
                     if !suffix.is_empty() {
@@ -17570,9 +17657,9 @@ impl CompiledRegex {
                         return None;
                     }
                     let hit = if *plus {
-                        scan_class_plus(text, hay, start_byte, class, *shorthand, *neg_bracket)
+                        scan_class_plus(text, hay, start_byte, class, *shorthand, *neg_bracket, perl_d)
                     } else {
-                        match_class_at(text, hay, start_byte, class, *shorthand, *neg_bracket)
+                        match_class_at(text, hay, start_byte, class, *shorthand, *neg_bracket, perl_d)
                     };
                     if let Some(end) = hit {
                         if let Some(final_end) = check_end(end) {
@@ -17602,7 +17689,7 @@ impl CompiledRegex {
                                 continue;
                             }
                             let end = if *plus {
-                                scan_class_plus(text, hay, i, class, *shorthand, *neg_bracket)
+                                scan_class_plus(text, hay, i, class, *shorthand, *neg_bracket, perl_d)
                                     .unwrap_or(i + 1)
                             } else {
                                 i + 1
@@ -17624,9 +17711,9 @@ impl CompiledRegex {
                             });
                             return fb.find_at(text, start_byte, false, &self.capture_names, meta, has_vm_last_closed);
                         } else if let Some(end) = if *plus {
-                            scan_class_plus(text, hay, i, class, *shorthand, *neg_bracket)
+                            scan_class_plus(text, hay, i, class, *shorthand, *neg_bracket, perl_d)
                         } else {
-                            match_class_at(text, hay, i, class, *shorthand, *neg_bracket)
+                            match_class_at(text, hay, i, class, *shorthand, *neg_bracket, perl_d)
                         } {
                             if let Some(final_end) = check_end(end) {
                                 return Some(MatchResult {
@@ -17650,12 +17737,13 @@ impl CompiledRegex {
                 shorthand,
                 neg_bracket,
             } => {
+                let perl_d = flags_is_d_mode(self.flags);
                 let hay = text.as_bytes();
                 if *anchor_g {
                     let end = if *plus {
-                        scan_class_plus(text, hay, start_byte, class, *shorthand, *neg_bracket)?
+                        scan_class_plus(text, hay, start_byte, class, *shorthand, *neg_bracket, perl_d)?
                     } else {
-                        match_class_at(text, hay, start_byte, class, *shorthand, *neg_bracket)?
+                        match_class_at(text, hay, start_byte, class, *shorthand, *neg_bracket, perl_d)?
                     };
                     Some(MatchResult {
                         full_span: (start_byte, end),
@@ -17669,7 +17757,7 @@ impl CompiledRegex {
                         if b < 0x80 {
                             if class[b as usize] {
                                 let end = if *plus {
-                                    scan_class_plus(text, hay, i, class, *shorthand, *neg_bracket)
+                                    scan_class_plus(text, hay, i, class, *shorthand, *neg_bracket, perl_d)
                                         .unwrap_or(i + 1)
                                 } else {
                                     i + 1
@@ -17682,9 +17770,9 @@ impl CompiledRegex {
                             }
                             i += 1;
                         } else if let Some(end) = if *plus {
-                            scan_class_plus(text, hay, i, class, *shorthand, *neg_bracket)
+                            scan_class_plus(text, hay, i, class, *shorthand, *neg_bracket, perl_d)
                         } else {
-                            match_class_at(text, hay, i, class, *shorthand, *neg_bracket)
+                            match_class_at(text, hay, i, class, *shorthand, *neg_bracket, perl_d)
                         } {
                             return Some(MatchResult {
                                 full_span: (i, end),
@@ -17728,15 +17816,16 @@ impl CompiledRegex {
                 sh1,
                 sh2,
             } => {
+                let perl_d = flags_is_d_mode(self.flags);
                 let hay = text.as_bytes();
                 let len = hay.len();
                 let slen = sep.len();
                 let mut i = start_byte;
                 while i < len {
                     let c1_hit = if *plus1 {
-                        scan_class_plus(text, hay, i, class1, *sh1, false)
+                        scan_class_plus(text, hay, i, class1, *sh1, false, perl_d)
                     } else {
-                        match_class_at(text, hay, i, class1, *sh1, false)
+                        match_class_at(text, hay, i, class1, *sh1, false, perl_d)
                     };
                     let Some(c1_end) = c1_hit else {
                         i += if hay[i] < 0x80 {
@@ -17758,9 +17847,9 @@ impl CompiledRegex {
                         continue;
                     }
                     let c2_hit = if *plus2 {
-                        scan_class_plus(text, hay, sep_end, class2, *sh2, false)
+                        scan_class_plus(text, hay, sep_end, class2, *sh2, false, perl_d)
                     } else {
-                        match_class_at(text, hay, sep_end, class2, *sh2, false)
+                        match_class_at(text, hay, sep_end, class2, *sh2, false, perl_d)
                     };
                     let Some(c2_end) = c2_hit else {
                         i = if *plus1 {
@@ -17841,9 +17930,10 @@ impl CompiledRegex {
                 sh2,
                 neg2,
             } => {
+                let perl_d = flags_is_d_mode(self.flags);
                 let hay = text.as_bytes();
                 if start_byte == 0 {
-                    if let Some(end) = scan_class_plus(text, hay, 0, class1, *sh1, *neg1) {
+                    if let Some(end) = scan_class_plus(text, hay, 0, class1, *sh1, *neg1, perl_d) {
                         return Some(MatchResult {
                             full_span: (0, end),
                             captures: Vec::new(),
@@ -17865,7 +17955,7 @@ impl CompiledRegex {
                             break;
                         } else if let Some(ch) = text[min_pos..cur].chars().next_back() {
                             let ok = if let Some(sh) = *sh2 {
-                                match_shorthand_char(ch, sh)
+                                match_shorthand_cp(ch as u64, sh, perl_d)
                             } else {
                                 true
                             };
@@ -17910,6 +18000,7 @@ impl CompiledRegex {
                 finder,
                 num_caps,
             } => {
+                let perl_d = flags_is_d_mode(self.flags);
                 let hay = text.as_bytes();
                 let try_at = |start: usize| -> Option<MatchResult> {
                     let mut cur = start;
@@ -17929,6 +18020,7 @@ impl CompiledRegex {
                             &seg.class,
                             seg.shorthand,
                             seg.neg_bracket,
+                            perl_d,
                         )?;
                         if seg.capture {
                             captures.push(Some((cap_st, cur)));
@@ -17996,6 +18088,7 @@ impl CompiledRegex {
                     }
                     let b0 = hay[pos];
                     if *leading_wb {
+                        let perl_d = flags_is_d_mode(self.flags);
                         let prev_word = if pos == 0 {
                             false
                         } else if hay[pos - 1] < 0x80 {
@@ -18004,7 +18097,7 @@ impl CompiledRegex {
                             text[..pos]
                                 .chars()
                                 .next_back()
-                                .map(is_perl_word_char)
+                                .map(|ch| is_perl_word_mode(ch, perl_d))
                                 .unwrap_or(false)
                         };
                         let cur_word = *all_alts_start_word || is_ascii_word(b0);
@@ -18026,9 +18119,16 @@ impl CompiledRegex {
                         pos += 1;
                         continue;
                     }
-                    let Some(end) =
-                        scan_class_plus(text, hay, pos + matched_len, class, *shorthand, *neg_bracket)
-                    else {
+                    let perl_d = flags_is_d_mode(self.flags);
+                    let Some(end) = scan_class_plus(
+                        text,
+                        hay,
+                        pos + matched_len,
+                        class,
+                        *shorthand,
+                        *neg_bracket,
+                        perl_d,
+                    ) else {
                         pos += 1;
                         continue;
                     };
@@ -18039,7 +18139,7 @@ impl CompiledRegex {
                             text[..end]
                                 .chars()
                                 .next_back()
-                                .map(is_perl_word_char)
+                                .map(|ch| is_perl_word_mode(ch, perl_d))
                                 .unwrap_or(false)
                         };
                         let next_word = if end == hay.len() {
@@ -18050,7 +18150,7 @@ impl CompiledRegex {
                             text[end..]
                                 .chars()
                                 .next()
-                                .map(is_perl_word_char)
+                                .map(|ch| is_perl_word_mode(ch, perl_d))
                                 .unwrap_or(false)
                         };
                         if prev_word == next_word {
@@ -18284,9 +18384,14 @@ impl CompiledRegex {
                         && !self.flags.is_ascii_a()
                         && !crate::regex_vm::pattern_promotes_d_to_u(&self.pattern);
                     if is_implicit_d && !crate::regex_vm::is_default_match_utf8() {
-                        let d_norm = format!("(?d){}", unicode_norm);
+                        let d_norm: std::borrow::Cow<'_, str> =
+                            if starts_with_charset_modifier(unicode_norm) {
+                                std::borrow::Cow::Borrowed(unicode_norm)
+                            } else {
+                                std::borrow::Cow::Owned(format!("(?d){}", unicode_norm))
+                            };
                         if let Some(d_mini) = try_compile_mini(
-                            &d_norm,
+                            d_norm.as_ref(),
                             (
                                 self.flags.case_insensitive,
                                 self.flags.multiline,
@@ -18473,9 +18578,15 @@ impl CompiledRegex {
                             && !self.flags.is_ascii_a()
                             && !crate::regex_vm::pattern_promotes_d_to_u(&self.pattern);
                         if is_implicit_d && !crate::regex_vm::is_default_match_utf8() {
-                            let d_norm = format!("(?d){}", unicode_norm.as_deref().unwrap());
+                            let u_norm = unicode_norm.as_deref().unwrap();
+                            let d_norm: std::borrow::Cow<'_, str> =
+                                if starts_with_charset_modifier(u_norm) {
+                                    std::borrow::Cow::Borrowed(u_norm)
+                                } else {
+                                    std::borrow::Cow::Owned(format!("(?d){}", u_norm))
+                                };
                             if let Some(d_mini) = try_compile_mini(
-                                &d_norm,
+                                d_norm.as_ref(),
                                 (
                                     self.flags.case_insensitive,
                                     self.flags.multiline,
@@ -18667,7 +18778,7 @@ impl CompiledRegex {
                                         cur_start -= 1;
                                     } else if let Some(ch) = text[start_byte..cur_start].chars().next_back() {
                                         let ok = if let Some(sh) = *shorthand {
-                                            match_shorthand_char(ch, sh)
+                                            match_shorthand_cp(ch as u64, sh, flags_is_d_mode(self.flags))
                                         } else {
                                             *neg_bracket
                                         };
@@ -18697,6 +18808,7 @@ impl CompiledRegex {
                             &prog.atoms,
                             prog.anchor_idx + 1,
                             anchor_pos + anchor_lit.len(),
+                            flags_is_d_mode(self.flags),
                         ) {
                             return Some(MatchResult {
                                 full_span: (cur_start, end),
@@ -18941,6 +19053,7 @@ impl CompiledRegex {
                     }
                     let b0 = hay[pos];
                     if *leading_wb {
+                        let perl_d = flags_is_d_mode(self.flags);
                         let prev_word = if pos == 0 {
                             false
                         } else if hay[pos - 1] < 0x80 {
@@ -18949,7 +19062,7 @@ impl CompiledRegex {
                             text[..pos]
                                 .chars()
                                 .next_back()
-                                .map(is_perl_word_char)
+                                .map(|ch| is_perl_word_mode(ch, perl_d))
                                 .unwrap_or(false)
                         };
                         let cur_word = *all_alts_start_word || is_ascii_word(b0);
@@ -18971,9 +19084,16 @@ impl CompiledRegex {
                         pos += 1;
                         continue;
                     }
-                    let Some(end) =
-                        scan_class_plus(text, hay, pos + matched_len, class, *shorthand, *neg_bracket)
-                    else {
+                    let perl_d = flags_is_d_mode(self.flags);
+                    let Some(end) = scan_class_plus(
+                        text,
+                        hay,
+                        pos + matched_len,
+                        class,
+                        *shorthand,
+                        *neg_bracket,
+                        perl_d,
+                    ) else {
                         pos += 1;
                         continue;
                     };
@@ -18984,7 +19104,7 @@ impl CompiledRegex {
                             text[..end]
                                 .chars()
                                 .next_back()
-                                .map(is_perl_word_char)
+                                .map(|ch| is_perl_word_mode(ch, perl_d))
                                 .unwrap_or(false)
                         };
                         let next_word = if end == hay.len() {
@@ -18995,7 +19115,7 @@ impl CompiledRegex {
                             text[end..]
                                 .chars()
                                 .next()
-                                .map(is_perl_word_char)
+                                .map(|ch| is_perl_word_mode(ch, perl_d))
                                 .unwrap_or(false)
                         };
                         if prev_word == next_word {
@@ -23068,5 +23188,104 @@ $x })b"#,
         let r_c2 = cache.get_or_compile(pat, empty).unwrap();
         assert!(r_c2.find_from("ff", 0).is_none());
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn r40_lane3_d_mode_shorthands_and_classes() {
+        struct DefaultUtf8Guard(bool);
+        impl Drop for DefaultUtf8Guard {
+            fn drop(&mut self) {
+                crate::regex_vm::set_default_match_is_utf8(self.0);
+            }
+        }
+        let _guard = DefaultUtf8Guard(crate::regex_vm::is_default_match_utf8());
+        let empty = RegexFlags::default();
+        let u_flag = RegexFlags::from_str("u");
+
+        let count_matches = |pat: &str, flags: RegexFlags, is_utf8: bool| -> usize {
+            crate::regex_vm::set_default_match_is_utf8(is_utf8);
+            let rx = CompiledRegex::compile(pat, flags).unwrap();
+            (0u32..=255)
+                .filter(|&cp| {
+                    let s = char::from_u32(cp).unwrap().to_string();
+                    rx.find_from(&s, 0).is_some()
+                })
+                .count()
+        };
+
+        for (is_utf8, exp_s, exp_big_s, exp_w, exp_big_w) in [
+            (false, 6, 250, 63, 193),
+            (true, 8, 248, 128, 128),
+        ] {
+            for pat in [r"\S", r"[^\s]", r"[\S]", r"\S+", r"(\S)", r"(?i)\S"] {
+                assert_eq!(
+                    count_matches(pat, empty, is_utf8),
+                    exp_big_s,
+                    "pat={pat} utf8={is_utf8}"
+                );
+            }
+            for pat in [r"\s", r"[^\S]", r"[\s]", r"\s+", r"(\s)", r"(?i)\s"] {
+                assert_eq!(
+                    count_matches(pat, empty, is_utf8),
+                    exp_s,
+                    "pat={pat} utf8={is_utf8}"
+                );
+            }
+            for pat in [r"\W", r"[^\w]", r"[\W]", r"\W+", r"(\W)", r"(?i)\W"] {
+                assert_eq!(
+                    count_matches(pat, empty, is_utf8),
+                    exp_big_w,
+                    "pat={pat} utf8={is_utf8}"
+                );
+            }
+            for pat in [r"\w", r"[^\W]", r"[\w]", r"\w+", r"(\w)", r"(?i)\w"] {
+                assert_eq!(
+                    count_matches(pat, empty, is_utf8),
+                    exp_w,
+                    "pat={pat} utf8={is_utf8}"
+                );
+            }
+            for pat in [r"\D", r"[^\d]", r"[\D]", r"\D+", r"(\D)"] {
+                assert_eq!(count_matches(pat, empty, is_utf8), 246, "pat={pat} utf8={is_utf8}");
+            }
+            for pat in [r"\d", r"[^\D]", r"[\d]", r"\d+", r"(\d)"] {
+                assert_eq!(count_matches(pat, empty, is_utf8), 10, "pat={pat} utf8={is_utf8}");
+            }
+            // /u always uses Unicode semantics regardless of default_match_is_utf8.
+            assert_eq!(count_matches(r"\S", u_flag, is_utf8), 248);
+            assert_eq!(count_matches(r"\s", u_flag, is_utf8), 8);
+            assert_eq!(count_matches(r"\W", u_flag, is_utf8), 128);
+            assert_eq!(count_matches(r"\w", u_flag, is_utf8), 128);
+        }
+
+        // Verify implicit-/d shorthands route to Mini or AsciiFast (not UnicodeProp/SingleClass)
+        // so vm_hot.rs delegates non-ASCII matches to vm.rs with default_match_is_utf8 set.
+        for pat in [r"\S", r"\s", r"\W", r"\w", r"[\s]", r"[\w]", r"\S+", r"\s+", r"\W+", r"\w+"] {
+            let rx = CompiledRegex::compile(pat, empty).unwrap();
+            assert!(
+                matches!(rx.backend, RegexBackend::Mini(_) | RegexBackend::AsciiFast { .. }),
+                "expected Mini or AsciiFast for implicit /d {pat}"
+            );
+        }
+
+        // Pat.t [^\S ] checks
+        let rx_ns_sp = CompiledRegex::compile(r"[^\S ]", empty).unwrap();
+        crate::regex_vm::set_default_match_is_utf8(false);
+        assert!(rx_ns_sp.find_from(" ", 0).is_none());
+        assert!(rx_ns_sp.find_from("\t", 0).is_some());
+        assert!(rx_ns_sp.find_from("\u{00A0}", 0).is_none());
+        assert!(rx_ns_sp.find_from("\u{00A1}", 0).is_none());
+        crate::regex_vm::set_default_match_is_utf8(true);
+        assert!(rx_ns_sp.find_from("\u{00A0}", 0).is_some());
+        assert!(rx_ns_sp.find_from("\u{00A1}", 0).is_none());
+
+        // GH #17371 (re/pat.t #989): unterminated backslash wildcard in \p{nv=\\\}.
+        let e = CompiledRegex::compile(r"\p{nv=\\\}(?0)|\337ss|\337ss", empty)
+            .err()
+            .unwrap();
+        assert!(
+            e.contains(r#"Unicode property wildcard not terminated "nv=\\\""#),
+            "got: {e}"
+        );
     }
 }
