@@ -370,7 +370,7 @@ mod tests {
     #[test]
     fn wasm_dealloc_rejects_invalid_pointers() {
         let mut stack_buf = [0u8; 32];
-        let forged = 0x1000usize as *mut u8;
+        let forged = std::ptr::without_provenance_mut::<u8>(0x1000);
         unsafe {
             wasm_dealloc(std::ptr::null_mut(), 32);
             wasm_dealloc(forged, 32);
@@ -418,7 +418,7 @@ mod tests {
 
         // Reject null, forged, untracked stack buffer, and out-of-bounds max_len.
         assert_eq!(wasm_result_copy(std::ptr::null_mut(), full_len), 0);
-        assert_eq!(wasm_result_copy(0x2000usize as *mut u8, full_len), 0);
+        assert_eq!(wasm_result_copy(std::ptr::without_provenance_mut::<u8>(0x2000), full_len), 0);
         let mut stack_buf = [0u8; 64];
         assert_eq!(wasm_result_copy(stack_buf.as_mut_ptr(), stack_buf.len()), 0);
 
