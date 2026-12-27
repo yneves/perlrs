@@ -122,10 +122,58 @@ impl RunConfig {
                 break;
             }
 
-            let chars: Vec<char> = arg[1..].chars().collect();
-            let mut j = 0;
-            while j < chars.len() {
-                let sw = chars[j];
+            let bytes = arg.as_bytes();
+            let mut j = 1usize;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if !b.is_ascii() {
+                    let chars: Vec<char> = arg[1..].chars().collect();
+                    let mut cj = arg[1..j].chars().count();
+                    let mut broke = false;
+                    while cj < chars.len() {
+                        let sw = chars[cj];
+                        if in_perl5opt
+                            && !matches!(
+                                sw,
+                                'C' | 'D' | 'I' | 'M' | 'm' | 'd' | 'U' | 'W' | 'X' | 't' | 'w'
+                            )
+                        {
+                            return Err(format!("Illegal switch in PERL5OPT: -{}", sw));
+                        }
+                        if in_shebang {
+                            let sname = shebang_script.unwrap_or("-e");
+                            if matches!(sw, 'e' | 'f' | 'x' | 'E' | 'S' | 'V') {
+                                return Err(format!(
+                                    "Can't emulate -{} on #! line at {} line 1.",
+                                    sw, sname
+                                ));
+                            }
+                            if matches!(sw, 'm' | 'M') {
+                                return Err(format!(
+                                    "Too late for \"-{}\" option at {} line 1.",
+                                    sw, sname
+                                ));
+                            }
+                        }
+                        if parse_rare_switch_cold(
+                            &mut cfg,
+                            sw,
+                            &chars,
+                            &mut cj,
+                            args,
+                            &mut i,
+                            in_shebang,
+                            shebang_script,
+                            in_perl5opt,
+                        )? {
+                            broke = true;
+                            break;
+                        }
+                    }
+                    let _ = broke;
+                    break;
+                }
+                let sw = b as char;
                 if in_perl5opt
                     && !matches!(
                         sw,
@@ -154,9 +202,9 @@ impl RunConfig {
                         if sw == 'E' {
                             cfg.enable_features = true;
                         }
-                        let rest: String = chars[j + 1..].iter().collect();
+                        let rest = &arg[j + 1..];
                         if !rest.is_empty() {
-                            cfg.eval_exprs.push(rest);
+                            cfg.eval_exprs.push(rest.to_owned());
                         } else {
                             i += 1;
                             if i >= args.len() {
@@ -173,20 +221,76 @@ impl RunConfig {
                         cfg.loop_n = true;
                     }
                     _ => {
-                        if parse_rare_switch_cold(
-                            &mut cfg,
-                            sw,
-                            &chars,
-                            &mut j,
-                            args,
-                            &mut i,
-                            in_shebang,
-                            shebang_script,
-                            in_perl5opt,
-                        )? {
-                            break;
+                        let chars: Vec<char> = arg[1..].chars().collect();
+                        let mut cj = j - 1;
+                        while cj < chars.len() {
+                            let csw = chars[cj];
+                            if in_perl5opt
+                                && !matches!(
+                                    csw,
+                                    'C' | 'D' | 'I' | 'M' | 'm' | 'd' | 'U' | 'W' | 'X' | 't' | 'w'
+                                )
+                            {
+                                return Err(format!("Illegal switch in PERL5OPT: -{}", csw));
+                            }
+                            if in_shebang {
+                                let sname = shebang_script.unwrap_or("-e");
+                                if matches!(csw, 'e' | 'f' | 'x' | 'E' | 'S' | 'V') {
+                                    return Err(format!(
+                                        "Can't emulate -{} on #! line at {} line 1.",
+                                        csw, sname
+                                    ));
+                                }
+                                if matches!(csw, 'm' | 'M') {
+                                    return Err(format!(
+                                        "Too late for \"-{}\" option at {} line 1.",
+                                        csw, sname
+                                    ));
+                                }
+                            }
+                            match csw {
+                                'e' | 'E' => {
+                                    if csw == 'E' {
+                                        cfg.enable_features = true;
+                                    }
+                                    let rest: String = chars[cj + 1..].iter().collect();
+                                    if !rest.is_empty() {
+                                        cfg.eval_exprs.push(rest);
+                                    } else {
+                                        i += 1;
+                                        if i >= args.len() {
+                                            return Err(format!("Missing argument to -{}", csw));
+                                        }
+                                        cfg.eval_exprs.push(args[i].clone());
+                                    }
+                                    break;
+                                }
+                                'n' => cfg.loop_n = true,
+                                'p' => cfg.loop_p = true,
+                                'a' => {
+                                    cfg.autosplit = true;
+                                    cfg.loop_n = true;
+                                }
+                                _ => {
+                                    if parse_rare_switch_cold(
+                                        &mut cfg,
+                                        csw,
+                                        &chars,
+                                        &mut cj,
+                                        args,
+                                        &mut i,
+                                        in_shebang,
+                                        shebang_script,
+                                        in_perl5opt,
+                                    )? {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            cj += 1;
                         }
-                        continue;
+                        break;
                     }
                 }
                 j += 1;
@@ -2401,8 +2505,9 @@ fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &st
     out
 }
 
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn stderr_is_closed(vm: &Vm) -> bool {
     let Some(io_id) = vm.get_std_io(SymId::STDERR) else {
         return true;
@@ -2642,7 +2747,7 @@ fn cli_show_info_cold(cfg: &RunConfig) -> i32 {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
 fn cli_flush_stdio_cold(vm: &mut Vm) {
     vm.heap.flush_all_io();
     crate::platform::os_flush_stdio();

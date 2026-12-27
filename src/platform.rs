@@ -14,7 +14,7 @@ mod time_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn unix_time_secs() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -53,7 +53,7 @@ mod time_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn process_id() -> i64 {
         std::process::id() as i64
     }
@@ -79,7 +79,7 @@ mod time_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn unix_time_secs() -> i64 {
         (now_ms() / 1000.0).floor() as i64
     }
@@ -111,7 +111,7 @@ mod time_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn process_id() -> i64 {
         1
     }
@@ -189,7 +189,7 @@ mod posix_imp {
 
         impl SigAction {
             #[inline(never)]
-            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
             pub const fn new(handler: usize, flags: i32) -> Self {
                 Self {
                     sa_handler: handler,
@@ -208,7 +208,7 @@ mod posix_imp {
 
         impl TimeVal {
             #[inline(never)]
-            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
             pub fn from_micros(us: u64) -> Self {
                 Self {
                     tv_sec: (us / 1_000_000).min(i64::MAX as u64) as i64,
@@ -225,7 +225,7 @@ mod posix_imp {
 
         impl FdSet {
             #[inline(never)]
-            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
             pub const fn zeroed() -> Self {
                 Self { fds_bits: [0; 32] }
             }
@@ -256,7 +256,7 @@ mod posix_imp {
         }
 
         #[inline(never)]
-        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         pub unsafe fn errno_ptr() -> *mut i32 {
             __error()
         }
@@ -323,7 +323,7 @@ mod posix_imp {
 
         impl SigAction {
             #[inline(never)]
-            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
             pub const fn new(handler: usize, flags: i32) -> Self {
                 Self {
                     sa_handler: handler,
@@ -343,7 +343,7 @@ mod posix_imp {
 
         impl TimeVal {
             #[inline(never)]
-            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
             pub fn from_micros(us: u64) -> Self {
                 Self {
                     tv_sec: (us / 1_000_000).min(isize::MAX as u64) as isize,
@@ -362,7 +362,7 @@ mod posix_imp {
 
         impl FdSet {
             #[inline(never)]
-            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
             pub const fn zeroed() -> Self {
                 Self { fds_bits: [0; WORDS] }
             }
@@ -395,7 +395,7 @@ mod posix_imp {
         }
 
         #[inline(never)]
-        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         pub unsafe fn errno_ptr() -> *mut i32 {
             __errno_location()
         }
@@ -458,7 +458,7 @@ mod posix_imp {
     static PENDING_SIGNALS: AtomicU64 = AtomicU64::new(0);
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     extern "C" fn rust_sig_handler(sig: i32) {
         if sig > 0 && (sig as u32) < 64 {
             PENDING_SIGNALS.fetch_or(1u64 << (sig as u32), Ordering::SeqCst);
@@ -466,7 +466,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_last_errno() -> i32 {
         unsafe { *abi::errno_ptr() }
     }
@@ -492,7 +492,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_strerror(errno: i32) -> String {
         let msg = std::io::Error::from_raw_os_error(errno).to_string();
         if let Some((prefix, _)) = msg.rsplit_once(" (os error ") {
@@ -502,7 +502,7 @@ mod posix_imp {
         }
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn os_flush_stdio() {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
@@ -512,7 +512,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_fork() -> Result<i32, i32> {
         os_flush_stdio();
         let pid = unsafe { fork() };
@@ -527,7 +527,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_waitpid(pid: i32, flags: i32) -> Result<(i32, i32), i32> {
         let mut status: i32 = 0;
         let ret = unsafe { waitpid(pid, &mut status, flags) };
@@ -539,7 +539,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_pipe() -> Result<(i32, i32), i32> {
         let mut fds = [0i32; 2];
         if unsafe { pipe(fds.as_mut_ptr()) } < 0 {
@@ -551,7 +551,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_dup(oldfd: i32) -> Result<i32, i32> {
         let fd = unsafe { dup(oldfd) };
         if fd < 0 {
@@ -573,7 +573,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_set_cloexec(fd: i32, cloexec: bool) {
         const F_SETFD: i32 = 2;
         const FD_CLOEXEC: i32 = 1;
@@ -603,7 +603,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_kill(pid: i32, sig: i32) -> Result<(), i32> {
         if unsafe { kill(pid, sig) } < 0 {
             Err(os_last_errno())
@@ -613,13 +613,13 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_alarm(secs: u32) -> u32 {
         unsafe { alarm(secs) }
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_install_sig_handler(sig: i32, ignore: bool, default: bool) -> Result<(), i32> {
         let handler = if default {
             SIG_DFL
@@ -642,7 +642,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn take_pending_signals() -> u64 {
         PENDING_SIGNALS.swap(0, Ordering::SeqCst)
     }
@@ -654,7 +654,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn sig_name_to_num(name: &str) -> Option<i32> {
         let trimmed = name.trim();
         if let Ok(n) = trimmed.parse::<i32>() {
@@ -700,7 +700,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn sig_num_to_name(num: i32) -> Option<&'static str> {
         Some(match num {
             0 => "ZERO",
@@ -738,7 +738,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn encode_fd_set(slice: &[u8], max_fd: usize) -> abi::FdSet {
         let mut set = abi::FdSet::zeroed();
         let nbytes = max_fd.min(1024).div_ceil(8).min(slice.len());
@@ -782,7 +782,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn decode_fd_set(set: &abi::FdSet, slice: &mut [u8], max_fd: usize) {
         #[cfg(target_endian = "little")]
         {
@@ -888,7 +888,7 @@ mod posix_imp {
             }
 
             #[inline(never)]
-            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+            #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
             fn reset(&mut self, cur_pid: i32, cur_epoch: u64) -> bool {
                 if self.kq >= 0 && self.pid == cur_pid {
                     unsafe {
@@ -928,7 +928,7 @@ mod posix_imp {
         }
 
         #[inline(never)]
-        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         fn read_mask_words(slice: Option<&[u8]>, max_fd: usize) -> [u64; 8] {
             let mut words = [0u64; 8];
             let Some(s) = slice else {
@@ -963,7 +963,7 @@ mod posix_imp {
         }
 
         #[inline(never)]
-        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         pub fn try_select_kqueue(
             max_fd: usize,
             r: Option<&mut [u8]>,
@@ -1167,7 +1167,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_select(
         nfds: i32,
         mut r: Option<&mut [u8]>,
@@ -1244,7 +1244,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_open_fd(path: &str, flags: i32, mode: u32) -> Result<i32, i32> {
         let cpath = CString::new(path).map_err(|_| 22)?;
         let fd = unsafe { open(cpath.as_ptr(), flags, mode) };
@@ -1277,7 +1277,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_lseek_fd(fd: i32, offset: i64, whence: i32) -> Result<u64, i32> {
         let pos = unsafe { lseek(fd, offset, whence) };
         if pos < 0 {
@@ -1288,7 +1288,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_close_fd(fd: i32) -> Result<(), i32> {
         notify_fd_changed();
         if unsafe { close(fd) } < 0 {
@@ -1317,7 +1317,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getsockopt_int(fd: i32, level: i32, optname: i32) -> Result<i32, i32> {
         let mut val: i32 = 0;
         let mut len: u32 = std::mem::size_of::<i32>() as u32;
@@ -1512,7 +1512,7 @@ mod posix_imp {
     const ENOSYS_ERR: i32 = 38;
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_last_errno() -> i32 {
         ENOSYS_ERR
     }
@@ -1523,7 +1523,7 @@ mod posix_imp {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_strerror(errno: i32) -> String {
         let msg = std::io::Error::from_raw_os_error(errno).to_string();
         if let Some((prefix, _)) = msg.rsplit_once(" (os error ") {
@@ -1535,12 +1535,12 @@ mod posix_imp {
 
     #[cfg(target_arch = "wasm32")]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_strerror(errno: i32) -> String {
         format!("OS error {errno}")
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
     pub fn os_flush_stdio() {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1551,25 +1551,25 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_fork() -> Result<i32, i32> {
         Err(ENOSYS_ERR)
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_waitpid(_pid: i32, _flags: i32) -> Result<(i32, i32), i32> {
         Err(ENOSYS_ERR)
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_pipe() -> Result<(i32, i32), i32> {
         Err(ENOSYS_ERR)
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_dup(_oldfd: i32) -> Result<i32, i32> {
         Err(ENOSYS_ERR)
     }
@@ -1580,7 +1580,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_set_cloexec(_fd: i32, _cloexec: bool) {}
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
@@ -1594,25 +1594,25 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_kill(_pid: i32, _sig: i32) -> Result<(), i32> {
         Err(ENOSYS_ERR)
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_alarm(_secs: u32) -> u32 {
         0
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_install_sig_handler(_sig: i32, _ignore: bool, _default: bool) -> Result<(), i32> {
         Err(ENOSYS_ERR)
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn take_pending_signals() -> u64 {
         0
     }
@@ -1624,19 +1624,19 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn sig_name_to_num(_name: &str) -> Option<i32> {
         None
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn sig_num_to_name(_num: i32) -> Option<&'static str> {
         None
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_select(
         _nfds: i32,
         _r: Option<&mut [u8]>,
@@ -1658,7 +1658,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_open_fd(_path: &str, _flags: i32, _mode: u32) -> Result<i32, i32> {
         Err(ENOSYS_ERR)
     }
@@ -1674,7 +1674,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_lseek_fd(_fd: i32, _offset: i64, _whence: i32) -> Result<u64, i32> {
         Err(ENOSYS_ERR)
     }
@@ -1683,7 +1683,7 @@ mod posix_imp {
     pub fn notify_fd_changed() {}
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_close_fd(_fd: i32) -> Result<(), i32> {
         Err(ENOSYS_ERR)
     }
@@ -1694,7 +1694,7 @@ mod posix_imp {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn os_getsockopt_int(_fd: i32, _level: i32, _optname: i32) -> Result<i32, i32> {
         Err(ENOSYS_ERR)
     }

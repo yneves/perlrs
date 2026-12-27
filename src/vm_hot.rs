@@ -123,7 +123,7 @@ impl VmHotExt for Vm {
                 };
                 let warn_flag_on = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
                 let next_call_lvalue = self.next_call_lvalue;
-                let has_deleted_bindings = !self.deleted_call_bindings.is_empty();
+                let has_deleted_bindings = self.has_deleted_call_bindings();
                 let has_qr_interp_closures = self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty());
                 let frames = &mut self.frames;
                 let regs_all = &mut self.regs;
@@ -3311,7 +3311,7 @@ impl VmHotExt for Vm {
                         if !self.db_sub_active
                             && !self.next_call_lvalue
                             && !self.has_sig_handlers
-                            && self.deleted_call_bindings.is_empty()
+                            && !self.has_deleted_call_bindings()
                             && self.frames.len() < MAX_CALL_DEPTH
                             && pkg != self.utf8_sym
                             && pkg != self.re_sym
@@ -3496,7 +3496,7 @@ impl VmHotExt for Vm {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 fn vm_actually_may_write_arg_lvalue_cold(vm: &Vm) -> bool {
     for entry in &vm.native_entries {
@@ -3853,7 +3853,7 @@ fn exec_outer_return_cold(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 fn exec_outer_err_unwind_cold(vm: &mut Vm, stop_depth: usize, err: String) -> Option<VmResult<Value>> {
     if err.starts_with("\x00EXIT:") {
@@ -3978,7 +3978,7 @@ fn exec_outer_slow_dispatch_cold(
             }
         }
         Op::CallNamed { dst, name, pkg, ctx }
-            if !vm.db_sub_active && vm.deleted_call_bindings.is_empty() =>
+            if !vm.db_sub_active && !vm.has_deleted_call_bindings() =>
         {
             match exec_outer_call_named_cold(vm, fidx, ip, dst, name, pkg, ctx) {
                 Ok(true) => return None,
@@ -4085,7 +4085,7 @@ fn exec_outer_slow_dispatch_cold(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[cfg_attr(target_os = "linux", link_section = ".text.cold")]
 #[allow(clippy::too_many_arguments)]
 fn try_jump_float_jit_cold(
@@ -5459,7 +5459,7 @@ fn fast_bless_const(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn try_array_to_list_call_lvalues_cold(
     vm: &mut Vm,
     fidx: usize,
@@ -5813,7 +5813,7 @@ fn should_warn_uninit_num_cmp_cold(vm: &Vm, fidx: usize) -> bool {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn try_num_eq_suppress_uninit_cold(
     vm: &mut Vm,
     fidx: usize,
@@ -11426,7 +11426,7 @@ fn compile_anchored_ascii_filter(pat: &str, extended: bool) -> Option<[u64; 2]> 
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_maybe_utf8_latin1_heap_key(heap: &Heap, kid: GcId) -> bool {
     heap.slot(kid).is_some_and(|s| {
         let ast = s.header.ascii_state();
