@@ -5524,10 +5524,11 @@ fn tm_like(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         rx.find_from(&got, 0).is_some()
     } else {
         let pat = rx_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-        vm.regex_cache
-            .get_or_compile(&pat, crate::regex_engine::RegexFlags::default())
-            .map(|r| r.find_from(&got, 0).is_some())
-            .unwrap_or(false)
+        match vm.get_or_compile_regex_cached(&pat, crate::regex_engine::RegexFlags::default()) {
+            Ok(r) => r.find_from(&got, 0).is_some(),
+            Err(e) if Vm::is_fatal_budget_err(&e) => return Err(e),
+            Err(_) => false,
+        }
     };
     tm_emit(vm, matched, &name)
 }
@@ -5544,10 +5545,11 @@ fn tm_unlike(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         rx.find_from(&got, 0).is_some()
     } else {
         let pat = rx_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-        vm.regex_cache
-            .get_or_compile(&pat, crate::regex_engine::RegexFlags::default())
-            .map(|r| r.find_from(&got, 0).is_some())
-            .unwrap_or(false)
+        match vm.get_or_compile_regex_cached(&pat, crate::regex_engine::RegexFlags::default()) {
+            Ok(r) => r.find_from(&got, 0).is_some(),
+            Err(e) if Vm::is_fatal_budget_err(&e) => return Err(e),
+            Err(_) => false,
+        }
     };
     tm_emit(vm, !matched, &name)
 }

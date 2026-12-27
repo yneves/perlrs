@@ -1912,13 +1912,44 @@ fn call_builtin_rest(
             if is_stdin && vm.capture_stdout.is_none() {
                 let _ = vm.sysops.close_fd(0);
             }
+            let old_io_bytes = match vm.heap.get(io_id) {
+                Some(HeapObj::Io(io)) => io.in_memory_bytes(),
+                _ => 0,
+            };
             let sync = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
                 io.close_io()
             } else {
                 None
             };
+            if old_io_bytes != 0 {
+                vm.heap.record_container_delta(old_io_bytes, 0);
+            }
             if let Some((cell_id, buf)) = sync {
-                let data = raw_bytes_to_perl_str(&buf);
+                let data = if buf.is_ascii() {
+                    if let Err(e) = vm
+                        .check_str_budget(buf.len())
+                        .and_then(|()| vm.check_heap_budget_add(buf.capacity()))
+                    {
+                        drop(buf);
+                        vm.heap.release_id(cell_id);
+                        return Err(e);
+                    }
+                    // SAFETY: All bytes are valid 7-bit ASCII (hence valid UTF-8); moves `buf` with zero copy.
+                    unsafe { String::from_utf8_unchecked(buf) }
+                } else {
+                    let est_len = buf
+                        .len()
+                        .saturating_add(buf.iter().filter(|&&b| b >= 0x80).count());
+                    if let Err(e) = vm
+                        .check_str_budget(est_len)
+                        .and_then(|()| vm.check_heap_budget_add(buf.capacity().saturating_add(est_len)))
+                    {
+                        drop(buf);
+                        vm.heap.release_id(cell_id);
+                        return Err(e);
+                    }
+                    raw_bytes_to_perl_str(&buf)
+                };
                 let sv = vm.heap.alloc_str(data);
                 vm.heap.cell_set(cell_id, sv);
                 vm.heap.release(sv);
@@ -3827,7 +3858,7 @@ fn call_builtin_rest(
                         } else if rx.pattern == "^" && !rx.flags.multiline {
                             let mut fl = rx.flags;
                             fl.multiline = true;
-                            let mrx = vm.regex_cache.get_or_compile("^", fl)?;
+                            let mrx = vm.get_or_compile_regex_cached("^", fl)?;
                             let mut mctx = vm.make_match_context();
                             let out = split_regex_vals(&mrx, &text, limit, &mut mctx, split_max_parts)?;
                             if mctx.fallback_bytes_added != 0 {
@@ -7305,7 +7336,23 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
         if let Some(proj) = io.in_memory_projected_len(slice.len()) {
             vm.check_str_budget(proj)?;
-            vm.check_heap_budget_add(proj.saturating_sub(old_io_bytes))?;
+            let is_sparse_seek = match &io.inner {
+                IoInner::InMemoryRw(cursor, _) => {
+                    let cur_len = cursor.get_ref().len();
+                    proj.saturating_sub(cur_len) > slice.len() && proj > 64 * 1024
+                }
+                _ => false,
+            };
+            let next_io_cap = if proj > old_io_bytes {
+                if is_sparse_seek {
+                    proj
+                } else {
+                    proj.checked_next_power_of_two().unwrap_or(proj)
+                }
+            } else {
+                old_io_bytes
+            };
+            vm.check_heap_budget_add(next_io_cap.saturating_sub(old_io_bytes))?;
         }
     }
     let sysops = std::sync::Arc::clone(&vm.sysops);
@@ -8244,7 +8291,23 @@ fn builtin_send(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
         if let Some(proj) = io.in_memory_projected_len(bytes.len()) {
             vm.check_str_budget(proj)?;
-            vm.check_heap_budget_add(proj.saturating_sub(old_io_bytes))?;
+            let is_sparse_seek = match &io.inner {
+                IoInner::InMemoryRw(cursor, _) => {
+                    let cur_len = cursor.get_ref().len();
+                    proj.saturating_sub(cur_len) > bytes.len() && proj > 64 * 1024
+                }
+                _ => false,
+            };
+            let next_io_cap = if proj > old_io_bytes {
+                if is_sparse_seek {
+                    proj
+                } else {
+                    proj.checked_next_power_of_two().unwrap_or(proj)
+                }
+            } else {
+                old_io_bytes
+            };
+            vm.check_heap_budget_add(next_io_cap.saturating_sub(old_io_bytes))?;
         }
     }
     let sysops = std::sync::Arc::clone(&vm.sysops);
@@ -8874,6 +8937,20 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
         }
         // In-memory scalar reference: `open my $fh, '<', \$str` / `'>'` / `'+<'` / `'+>'` / `'+>>'`
+        let read_cell_raw_checked = |vm: &Vm, cid: GcId| -> VmResult<Vec<u8>> {
+            let cv = vm.heap.cell_get(cid);
+            if let Some(sid) = cv.as_heap() {
+                if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
+                    vm.check_str_budget(s.len())?;
+                    vm.check_heap_budget_add(s.len())?;
+                    return Ok(perl_str_to_raw_bytes(s, false));
+                }
+            }
+            let cow = cv.to_perl_string(&vm.heap, &vm.interner);
+            vm.check_str_budget(cow.len())?;
+            vm.check_heap_budget_add(cow.len())?;
+            Ok(perl_str_to_raw_bytes(&cow, false))
+        };
         if matches!(base_mode, "+<" | "+>" | "+>>") {
             let init_bytes = if base_mode == "+>" {
                 let empty = vm.heap.alloc_str(String::new());
@@ -8881,17 +8958,33 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 vm.heap.release(empty);
                 Vec::new()
             } else {
-                let existing = vm
-                    .heap
-                    .cell_get(cell_id)
-                    .to_perl_string(&vm.heap, &vm.interner)
-                    .into_owned();
-                perl_str_to_raw_bytes(&existing, false)
+                match read_cell_raw_checked(vm, cell_id) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if target_owned {
+                            vm.heap.release(target_val);
+                        }
+                        return Err(e);
+                    }
+                }
             };
             let pos = if base_mode == "+>>" { init_bytes.len() as u64 } else { 0 };
             vm.heap.retain_id(cell_id);
             IoObj::from_in_memory_rw(init_bytes, pos, Some(cell_id))
         } else if base_mode.starts_with('>') {
+            let init_bytes = if base_mode == ">>" {
+                match read_cell_raw_checked(vm, cell_id) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        if target_owned {
+                            vm.heap.release(target_val);
+                        }
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
             if base_mode == ">" {
                 let empty = vm.heap.alloc_str(String::new());
                 vm.heap.cell_set(cell_id, empty);
@@ -8899,25 +8992,21 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
             vm.heap.retain_id(cell_id);
             let mut io = IoObj::from_in_memory_write(Some(cell_id));
-            if base_mode == ">>" {
-                let existing = vm
-                    .heap
-                    .cell_get(cell_id)
-                    .to_perl_string(&vm.heap, &vm.interner)
-                    .into_owned();
-                io.inner = IoInner::InMemoryWrite(
-                    perl_str_to_raw_bytes(&existing, false),
-                    Some(cell_id),
-                );
+            if let Some(bytes) = init_bytes {
+                io.inner = IoInner::InMemoryWrite(bytes, Some(cell_id));
             }
             io
         } else {
-            let content = vm
-                .heap
-                .cell_get(cell_id)
-                .to_perl_string(&vm.heap, &vm.interner)
-                .into_owned();
-            IoObj::from_in_memory_read(perl_str_to_raw_bytes(&content, false))
+            let bytes = match read_cell_raw_checked(vm, cell_id) {
+                Ok(b) => b,
+                Err(e) => {
+                    if target_owned {
+                        vm.heap.release(target_val);
+                    }
+                    return Err(e);
+                }
+            };
+            IoObj::from_in_memory_read(bytes)
         }
     } else if args.len() >= 3 && !target_val.is_defined(&vm.heap) {
         // 3-arg `open my $fh, "+>"/"+<"/"+>>", undef` -> anonymous unlinked temporary file (0o600, O_EXCL)

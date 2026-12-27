@@ -2342,3 +2342,187 @@ fn final_closure_v2_eval_sigils_dyn_regex_steps_indexed_stash_and_inmem_seek_g24
         );
     }
 }
+
+#[test]
+fn final_closure_v2_r2_eval_escapes_posix_rx_empty_rx_linear_eval_and_inmem_io_g30_to_g34() {
+    // G30: Eval pre-lex estimator bounds dense backslash escape sequences (\F, \u, \l, \U, \L, \Q).
+    for (label, code) in [
+        ("eval_foldcase_escape", r#"eval('"' . ('\F' x 330000) . '"'); die "DONE:$@\n";"#),
+        ("eval_ucfirst_escape", r#"eval('"' . ('\u' x 330000) . '"'); die "DONE:$@\n";"#),
+        ("eval_quotemeta_escape", r#"eval('"' . ('\Q' x 330000) . '"'); die "DONE:$@\n";"#),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G30 {label} bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G30 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G31: POSIX Unicode classes ([:alpha:], etc.) under /u are bounded in both step cost and estimated_bytes.
+    {
+        let code = r#"for my $i (1..2000) { "a" =~ /[[:alpha:]]{5}$i/u; } die "DONE\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G31 POSIX regex loop bypassed step budget");
+        assert!(
+            run.stderr.contains("Execution step limit exceeded"),
+            "G31 POSIX regex loop unexpected stderr={}",
+            run.stderr
+        );
+    }
+    {
+        let code = r#"my @r; for my $i (1..200) { push @r, qr/[[:alpha:]]{5}$i/u; } die "DONE=" . scalar(@r) . "\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G31 retained POSIX qr// bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory")
+                || run.stderr.contains("Execution step limit exceeded"),
+            "G31 retained POSIX qr// unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G32: Empty-pattern //g reuse caches via RegexCache (fast) and Test::More::like/unlike charge step budget.
+    {
+        let t0 = std::time::Instant::now();
+        let code = r#"my $x = "a" x 20; $x =~ /\p{L}{20}/; for (1..4000) { $x =~ //g; } print "OK\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(run.exit_code, 0, "G32 cached empty-pattern //g failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OK\n");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "G32 empty-pattern //g recompiled on every iteration: elapsed={elapsed:?}"
+        );
+    }
+    for (label, fn_name) in [("tm_like", "like"), ("tm_unlike", "unlike")] {
+        let code = format!(
+            r#"use Test::More; for my $i (1..4000) {{ {fn_name}("a", "\\p{{L}}{{20}}$i"); }} die "DONE\n";"#
+        );
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G32 {label} bypassed step budget");
+        assert!(
+            run.stderr.contains("Execution step limit exceeded"),
+            "G32 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+    {
+        let code = r#"for my $i (1..4000) { "a" =~ /(??{ "\\p{L}{20}$i" })/; } die "DONE\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G32 postponed (??{{}}) regex bypassed step budget");
+        assert!(
+            run.stderr.contains("Execution step limit exceeded"),
+            "G32 postponed (??{{}}) unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G33: Eval stash/proto lookup stays O(|code|) for dense package+ident and <=256 stash + 200KB comment cases.
+    {
+        let t0 = std::time::Instant::now();
+        let code = r#"
+            for my $i (1..300) { no strict "refs"; *{"f_$i"} = sub {}; }
+            my $src = join(" ", map { "package P$_; " } 1..1500) . join(" ", map { "id$_();" } 1..1500);
+            for (1..20) { eval $src; }
+            print "OK\n";
+        "#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(run.exit_code, 0, "G33 dense package+ident eval failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OK\n");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "G33 dense package+ident eval regressed to O(|code|^2): elapsed={elapsed:?}"
+        );
+    }
+    {
+        let t0 = std::time::Instant::now();
+        let code = r##"
+            for my $i (1..240) { no strict "refs"; *{"f_$i"} = sub {}; }
+            my $src = "# " . ("a" x 200000) . "\n1;";
+            for (1..50) { eval $src; }
+            print "OK\n";
+        "##;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(run.exit_code, 0, "G33 240-stash 200KB comment eval failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OK\n");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "G33 240-stash 200KB comment eval regressed to O(S*|code|): elapsed={elapsed:?}"
+        );
+    }
+
+    // G34: In-memory scalar-ref open/close/InMemoryRw/syswrite obey 32 MiB sandbox budget before allocating.
+    for (label, code) in [
+        (
+            "open_read_over_budget",
+            r#"my $f1 = "a" x (15*1024*1024); my $f2 = "b" x (14*1024*1024); open my $fh, "<", \$f1 or die $!; die "DONE\n";"#,
+        ),
+        (
+            "open_append_over_budget",
+            r#"my $f1 = "a" x (15*1024*1024); my $f2 = "b" x (14*1024*1024); open my $fh, ">>", \$f1 or die $!; die "DONE\n";"#,
+        ),
+        (
+            "inmem_rw_seq_prints_over_budget",
+            r#"my $buf = ""; open my $fh, "+>", \$buf or die $!; my $c = "a" x (1024*1024); for (1..25) { print $fh $c; } die "DONE\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G34 {label} bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G34 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+    // G34 close: 12 MiB live + seek 15 MiB + syswrite + close succeeds cleanly without double-buffer OOM.
+    {
+        let code = r#"my $f = "a" x (12*1024*1024); my $b = ""; open my $fh, "+>", \$b or die $!; seek($fh, 15*1024*1024, 0); syswrite($fh, "x"); close($fh); print "OK:", length($b), "\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G34 zero-copy close failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, format!("OK:{}\n", 15 * 1024 * 1024 + 1));
+    }
+}

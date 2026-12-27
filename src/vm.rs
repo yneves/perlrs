@@ -3083,10 +3083,11 @@ impl Vm {
         }
         if self.heap.max_heap_bytes != 0 {
             // Bound transient lex/parse/compile amplification (Tokens + AST + bytecode +
-            // closure subs + qw/list items + interpolated `$`/`@` sigils can expand sharply
-            // on dense token sequences) before allocating token/AST vectors.
+            // closure subs + qw/list items + interpolated `$`/`@` sigils + backslash escapes
+            // like `\F`/`\u`/`\l`/`\U`/`\L`/`\Q`) before allocating token/AST vectors.
             let mut stmt_or_block = 0usize;
             let mut sigil_ops = 0usize;
+            let mut esc_ops = 0usize;
             let mut sep_tokens = 0usize;
             let mut prev_ws = true;
             for &b in code.as_bytes() {
@@ -3095,6 +3096,9 @@ impl Vm {
                     prev_ws = false;
                 } else if b == b'$' || b == b'@' {
                     sigil_ops += 1;
+                    prev_ws = false;
+                } else if b == b'\\' {
+                    esc_ops += 1;
                     prev_ws = false;
                 } else if b == b',' {
                     sep_tokens += 1;
@@ -3113,53 +3117,126 @@ impl Vm {
                 .saturating_mul(48)
                 .saturating_add(stmt_or_block.saturating_mul(256))
                 .saturating_add(sigil_ops.saturating_mul(320))
+                .saturating_add(esc_ops.saturating_mul(448))
                 .saturating_add(sep_tokens.saturating_mul(128));
             self.check_heap_budget_add(compile_peak)?;
         }
         let mut extra_subs = Vec::new();
         let mut existing_protos: Vec<(SymId, SymId, String)> = Vec::new();
         let core_sub_aliases: Vec<(String, String)>;
-        if self.stashes.len() <= 256 && self.sub_proto_cache.len() <= 256 {
-            for (&(spkg, sname), &gid) in &self.stashes {
-                if matches!(self.heap.get(gid), Some(HeapObj::Glob(g)) if g.code.is_some()) {
-                    let s = self.interner.resolve(sname);
-                    if !code.contains(s) {
-                        continue;
+        {
+            // Strict O(|code|) single-pass lexical-package indexed lookup so neither
+            // large stash tables nor dense `package` + bare-ident strings can trigger
+            // O(S * |code|) or O(|code|^2) CPU stalls.
+            let mut cur_pkg = pkg;
+            let mut pkg_stack: Vec<SymId> = Vec::new();
+            let mut seen_bare: HashSet<(SymId, &str, bool)> = HashSet::default();
+            let mut seen_qual: HashSet<(&str, &str, bool)> = HashSet::default();
+            let mut seen_extra: HashSet<String> = HashSet::default();
+            let mut seen_proto: HashSet<(SymId, SymId)> = HashSet::default();
+            let mut aliases: Vec<(String, String)> = Vec::new();
+            let mut check_pair =
+                |spkg: SymId, sname: SymId, bare_s: &str, qual_p: Option<&str>, has_paren: bool| {
+                    if let Some(&gid) = self.stashes.get(&(spkg, sname)) {
+                        if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                            if let Some(cv) = g.code {
+                                if spkg == pkg || spkg == SymId::MAIN {
+                                    if seen_extra.insert(bare_s.to_owned()) {
+                                        extra_subs.push(bare_s.to_owned());
+                                    }
+                                }
+                                if let Some(p_str) = qual_p {
+                                    let full = format!("{}::{}", p_str, bare_s);
+                                    if seen_extra.insert(full.clone()) {
+                                        extra_subs.push(full);
+                                    }
+                                }
+                                if has_paren {
+                                    if let Some(cid) = cv.as_heap() {
+                                        if let Some(HeapObj::Closure { func_id, .. }) =
+                                            self.heap.get(cid)
+                                        {
+                                            if *func_id != u32::MAX
+                                                && (*func_id & 0x8000_0000) != 0
+                                            {
+                                                let nidx = (*func_id & 0x7FFF_FFFF) as usize;
+                                                if let Some(SubEntry::CoreSub(core_sym)) =
+                                                    self.native_entries.get(nidx)
+                                                {
+                                                    let core_word =
+                                                        self.interner.resolve(*core_sym);
+                                                    let eff_proto =
+                                                        crate::builtins::core_keyword_proto(
+                                                            core_word,
+                                                        )
+                                                        .flatten()
+                                                        .or(match core_word {
+                                                            "defined" => Some(";$"),
+                                                            "delete" | "exists" => Some("$"),
+                                                            "select" => Some(";$$$$"),
+                                                            "split" => Some(";$$$"),
+                                                            _ => None,
+                                                        });
+                                                    if let Some(proto) = eff_proto {
+                                                        if seen_proto.insert((spkg, sname)) {
+                                                            existing_protos.push((
+                                                                spkg,
+                                                                sname,
+                                                                proto.to_owned(),
+                                                            ));
+                                                        }
+                                                        let p_str = self.interner.resolve(spkg);
+                                                        aliases.push((
+                                                            format!("{}::{}", p_str, bare_s),
+                                                            core_word.to_owned(),
+                                                        ));
+                                                        aliases.push((
+                                                            bare_s.to_owned(),
+                                                            core_word.to_owned(),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if spkg == pkg || spkg == SymId::MAIN {
-                        extra_subs.push(s.to_owned());
+                    if let Some(pr) = self.sub_proto_cache.get(&(spkg, sname)) {
+                        if seen_proto.insert((spkg, sname)) {
+                            existing_protos.push((spkg, sname, pr.clone()));
+                        }
                     }
-                    let p = self.interner.resolve(spkg);
-                    if code.contains(p) {
-                        extra_subs.push(format!("{}::{}", p, s));
-                    }
-                }
-            }
-            if !self.sub_proto_cache.is_empty() {
-                existing_protos = self
-                    .sub_proto_cache
-                    .iter()
-                    .filter(|(&(_, s), _)| code.contains(self.interner.resolve(s)))
-                    .map(|(&(p, s), pr)| (p, s, pr.clone()))
-                    .collect();
-            }
-            core_sub_aliases = self.collect_eval_core_sub_protos(code, &mut existing_protos);
-        } else {
-            // O(|code|) indexed lookup when stash/proto tables are large so repeated
-            // evals cannot trigger O(S * E) linear stash scans.
-            let mut cand_pkgs: Vec<SymId> = vec![pkg];
-            if pkg != SymId::MAIN {
-                cand_pkgs.push(SymId::MAIN);
-            }
-            let mut bare_idents: Vec<&str> = Vec::new();
-            let mut qual_idents: Vec<(&str, &str)> = Vec::new();
-            let mut seen_bare: HashSet<&str> = HashSet::default();
-            let mut seen_qual: HashSet<(&str, &str)> = HashSet::default();
+                };
             let bytes = code.as_bytes();
             let mut idx = 0usize;
             while idx < bytes.len() {
                 let b = bytes[idx];
-                if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
+                if b == b'#' {
+                    let prev = if idx == 0 { b'\n' } else { bytes[idx - 1] };
+                    if prev.is_ascii_whitespace()
+                        || matches!(prev, b';' | b'{' | b'}' | b'(' | b')' | b',')
+                    {
+                        while idx < bytes.len() && bytes[idx] != b'\n' {
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                    idx += 1;
+                } else if b == b'{' {
+                    pkg_stack.push(cur_pkg);
+                    idx += 1;
+                } else if b == b'}' {
+                    if let Some(saved) = pkg_stack.pop() {
+                        cur_pkg = saved;
+                    }
+                    idx += 1;
+                } else if b.is_ascii_alphabetic()
+                    || b == b'_'
+                    || b >= 0x80
+                    || (b == b':' && idx + 1 < bytes.len() && bytes[idx + 1] == b':')
+                {
                     let start = idx;
                     while idx < bytes.len() {
                         let c = bytes[idx];
@@ -3192,92 +3269,50 @@ impl Vm {
                         }
                         if j > ps {
                             let pname = &code[ps..j];
-                            if let Some(psym) = self.interner.get(pname) {
-                                if !cand_pkgs.contains(&psym) {
-                                    cand_pkgs.push(psym);
-                                }
-                            }
+                            cur_pkg = self.interner.get(pname).unwrap_or(SymId::MAIN);
+                            idx = j;
                         }
-                    } else if let Some((p_part, s_part)) = tok.rsplit_once("::") {
-                        if !p_part.is_empty() && !s_part.is_empty() && seen_qual.insert((p_part, s_part)) {
-                            qual_idents.push((p_part, s_part));
+                    } else {
+                        let mut k = idx;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
                         }
-                        if !s_part.is_empty() && seen_bare.insert(s_part) {
-                            bare_idents.push(s_part);
-                        }
-                    } else if seen_bare.insert(tok) {
-                        bare_idents.push(tok);
-                    }
-                } else {
-                    idx += 1;
-                }
-            }
-            let mut seen_extra: HashSet<String> = HashSet::default();
-            let mut seen_proto: HashSet<(SymId, SymId)> = HashSet::default();
-            let mut aliases: Vec<(String, String)> = Vec::new();
-            let mut check_pair = |spkg: SymId, sname: SymId, bare_s: &str, qual_p: Option<&str>| {
-                if let Some(&gid) = self.stashes.get(&(spkg, sname)) {
-                    if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
-                        if let Some(cv) = g.code {
-                            if spkg == pkg || spkg == SymId::MAIN {
-                                if seen_extra.insert(bare_s.to_owned()) {
-                                    extra_subs.push(bare_s.to_owned());
-                                }
-                            }
-                            if let Some(p_str) = qual_p {
-                                let full = format!("{}::{}", p_str, bare_s);
-                                if seen_extra.insert(full.clone()) {
-                                    extra_subs.push(full);
-                                }
-                            }
-                            if let Some(cid) = cv.as_heap() {
-                                if let Some(HeapObj::Closure { func_id, .. }) = self.heap.get(cid) {
-                                    if *func_id != u32::MAX && (*func_id & 0x8000_0000) != 0 {
-                                        let nidx = (*func_id & 0x7FFF_FFFF) as usize;
-                                        if let Some(SubEntry::CoreSub(core_sym)) = self.native_entries.get(nidx) {
-                                            let core_word = self.interner.resolve(*core_sym);
-                                            let eff_proto = crate::builtins::core_keyword_proto(core_word)
-                                                .flatten()
-                                                .or(match core_word {
-                                                    "defined" => Some(";$"),
-                                                    "delete" | "exists" => Some("$"),
-                                                    "select" => Some(";$$$$"),
-                                                    "split" => Some(";$$$"),
-                                                    _ => None,
-                                                });
-                                            if let Some(proto) = eff_proto {
-                                                if code.contains(&format!("{}(", bare_s)) {
-                                                    if seen_proto.insert((spkg, sname)) {
-                                                        existing_protos.push((spkg, sname, proto.to_owned()));
-                                                    }
-                                                    let p_str = self.interner.resolve(spkg);
-                                                    aliases.push((format!("{}::{}", p_str, bare_s), core_word.to_owned()));
-                                                    aliases.push((bare_s.to_owned(), core_word.to_owned()));
-                                                }
-                                            }
+                        let has_paren = k < bytes.len() && bytes[k] == b'(';
+                        if let Some((p_part, s_part)) = tok.rsplit_once("::") {
+                            if !s_part.is_empty() {
+                                if p_part.is_empty() {
+                                    if seen_bare.insert((SymId::MAIN, s_part, has_paren)) {
+                                        if let Some(sname) = self.interner.get(s_part) {
+                                            check_pair(
+                                                SymId::MAIN,
+                                                sname,
+                                                s_part,
+                                                None,
+                                                has_paren,
+                                            );
                                         }
+                                    }
+                                } else if seen_qual.insert((p_part, s_part, has_paren)) {
+                                    if let (Some(spkg), Some(sname)) =
+                                        (self.interner.get(p_part), self.interner.get(s_part))
+                                    {
+                                        check_pair(spkg, sname, s_part, Some(p_part), has_paren);
                                     }
                                 }
                             }
+                        } else if seen_bare.insert((cur_pkg, tok, has_paren)) {
+                            if let Some(sname) = self.interner.get(tok) {
+                                check_pair(cur_pkg, sname, tok, None, has_paren);
+                                if cur_pkg != SymId::MAIN
+                                    && seen_bare.insert((SymId::MAIN, tok, has_paren))
+                                {
+                                    check_pair(SymId::MAIN, sname, tok, None, has_paren);
+                                }
+                            }
                         }
                     }
-                }
-                if let Some(pr) = self.sub_proto_cache.get(&(spkg, sname)) {
-                    if seen_proto.insert((spkg, sname)) {
-                        existing_protos.push((spkg, sname, pr.clone()));
-                    }
-                }
-            };
-            for &s in &bare_idents {
-                if let Some(sname) = self.interner.get(s) {
-                    for &cp in &cand_pkgs {
-                        check_pair(cp, sname, s, None);
-                    }
-                }
-            }
-            for &(p_str, s_str) in &qual_idents {
-                if let (Some(spkg), Some(sname)) = (self.interner.get(p_str), self.interner.get(s_str)) {
-                    check_pair(spkg, sname, s_str, Some(p_str));
+                } else {
+                    idx += 1;
                 }
             }
             core_sub_aliases = aliases;
@@ -3450,6 +3485,11 @@ impl Vm {
                 i += 3;
                 continue;
             }
+            if b == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                unicode_props = unicode_props.saturating_add(1);
+                i += 2;
+                continue;
+            }
             if matches!(b, b'\\' | b'[' | b'(' | b'|' | b'*' | b'+' | b'?') {
                 meta_bytes = meta_bytes.saturating_add(1);
             }
@@ -3469,7 +3509,7 @@ impl Vm {
             i += 1;
         }
         let prop_cost = unicode_props
-            .saturating_mul(3_000)
+            .saturating_mul(8_000)
             .saturating_mul(quant_weight.min(256).saturating_add(1));
         2_000u64
             .saturating_add((pat.len() as u64) >> 3)
@@ -3629,53 +3669,6 @@ impl Vm {
             }
         }
         Ok(())
-    }
-
-    #[inline(never)]
-    fn collect_eval_core_sub_protos(
-        &self,
-        code: &str,
-        existing_protos: &mut Vec<(SymId, SymId, String)>,
-    ) -> Vec<(String, String)> {
-        let mut aliases: Vec<(String, String)> = Vec::new();
-        for (&(spkg, sname), &gid) in &self.stashes {
-            let Some(HeapObj::Glob(g)) = self.heap.get(gid) else { continue };
-            let Some(cv) = g.code else { continue };
-            let Some(cid) = cv.as_heap() else { continue };
-            let Some(HeapObj::Closure { func_id, .. }) = self.heap.get(cid) else { continue };
-            if *func_id == u32::MAX || (*func_id & 0x8000_0000) == 0 {
-                continue;
-            }
-            let idx = (*func_id & 0x7FFF_FFFF) as usize;
-            let Some(SubEntry::CoreSub(core_sym)) = self.native_entries.get(idx) else {
-                continue;
-            };
-            let s_str = self.interner.resolve(sname);
-            if !code.contains(s_str) {
-                continue;
-            }
-            let core_word = self.interner.resolve(*core_sym);
-            let eff_proto = crate::builtins::core_keyword_proto(core_word)
-                .flatten()
-                .or(match core_word {
-                    "defined" => Some(";$"),
-                    "delete" | "exists" => Some("$"),
-                    "select" => Some(";$$$$"),
-                    "split" => Some(";$$$"),
-                    _ => None,
-                });
-            if let Some(proto) = eff_proto {
-                if code.contains(&format!("{}(", s_str)) {
-                    if !existing_protos.iter().any(|&(p, s, _)| p == spkg && s == sname) {
-                        existing_protos.push((spkg, sname, proto.to_owned()));
-                    }
-                    let p_str = self.interner.resolve(spkg);
-                    aliases.push((format!("{}::{}", p_str, s_str), core_word.to_owned()));
-                    aliases.push((s_str.to_owned(), core_word.to_owned()));
-                }
-            }
-        }
-        aliases
     }
 
     #[cold]
@@ -8107,10 +8100,11 @@ impl Vm {
                                     }
                                     IoInner::InMemoryRw(cursor, cell_opt) => {
                                         let cur_len = cursor.get_ref().len();
+                                        let at_eof = cursor.position() as usize == cur_len;
                                         let extra = proj.saturating_sub(cur_len);
                                         (
                                             *cell_opt,
-                                            false,
+                                            at_eof,
                                             cur_len,
                                             extra > data.len() && proj > 64 * 1024,
                                         )
@@ -16499,7 +16493,7 @@ impl Vm {
                 let rx_raw = self.get_or_compile_sub_regex(fid, rx_idx)?;
                 let reused_empty_rx = rx_raw.pattern.is_empty();
                 let rx = if reused_empty_rx {
-                    self.resolve_empty_regex(rx_raw)
+                    self.resolve_empty_regex(rx_raw)?
                 } else {
                     rx_raw
                 };
@@ -16805,7 +16799,7 @@ impl Vm {
                     .get(flags_str as usize)
                     .and_then(|s| split_recode_flags(s).0);
                 let rx = if rx_raw.pattern.is_empty() && !pv_is_regex {
-                    self.resolve_empty_regex(rx_raw)
+                    self.resolve_empty_regex(rx_raw)?
                 } else {
                     rx_raw
                 };
@@ -17038,9 +17032,14 @@ impl Vm {
             crate::stdlib::expand_user_props(self, &rx.pattern, rx.flags.case_insensitive, cur_pkg)?
         {
             return self
-                .regex_cache
-                .get_or_compile(&expanded, rx.flags)
-                .map_err(|e| self.format_regex_compile_err(e));
+                .get_or_compile_regex_cached(&expanded, rx.flags)
+                .map_err(|e| {
+                    if Self::is_fatal_budget_err(&e) {
+                        e
+                    } else {
+                        self.format_regex_compile_err(e)
+                    }
+                });
         }
         if let Some(prop) = rx.deferred_user_props().first() {
             let msg = if prop.contains("::") {
@@ -17722,33 +17721,39 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn resolve_empty_regex(&self, rx: Rc<CompiledRegex>) -> Rc<CompiledRegex> {
+    fn resolve_empty_regex(&mut self, rx: Rc<CompiledRegex>) -> VmResult<Rc<CompiledRegex>> {
         if !rx.pattern.is_empty() {
-            return rx;
+            return Ok(rx);
         }
         let Some(ref prev) = self.last_successful_regex else {
-            return rx;
+            return Ok(rx);
         };
         if prev.flags.global == rx.flags.global
             && prev.flags.keep_pos == rx.flags.keep_pos
             && prev.flags.match_once == rx.flags.match_once
             && prev.flags.preserve_match == rx.flags.preserve_match
         {
-            return Rc::clone(prev);
+            return Ok(Rc::clone(prev));
         }
         let mut flags = prev.flags;
         flags.global = rx.flags.global;
         flags.keep_pos = rx.flags.keep_pos;
         flags.match_once = rx.flags.match_once;
         flags.preserve_match = rx.flags.preserve_match;
-        if prev.has_code_eval() {
-            CompiledRegex::compile_with_eval(&prev.pattern, flags, true)
+        let pat = prev.pattern.clone();
+        let has_eval = prev.has_code_eval();
+        let prev_rc = Rc::clone(prev);
+        if has_eval {
+            self.charge_regex_compile_steps(&pat)?;
+            Ok(CompiledRegex::compile_with_eval(&pat, flags, true)
                 .map(Rc::new)
-                .unwrap_or_else(|_| Rc::clone(prev))
+                .unwrap_or(prev_rc))
         } else {
-            CompiledRegex::compile(&prev.pattern, flags)
-                .map(Rc::new)
-                .unwrap_or_else(|_| Rc::clone(prev))
+            match self.get_or_compile_regex_cached(&pat, flags) {
+                Ok(r) => Ok(r),
+                Err(e) if Self::is_fatal_budget_err(&e) => Err(e),
+                Err(_) => Ok(prev_rc),
+            }
         }
     }
 
@@ -19751,14 +19756,21 @@ impl Vm {
             0
         };
         let use_native_gpos = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
-        let g_rx_owned = if orig_pos > 0 && !use_native_gpos {
+        let g_rx_owned: Option<Rc<CompiledRegex>> = if orig_pos > 0 && !use_native_gpos {
             let rem = text[orig_pos..].chars().count();
-            rewrite_g_anchor_for_subst(&rx.pattern, rem)
-                .and_then(|p| CompiledRegex::compile(&p, rx.flags).ok())
+            if let Some(p) = rewrite_g_anchor_for_subst(&rx.pattern, rem) {
+                match self.get_or_compile_regex_cached(&p, rx.flags) {
+                    Ok(r) => Some(r),
+                    Err(e) if Self::is_fatal_budget_err(&e) => return Err(e),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
-        let active_rx = g_rx_owned.as_ref().unwrap_or(rx);
+        let active_rx = g_rx_owned.as_deref().unwrap_or(rx);
         let max_str_bytes = self.budget.max_str_bytes;
         let mut out = self.try_alloc_str_with_capacity(text.len())?;
         let mut pos = if g_rx_owned.is_some() { 0 } else { orig_pos };
@@ -22016,9 +22028,14 @@ impl Vm {
                         let prop = Self::extract_first_user_prop_cold(&r_orig.pattern, self.interner.resolve(compiling_pkg));
                         return Err(self.err_at(&format!("Insecure user-defined property \\p{{{}}}", prop)));
                     }
-                    self.regex_cache
-                        .get_or_compile(&expanded, r_orig.flags)
-                        .map_err(|e| self.format_regex_compile_err(e))?
+                    self.get_or_compile_regex_cached(&expanded, r_orig.flags)
+                        .map_err(|e| {
+                            if Self::is_fatal_budget_err(&e) {
+                                e
+                            } else {
+                                self.format_regex_compile_err(e)
+                            }
+                        })?
                 } else {
                     r_orig
                 }
@@ -22042,14 +22059,19 @@ impl Vm {
                 } else {
                     let pat = r.pattern.clone();
                     let rx_merged = if r.has_code_eval() {
+                        self.charge_regex_compile_steps(&pat)?;
                         Rc::new(
                             CompiledRegex::compile_with_eval(&pat, merged, true)
                                 .map_err(|e| self.format_regex_compile_err(e))?,
                         )
                     } else {
-                        self.regex_cache
-                            .get_or_compile(&pat, merged)
-                            .map_err(|e| self.format_regex_compile_err(e))?
+                        self.get_or_compile_regex_cached(&pat, merged).map_err(|e| {
+                            if Self::is_fatal_budget_err(&e) {
+                                e
+                            } else {
+                                self.format_regex_compile_err(e)
+                            }
+                        })?
                     };
                     (rx_merged, Some(pat), merged)
                 }
@@ -25782,7 +25804,7 @@ impl Vm {
         let rx_raw = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str)?;
         let ov_qr_val = self.last_qr_overload_val.take();
         let rx = if rx_raw.pattern.is_empty() && !pv_is_regex && ov_qr_val.is_none() {
-            self.resolve_empty_regex(rx_raw)
+            self.resolve_empty_regex(rx_raw)?
         } else {
             rx_raw
         };
@@ -26282,7 +26304,7 @@ impl Vm {
             .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))));
         let rx_raw = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str as u32)?;
         let rx = if rx_raw.pattern.is_empty() && !pv_is_regex {
-            self.resolve_empty_regex(rx_raw)
+            self.resolve_empty_regex(rx_raw)?
         } else {
             rx_raw
         };
@@ -26440,7 +26462,7 @@ impl Vm {
         let rx_raw = self.get_or_compile_sub_regex(fid, rx_idx)?;
         let reused_empty_rx = rx_raw.pattern.is_empty();
         let rx = if reused_empty_rx {
-            self.resolve_empty_regex(rx_raw)
+            self.resolve_empty_regex(rx_raw)?
         } else {
             rx_raw
         };
@@ -26578,7 +26600,7 @@ impl Vm {
             .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))));
         let rx_raw = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str as u32)?;
         let rx = if rx_raw.pattern.is_empty() && !pv_is_regex {
-            self.resolve_empty_regex(rx_raw)
+            self.resolve_empty_regex(rx_raw)?
         } else {
             rx_raw
         };
@@ -27810,7 +27832,7 @@ impl Vm {
         let rx_raw = self.get_or_compile_sub_regex(fid, rx_idx)?;
         let reused_empty_rx = rx_raw.pattern.is_empty();
         let rx = if reused_empty_rx {
-            self.resolve_empty_regex(rx_raw)
+            self.resolve_empty_regex(rx_raw)?
         } else {
             rx_raw
         };
@@ -38006,6 +38028,12 @@ pub fn find_nonempty_at_cold_ctx(
     } else {
         format!("\\G(?:{})(?(?{{}})|(?!))", rx.pattern)
     };
+    if !mctx
+        .budget
+        .charge(Vm::eval_regex_compile_step_cost(&retry_pat) as usize)
+    {
+        return None;
+    }
     let retry_rx = CompiledRegex::compile_with_eval(&retry_pat, retry_flags, true).ok()?;
     let mut hook = NonEmptyRetryHook { min_end: pos + 1 };
     if let Ok((Some(mm), _)) = retry_rx.exec_mini_with_eval_ctx(text, pos, &mut hook, mctx) {
@@ -38534,8 +38562,17 @@ fn exec_subst_pure_from(
     let use_native_gpos = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
     let g_rx_owned = if orig_pos > 0 && !use_native_gpos {
         let rem = text[orig_pos..].chars().count();
-        rewrite_g_anchor_for_subst(&rx.pattern, rem)
-            .and_then(|p| CompiledRegex::compile(&p, rx.flags).ok())
+        if let Some(p) = rewrite_g_anchor_for_subst(&rx.pattern, rem) {
+            if !mctx
+                .budget
+                .charge(Vm::eval_regex_compile_step_cost(&p) as usize)
+            {
+                return Err("Execution step limit exceeded\n".to_owned());
+            }
+            CompiledRegex::compile(&p, rx.flags).ok()
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -43512,18 +43549,20 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
                 {
                     (Rc::clone(cached), Vec::new())
                 } else {
-                    let compile_res = if self.allow_re_eval && pattern_has_active_re_eval(&pat, eff_flags) {
-                        CompiledRegex::compile_with_eval(&pat, eff_flags, true)
-                    } else {
-                        CompiledRegex::compile(&pat, eff_flags)
-                    };
+                    let compile_res: Result<Rc<CompiledRegex>, String> =
+                        if self.allow_re_eval && pattern_has_active_re_eval(&pat, eff_flags) {
+                            self.vm.charge_regex_compile_steps(&pat).and_then(|()| {
+                                CompiledRegex::compile_with_eval(&pat, eff_flags, true).map(Rc::new)
+                            })
+                        } else {
+                            self.vm.get_or_compile_regex_cached(&pat, eff_flags)
+                        };
                     match compile_res {
-                        Ok(rx) => {
+                        Ok(rc) => {
                             if self.vm.re_debug {
                                 let is_utf8 = pat.as_bytes().iter().any(|&b| b >= 0xC4);
                                 self.vm.emit_re_debug(&pat, eff_flags, is_utf8, false);
                             }
-                            let rc = Rc::new(rx);
                             self.postponed_compiled_cache
                                 .push((pat, eff_flags, Rc::clone(&rc)));
                             (rc, Vec::new())

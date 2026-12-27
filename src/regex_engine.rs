@@ -637,9 +637,25 @@ pub struct CompiledRegex {
 fn estimate_fast_tier1_bytes(pattern: &str) -> usize {
     let bytes = pattern.as_bytes();
     let mut quant_weight = 0usize;
+    let mut unicode_props = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'{' {
+        let b = bytes[i];
+        if b == b'\\'
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] == b'p' || bytes[i + 1] == b'P')
+            && bytes[i + 2] == b'{'
+        {
+            unicode_props = unicode_props.saturating_add(1);
+            i += 3;
+            continue;
+        }
+        if b == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+            unicode_props = unicode_props.saturating_add(1);
+            i += 2;
+            continue;
+        }
+        if b == b'{' {
             let mut j = i + 1;
             let mut n = 0usize;
             let mut has_digit = false;
@@ -654,11 +670,16 @@ fn estimate_fast_tier1_bytes(pattern: &str) -> usize {
         }
         i += 1;
     }
+    let prop_bytes = unicode_props
+        .saturating_mul(64 * 1024)
+        .saturating_mul(quant_weight.min(16).saturating_add(1));
+    let max_tier = if unicode_props > 0 { 512 * 1024 } else { 256 * 1024 };
     pattern
         .len()
         .saturating_mul(160)
         .saturating_add(quant_weight.saturating_mul(2048))
-        .clamp(16 * 1024, 256 * 1024)
+        .saturating_add(prop_bytes)
+        .clamp(16 * 1024, max_tier)
 }
 
 impl Utf8Fallback {
