@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T19:20:59.811Z",
-  "seq": 454,
-  "clearances": [
-    {
-      "id": "clr-40b8935bddc0",
-      "flightId": "land-final-r4-substr-unpack",
-      "flightName": "land-final-r4-substr-unpack",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T19:20:59.811Z",
-      "initialAcquiredAtMs": 1798399259811,
-      "renewCount": 0,
-      "ownerPid": 48884,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T19:25:59.811Z",
-      "expiresAtMs": 1798399559811,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T19:21:10.718Z",
+  "seq": 455,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -989,6 +966,19 @@
         "scripts/verify-iso.sh"
       ],
       "summary": "Flight land-docs-governance landed 72a24ce6 touching zones [.github/workflows/ci.yml, AGENTS.md, CONTRIBUTING.md, README.md, SECURITY.md, docs/README.md, docs/architecture, docs/code, docs/guides, docs/iso, docs/spec, fbw/repo.map.fbw, scripts/check-docs.mjs, scripts/verify-iso.sh]"
+    },
+    {
+      "id": "ntm-d58136c021",
+      "ts": "2026-12-27T19:21:10.718Z",
+      "kind": "LANDED",
+      "flightId": "land-final-r4-substr-unpack",
+      "headSha": "92b78f15d7b657181c211052bd0685134bfc2acc",
+      "zones": [
+        "src/builtins.rs",
+        "src/vm.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-final-r4-substr-unpack landed 92b78f15 touching zones [src/builtins.rs, src/vm.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
