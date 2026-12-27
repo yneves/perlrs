@@ -3,7 +3,7 @@
 **Snapshot Cutoff:** `2026-12-27T16:13:25Z` (Git `HEAD`: `3a404f29fa`)  
 **Wall-Clock Span:** `98.28 hours` (`2026-12-23T13:55:42Z` – `2026-12-27T16:12:33Z`)  
 **Regeneration Command:** `python3 research/scripts/build_corpus.py --build --web --verify`  
-**Privacy Status:** Verified `0` residual PII/secret leaks across 410 files (`250.31 MB`, including `web/data/research.json`) — see [REDACTION_AUDIT.md](REDACTION_AUDIT.md).
+**Privacy Status:** Verified `0` residual sensitive findings across 410 files (`250.31 MB`, including `web/data/research.json`) — see [REDACTION_AUDIT.md](REDACTION_AUDIT.md).
 
 ---
 
@@ -103,7 +103,7 @@ Every raw transcript, artifact, structured dataset, and web export can be regene
 ```bash
 python3 research/scripts/build_corpus.py --build --web --verify
 ```
-- `research/corpus/` (git-ignored): `399` redacted `.jsonl` transcripts (`249.63 MB`), session artifacts, and `manifest.json` with per-file SHA-256 checksums.
-- `research/data/`: `summary_metrics.json`, `deep_analysis.json`, `git_history.json`, `sessions.csv`, `commits.csv`, `user_prompts_timeline.json`.
+- `research/corpus/` (git-ignored): `399` redacted `.jsonl` transcripts (`249.63 MB`), session artifacts, local prompt timeline, and `manifest.json` with per-file SHA-256 checksums.
+- `research/data/`: `summary_metrics.json`, `deep_analysis.json`, `git_history.json`, `sessions.csv`, `commits.csv`.
 - `web/data/research.json`: zero-PII static dataset powering the interactive monograph website (`09 Empirical Study & Paper`).
 - `research/REDACTION_AUDIT.md`: automated zero-leak receipt (`0` residual matches across `410` files / `250.31 MB`).

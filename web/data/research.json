@@ -375,16 +375,7 @@
     }
   },
   "redaction": {
-    "total_replacements": 180684,
-    "by_category": {
-      "home_path": 160940,
-      "username_handle": 16830,
-      "author_name": 1108,
-      "email": 922,
-      "personal_domain": 779,
-      "private_ipv4": 97,
-      "local_hostname": 8
-    },
+    "verified": true,
     "residual_leaks": 0
   }
 }

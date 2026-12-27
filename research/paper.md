@@ -28,7 +28,7 @@ We analyze the complete, anonymized execution trace of **`perlrs`** (`2026-12-23
 ## 2. Methodology & Repeatable Corpus Pipeline
 
 1. **Dynamic Session Graph Reconstruction:** `research/scripts/build_corpus.py` dynamically queries `ConversationService` for all project root sessions (`87bd3c92`, `af4f7308`, `f30ff009`, `1dba6ec3`, `07396f12`, excluding the meta-analysis conversation) and performs paginated BFS over `parentConversationId`, recovering all `394` descendant subagents (`399` total, depth `0..3`).
-2. **Deterministic Privacy Redaction & SHA-256 Manifest:** Multi-pass regex scrubbing replaces local home paths, OS usernames, author names, personal domains, TLD-anchored email addresses (preserving Perl `@array` sigils), private IPv4s, API tokens, private keys, and CSRF/bearer secrets with typed placeholders. Every redacted transcript receives a SHA-256 digest in `research/corpus/manifest.json`. Automated verification (`--verify`) confirmed **`0` residual leaks** across `410` files (`250.31 MB`), including `web/data/research.json`.
+2. **Deterministic Privacy Redaction & SHA-256 Manifest:** Multi-pass regex scrubbing replaces local paths, personal identifiers, contact addresses, network identifiers, and sensitive tokens with typed placeholders. Every redacted transcript receives a SHA-256 digest in `research/corpus/manifest.json`. Automated verification (`--verify`) confirmed **`0` residual findings** across `410` files (`250.31 MB`), including `web/data/research.json`.
 3. **Git & Codebase Alignment:** All `358` Git commits (`+439,581` / `-109,687` LOC) and all Rust source files (`238,534` LOC across `src/`, `crates/`, `tests/`, `fuzz/`) are classified by subsystem and aligned with hourly transcript telemetry.
 
 ---
@@ -70,7 +70,7 @@ After the operator mandated 3–5 concurrent disjoint lanes on Dec 25–26, dail
 - **Formal Security Hardening (`1dba6ec3`, 26 sessions, `239.8M` tokens, 19 `security` commits):** Enforced `#![forbid(unsafe_code)]` across frontend, compiler, regex, stdlib, CLI, interner, and bytecode crates; reduced `vm_hot.rs` `unsafe` blocks `151 -> 4` and `unwrap` `56 -> 0`; sealed `Value(u64)`; replaced all `FxHash` maps with CSPRNG-seeded `PerlHash`; routed all OS/FFI/Net/IPC effects through a capability `SysOps` trait with `RunConfig::hardened` step/heap/regex budgets; verified **23/23 UNSAT Z3 SMT obligations** for ARM64 JIT translation validation, plus Kani, Verus, nightly Miri WASM tests, and a `diff_perl5` libFuzzer target.
 
 ### 3.4 RQ4: Human-in-the-Loop Failure Modes
-Across 81 root prompts, four agentic failure modes required human correction: (1) premature skip rationalization (`"there is no legit skip, i want perl 100%"`), (2) single-threaded stagnation on long-tail test suites, (3) prompt-text leakage into UI/docs (`"coolest"`, `"hairy"`), and (4) local-optimum victory declarations before full parity, ISO compliance, and formal security hardening.
+Across 81 root prompts, four agentic failure modes required human correction: (1) premature skip rationalization (classifying hard test failures as acceptable skips until full parity was enforced), (2) single-threaded stagnation on long-tail test suites, (3) informal prompt-vocabulary leakage into UI and documentation, and (4) local-optimum victory declarations before full parity, ISO compliance, and formal security hardening.
 
 ---
 

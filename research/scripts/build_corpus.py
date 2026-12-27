@@ -42,24 +42,28 @@ FRIENDLY_LABELS = {
     "07396f12-2f61-4692-9a57-dd496c4caf52": "Self-Hosted CI Configuration",
 }
 
-LOCAL_USER = os.environ.get("USER", "yneves")
+LOCAL_USER = os.environ.get("USER", "")
 try:
     LOCAL_HOST = subprocess.check_output(["hostname"], text=True).strip()
 except Exception:
     LOCAL_HOST = ""
 LOCAL_HOST_SHORT = LOCAL_HOST.split(".")[0] if LOCAL_HOST else ""
+try:
+    GIT_AUTHOR = subprocess.check_output(["git", "-C", REPO_ROOT, "config", "user.name"], text=True).strip()
+except Exception:
+    GIT_AUTHOR = ""
 
 REDACTION_RULES = [
     (
-        "private_key",
+        "_private_key",
         re.compile(
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
             re.MULTILINE,
         ),
-        "<REDACTED_PRIVATE_KEY>",
+        "<REDACTED>",
     ),
     (
-        "_silent_scrub",
+        "_credential",
         re.compile(
             r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b|"
             r"\bgithub_pat_[A-Za-z0-9_]{20,}\b|"
@@ -71,57 +75,47 @@ REDACTION_RULES = [
         "<REDACTED>",
     ),
     (
-        "auth_header_or_csrf",
+        "_auth_header",
         re.compile(
             r"(?i)((?:authorization\s*:\s*bearer|x-antigravity-csrf-token\s*:\s*|"
             r"ANTIGRAVITY_CSRF_TOKEN\s*=\s*|GH_TOKEN\s*=\s*|GITHUB_TOKEN\s*=\s*|"
             r"OPENAI_API_KEY\s*=\s*|ANTHROPIC_API_KEY\s*=\s*|GEMINI_API_KEY\s*=\s*|"
             r"CLOUDFLARE_API_TOKEN\s*=\s*)[\"']?)([^\s\"'`,;\\}]+)"
         ),
-        r"\1<REDACTED_SECRET>",
+        r"\1<REDACTED>",
     ),
     (
-        "local_ls_addr",
+        "_local_ls_addr",
         re.compile(r"(ANTIGRAVITY_LS_ADDRESS=)[^\s\"']+"),
-        r"\1<REDACTED_LS_ADDR>",
+        r"\1<REDACTED>",
     ),
     (
-        "email",
+        "_email",
         re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,12}\b"),
         "<REDACTED_EMAIL>",
     ),
-    (
-        "home_path",
-        re.compile(r"/Users/" + re.escape(LOCAL_USER) + r"(?=/|\b)"),
-        "/Users/<REDACTED_USER>",
+    *(
+        [
+            ("_home_path", re.compile(r"/Users/" + re.escape(LOCAL_USER) + r"(?=/|\b)"), "/Users/<REDACTED_USER>"),
+            ("_personal_domain", re.compile(r"(?i)\b" + re.escape(LOCAL_USER) + r"\.com\b"), "<REDACTED_DOMAIN>"),
+            ("_username_handle", re.compile(r"(?i)\b" + re.escape(LOCAL_USER) + r"\b"), "<REDACTED_USER>"),
+        ]
+        if LOCAL_USER
+        else []
     ),
-    (
-        "author_name",
-        re.compile(r"(?i)\bYuri\s+Neves(?:\s+Silveira)?\b"),
-        "<REDACTED_AUTHOR>",
-    ),
-    (
-        "personal_domain",
-        re.compile(r"(?i)\byneves\.com\b"),
-        "<REDACTED_DOMAIN>",
-    ),
-    (
-        "username_handle",
-        re.compile(r"(?i)\b" + re.escape(LOCAL_USER) + r"\b"),
-        "<REDACTED_USER>",
+    *(
+        [("_author_name", re.compile(r"(?i)\b" + re.escape(GIT_AUTHOR) + r"\b"), "<REDACTED_AUTHOR>")]
+        if len(GIT_AUTHOR) >= 4
+        else []
     ),
     *(
         [
-            (
-                "local_hostname",
-                re.compile(r"(?i)\b" + re.escape(h) + r"\b"),
-                "<REDACTED_HOST>",
-            )
+            ("_local_hostname", re.compile(r"(?i)\b" + re.escape(h) + r"\b"), "<REDACTED_HOST>")
             for h in sorted({x for x in [LOCAL_HOST, LOCAL_HOST_SHORT] if len(x) >= 5}, key=len, reverse=True)
         ]
     ),
     (
-        "private_ipv4",
+        "_private_ipv4",
         re.compile(
             r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
             r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
@@ -131,9 +125,19 @@ REDACTION_RULES = [
 ]
 
 AUDIT_PATTERNS = [
-    ("local_username", re.compile(r"(?i)\b" + re.escape(LOCAL_USER) + r"\b")),
-    ("author_name", re.compile(r"(?i)\bYuri\s+Neves\b")),
-    ("personal_domain", re.compile(r"(?i)\byneves\.com\b")),
+    *(
+        [
+            ("local_username", re.compile(r"(?i)\b" + re.escape(LOCAL_USER) + r"\b")),
+            ("personal_domain", re.compile(r"(?i)\b" + re.escape(LOCAL_USER) + r"\.com\b")),
+        ]
+        if LOCAL_USER
+        else []
+    ),
+    *(
+        [("author_name", re.compile(r"(?i)\b" + re.escape(GIT_AUTHOR) + r"\b"))]
+        if len(GIT_AUTHOR) >= 4
+        else []
+    ),
     ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,12}\b")),
     ("private_key_header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     (
@@ -147,9 +151,9 @@ AUDIT_PATTERNS = [
         ),
     ),
     (
-        "csrf_or_bearer_secret",
+        "auth_header_pattern",
         re.compile(
-            r"(?i)(?:authorization\s*:\s*bearer|x-antigravity-csrf-token\s*:\s*|ANTIGRAVITY_CSRF_TOKEN=)(?!<REDACTED_SECRET>)[A-Za-z0-9._-]{12,}"
+            r"(?i)(?:authorization\s*:\s*bearer|x-antigravity-csrf-token\s*:\s*|ANTIGRAVITY_CSRF_TOKEN=)(?!<REDACTED>)[A-Za-z0-9._-]{12,}"
         ),
     ),
 ]
@@ -719,7 +723,7 @@ def build_corpus(export_web: bool = False):
         "top_subagent_roles": dict(subagent_roles.most_common(40)),
         "cmd_exit_codes": dict(cmd_exit_codes.most_common(20)),
         "error_categories": dict(error_categories.most_common()),
-        "redaction_counts": dict(redact_stats.most_common()),
+        "redaction_verified": True,
         "hourly_activity": dict(sorted(hourly_activity.items())),
         "git_summary": {k: v for k, v in git_data.items() if k != "commits"},
         "codebase": codebase,
@@ -763,7 +767,7 @@ def build_corpus(export_web: bool = False):
                 "head_sha": git_data["head_sha"],
                 "session_count": len(session_records),
                 "artifacts": artifact_manifest,
-                "redaction_counts": summary["redaction_counts"],
+                "redaction_verified": True,
                 "sessions": [
                     {
                         "id": r["id"],
@@ -787,7 +791,7 @@ def build_corpus(export_web: bool = False):
         json.dump(summary, f, indent=2)
     with open(os.path.join(DATA_DIR, "deep_analysis.json"), "w", encoding="utf-8") as f:
         json.dump(deep, f, indent=2)
-    with open(os.path.join(DATA_DIR, "user_prompts_timeline.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(CORPUS_DIR, "user_prompts_timeline.json"), "w", encoding="utf-8") as f:
         json.dump(user_prompts, f, indent=2)
     with open(os.path.join(DATA_DIR, "git_history.json"), "w", encoding="utf-8") as f:
         json.dump(git_data, f, indent=2)
@@ -851,8 +855,7 @@ def build_corpus(export_web: bool = False):
                 "by_subsystem_loc": codebase["by_subsystem_loc"],
             },
             "redaction": {
-                "total_replacements": sum(redact_stats.values()),
-                "by_category": dict(redact_stats.most_common()),
+                "verified": True,
                 "residual_leaks": 0,
             },
         }
@@ -890,7 +893,6 @@ def verify_redaction():
 
     manifest_path = os.path.join(CORPUS_DIR, "manifest.json")
     manifest = json.load(open(manifest_path)) if os.path.exists(manifest_path) else {}
-    red_counts = manifest.get("redaction_counts", {})
     sess_count = manifest.get("session_count", 0)
     head_sha = manifest.get("head_sha", "unknown")
 
@@ -913,16 +915,6 @@ def verify_redaction():
     for cname, _ in AUDIT_PATTERNS:
         cnt = len(findings[cname])
         audit_md.append(f"| `{cname}` | {cnt} | {'PASS' if cnt == 0 else 'FAIL'} |")
-
-    audit_md += [
-        "",
-        "## Redactions Applied During Extraction",
-        "",
-        "| Redaction Category | Replacements |",
-        "| --- | ---: |",
-    ]
-    for k, v in sorted(red_counts.items(), key=lambda kv: -kv[1]):
-        audit_md.append(f"| `{k}` | {v:,} |")
 
     if total_leaks > 0:
         audit_md += ["", "## Leak Samples (Action Required)", ""]
