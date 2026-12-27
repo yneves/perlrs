@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T19:03:14.539Z",
-  "seq": 430,
-  "clearances": [
-    {
-      "id": "clr-37d208827407",
-      "flightId": "docs-iso-tooling",
-      "flightName": "docs-iso-tooling",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".github/workflows/ci.yml",
-        "docs/iso",
-        "fbw/repo.map.fbw",
-        "scripts/check-docs.mjs",
-        "scripts/verify-iso.sh"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T19:03:14.539Z",
-      "initialAcquiredAtMs": 1798398194539,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T19:08:14.539Z",
-      "expiresAtMs": 1798398494539,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T19:04:52.616Z",
+  "seq": 431,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
