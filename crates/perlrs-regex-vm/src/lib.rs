@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod unidata;
 
 #[path = "../../../src/regex_vm.rs"]
@@ -8,8 +10,9 @@ pub mod regex_engine;
 pub use regex_vm::{
     is_locale_utf8, is_perl_space_char, is_perl_word_char, is_unicode_ll,
     is_unicode_lu, is_unicode_nd, is_valid_posix_name, match_shorthand_char, normalize_perl_regex,
-    set_default_match_is_utf8, set_locale_is_utf8, try_compile_mini, MiniMatch, MiniProg,
-    RegexFlags,
+    normalize_perl_regex_with_locale, set_default_match_is_utf8, set_locale_is_utf8,
+    try_compile_mini, try_compile_mini_with_locale, MatchContext, MiniMatch, MiniProg,
+    RegexBudget, RegexFlags, DEFAULT_REGEX_STEP_BUDGET,
 };
 
 /// Unicode full casefolding (`fc` / `\F` per Perl 5 / Unicode CaseFolding.txt C+F).
@@ -65,33 +68,39 @@ fn perl_fc_unicode(s: &str) -> String {
             '\u{1F54}' => out.push_str("\u{03C5}\u{0313}\u{0301}"),
             '\u{1F56}' => out.push_str("\u{03C5}\u{0313}\u{0342}"),
             '\u{1F80}'..='\u{1F87}' => {
-                let base = char::from_u32(0x1F00 + (c as u32 - 0x1F80)).unwrap();
-                out.push(base);
+                if let Some(base) = char::from_u32(0x1F00 + (c as u32 - 0x1F80)) {
+                    out.push(base);
+                }
                 out.push('\u{03B9}');
             }
             '\u{1F88}'..='\u{1F8F}' => {
-                let base = char::from_u32(0x1F00 + (c as u32 - 0x1F88)).unwrap();
-                out.push(base);
+                if let Some(base) = char::from_u32(0x1F00 + (c as u32 - 0x1F88)) {
+                    out.push(base);
+                }
                 out.push('\u{03B9}');
             }
             '\u{1F90}'..='\u{1F97}' => {
-                let base = char::from_u32(0x1F20 + (c as u32 - 0x1F90)).unwrap();
-                out.push(base);
+                if let Some(base) = char::from_u32(0x1F20 + (c as u32 - 0x1F90)) {
+                    out.push(base);
+                }
                 out.push('\u{03B9}');
             }
             '\u{1F98}'..='\u{1F9F}' => {
-                let base = char::from_u32(0x1F20 + (c as u32 - 0x1F98)).unwrap();
-                out.push(base);
+                if let Some(base) = char::from_u32(0x1F20 + (c as u32 - 0x1F98)) {
+                    out.push(base);
+                }
                 out.push('\u{03B9}');
             }
             '\u{1FA0}'..='\u{1FA7}' => {
-                let base = char::from_u32(0x1F60 + (c as u32 - 0x1FA0)).unwrap();
-                out.push(base);
+                if let Some(base) = char::from_u32(0x1F60 + (c as u32 - 0x1FA0)) {
+                    out.push(base);
+                }
                 out.push('\u{03B9}');
             }
             '\u{1FA8}'..='\u{1FAF}' => {
-                let base = char::from_u32(0x1F60 + (c as u32 - 0x1FA8)).unwrap();
-                out.push(base);
+                if let Some(base) = char::from_u32(0x1F60 + (c as u32 - 0x1FA8)) {
+                    out.push(base);
+                }
                 out.push('\u{03B9}');
             }
             '\u{1FB2}' => out.push_str("\u{1F70}\u{03B9}"),

@@ -8,5 +8,4 @@ license = "MIT"
 [dependencies]
 perlrs-frontend = { path = "../perlrs-frontend" }
 regex = { version = "1", default-features = false, features = ["std", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "perf-backtrack", "perf-onepass"] }
-rustc-hash = "2"
 memchr = "2"

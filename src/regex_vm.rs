@@ -1,4 +1,4 @@
-use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{HashMap, HashSet};
 
 pub struct MiniMatch {
     pub full_span: (usize, usize),
@@ -67,149 +67,157 @@ pub trait ReEvalHook {
     fn commit_mark(&mut self, undo_mark: usize);
 }
 
-enum PostponedCollectState {
-    Armed,
-    Collected(Vec<usize>),
-}
-
-std::thread_local! {
-    static POSTPONED_ENDS_SLOT: std::cell::RefCell<Option<PostponedCollectState>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) struct PostponedCollectGuard {
-    prev: Option<PostponedCollectState>,
-}
-
-impl Drop for PostponedCollectGuard {
-    fn drop(&mut self) {
-        let prev = self.prev.take();
-        POSTPONED_ENDS_SLOT.with(|s| {
-            *s.borrow_mut() = prev;
-        });
-    }
-}
-
-fn arm_postponed_collect() -> PostponedCollectGuard {
-    let prev = POSTPONED_ENDS_SLOT.with(|s| s.borrow_mut().replace(PostponedCollectState::Armed));
-    PostponedCollectGuard { prev }
-}
-
-/// Temporarily suspend any outer postponed end-position collector so nested
-/// regex matches run inside code blocks or `exec_mini_with_eval` cannot steal
-/// or overwrite the outer `(??{...})` slot.
-pub(crate) fn suspend_postponed_collect() -> PostponedCollectGuard {
-    let prev = POSTPONED_ENDS_SLOT.with(|s| s.borrow_mut().take());
-    PostponedCollectGuard { prev }
-}
-
-fn take_postponed_ends() -> Option<Vec<usize>> {
-    POSTPONED_ENDS_SLOT.with(|s| match s.borrow_mut().take() {
-        Some(PostponedCollectState::Collected(ends)) => Some(ends),
-        _ => None,
-    })
-}
-
-/// Disarm the postponed end-position collector if armed by an enclosing `CodeEval`.
-/// Returns `true` when the caller should collect all anchored match end positions.
-pub fn take_postponed_collect_armed() -> bool {
-    POSTPONED_ENDS_SLOT.with(|s| {
-        let mut slot = s.borrow_mut();
-        if matches!(*slot, Some(PostponedCollectState::Armed)) {
-            *slot = None;
-            true
-        } else {
-            false
-        }
-    })
-}
-
-/// Store collected anchored match end positions for an enclosing postponed `(??{...})` step.
-pub fn store_postponed_ends(ends: Vec<usize>) {
-    POSTPONED_ENDS_SLOT.with(|s| {
-        *s.borrow_mut() = Some(PostponedCollectState::Collected(ends));
-    });
-}
-
 const MAX_MATCH_WARNINGS: usize = 64;
 
-thread_local! {
-    static MATCH_WARNINGS: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    static CURRENT_EVAL_LAST_CLOSED: std::cell::Cell<Option<usize>> =
-        const { std::cell::Cell::new(None) };
+/// Default maximum backtracking / VM steps across a regex match or global `/g` loop.
+pub const DEFAULT_REGEX_STEP_BUDGET: usize = 1_000_000;
+
+/// Cumulative step budget shared across regex execution (including `/g` and `s///g` loops).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegexBudget {
+    pub step_budget: usize,
+    pub steps_used: usize,
 }
 
-struct EvalLastClosedGuard {
-    prev: Option<usize>,
-}
+impl RegexBudget {
+    #[inline]
+    pub const fn new(step_budget: usize) -> Self {
+        Self {
+            step_budget,
+            steps_used: 0,
+        }
+    }
 
-impl EvalLastClosedGuard {
-    fn enter(val: Option<usize>) -> Self {
-        let prev = CURRENT_EVAL_LAST_CLOSED.with(|s| s.replace(val));
-        Self { prev }
+    #[inline]
+    pub const fn remaining(&self) -> usize {
+        self.step_budget.saturating_sub(self.steps_used)
+    }
+
+    #[inline]
+    pub const fn is_exhausted(&self) -> bool {
+        self.steps_used >= self.step_budget
+    }
+
+    #[inline]
+    pub fn charge(&mut self, steps: usize) -> bool {
+        self.steps_used = self.steps_used.saturating_add(steps);
+        self.steps_used <= self.step_budget
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.steps_used = 0;
     }
 }
 
-impl Drop for EvalLastClosedGuard {
-    fn drop(&mut self) {
-        let prev = self.prev;
-        CURRENT_EVAL_LAST_CLOSED.with(|s| s.set(prev));
+impl Default for RegexBudget {
+    #[inline]
+    fn default() -> Self {
+        Self::new(DEFAULT_REGEX_STEP_BUDGET)
     }
 }
 
-/// 0-indexed capture slot (`captures[idx]`) of the most-recently-closed capture group
-/// (`$^N`) at the point an active `(?{...})` / `(??{...})` / `(?(?{...})...)` block runs.
-pub fn current_eval_last_closed_capture() -> Option<usize> {
-    CURRENT_EVAL_LAST_CLOSED.with(|s| s.get())
+/// Explicit per-match execution context replacing global/TLS regex state
+/// (`LOCALE_IS_UTF8`, `DEFAULT_MATCH_IS_UTF8`, `POSTPONED_ENDS_SLOT`,
+/// `MATCH_WARNINGS`, `CURRENT_EVAL_LAST_CLOSED`, and `LAST_MATCH_META`).
+#[derive(Clone, Debug)]
+pub struct MatchContext {
+    pub locale_is_utf8: bool,
+    pub default_match_is_utf8: bool,
+    pub budget: RegexBudget,
+    pub warnings: Vec<String>,
+    pub eval_last_closed_capture: Option<usize>,
+    pub last_closed_capture: Option<usize>,
+    pub regmark: Option<String>,
+    pub failed_regerror: Option<String>,
+    pub postponed_collect_armed: bool,
+    pub postponed_ends: Option<Vec<usize>>,
 }
 
-#[cold]
-#[inline(never)]
-fn record_non_unicode_prop_warning_cold(cp: u64) {
-    MATCH_WARNINGS.with(|slot| {
-        let mut buf = slot.borrow_mut();
-        if buf.len() < MAX_MATCH_WARNINGS {
-            buf.push(format!(
+impl Default for MatchContext {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            locale_is_utf8: false,
+            default_match_is_utf8: true,
+            budget: RegexBudget::default(),
+            warnings: Vec::new(),
+            eval_last_closed_capture: None,
+            last_closed_capture: None,
+            regmark: None,
+            failed_regerror: None,
+            postponed_collect_armed: false,
+            postponed_ends: None,
+        }
+    }
+}
+
+impl MatchContext {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn with_utf8(mut self, default_match_is_utf8: bool) -> Self {
+        self.default_match_is_utf8 = default_match_is_utf8;
+        self
+    }
+
+    #[inline]
+    pub fn with_locale_utf8(mut self, locale_is_utf8: bool) -> Self {
+        self.locale_is_utf8 = locale_is_utf8;
+        self
+    }
+
+    #[inline]
+    pub fn with_budget(mut self, budget: RegexBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn record_non_unicode_prop_warning(&mut self, cp: u64) {
+        if self.warnings.len() < MAX_MATCH_WARNINGS {
+            self.warnings.push(format!(
                 "Matched non-Unicode code point 0x{:X} against Unicode property; may not be portable",
                 cp
             ));
         }
-    });
-}
+    }
 
-/// Drain any warnings recorded during regex matching (e.g. matching non-Unicode
-/// code points `> 0x10FFFF` against Unicode properties).
-pub fn take_match_warnings() -> Vec<String> {
-    MATCH_WARNINGS.with(|slot| {
-        let mut buf = slot.borrow_mut();
-        if buf.is_empty() {
+    #[inline]
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        if self.warnings.is_empty() {
             Vec::new()
         } else {
-            std::mem::take(&mut *buf)
-        }
-    })
-}
-
-/// Run `f` and return `(result, warnings_recorded_during_f)`, restoring any
-/// previously buffered warnings when `f` returns.
-pub fn with_match_warning_sink<R, F: FnOnce() -> R>(f: F) -> (R, Vec<String>) {
-    let prev = MATCH_WARNINGS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-    struct RestoreGuard(Vec<String>);
-    impl Drop for RestoreGuard {
-        fn drop(&mut self) {
-            if !self.0.is_empty() {
-                let prev = std::mem::take(&mut self.0);
-                MATCH_WARNINGS.with(|slot| {
-                    *slot.borrow_mut() = prev;
-                });
-            }
+            std::mem::take(&mut self.warnings)
         }
     }
-    let _guard = RestoreGuard(prev);
-    let out = f();
-    let warnings = take_match_warnings();
-    (out, warnings)
+}
+
+/// Compatibility shim (zero global/TLS state): postponed end collection is now explicit on `MatchContext`.
+pub fn take_postponed_collect_armed() -> bool {
+    false
+}
+
+/// Compatibility shim (zero global/TLS state): postponed end collection is now explicit on `MatchContext`.
+pub fn store_postponed_ends(_ends: Vec<usize>) {}
+
+/// Compatibility shim (zero global/TLS state): `$^N` during eval is now tracked on `MatchContext::eval_last_closed_capture`.
+pub fn current_eval_last_closed_capture() -> Option<usize> {
+    None
+}
+
+/// Compatibility shim (zero global/TLS state): match warnings are now collected on `MatchContext::warnings`.
+pub fn take_match_warnings() -> Vec<String> {
+    Vec::new()
+}
+
+/// Compatibility shim (zero global/TLS state): pass a `&mut MatchContext` to `find_from_with_ctx` to collect match warnings.
+pub fn with_match_warning_sink<R, F: FnOnce() -> R>(f: F) -> (R, Vec<String>) {
+    (f(), Vec::new())
 }
 
 #[derive(Clone, Debug)]
@@ -694,39 +702,21 @@ fn match_mini_prop(ch: char, kind: MiniPropKind, ci: bool) -> bool {
     false
 }
 
-static LOCALE_IS_UTF8: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_locale_is_utf8(is_utf8: bool) {
-    LOCALE_IS_UTF8.store(is_utf8, std::sync::atomic::Ordering::Relaxed);
-}
+/// Compatibility shim (zero global/TLS state): pass `locale_is_utf8` via `MatchContext`
+/// or `normalize_perl_regex_with_locale` / `try_compile_mini_with_locale`.
+pub fn set_locale_is_utf8(_is_utf8: bool) {}
 
 #[inline]
 pub fn is_locale_utf8() -> bool {
-    LOCALE_IS_UTF8.load(std::sync::atomic::Ordering::Relaxed)
+    false
 }
 
-/// Runtime UTF-8 semantics flag for `/d` (`CharsetMode::DefaultExplicit`) matching:
-/// `true` when either target string or regex pattern is UTF-8 upgraded (or contains `> 0xFF`),
-/// `false` when both target and pattern are non-UTF-8 Latin-1 byte strings.
-/// Defaults to `true` for 100% backward compatibility with callers that don't set it.
-static DEFAULT_MATCH_IS_UTF8: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
-
-#[inline]
-#[cfg(test)]
-pub(crate) fn utf8_test_lock() -> &'static std::sync::Mutex<()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    &LOCK
-}
-
-pub fn set_default_match_is_utf8(is_utf8: bool) {
-    DEFAULT_MATCH_IS_UTF8.store(is_utf8, std::sync::atomic::Ordering::Relaxed);
-}
+/// Compatibility shim (zero global/TLS state): pass `default_match_is_utf8` via `MatchContext`.
+pub fn set_default_match_is_utf8(_is_utf8: bool) {}
 
 #[inline]
 pub fn is_default_match_utf8() -> bool {
-    DEFAULT_MATCH_IS_UTF8.load(std::sync::atomic::Ordering::Relaxed)
+    true
 }
 
 const EXT_UTF8_PREFIX: &str = "\u{10FFFE}\u{10FFFF}\u{10FFFE}";
@@ -798,9 +788,8 @@ pub fn contains_ext_utf8_sentinel(s: &str) -> bool {
 }
 
 #[inline]
-fn match_mini_prop_cp(cp: u64, kind: MiniPropKind, ci: bool) -> bool {
-    if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
-        let ch = unsafe { char::from_u32_unchecked(cp as u32) };
+fn match_mini_prop_cp(cp: u64, kind: MiniPropKind, ci: bool, ctx: Option<&mut MatchContext>) -> bool {
+    if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
         return match_mini_prop(ch, kind, ci);
     }
     if (0xD800..=0xDFFF).contains(&cp) {
@@ -823,13 +812,15 @@ fn match_mini_prop_cp(cp: u64, kind: MiniPropKind, ci: bool) -> bool {
         MiniPropKind::All | MiniPropKind::C | MiniPropKind::Unassigned | MiniPropKind::Unknown
     );
     if matched && !matches!(kind, MiniPropKind::All) {
-        record_non_unicode_prop_warning_cold(cp);
+        if let Some(ctx) = ctx {
+            ctx.record_non_unicode_prop_warning(cp);
+        }
     }
     matched
 }
 
 #[inline]
-pub fn match_shorthand_cp(cp: u64, sh: u8, perl_d: bool) -> bool {
+pub fn match_shorthand_cp_utf8(cp: u64, sh: u8, perl_d: bool, default_match_is_utf8: bool) -> bool {
     if cp < 0x80 {
         let b0 = cp as u8;
         return match sh {
@@ -842,11 +833,10 @@ pub fn match_shorthand_cp(cp: u64, sh: u8, perl_d: bool) -> bool {
             _ => false,
         };
     }
-    if cp <= 0xFF && perl_d && !is_default_match_utf8() {
+    if cp <= 0xFF && perl_d && !default_match_is_utf8 {
         return matches!(sh, b'D' | b'W' | b'S');
     }
-    if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
-        let ch = unsafe { char::from_u32_unchecked(cp as u32) };
+    if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
         match_shorthand_char(ch, sh)
     } else {
         matches!(sh, b'D' | b'W' | b'S')
@@ -854,7 +844,12 @@ pub fn match_shorthand_cp(cp: u64, sh: u8, perl_d: bool) -> bool {
 }
 
 #[inline]
-fn match_shorthand_cp_locale(cp: u64, sh: u8) -> bool {
+pub fn match_shorthand_cp(cp: u64, sh: u8, perl_d: bool) -> bool {
+    match_shorthand_cp_utf8(cp, sh, perl_d, true)
+}
+
+#[inline]
+fn match_shorthand_cp_locale(cp: u64, sh: u8, locale_is_utf8: bool) -> bool {
     if cp < 0x80 {
         let b0 = cp as u8;
         return match sh {
@@ -867,11 +862,10 @@ fn match_shorthand_cp_locale(cp: u64, sh: u8) -> bool {
             _ => false,
         };
     }
-    if cp <= 0xFF && !is_locale_utf8() {
+    if cp <= 0xFF && !locale_is_utf8 {
         return matches!(sh, b'D' | b'W' | b'S');
     }
-    if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
-        let ch = unsafe { char::from_u32_unchecked(cp as u32) };
+    if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
         match_shorthand_char(ch, sh)
     } else {
         matches!(sh, b'D' | b'W' | b'S')
@@ -993,20 +987,20 @@ enum FoldMode {
 }
 
 #[inline]
-fn is_ascii_only_latin1_fold(mode: FoldMode) -> bool {
-    (mode == FoldMode::Locale && !is_locale_utf8())
-        || (mode == FoldMode::PerlDefault && !is_default_match_utf8())
+fn is_ascii_only_latin1_fold(mode: FoldMode, ctx: &MatchContext) -> bool {
+    (mode == FoldMode::Locale && !ctx.locale_is_utf8)
+        || (mode == FoldMode::PerlDefault && !ctx.default_match_is_utf8)
 }
 
 #[inline]
-fn is_full_unicode_fold(mode: FoldMode) -> bool {
+fn is_full_unicode_fold(mode: FoldMode, ctx: &MatchContext) -> bool {
     mode == FoldMode::Default
-        || (mode == FoldMode::Locale && is_locale_utf8())
-        || (mode == FoldMode::PerlDefault && is_default_match_utf8())
+        || (mode == FoldMode::Locale && ctx.locale_is_utf8)
+        || (mode == FoldMode::PerlDefault && ctx.default_match_is_utf8)
 }
 
 #[inline]
-fn chars_eq_ci(a: char, b: char, mode: FoldMode) -> bool {
+fn chars_eq_ci(a: char, b: char, mode: FoldMode, ctx: &MatchContext) -> bool {
     if a == b {
         return true;
     }
@@ -1016,7 +1010,7 @@ fn chars_eq_ci(a: char, b: char, mode: FoldMode) -> bool {
     if mode == FoldMode::AsciiAA && a.is_ascii() != b.is_ascii() {
         return false;
     }
-    if is_ascii_only_latin1_fold(mode) {
+    if is_ascii_only_latin1_fold(mode, ctx) {
         let ca = a as u32;
         let cb = b as u32;
         if ca < 256 || cb < 256 {
@@ -1062,7 +1056,7 @@ enum MiniClassAtom {
     UnicodeProp(MiniPropKind, bool),
     Nested(Box<MiniClass>),
     /// Wraps a positive Unicode POSIX class under `/d`: suppresses matches for `0x80..=0xFF`
-    /// when `!is_default_match_utf8()`, then applies outer negation if present.
+    /// when `!ctx.default_match_is_utf8`, then applies outer negation if present.
     DefaultGuard(Box<MiniClass>, bool),
     /// Above-Unicode or surrogate code point range (`u64`) inside a character class or standalone `\x{...}`.
     ExtRange(u64, u64),
@@ -1070,19 +1064,23 @@ enum MiniClassAtom {
 
 impl MiniClassAtom {
     #[inline]
-    fn matches_char(&self, ch: char, ci: bool) -> bool {
+    fn matches_char(&self, ch: char, ci: bool, ctx: &mut MatchContext) -> bool {
         match self {
             MiniClassAtom::Shorthand(sh) => match_shorthand_char(ch, *sh),
-            MiniClassAtom::ShorthandDefault(sh) => match_shorthand_cp(ch as u64, *sh, true),
-            MiniClassAtom::ShorthandLocale(sh) => match_shorthand_cp_locale(ch as u64, *sh),
+            MiniClassAtom::ShorthandDefault(sh) => {
+                match_shorthand_cp_utf8(ch as u64, *sh, true, ctx.default_match_is_utf8)
+            }
+            MiniClassAtom::ShorthandLocale(sh) => {
+                match_shorthand_cp_locale(ch as u64, *sh, ctx.locale_is_utf8)
+            }
             MiniClassAtom::UnicodeProp(kind, neg) => match_mini_prop(ch, *kind, ci) != *neg,
-            MiniClassAtom::Nested(cls) => cls.matches_char(ch),
+            MiniClassAtom::Nested(cls) => cls.matches_char(ch, ctx),
             MiniClassAtom::DefaultGuard(cls, neg) => {
                 let cp = ch as u32;
-                let hit = if (0x80..=0xFF).contains(&cp) && !is_default_match_utf8() {
+                let hit = if (0x80..=0xFF).contains(&cp) && !ctx.default_match_is_utf8 {
                     false
                 } else {
-                    cls.matches_char(ch)
+                    cls.matches_char(ch, ctx)
                 };
                 hit != *neg
             }
@@ -1094,18 +1092,25 @@ impl MiniClassAtom {
     }
 
     #[inline]
-    fn matches_cp(&self, cp: u64, ci: bool) -> bool {
-        if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
-            let ch = unsafe { char::from_u32_unchecked(cp as u32) };
-            return self.matches_char(ch, ci);
+    fn matches_cp(&self, cp: u64, ci: bool, ctx: &mut MatchContext) -> bool {
+        if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
+            return self.matches_char(ch, ci, ctx);
         }
         match self {
-            MiniClassAtom::Shorthand(sh) => match_shorthand_cp(cp, *sh, false),
-            MiniClassAtom::ShorthandDefault(sh) => match_shorthand_cp(cp, *sh, true),
-            MiniClassAtom::ShorthandLocale(sh) => match_shorthand_cp_locale(cp, *sh),
-            MiniClassAtom::UnicodeProp(kind, neg) => match_mini_prop_cp(cp, *kind, ci) != *neg,
-            MiniClassAtom::Nested(cls) => cls.matches_cp(cp),
-            MiniClassAtom::DefaultGuard(cls, neg) => cls.matches_cp(cp) != *neg,
+            MiniClassAtom::Shorthand(sh) => {
+                match_shorthand_cp_utf8(cp, *sh, false, ctx.default_match_is_utf8)
+            }
+            MiniClassAtom::ShorthandDefault(sh) => {
+                match_shorthand_cp_utf8(cp, *sh, true, ctx.default_match_is_utf8)
+            }
+            MiniClassAtom::ShorthandLocale(sh) => {
+                match_shorthand_cp_locale(cp, *sh, ctx.locale_is_utf8)
+            }
+            MiniClassAtom::UnicodeProp(kind, neg) => {
+                match_mini_prop_cp(cp, *kind, ci, Some(ctx)) != *neg
+            }
+            MiniClassAtom::Nested(cls) => cls.matches_cp(cp, ctx),
+            MiniClassAtom::DefaultGuard(cls, neg) => cls.matches_cp(cp, ctx) != *neg,
             MiniClassAtom::ExtRange(lo, hi) => cp >= *lo && cp <= *hi,
         }
     }
@@ -1123,10 +1128,9 @@ struct MiniClass {
 
 impl MiniClass {
     #[inline]
-    fn matches_cp(&self, cp: u64) -> bool {
-        if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
-            let ch = unsafe { char::from_u32_unchecked(cp as u32) };
-            return self.matches_char(ch);
+    fn matches_cp(&self, cp: u64, ctx: &mut MatchContext) -> bool {
+        if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
+            return self.matches_char(ch, ctx);
         }
         let in_range = if cp <= u32::MAX as u64 {
             let c32 = cp as u32;
@@ -1134,32 +1138,32 @@ impl MiniClass {
         } else {
             false
         };
-        let hit = in_range || self.atoms.iter().any(|a| a.matches_cp(cp, self.ci));
+        let hit = in_range || self.atoms.iter().any(|a| a.matches_cp(cp, self.ci, ctx));
         hit != self.neg
     }
 
     #[inline]
-    fn matches_char(&self, ch: char) -> bool {
+    fn matches_char(&self, ch: char, ctx: &mut MatchContext) -> bool {
         let hit = if ch.is_ascii() {
             let b = ch as u8;
             if self.table[b as usize] {
                 true
             } else if self.ci
-                && is_full_unicode_fold(self.fold_mode)
+                && is_full_unicode_fold(self.fold_mode, ctx)
                 && !self.ranges.is_empty()
                 && matches!(b, b'k' | b'K' | b's' | b'S')
             {
                 let target = if matches!(b, b'k' | b'K') { 0x212A } else { 0x017F };
                 self.ranges.iter().any(|&(lo, hi)| target >= lo && target <= hi)
-                    || self.atoms.iter().any(|a| a.matches_char(ch, self.ci))
+                    || self.atoms.iter().any(|a| a.matches_char(ch, self.ci, ctx))
             } else {
-                self.atoms.iter().any(|a| a.matches_char(ch, self.ci))
+                self.atoms.iter().any(|a| a.matches_char(ch, self.ci, ctx))
             }
         } else {
             let cp = ch as u32;
             let in_range = self.ranges.iter().any(|&(lo, hi)| cp >= lo && cp <= hi);
             let in_ci = if !in_range && self.ci {
-                if is_ascii_only_latin1_fold(self.fold_mode) {
+                if is_ascii_only_latin1_fold(self.fold_mode, ctx) {
                     if cp < 256 {
                         false
                     } else {
@@ -1187,7 +1191,7 @@ impl MiniClass {
                         }
                     }
                 } else {
-                    let ascii_fold = is_full_unicode_fold(self.fold_mode)
+                    let ascii_fold = is_full_unicode_fold(self.fold_mode, ctx)
                         && ((ch == '\u{017F}'
                             && (self.table[b's' as usize] || self.table[b'S' as usize]))
                             || (ch == '\u{212A}'
@@ -1212,7 +1216,7 @@ impl MiniClass {
             } else {
                 false
             };
-            in_range || in_ci || self.atoms.iter().any(|a| a.matches_char(ch, self.ci))
+            in_range || in_ci || self.atoms.iter().any(|a| a.matches_char(ch, self.ci, ctx))
         };
         hit != self.neg
     }
@@ -1243,27 +1247,39 @@ fn full_casefold_char(ch: char, out: &mut Vec<char>) {
         0x1F54 => out.extend_from_slice(&['\u{03C5}', '\u{0313}', '\u{0301}']),
         0x1F56 => out.extend_from_slice(&['\u{03C5}', '\u{0313}', '\u{0342}']),
         0x1F80..=0x1F87 => {
-            out.push(char::from_u32(0x1F00 + (ch as u32 - 0x1F80)).unwrap());
+            if let Some(base) = char::from_u32(0x1F00 + (ch as u32 - 0x1F80)) {
+                out.push(base);
+            }
             out.push('\u{03B9}');
         }
         0x1F88..=0x1F8F => {
-            out.push(char::from_u32(0x1F00 + (ch as u32 - 0x1F88)).unwrap());
+            if let Some(base) = char::from_u32(0x1F00 + (ch as u32 - 0x1F88)) {
+                out.push(base);
+            }
             out.push('\u{03B9}');
         }
         0x1F90..=0x1F97 => {
-            out.push(char::from_u32(0x1F20 + (ch as u32 - 0x1F90)).unwrap());
+            if let Some(base) = char::from_u32(0x1F20 + (ch as u32 - 0x1F90)) {
+                out.push(base);
+            }
             out.push('\u{03B9}');
         }
         0x1F98..=0x1F9F => {
-            out.push(char::from_u32(0x1F20 + (ch as u32 - 0x1F98)).unwrap());
+            if let Some(base) = char::from_u32(0x1F20 + (ch as u32 - 0x1F98)) {
+                out.push(base);
+            }
             out.push('\u{03B9}');
         }
         0x1FA0..=0x1FA7 => {
-            out.push(char::from_u32(0x1F60 + (ch as u32 - 0x1FA0)).unwrap());
+            if let Some(base) = char::from_u32(0x1F60 + (ch as u32 - 0x1FA0)) {
+                out.push(base);
+            }
             out.push('\u{03B9}');
         }
         0x1FA8..=0x1FAF => {
-            out.push(char::from_u32(0x1F60 + (ch as u32 - 0x1FA8)).unwrap());
+            if let Some(base) = char::from_u32(0x1F60 + (ch as u32 - 0x1FA8)) {
+                out.push(base);
+            }
             out.push('\u{03B9}');
         }
         0x1FB2 => out.extend_from_slice(&['\u{1F70}', '\u{03B9}']),
@@ -1324,8 +1340,8 @@ fn full_casefold_char_aa(ch: char, out: &mut Vec<char>) {
 
 #[cold]
 #[inline(never)]
-fn full_casefold_char_locale(ch: char, out: &mut Vec<char>) {
-    if is_locale_utf8() {
+fn full_casefold_char_locale(ch: char, out: &mut Vec<char>, locale_is_utf8: bool) {
+    if locale_is_utf8 {
         full_casefold_char(ch, out);
         return;
     }
@@ -1350,8 +1366,8 @@ fn full_casefold_char_locale(ch: char, out: &mut Vec<char>) {
 
 #[cold]
 #[inline(never)]
-fn full_casefold_char_perl_default(ch: char, out: &mut Vec<char>) {
-    if is_default_match_utf8() {
+fn full_casefold_char_perl_default(ch: char, out: &mut Vec<char>, default_match_is_utf8: bool) {
+    if default_match_is_utf8 {
         full_casefold_char(ch, out);
         return;
     }
@@ -1375,13 +1391,21 @@ fn full_casefold_char_perl_default(ch: char, out: &mut Vec<char>) {
 
 #[cold]
 #[inline(never)]
-fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> Option<usize> {
+fn match_backref_ci_full(
+    text: &str,
+    pos: usize,
+    sub: &str,
+    mode: FoldMode,
+    ctx: &MatchContext,
+) -> Option<usize> {
     let mut sub_folded: Vec<char> = Vec::with_capacity(sub.len());
     for sc in sub.chars() {
         match mode {
             FoldMode::AsciiAA => full_casefold_char_aa(sc, &mut sub_folded),
-            FoldMode::Locale => full_casefold_char_locale(sc, &mut sub_folded),
-            FoldMode::PerlDefault => full_casefold_char_perl_default(sc, &mut sub_folded),
+            FoldMode::Locale => full_casefold_char_locale(sc, &mut sub_folded, ctx.locale_is_utf8),
+            FoldMode::PerlDefault => {
+                full_casefold_char_perl_default(sc, &mut sub_folded, ctx.default_match_is_utf8)
+            }
             FoldMode::Default => full_casefold_char(sc, &mut sub_folded),
         }
     }
@@ -1393,8 +1417,10 @@ fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> O
         tc_buf.clear();
         match mode {
             FoldMode::AsciiAA => full_casefold_char_aa(tc, &mut tc_buf),
-            FoldMode::Locale => full_casefold_char_locale(tc, &mut tc_buf),
-            FoldMode::PerlDefault => full_casefold_char_perl_default(tc, &mut tc_buf),
+            FoldMode::Locale => full_casefold_char_locale(tc, &mut tc_buf, ctx.locale_is_utf8),
+            FoldMode::PerlDefault => {
+                full_casefold_char_perl_default(tc, &mut tc_buf, ctx.default_match_is_utf8)
+            }
             FoldMode::Default => full_casefold_char(tc, &mut tc_buf),
         }
         if idx + tc_buf.len() > sub_folded.len()
@@ -1409,8 +1435,8 @@ fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> O
 }
 
 #[inline(never)]
-fn multifold_peer_for_cp(cp: u32, mode: FoldMode) -> Option<&'static str> {
-    if (is_ascii_only_latin1_fold(mode) || mode == FoldMode::PerlDefault)
+fn multifold_peer_for_cp(cp: u32, mode: FoldMode, locale_is_utf8: bool) -> Option<&'static str> {
+    if ((mode == FoldMode::Locale && !locale_is_utf8) || mode == FoldMode::PerlDefault)
         && matches!(cp, 0x00DF | 0x1E9E)
     {
         return None;
@@ -1440,8 +1466,8 @@ fn multifold_expansion_for_cp_perl_default(cp: u32) -> Option<(&'static str, &'s
 
 #[cold]
 #[inline(never)]
-fn multifold_expansion_for_cp_locale(cp: u32) -> Option<(&'static str, &'static str)> {
-    if is_locale_utf8() {
+fn multifold_expansion_for_cp_locale(cp: u32, locale_is_utf8: bool) -> Option<(&'static str, &'static str)> {
+    if locale_is_utf8 {
         return multifold_expansion_for_cp(cp);
     }
     if cp < 256 {
@@ -1734,7 +1760,12 @@ fn multifold_seq_expansion(c1: u32, c2: u32, c3: Option<u32>) -> Option<&'static
 }
 
 #[inline(never)]
-fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Option<(&'static str, usize)> {
+fn try_expand_ci_multifold_seq(
+    pattern: &str,
+    i: usize,
+    mode: FoldMode,
+    locale_is_utf8: bool,
+) -> Option<(&'static str, usize)> {
     let bytes = pattern.as_bytes();
     let (c1, e1) = parse_pat_atom_cp(pattern, i)?;
     if mode == FoldMode::PerlDefault {
@@ -1763,7 +1794,7 @@ fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Optio
         }
         return None;
     }
-    if mode == FoldMode::Locale && !is_locale_utf8() {
+    if mode == FoldMode::Locale && !locale_is_utf8 {
         if let Some((c2, e2)) = parse_pat_atom_cp(pattern, e1) {
             if c1 == 0x017F && c2 == 0x017F && !is_quantifier_byte(bytes.get(e2).copied()) {
                 return Some(("(?:\u{017F}\u{017F}|\u{1E9E})", e2));
@@ -1783,7 +1814,7 @@ fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Optio
                 }
             }
         }
-        if let Some((_, full)) = multifold_expansion_for_cp_locale(c1) {
+        if let Some((_, full)) = multifold_expansion_for_cp_locale(c1, locale_is_utf8) {
             return Some((full, e1));
         }
         return None;
@@ -1834,7 +1865,12 @@ fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Optio
 }
 
 #[inline(never)]
-fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) -> Option<(String, usize)> {
+fn try_expand_ci_multifold_class(
+    pattern: &str,
+    start: usize,
+    mode: FoldMode,
+    locale_is_utf8: bool,
+) -> Option<(String, usize)> {
     let bytes = pattern.as_bytes();
     if bytes.get(start) != Some(&b'[') {
         return None;
@@ -1865,7 +1901,7 @@ fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) ->
                 if let Some(cp) = single_cp {
                     let exp = match mode {
                         FoldMode::AsciiAA => multifold_expansion_for_cp_aa(cp),
-                        FoldMode::Locale => multifold_expansion_for_cp_locale(cp),
+                        FoldMode::Locale => multifold_expansion_for_cp_locale(cp, locale_is_utf8),
                         FoldMode::PerlDefault => multifold_expansion_for_cp_perl_default(cp),
                         FoldMode::Default => multifold_expansion_for_cp(cp),
                     };
@@ -1955,14 +1991,14 @@ fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) ->
         item_count += 1;
         if let Some(cp) = parsed_cp {
             if !is_range_start && !is_range_end {
-                if let Some(peer) = multifold_peer_for_cp(cp, mode) {
+                if let Some(peer) = multifold_peer_for_cp(cp, mode, locale_is_utf8) {
                     normalized_body.push_str(peer);
                     added_peer = true;
                 }
                 if !negated {
                     let exp = match mode {
                         FoldMode::AsciiAA => multifold_expansion_for_cp_aa(cp),
-                        FoldMode::Locale => multifold_expansion_for_cp_locale(cp),
+                        FoldMode::Locale => multifold_expansion_for_cp_locale(cp, locale_is_utf8),
                         FoldMode::PerlDefault => multifold_expansion_for_cp_perl_default(cp),
                         FoldMode::Default => multifold_expansion_for_cp(cp),
                     };
@@ -2027,26 +2063,26 @@ enum MiniSetExpr {
 
 impl MiniSetExpr {
     #[inline]
-    fn matches_char(&self, ch: char) -> bool {
+    fn matches_char(&self, ch: char, ctx: &mut MatchContext) -> bool {
         match self {
-            MiniSetExpr::Class(c) => c.matches_char(ch),
-            MiniSetExpr::Not(e) => !e.matches_char(ch),
-            MiniSetExpr::Union(a, b) => a.matches_char(ch) || b.matches_char(ch),
-            MiniSetExpr::Intersect(a, b) => a.matches_char(ch) && b.matches_char(ch),
-            MiniSetExpr::Sub(a, b) => a.matches_char(ch) && !b.matches_char(ch),
-            MiniSetExpr::SymDiff(a, b) => a.matches_char(ch) ^ b.matches_char(ch),
+            MiniSetExpr::Class(c) => c.matches_char(ch, ctx),
+            MiniSetExpr::Not(e) => !e.matches_char(ch, ctx),
+            MiniSetExpr::Union(a, b) => a.matches_char(ch, ctx) || b.matches_char(ch, ctx),
+            MiniSetExpr::Intersect(a, b) => a.matches_char(ch, ctx) && b.matches_char(ch, ctx),
+            MiniSetExpr::Sub(a, b) => a.matches_char(ch, ctx) && !b.matches_char(ch, ctx),
+            MiniSetExpr::SymDiff(a, b) => a.matches_char(ch, ctx) ^ b.matches_char(ch, ctx),
         }
     }
 
     #[inline]
-    fn matches_cp(&self, cp: u64) -> bool {
+    fn matches_cp(&self, cp: u64, ctx: &mut MatchContext) -> bool {
         match self {
-            MiniSetExpr::Class(c) => c.matches_cp(cp),
-            MiniSetExpr::Not(e) => !e.matches_cp(cp),
-            MiniSetExpr::Union(a, b) => a.matches_cp(cp) || b.matches_cp(cp),
-            MiniSetExpr::Intersect(a, b) => a.matches_cp(cp) && b.matches_cp(cp),
-            MiniSetExpr::Sub(a, b) => a.matches_cp(cp) && !b.matches_cp(cp),
-            MiniSetExpr::SymDiff(a, b) => a.matches_cp(cp) ^ b.matches_cp(cp),
+            MiniSetExpr::Class(c) => c.matches_cp(cp, ctx),
+            MiniSetExpr::Not(e) => !e.matches_cp(cp, ctx),
+            MiniSetExpr::Union(a, b) => a.matches_cp(cp, ctx) || b.matches_cp(cp, ctx),
+            MiniSetExpr::Intersect(a, b) => a.matches_cp(cp, ctx) && b.matches_cp(cp, ctx),
+            MiniSetExpr::Sub(a, b) => a.matches_cp(cp, ctx) && !b.matches_cp(cp, ctx),
+            MiniSetExpr::SymDiff(a, b) => a.matches_cp(cp, ctx) ^ b.matches_cp(cp, ctx),
         }
     }
 }
@@ -2755,8 +2791,8 @@ fn is_perl_x_ws(ch: char) -> bool {
 
 #[cold]
 #[inline(never)]
-fn precollect_group_names(pat: &str) -> FxHashMap<String, usize> {
-    let mut map = FxHashMap::default();
+fn precollect_group_names(pat: &str) -> HashMap<String, usize> {
+    let mut map = HashMap::default();
     let bytes = pat.as_bytes();
     let mut i = 0usize;
     let mut cap = 0usize;
@@ -2875,12 +2911,13 @@ struct MiniCompiler<'a> {
     flag_stack: Vec<MiniFlagFrame>,
     num_caps: usize,
     num_loops: usize,
-    name_to_group: FxHashMap<String, usize>,
-    fwd_name_to_group: FxHashMap<String, usize>,
+    name_to_group: HashMap<String, usize>,
+    fwd_name_to_group: HashMap<String, usize>,
     named_groups: Vec<(String, usize)>,
     has_branch_reset: bool,
     mark_names: Vec<String>,
     raw_code_blocks: Vec<(String, bool, bool)>,
+    locale_is_utf8: bool,
 }
 
 impl<'a> MiniCompiler<'a> {
@@ -2931,7 +2968,7 @@ impl<'a> MiniCompiler<'a> {
                 return Some(vec![MiniInst::LiteralTrie(Box::new(trie))]);
             }
         }
-        let mut out = branches.pop().unwrap();
+        let mut out = branches.pop()?;
         while let Some(mut left) = branches.pop() {
             let left_len = left.len();
             let right_len = out.len();
@@ -3568,7 +3605,7 @@ impl<'a> MiniCompiler<'a> {
                                     new_f.ascii_a = false;
                                     new_f.perl_d = false;
                                     new_f.perl_l = true;
-                                    new_f.fold_mode = if is_locale_utf8() {
+                                    new_f.fold_mode = if self.locale_is_utf8 {
                                         FoldMode::Default
                                     } else {
                                         FoldMode::Locale
@@ -4306,7 +4343,7 @@ impl<'a> MiniCompiler<'a> {
                                     cur_fm,
                                 )?;
                                 atoms.push(MiniClassAtom::DefaultGuard(Box::new(pos_cls), pneg));
-                            } else if cur.perl_l && pname != "ascii" && is_locale_utf8() {
+                            } else if cur.perl_l && pname != "ascii" && self.locale_is_utf8 {
                                 let pos_cls = self.build_posix_class(
                                     pname,
                                     pneg,
@@ -4988,7 +5025,7 @@ impl<'a> MiniCompiler<'a> {
                     if branches.len() == 1 {
                         return branches.pop();
                     }
-                    let mut out = branches.pop().unwrap();
+                    let mut out = branches.pop()?;
                     while let Some(mut left) = branches.pop() {
                         let left_len = left.len();
                         let right_len = out.len();
@@ -5234,7 +5271,7 @@ impl<'a> MiniCompiler<'a> {
                                     new_f.ascii_a = false;
                                     new_f.perl_d = false;
                                     new_f.perl_l = true;
-                                    new_f.fold_mode = if is_locale_utf8() {
+                                    new_f.fold_mode = if self.locale_is_utf8 {
                                         FoldMode::Default
                                     } else {
                                         FoldMode::Locale
@@ -5291,6 +5328,17 @@ impl<'a> MiniCompiler<'a> {
 #[cold]
 #[inline(never)]
 pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool), is_linear: bool) -> Option<MiniProg> {
+    try_compile_mini_with_locale(normalized, flags, is_linear, false)
+}
+
+#[cold]
+#[inline(never)]
+pub fn try_compile_mini_with_locale(
+    normalized: &str,
+    flags: (bool, bool, bool, bool, bool),
+    is_linear: bool,
+    locale_is_utf8: bool,
+) -> Option<MiniProg> {
     let mut comp = MiniCompiler {
         pat: normalized,
         bytes: normalized.as_bytes(),
@@ -5307,16 +5355,17 @@ pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool),
         }],
         num_caps: 0,
         num_loops: 0,
-        name_to_group: FxHashMap::default(),
+        name_to_group: HashMap::default(),
         fwd_name_to_group: if normalized.contains(r"\k<") {
             precollect_group_names(normalized)
         } else {
-            FxHashMap::default()
+            HashMap::default()
         },
         named_groups: Vec::new(),
         has_branch_reset: false,
         mark_names: Vec::new(),
         raw_code_blocks: Vec::new(),
+        locale_is_utf8,
     };
     let mut code = comp.parse_alt()?;
     comp.skip_x_ws();
@@ -6321,11 +6370,11 @@ fn is_lb_break_unicode(text: &str, pos: usize) -> bool {
 }
 
 #[inline]
-fn is_perl_word_char_default(ch: char) -> bool {
+fn is_perl_word_char_default(ch: char, default_match_is_utf8: bool) -> bool {
     let cp = ch as u32;
     if cp < 0x80 {
         ch.is_ascii_alphanumeric() || ch == '_'
-    } else if cp <= 0xFF && !is_default_match_utf8() {
+    } else if cp <= 0xFF && !default_match_is_utf8 {
         false
     } else {
         is_perl_word_char(ch)
@@ -6333,11 +6382,11 @@ fn is_perl_word_char_default(ch: char) -> bool {
 }
 
 #[inline]
-fn is_perl_word_char_locale(ch: char) -> bool {
+fn is_perl_word_char_locale(ch: char, locale_is_utf8: bool) -> bool {
     let cp = ch as u32;
     if cp < 0x80 {
         ch.is_ascii_alphanumeric() || ch == '_'
-    } else if cp <= 0xFF && !is_locale_utf8() {
+    } else if cp <= 0xFF && !locale_is_utf8 {
         false
     } else {
         is_perl_word_char(ch)
@@ -6345,7 +6394,7 @@ fn is_perl_word_char_locale(ch: char) -> bool {
 }
 
 #[inline]
-fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind) -> bool {
+fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind, ctx: &MatchContext) -> bool {
     match kind {
         BoundaryKind::Word => {
             if hay.is_empty() {
@@ -6387,7 +6436,7 @@ fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind) -> boo
                 text[..pos]
                     .chars()
                     .next_back()
-                    .map(is_perl_word_char_default)
+                    .map(|ch| is_perl_word_char_default(ch, ctx.default_match_is_utf8))
                     .unwrap_or(false)
             };
             let after = if pos >= hay.len() {
@@ -6398,7 +6447,7 @@ fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind) -> boo
                 text[pos..]
                     .chars()
                     .next()
-                    .map(is_perl_word_char_default)
+                    .map(|ch| is_perl_word_char_default(ch, ctx.default_match_is_utf8))
                     .unwrap_or(false)
             };
             before != after
@@ -6415,7 +6464,7 @@ fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind) -> boo
                 text[..pos]
                     .chars()
                     .next_back()
-                    .map(is_perl_word_char_locale)
+                    .map(|ch| is_perl_word_char_locale(ch, ctx.locale_is_utf8))
                     .unwrap_or(false)
             };
             let after = if pos >= hay.len() {
@@ -6426,7 +6475,7 @@ fn check_boundary(text: &str, hay: &[u8], pos: usize, kind: BoundaryKind) -> boo
                 text[pos..]
                     .chars()
                     .next()
-                    .map(is_perl_word_char_locale)
+                    .map(|ch| is_perl_word_char_locale(ch, ctx.locale_is_utf8))
                     .unwrap_or(false)
             };
             before != after
@@ -6826,23 +6875,33 @@ impl MiniProg {
         &self,
         text: &str,
         start_byte: usize,
-        _capture_names: &[Option<String>],
+        capture_names: &[Option<String>],
     ) -> Vec<usize> {
-        if start_byte > text.len() || !text.is_char_boundary(start_byte) {
+        let mut ctx = MatchContext::default();
+        self.find_all_ends_anchored_ctx(text, start_byte, capture_names, &mut ctx)
+    }
+
+    pub fn find_all_ends_anchored_ctx(
+        &self,
+        text: &str,
+        start_byte: usize,
+        _capture_names: &[Option<String>],
+        ctx: &mut MatchContext,
+    ) -> Vec<usize> {
+        if start_byte > text.len() || !text.is_char_boundary(start_byte) || ctx.budget.is_exhausted() {
             return Vec::new();
         }
-        let mut steps = 0usize;
-        let mut fail_memo: FxHashSet<(u32, u32, u64)> = FxHashSet::default();
+        let mut fail_memo: HashSet<(u32, u32, u64)> = HashSet::default();
         let mut last_failed_mark: Option<u32> = None;
         let mut state = self.new_state(start_byte);
-        let mut collector = (Vec::<usize>::new(), FxHashSet::<usize>::default());
+        let mut collector = (Vec::<usize>::new(), HashSet::<usize>::default());
         let _ = self.exec_at(
             text,
             0,
             start_byte,
             start_byte,
             &mut state,
-            &mut steps,
+            ctx,
             &mut fail_memo,
             &mut last_failed_mark,
             None,
@@ -6863,6 +6922,17 @@ impl MiniProg {
         self.find_from_with_error(text, start_byte, capture_names).0
     }
 
+    pub fn find_from_with_ctx(
+        &self,
+        text: &str,
+        start_byte: usize,
+        capture_names: &[Option<String>],
+        ctx: &mut MatchContext,
+    ) -> Option<MiniMatch> {
+        self.find_from_with_gpos_ctx(text, start_byte, start_byte, capture_names, ctx)
+            .0
+    }
+
     pub fn has_g_anchor(&self) -> bool {
         self.has_g_anchor
     }
@@ -6873,7 +6943,8 @@ impl MiniProg {
         start_byte: usize,
         capture_names: &[Option<String>],
     ) -> (Option<MiniMatch>, Option<String>) {
-        self.find_from_with_gpos(text, start_byte, start_byte, capture_names)
+        let mut ctx = MatchContext::default();
+        self.find_from_with_gpos_ctx(text, start_byte, start_byte, capture_names, &mut ctx)
     }
 
     pub fn find_from_with_gpos(
@@ -6883,8 +6954,22 @@ impl MiniProg {
         g_pos: usize,
         capture_names: &[Option<String>],
     ) -> (Option<MiniMatch>, Option<String>) {
-        let mut steps = 0usize;
-        let mut fail_memo: FxHashSet<(u32, u32, u64)> = FxHashSet::default();
+        let mut ctx = MatchContext::default();
+        self.find_from_with_gpos_ctx(text, start_byte, g_pos, capture_names, &mut ctx)
+    }
+
+    pub fn find_from_with_gpos_ctx(
+        &self,
+        text: &str,
+        start_byte: usize,
+        g_pos: usize,
+        capture_names: &[Option<String>],
+        ctx: &mut MatchContext,
+    ) -> (Option<MiniMatch>, Option<String>) {
+        if ctx.budget.is_exhausted() {
+            return (None, None);
+        }
+        let mut fail_memo: HashSet<(u32, u32, u64)> = HashSet::default();
         let mut last_failed_mark: Option<u32> = None;
         if self.anchored_g || self.anchored_start {
             let try_pos = if self.anchored_g {
@@ -6904,7 +6989,7 @@ impl MiniProg {
                 try_pos,
                 g_pos,
                 &mut state,
-                &mut steps,
+                ctx,
                 &mut fail_memo,
                 &mut last_failed_mark,
                 None,
@@ -6941,7 +7026,7 @@ impl MiniProg {
                 pos,
                 g_pos,
                 &mut state,
-                &mut steps,
+                ctx,
                 &mut fail_memo,
                 &mut last_failed_mark,
                 None,
@@ -6963,7 +7048,7 @@ impl MiniProg {
                     break;
                 }
                 MiniOutcome::Skip(skip_to) => {
-                    if steps >= 1_000_000 || pos == hay.len() {
+                    if ctx.budget.is_exhausted() || pos == hay.len() {
                         break;
                     }
                     let next_step = pos
@@ -6978,7 +7063,7 @@ impl MiniProg {
                 }
                 MiniOutcome::Backtrack | MiniOutcome::Prune | MiniOutcome::Then => {}
             }
-            if steps >= 1_000_000 || pos == hay.len() {
+            if ctx.budget.is_exhausted() || pos == hay.len() {
                 break;
             }
             pos += decode_perl_cp_at(text, hay, pos).map(|(_, l)| l).unwrap_or(1);
@@ -6989,7 +7074,7 @@ impl MiniProg {
         )
     }
 
-    fn code_eval_preflight_impossible(&self, text: &str, start_byte: usize) -> bool {
+    fn code_eval_preflight_impossible(&self, text: &str, start_byte: usize, ctx: &MatchContext) -> bool {
         if self.has_g_anchor {
             return false;
         }
@@ -7060,7 +7145,7 @@ impl MiniProg {
                 }
                 MiniInst::ByteCI { fold_mode, .. } => {
                     min_len += 1;
-                    max_len = if is_full_unicode_fold(*fold_mode) {
+                    max_len = if is_full_unicode_fold(*fold_mode, ctx) {
                         None
                     } else {
                         max_len.map(|m| m + 1)
@@ -7124,7 +7209,19 @@ impl MiniProg {
         capture_names: &[Option<String>],
         hook: &mut dyn ReEvalHook,
     ) -> Result<(Option<MiniMatch>, Option<String>), String> {
-        self.find_from_with_eval_gpos(text, start_byte, start_byte, capture_names, hook)
+        let mut ctx = MatchContext::default();
+        self.find_from_with_eval_gpos_ctx(text, start_byte, start_byte, capture_names, hook, &mut ctx)
+    }
+
+    pub fn find_from_with_eval_ctx(
+        &self,
+        text: &str,
+        start_byte: usize,
+        capture_names: &[Option<String>],
+        hook: &mut dyn ReEvalHook,
+        ctx: &mut MatchContext,
+    ) -> Result<(Option<MiniMatch>, Option<String>), String> {
+        self.find_from_with_eval_gpos_ctx(text, start_byte, start_byte, capture_names, hook, ctx)
     }
 
     pub fn find_from_with_eval_gpos(
@@ -7135,11 +7232,23 @@ impl MiniProg {
         capture_names: &[Option<String>],
         hook: &mut dyn ReEvalHook,
     ) -> Result<(Option<MiniMatch>, Option<String>), String> {
-        if self.code_eval_preflight_impossible(text, start_byte) {
+        let mut ctx = MatchContext::default();
+        self.find_from_with_eval_gpos_ctx(text, start_byte, g_pos, capture_names, hook, &mut ctx)
+    }
+
+    pub fn find_from_with_eval_gpos_ctx(
+        &self,
+        text: &str,
+        start_byte: usize,
+        g_pos: usize,
+        capture_names: &[Option<String>],
+        hook: &mut dyn ReEvalHook,
+        ctx: &mut MatchContext,
+    ) -> Result<(Option<MiniMatch>, Option<String>), String> {
+        if self.code_eval_preflight_impossible(text, start_byte, ctx) || ctx.budget.is_exhausted() {
             return Ok((None, None));
         }
-        let mut steps = 0usize;
-        let mut fail_memo: FxHashSet<(u32, u32, u64)> = FxHashSet::default();
+        let mut fail_memo: HashSet<(u32, u32, u64)> = HashSet::default();
         let mut last_failed_mark: Option<u32> = None;
         let mut eval_ctx = EvalCtx {
             hook,
@@ -7164,7 +7273,7 @@ impl MiniProg {
                 try_pos,
                 g_pos,
                 &mut state,
-                &mut steps,
+                ctx,
                 &mut fail_memo,
                 &mut last_failed_mark,
                 None,
@@ -7212,7 +7321,7 @@ impl MiniProg {
                 pos,
                 g_pos,
                 &mut state,
-                &mut steps,
+                ctx,
                 &mut fail_memo,
                 &mut last_failed_mark,
                 None,
@@ -7249,7 +7358,7 @@ impl MiniProg {
                         eval_ctx.hook.unwind_to(m);
                         eval_ctx.marks.clear();
                     }
-                    if steps >= 1_000_000 || pos == hay.len() {
+                    if ctx.budget.is_exhausted() || pos == hay.len() {
                         break;
                     }
                     let next_step = pos
@@ -7269,7 +7378,7 @@ impl MiniProg {
                     }
                 }
             }
-            if steps >= 1_000_000 || pos == hay.len() {
+            if ctx.budget.is_exhausted() || pos == hay.len() {
                 break;
             }
             pos += decode_perl_cp_at(text, hay, pos).map(|(_, l)| l).unwrap_or(1);
@@ -7338,14 +7447,14 @@ impl MiniProg {
         mut pos: usize,
         g_pos: usize,
         state: &mut MiniExecState,
-        steps: &mut usize,
-        fail_memo: &mut FxHashSet<(u32, u32, u64)>,
+        mctx: &mut MatchContext,
+        fail_memo: &mut HashSet<(u32, u32, u64)>,
         last_failed_mark: &mut Option<u32>,
         exact_end: Option<usize>,
         depth: usize,
         base_call_depth: usize,
         mut eval_ctx: Option<&mut EvalCtx<'_>>,
-        mut collect_ends: Option<&mut (Vec<usize>, FxHashSet<usize>)>,
+        mut collect_ends: Option<&mut (Vec<usize>, HashSet<usize>)>,
     ) -> MiniOutcome {
         if depth > 256 {
             return MiniOutcome::Backtrack;
@@ -7354,8 +7463,7 @@ impl MiniProg {
         let mut bt_stack: Vec<MiniBtFrame> = Vec::new();
         'outer: loop {
             let mut outcome = 'exec: loop {
-            *steps += 1;
-            if *steps > 1_000_000 || pc >= self.code.len() {
+            if !mctx.budget.charge(1) || pc >= self.code.len() {
                 break 'exec MiniOutcome::Backtrack;
             }
             match &self.code[pc] {
@@ -7363,7 +7471,9 @@ impl MiniProg {
                     if state.call_stack.len() > base_call_depth
                         && state.call_stack.last().map(|f| f.group) == Some(0)
                     {
-                        let frame = state.call_stack.pop().unwrap();
+                        let Some(frame) = state.call_stack.pop() else {
+                            break 'exec MiniOutcome::Backtrack;
+                        };
                         state.caps = frame.saved_caps;
                         state.pending = frame.saved_pending;
                         state.open_groups = frame.saved_open;
@@ -7486,7 +7596,9 @@ impl MiniProg {
                     if state.call_stack.len() > base_call_depth
                         && state.call_stack.last().map(|f| f.group) == Some(*g)
                     {
-                        let frame = state.call_stack.pop().unwrap();
+                        let Some(frame) = state.call_stack.pop() else {
+                            break 'exec MiniOutcome::Backtrack;
+                        };
                         state.caps = frame.saved_caps;
                         state.pending = frame.saved_pending;
                         state.open_groups = frame.saved_open;
@@ -7671,13 +7783,12 @@ impl MiniProg {
                         } else {
                             break 'exec MiniOutcome::Backtrack;
                         }
-                    } else if is_full_unicode_fold(*fold_mode) {
+                    } else if is_full_unicode_fold(*fold_mode, mctx) {
                         let Some((cp, len)) = decode_perl_cp_at(text, hay, pos) else {
                             break 'exec MiniOutcome::Backtrack;
                         };
-                        if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
-                            let ch = unsafe { char::from_u32_unchecked(cp as u32) };
-                            if chars_eq_ci(*b as char, ch, FoldMode::Default) {
+                        if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
+                            if chars_eq_ci(*b as char, ch, FoldMode::Default, mctx) {
                                 pos += len;
                                 pc += 1;
                                 continue;
@@ -7703,9 +7814,8 @@ impl MiniProg {
                     let Some((cp, len)) = decode_perl_cp_at(text, hay, pos) else {
                         break 'exec MiniOutcome::Backtrack;
                     };
-                    if cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp) {
-                        let ch = unsafe { char::from_u32_unchecked(cp as u32) };
-                        if chars_eq_ci(*target, ch, *fold_mode) {
+                    if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
+                        if chars_eq_ci(*target, ch, *fold_mode, mctx) {
                             pos += len;
                             pc += 1;
                             continue;
@@ -7737,7 +7847,7 @@ impl MiniProg {
                     }
                     let b0 = hay[pos];
                     if b0 < 0x80 {
-                        if cls.matches_char(b0 as char) {
+                        if cls.matches_char(b0 as char, mctx) {
                             pos += 1;
                             pc += 1;
                         } else {
@@ -7747,7 +7857,7 @@ impl MiniProg {
                         let Some((cp, len)) = decode_perl_cp_at(text, hay, pos) else {
                             break 'exec MiniOutcome::Backtrack;
                         };
-                        if cls.matches_cp(cp) {
+                        if cls.matches_cp(cp, mctx) {
                             pos += len;
                             pc += 1;
                         } else {
@@ -7761,7 +7871,7 @@ impl MiniProg {
                     }
                     let b0 = hay[pos];
                     if b0 < 0x80 {
-                        if expr.matches_char(b0 as char) {
+                        if expr.matches_char(b0 as char, mctx) {
                             pos += 1;
                             pc += 1;
                         } else {
@@ -7771,7 +7881,7 @@ impl MiniProg {
                         let Some((cp, len)) = decode_perl_cp_at(text, hay, pos) else {
                             break 'exec MiniOutcome::Backtrack;
                         };
-                        if expr.matches_cp(cp) {
+                        if expr.matches_cp(cp, mctx) {
                             pos += len;
                             pc += 1;
                         } else {
@@ -7783,7 +7893,7 @@ impl MiniProg {
                     let Some((cp, len)) = decode_perl_cp_at(text, hay, pos) else {
                         break 'exec MiniOutcome::Backtrack;
                     };
-                    if !match_shorthand_cp(cp, *sh, false) {
+                    if !match_shorthand_cp_utf8(cp, *sh, false, mctx.default_match_is_utf8) {
                         break 'exec MiniOutcome::Backtrack;
                     }
                     pos += len;
@@ -7793,7 +7903,7 @@ impl MiniProg {
                     let Some((cp, len)) = decode_perl_cp_at(text, hay, pos) else {
                         break 'exec MiniOutcome::Backtrack;
                     };
-                    if !match_shorthand_cp(cp, *sh, true) {
+                    if !match_shorthand_cp_utf8(cp, *sh, true, mctx.default_match_is_utf8) {
                         break 'exec MiniOutcome::Backtrack;
                     }
                     pos += len;
@@ -7803,7 +7913,7 @@ impl MiniProg {
                     let Some((cp, len)) = decode_perl_cp_at(text, hay, pos) else {
                         break 'exec MiniOutcome::Backtrack;
                     };
-                    if !match_shorthand_cp_locale(cp, *sh) {
+                    if !match_shorthand_cp_locale(cp, *sh, mctx.locale_is_utf8) {
                         break 'exec MiniOutcome::Backtrack;
                     }
                     pos += len;
@@ -7813,7 +7923,7 @@ impl MiniProg {
                     let Some((cp, len)) = decode_perl_cp_at(text, hay, pos) else {
                         break 'exec MiniOutcome::Backtrack;
                     };
-                    let ok = match_mini_prop_cp(cp, *kind, *ci);
+                    let ok = match_mini_prop_cp(cp, *kind, *ci, Some(mctx));
                     if ok == *neg {
                         break 'exec MiniOutcome::Backtrack;
                     }
@@ -7821,7 +7931,7 @@ impl MiniProg {
                     pc += 1;
                 }
                 MiniInst::AssertDefaultUtf8 => {
-                    if !is_default_match_utf8() {
+                    if !mctx.default_match_is_utf8 {
                         break 'exec MiniOutcome::Backtrack;
                     }
                     pc += 1;
@@ -7870,7 +7980,7 @@ impl MiniProg {
                     pc += 1;
                 }
                 MiniInst::Boundary { kind, negated } => {
-                    let is_b = check_boundary(text, hay, pos, *kind);
+                    let is_b = check_boundary(text, hay, pos, *kind, mctx);
                     if is_b == *negated {
                         break 'exec MiniOutcome::Backtrack;
                     }
@@ -7894,7 +8004,9 @@ impl MiniProg {
                             }
                             pos += sub.len();
                         } else {
-                            let Some(next_pos) = match_backref_ci_full(text, pos, sub, *fold_mode) else {
+                            let Some(next_pos) =
+                                match_backref_ci_full(text, pos, sub, *fold_mode, mctx)
+                            else {
                                 break 'exec MiniOutcome::Backtrack;
                             };
                             pos = next_pos;
@@ -7910,7 +8022,7 @@ impl MiniProg {
                 MiniInst::Lookahead { neg, end_pc } => {
                     let mut tmp = state.clone();
                     let sub_base = tmp.call_stack.len();
-                    let mut sub_memo = FxHashSet::default();
+                    let mut sub_memo = HashSet::default();
                     let mut scratch_mark: Option<u32> = None;
                     let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
                     let pre_marks = eval_ctx_mark_len(&eval_ctx);
@@ -7920,7 +8032,7 @@ impl MiniProg {
                         pos,
                         g_pos,
                         &mut tmp,
-                        steps,
+                        mctx,
                         &mut sub_memo,
                         mark_slot,
                         None,
@@ -7971,7 +8083,7 @@ impl MiniProg {
                         };
                         let max_start = pos - *min_len;
                         let mut cand = min_start;
-                        let mut sub_memo = FxHashSet::default();
+                        let mut sub_memo = HashSet::default();
                         let mut scratch_mark: Option<u32> = None;
                         while cand <= max_start {
                             if text.is_char_boundary(cand) {
@@ -7984,7 +8096,7 @@ impl MiniProg {
                                     cand,
                                     g_pos,
                                     &mut tmp,
-                                    steps,
+                                    mctx,
                                     &mut sub_memo,
                                     mark_slot,
                                     Some(pos),
@@ -8025,14 +8137,14 @@ impl MiniProg {
                 }
                 MiniInst::Atomic { end_pc } => {
                     let sub_base = state.call_stack.len();
-                    let mut sub_memo = FxHashSet::default();
+                    let mut sub_memo = HashSet::default();
                     match self.exec_at(
                         text,
                         pc + 1,
                         pos,
                         g_pos,
                         state,
-                        steps,
+                        mctx,
                         &mut sub_memo,
                         last_failed_mark,
                         None,
@@ -8080,7 +8192,7 @@ impl MiniProg {
                         no_pc,
                     } = ca.as_ref();
                     let mut cond_ok = false;
-                    let mut sub_memo = FxHashSet::default();
+                    let mut sub_memo = HashSet::default();
                     let mut scratch_mark: Option<u32> = None;
                     let pre_marks = eval_ctx_mark_len(&eval_ctx);
                     if *is_lookbehind {
@@ -8102,7 +8214,7 @@ impl MiniProg {
                                         cand,
                                         g_pos,
                                         &mut tmp,
-                                        steps,
+                                        mctx,
                                         &mut sub_memo,
                                         mark_slot,
                                         Some(pos),
@@ -8142,7 +8254,7 @@ impl MiniProg {
                             pos,
                             g_pos,
                             &mut tmp,
-                            steps,
+                            mctx,
                             &mut sub_memo,
                             mark_slot,
                             None,
@@ -8195,9 +8307,11 @@ impl MiniProg {
                     let regmark_str = state
                         .regmark
                         .and_then(|id| self.mark_names.get(id as usize).map(|s| s.as_str()));
-                    let _last_closed_guard =
-                        EvalLastClosedGuard::enter(state.last_closed_capture);
-                    let _postponed_suspend = suspend_postponed_collect();
+                    let prev_eval_last_closed = mctx.eval_last_closed_capture;
+                    let prev_postponed_armed = mctx.postponed_collect_armed;
+                    let prev_postponed_ends = mctx.postponed_ends.take();
+                    mctx.eval_last_closed_capture = state.last_closed_capture;
+                    mctx.postponed_collect_armed = false;
                     let step = match ctx.hook.eval_block(
                         *idx,
                         *is_postponed,
@@ -8213,12 +8327,16 @@ impl MiniProg {
                             s
                         }
                         Err(e) => {
+                            mctx.eval_last_closed_capture = prev_eval_last_closed;
+                            mctx.postponed_collect_armed = prev_postponed_armed;
+                            mctx.postponed_ends = prev_postponed_ends;
                             ctx.depth -= 1;
                             break 'exec MiniOutcome::Error(e);
                         }
                     };
-                    drop(_postponed_suspend);
-                    drop(_last_closed_guard);
+                    mctx.eval_last_closed_capture = prev_eval_last_closed;
+                    mctx.postponed_collect_armed = prev_postponed_armed;
+                    mctx.postponed_ends = prev_postponed_ends;
                     let mark_len = ctx.marks.len();
                     ctx.marks.push(step.undo_mark);
                     let prev_reg_val = state.last_reg_val;
@@ -8237,9 +8355,13 @@ impl MiniProg {
                                 );
                             }
                             let keep_marks = ctx.marks.len();
-                            let _guard = arm_postponed_collect();
+                            let saved_armed = mctx.postponed_collect_armed;
+                            let saved_ends = mctx.postponed_ends.take();
+                            mctx.postponed_collect_armed = true;
                             let post_res = ctx.hook.match_postponed_all(tok, text, pos, g_pos);
-                            let collected_ends = take_postponed_ends();
+                            let collected_ends = mctx.postponed_ends.take();
+                            mctx.postponed_collect_armed = saved_armed;
+                            mctx.postponed_ends = saved_ends;
                             ctx.depth -= 1;
                             match post_res {
                                 Ok(alts) => {
@@ -8323,9 +8445,11 @@ impl MiniProg {
                     let regmark_str = state
                         .regmark
                         .and_then(|id| self.mark_names.get(id as usize).map(|s| s.as_str()));
-                    let _last_closed_guard =
-                        EvalLastClosedGuard::enter(state.last_closed_capture);
-                    let _postponed_suspend = suspend_postponed_collect();
+                    let prev_eval_last_closed = mctx.eval_last_closed_capture;
+                    let prev_postponed_armed = mctx.postponed_collect_armed;
+                    let prev_postponed_ends = mctx.postponed_ends.take();
+                    mctx.eval_last_closed_capture = state.last_closed_capture;
+                    mctx.postponed_collect_armed = false;
                     let step = match ctx.hook.eval_block(
                         *idx,
                         is_postponed,
@@ -8341,12 +8465,16 @@ impl MiniProg {
                             s
                         }
                         Err(e) => {
+                            mctx.eval_last_closed_capture = prev_eval_last_closed;
+                            mctx.postponed_collect_armed = prev_postponed_armed;
+                            mctx.postponed_ends = prev_postponed_ends;
                             ctx.depth -= 1;
                             break 'exec MiniOutcome::Error(e);
                         }
                     };
-                    drop(_postponed_suspend);
-                    drop(_last_closed_guard);
+                    mctx.eval_last_closed_capture = prev_eval_last_closed;
+                    mctx.postponed_collect_armed = prev_postponed_armed;
+                    mctx.postponed_ends = prev_postponed_ends;
                     let mark_len = ctx.marks.len();
                     ctx.marks.push(step.undo_mark);
                     let prev_reg_val = state.last_reg_val;
@@ -8378,7 +8506,9 @@ impl MiniProg {
                 }
                 MiniInst::VerbAccept => {
                     if state.call_stack.len() > base_call_depth {
-                        let frame = state.call_stack.pop().unwrap();
+                        let Some(frame) = state.call_stack.pop() else {
+                            break 'exec MiniOutcome::Backtrack;
+                        };
                         state.caps = frame.saved_caps;
                         state.pending = frame.saved_pending;
                         state.open_groups = frame.saved_open;
@@ -8512,7 +8642,7 @@ impl MiniProg {
                     } => {
                         let catch = matches!(outcome, MiniOutcome::Backtrack)
                             || (is_alt && matches!(outcome, MiniOutcome::Then));
-                        if catch && *steps <= 1_000_000 {
+                        if catch && !mctx.budget.is_exhausted() {
                             unwind_eval_marks(&mut eval_ctx, pre_marks);
                             *state = saved;
                             match loop_action {
@@ -8759,7 +8889,7 @@ fn emit_backref_num(out: &mut String, num: usize, next_is_digit: bool) {
 fn emit_named_backref(
     out: &mut String,
     name: &str,
-    name_to_internal: &FxHashMap<String, Vec<(usize, String)>>,
+    name_to_internal: &HashMap<String, Vec<(usize, String)>>,
     _next_is_digit: bool,
 ) {
     if let Some(entries) = name_to_internal.get(name) {
@@ -8791,7 +8921,7 @@ fn emit_numbered_backref(
     out: &mut String,
     num: usize,
     capture_names: &[Option<String>],
-    name_to_internal: &FxHashMap<String, Vec<(usize, String)>>,
+    name_to_internal: &HashMap<String, Vec<(usize, String)>>,
     next_is_digit: bool,
 ) {
     if let Some(Some(orig_name)) = capture_names.get(num.saturating_sub(1)) {
@@ -8819,12 +8949,12 @@ enum CharsetMode {
 
 impl CharsetMode {
     #[inline]
-    fn fold_mode(self) -> FoldMode {
+    fn fold_mode(self, locale_is_utf8: bool) -> FoldMode {
         match self {
             CharsetMode::AsciiAA => FoldMode::AsciiAA,
             CharsetMode::DefaultExplicit => FoldMode::PerlDefault,
             CharsetMode::Locale => {
-                if is_locale_utf8() {
+                if locale_is_utf8 {
                     FoldMode::Default
                 } else {
                     FoldMode::Locale
@@ -9353,6 +9483,14 @@ pub fn normalize_perl_regex(
     pattern: &str,
     flags: RegexFlags,
 ) -> (String, Vec<Option<String>>, bool, bool, bool) {
+    normalize_perl_regex_with_locale(pattern, flags, false)
+}
+
+pub fn normalize_perl_regex_with_locale(
+    pattern: &str,
+    flags: RegexFlags,
+    locale_is_utf8: bool,
+) -> (String, Vec<Option<String>>, bool, bool, bool) {
     let mut prefix = String::new();
     let f = flags.flag_string();
     let has_word_bound = pattern.contains(r"\b") || pattern.contains(r"\B");
@@ -9411,7 +9549,7 @@ pub fn normalize_perl_regex(
     out.push_str(&prefix);
 
     let mut capture_names: Vec<Option<String>> = Vec::new();
-    let mut name_to_internal: FxHashMap<String, Vec<(usize, String)>> = FxHashMap::default();
+    let mut name_to_internal: HashMap<String, Vec<(usize, String)>> = HashMap::default();
     let mut capture_count = 0usize;
     let mut max_capture_count = 0usize;
     let mut has_named_caps = false;
@@ -9501,7 +9639,7 @@ pub fn normalize_perl_regex(
                             out.push_str(&format!("\\x{{{:02X}}}", ctrl));
                             i += 3;
                         } else {
-                            let ch = pattern[i + 2..].chars().next().unwrap();
+                            let Some(ch) = pattern[i + 2..].chars().next() else { break; };
                             out.push(ch);
                             i += 2 + ch.len_utf8();
                         }
@@ -9668,7 +9806,7 @@ pub fn normalize_perl_regex(
                     }
                     _ => {}
                 }
-                let ch = pattern[i + 1..].chars().next().unwrap();
+                let Some(ch) = pattern[i + 1..].chars().next() else { break; };
                 out.push('\\');
                 out.push(ch);
                 i += 1 + ch.len_utf8();
@@ -9731,7 +9869,7 @@ pub fn normalize_perl_regex(
                 continue;
             }
             class_start = false;
-            let ch = pattern[i..].chars().next().unwrap();
+            let Some(ch) = pattern[i..].chars().next() else { break; };
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -9775,7 +9913,7 @@ pub fn normalize_perl_regex(
             // Positive or negated Unicode multi-char casefold class / single-literal fold sequence
             if cur_i && ci_expand_count < 16 {
                 if let Some((exp, end_pos)) =
-                    try_expand_ci_multifold_seq(pattern, i, cur_charset.fold_mode())
+                    try_expand_ci_multifold_seq(pattern, i, cur_charset.fold_mode(locale_is_utf8), locale_is_utf8)
                 {
                     out.push_str(exp);
                     ci_expand_count += 1;
@@ -9783,7 +9921,7 @@ pub fn normalize_perl_regex(
                     continue;
                 }
                 if let Some((expanded, end_pos)) =
-                    try_expand_ci_multifold_class(pattern, i, cur_charset.fold_mode())
+                    try_expand_ci_multifold_class(pattern, i, cur_charset.fold_mode(locale_is_utf8), locale_is_utf8)
                 {
                     out.push_str(&expanded);
                     ci_expand_count += 1;
@@ -9977,7 +10115,7 @@ pub fn normalize_perl_regex(
                         out.push_str(&format!("\\x{{{:02X}}}", ctrl));
                         i += 3;
                     } else {
-                        let ch = pattern[i + 2..].chars().next().unwrap();
+                        let Some(ch) = pattern[i + 2..].chars().next() else { break; };
                         out.push(ch);
                         i += 2 + ch.len_utf8();
                     }
@@ -10035,7 +10173,7 @@ pub fn normalize_perl_regex(
                             i += 2;
                             break;
                         }
-                        let ch = pattern[i..].chars().next().unwrap();
+                        let Some(ch) = pattern[i..].chars().next() else { break; };
                         if ch.is_ascii()
                             && (is_regex_meta(ch as u8)
                                 || (cur_x && (ch == '#' || ch.is_ascii_whitespace())))
@@ -10052,7 +10190,7 @@ pub fn normalize_perl_regex(
                     last_atom_start = out.len();
                     if cur_i && ci_expand_count < 1024 {
                         if let Some((exp, end_pos)) =
-                            try_expand_ci_multifold_seq(pattern, i, cur_charset.fold_mode())
+                            try_expand_ci_multifold_seq(pattern, i, cur_charset.fold_mode(locale_is_utf8), locale_is_utf8)
                         {
                             out.push_str(exp);
                             ci_expand_count += 1;
@@ -10087,12 +10225,12 @@ pub fn normalize_perl_regex(
                         let hex = &pattern[i + 2..i + 4];
                         if let Ok(cp) = u32::from_str_radix(hex, 16) {
                             if cur_i && ci_expand_count < 1024 && cp == 0xDF {
-                                if cur_charset.fold_mode() == FoldMode::PerlDefault {
+                                if cur_charset.fold_mode(locale_is_utf8) == FoldMode::PerlDefault {
                                     out.push_str("(?:(?@DU)(?:ss|\u{1E9E})|\u{00DF})");
                                     ci_expand_count += 1;
                                     i += 4;
                                     continue;
-                                } else if cur_charset.fold_mode() == FoldMode::Default {
+                                } else if cur_charset.fold_mode(locale_is_utf8) == FoldMode::Default {
                                     out.push_str("(?:ss|\u{00DF}|\u{1E9E})");
                                     ci_expand_count += 1;
                                     i += 4;
@@ -10382,7 +10520,7 @@ pub fn normalize_perl_regex(
                 }
                 _ => {
                     last_atom_start = out.len();
-                    let ch = pattern[i + 1..].chars().next().unwrap();
+                    let Some(ch) = pattern[i + 1..].chars().next() else { break; };
                     out.push('\\');
                     out.push(ch);
                     i += 1 + ch.len_utf8();
@@ -11048,11 +11186,12 @@ pub fn normalize_perl_regex(
         if bytes[i] == b')' {
             if let Some(&(br_depth, _, _)) = branch_reset_stack.last() {
                 if br_depth == group_start_stack.len() {
-                    let (_, _, mx) = branch_reset_stack.pop().unwrap();
-                    capture_count = mx.max(capture_count);
-                    max_capture_count = max_capture_count.max(capture_count);
-                    if capture_names.len() < capture_count {
-                        capture_names.resize(capture_count, None);
+                    if let Some((_, _, mx)) = branch_reset_stack.pop() {
+                        capture_count = mx.max(capture_count);
+                        max_capture_count = max_capture_count.max(capture_count);
+                        if capture_names.len() < capture_count {
+                            capture_names.resize(capture_count, None);
+                        }
                     }
                 }
             }
@@ -11060,7 +11199,7 @@ pub fn normalize_perl_regex(
                 flag_stack.pop();
             }
             let (closed_cap, closed_opt) = if group_meta_stack.len() > 1 {
-                group_meta_stack.pop().unwrap()
+                group_meta_stack.pop().unwrap_or((0, false))
             } else {
                 (0, false)
             };
@@ -11292,7 +11431,7 @@ pub fn normalize_perl_regex(
         // Full multi-char Unicode casefolding under /i (e.g. `ß` <-> `ss`, `ﬁ` <-> `fi`, Greek/Armenian)
         if cur_i && ci_expand_count < 1024 {
             if let Some((exp, end_pos)) =
-                try_expand_ci_multifold_seq(pattern, i, cur_charset.fold_mode())
+                try_expand_ci_multifold_seq(pattern, i, cur_charset.fold_mode(locale_is_utf8), locale_is_utf8)
             {
                 last_atom_start = out.len();
                 last_was_quant = false;
@@ -11304,7 +11443,7 @@ pub fn normalize_perl_regex(
             }
         }
 
-        let ch = pattern[i..].chars().next().unwrap();
+        let Some(ch) = pattern[i..].chars().next() else { break; };
         if cur_x && !ch.is_ascii() && is_perl_x_ws(ch) {
             i += ch.len_utf8();
             continue;
@@ -11393,7 +11532,7 @@ fn unescape_prop_hex(raw: &str) -> std::borrow::Cow<'_, str> {
                 }
             }
         }
-        let ch = raw[i..].chars().next().unwrap();
+        let Some(ch) = raw[i..].chars().next() else { break; };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -11685,15 +11824,27 @@ fn lookup_trans_cls(table: &[u32], cp: u32) -> Option<u8> {
 impl StandaloneUniProp {
     #[inline(never)]
     pub fn matches_cp(&self, cp: u64) -> bool {
+        self.matches_cp_opt_ctx(cp, None)
+    }
+
+    #[inline(never)]
+    pub fn matches_cp_ctx(&self, cp: u64, ctx: &mut MatchContext) -> bool {
+        self.matches_cp_opt_ctx(cp, Some(ctx))
+    }
+
+    #[inline(never)]
+    fn matches_cp_opt_ctx(&self, cp: u64, ctx: Option<&mut MatchContext>) -> bool {
         let hit = match self.kind {
             StandaloneUniPropKind::Always => true,
             StandaloneUniPropKind::Never => false,
-            StandaloneUniPropKind::Special(kind) => match_mini_prop_cp(cp, kind, false),
+            StandaloneUniPropKind::Special(kind) => match_mini_prop_cp(cp, kind, false, ctx),
             StandaloneUniPropKind::GcMask(mask) => {
                 let cls = crate::unidata::gc_class_of_cp(cp);
                 let ok = (mask & (1u32 << cls)) != 0;
                 if cp > 0x10_FFFF && ok {
-                    record_non_unicode_prop_warning_cold(cp);
+                    if let Some(ctx) = ctx {
+                        ctx.record_non_unicode_prop_warning(cp);
+                    }
                 }
                 ok
             }
@@ -13384,7 +13535,6 @@ pub fn is_deferred_user_prop(raw: &str) -> bool {
         && last.as_bytes().iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static NV_PACKED_RANGES: [u32; 2289] = [
     0x80000870, 0x89F, 0x80002FE0, 0x2FEF, 0x80010200, 0x1027F, 0x800103E0, 0x103FF, 0x80010570, 0x105FF,
     0x80010780, 0x107FF, 0x800108B0, 0x108DF, 0x80010940, 0x1097F, 0x80010AA0, 0x10ABF, 0x80010BB0, 0x10BFF,
@@ -14253,7 +14403,6 @@ fn lookup_unicode_block(canon: &str) -> Option<(u32, u32)> {
         _ => None,
     }
 }
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static EXTPICT_PACKED_RANGES: [u32; 121] = [
     0xA9, 0xAE, 0x203C, 0x2049, 0x2122, 0x2139, 0x80002194, 0x2199, 0x800021A9, 0x21AA,
     0x8000231A, 0x231B, 0x2328, 0x2388, 0x23CF, 0x800023E9, 0x23F3, 0x800023F8, 0x23FA, 0x24C2,
@@ -14270,7 +14419,6 @@ static EXTPICT_PACKED_RANGES: [u32; 121] = [
     0x1FFFD,
 ];
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static GCB_TRANS: [u32; 855] = [
     0x3, 0xA02, 0xB03, 0xD01, 0xE03, 0x2000, 0x7F03, 0xA000, 0xAD03, 0xAE00,
     0x30004, 0x37000, 0x48304, 0x48A00, 0x59104, 0x5BE00, 0x5BF04, 0x5C000, 0x5C104, 0x5C300,
@@ -14360,7 +14508,6 @@ static GCB_TRANS: [u32; 855] = [
     0xE002004, 0xE008003, 0xE010004, 0xE01F003, 0xE100000,
 ];
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static WB_TRANS: [u32; 1737] = [
     0x0, 0xA02, 0xB03, 0xD01, 0xE00, 0x2012, 0x2100, 0x220C, 0x2300, 0x270B,
     0x2800, 0x2C0F, 0x2D00, 0x2E0D, 0x2F00, 0x3010, 0x3A0E, 0x3B0F, 0x3C00, 0x410A,
@@ -14538,7 +14685,6 @@ static WB_TRANS: [u32; 1737] = [
     0x1FBFA00, 0xE000107, 0xE000200, 0xE002004, 0xE008000, 0xE010004, 0xE01F000,
 ];
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static SB_TRANS: [u32; 3146] = [
     0x0, 0x906, 0xA02, 0xB06, 0xD01, 0xE00, 0x2006, 0x210D, 0x220E, 0x2300,
     0x270E, 0x2A00, 0x2C0C, 0x2E0B, 0x2F00, 0x300A, 0x3A0C, 0x3B00, 0x3F0D, 0x4000,
@@ -14857,7 +15003,6 @@ static SB_TRANS: [u32; 3146] = [
     0xE000105, 0xE000200, 0xE002003, 0xE008000, 0xE010003, 0xE01F000,
 ];
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static LB_TRANS: [u32; 2569] = [
     0xA, 0x904, 0xA1B, 0xB06, 0xD0C, 0xE0A, 0x2026, 0x210F, 0x2222, 0x2302,
     0x2421, 0x2520, 0x2602, 0x2722, 0x281F, 0x290B, 0x2A02, 0x2B21, 0x2C17, 0x2D14,
@@ -15118,14 +15263,12 @@ static LB_TRANS: [u32; 2569] = [
     0x2FFFE00, 0x3000015, 0x3FFFE00, 0xE00010A, 0xE000200, 0xE00200A, 0xE008000, 0xE01000A, 0xE01F000,
 ];
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static LB_OPCP_FWH_RANGES: [u32; 29] = [
     0x2329, 0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0x3016, 0x3018, 0x301A,
     0x301D, 0xFE17, 0xFE35, 0xFE37, 0xFE39, 0xFE3B, 0xFE3D, 0xFE3F, 0xFE41, 0xFE43,
     0xFE47, 0xFE59, 0xFE5B, 0xFE5D, 0xFF08, 0xFF3B, 0xFF5B, 0xFF5F, 0xFF62,
 ];
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static LB_EXTPICT_CN_RANGES: [u32; 68] = [
     0x8001F02C, 0x1F02F, 0x8001F094, 0x1F09F, 0x8001F0AF, 0x1F0B0, 0x1F0C0, 0x1F0D0, 0x8001F0F6, 0x1F0FF,
     0x8001F1AE, 0x1F1E5, 0x8001F203, 0x1F20F, 0x8001F23C, 0x1F23F, 0x8001F249, 0x1F24F, 0x8001F252, 0x1F25F,
@@ -15136,7 +15279,6 @@ static LB_EXTPICT_CN_RANGES: [u32; 68] = [
     0x8001FAB7, 0x1FABF, 0x8001FAC3, 0x1FACF, 0x8001FAD7, 0x1FAFF, 0x8001FC00, 0x1FFFD,
 ];
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static LB_SA_MARK_RANGES: [u32; 47] = [
     0xE31, 0x80000E34, 0xE3A, 0x80000E47, 0xE4E, 0xEB1, 0x80000EB4, 0xEBC, 0x80000EC8, 0xECD,
     0x8000102B, 0x103E, 0x80001056, 0x1059, 0x8000105E, 0x1060, 0x80001062, 0x1064, 0x80001067, 0x106D,
@@ -15145,7 +15287,6 @@ static LB_SA_MARK_RANGES: [u32; 47] = [
     0x8000AAB7, 0xAAB8, 0x8000AABE, 0xAABF, 0xAAC1, 0x8001171D, 0x1172B,
 ];
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static VO_TRANS: [u32; 264] = [
     0x0, 0xA703, 0xA800, 0xA903, 0xAA00, 0xAE03, 0xAF00, 0xB103, 0xB200, 0xBC03,
     0xBF00, 0xD703, 0xD800, 0xF703, 0xF800, 0x2EA03, 0x2EC00, 0x110003, 0x120000, 0x140103,
@@ -15176,7 +15317,6 @@ static VO_TRANS: [u32; 264] = [
     0xF000003, 0xFFFFE00, 0x10000003, 0x10FFFE00,
 ];
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static CE_PACKED_RANGES: [u32; 44] = [
     0x80000958, 0x95F, 0x800009DC, 0x9DD, 0x9DF, 0xA33, 0xA36, 0x80000A59, 0xA5B, 0xA5E,
     0x80000B5C, 0xB5D, 0xF43, 0xF4D, 0xF52, 0xF57, 0xF5C, 0xF69, 0xF76, 0xF78,
@@ -15185,7 +15325,6 @@ static CE_PACKED_RANGES: [u32; 44] = [
     0x8001D15E, 0x1D164, 0x8001D1BB, 0x1D1C0,
 ];
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static COMPEX_PACKED_RANGES: [u32; 97] = [
     0x80000340, 0x341, 0x80000343, 0x344, 0x374, 0x37E, 0x387, 0x80000958, 0x95F, 0x800009DC,
     0x9DD, 0x9DF, 0xA33, 0xA36, 0x80000A59, 0xA5B, 0xA5E, 0x80000B5C, 0xB5D, 0xF43,
@@ -15199,7 +15338,6 @@ static COMPEX_PACKED_RANGES: [u32; 97] = [
     0xFB4E, 0x8001D15E, 0x1D164, 0x8001D1BB, 0x1D1C0, 0x8002F800, 0x2FA1D,
 ];
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__const_uni")]
 static CWKCF_PACKED_RANGES: [u32; 1041] = [
     0x80000041, 0x5A, 0xA0, 0xA8, 0xAA, 0xAD, 0xAF, 0x800000B2, 0xB5, 0x800000B8,
     0xBA, 0x800000BC, 0xBE, 0x800000C0, 0xD6, 0x800000D8, 0xDF, 0x100, 0x102, 0x104,
@@ -15460,8 +15598,8 @@ mod uniprop_tests {
         assert!(!norm(r"\p{Perl_IDStart}").starts_with('['));
         assert!(!norm(r"\p{Perl_IDCont}").starts_with('['));
         // Verify exact exclusions against XIDS/XIDC
-        let re_ids = regex::Regex::new(&format!("^{}$", ids)).unwrap();
-        let re_idc = regex::Regex::new(&format!("^{}$", idc)).unwrap();
+        let re_ids = regex::Regex::new(&format!("^{}$", ids)).expect("test assertion");
+        let re_idc = regex::Regex::new(&format!("^{}$", idc)).expect("test assertion");
         assert!(re_ids.is_match("_"));
         assert!(re_ids.is_match("\u{0100}"));
         assert!(!re_ids.is_match("\u{2118}"));
@@ -15478,7 +15616,6 @@ mod uniprop_tests {
 
     #[test]
     fn perl_d_charset_mode_runtime_utf8_toggle() {
-        let _lock = utf8_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         let run = |pat: &str, flags: &str, text: &str, is_utf8: bool| -> bool {
             let f = RegexFlags::from_str(flags);
             let (norm, _, _, needs_vm, _) = normalize_perl_regex(pat, f);
@@ -15489,10 +15626,8 @@ mod uniprop_tests {
                 false,
             )
             .unwrap_or_else(|| panic!("MiniProg compile failed for {pat} -> {norm}"));
-            set_default_match_is_utf8(is_utf8);
-            let hit = mini.find_from(text, 0, &[]).is_some();
-            set_default_match_is_utf8(true);
-            hit
+            let mut ctx = MatchContext::new().with_utf8(is_utf8);
+            mini.find_from_with_ctx(text, 0, &[], &mut ctx).is_some()
         };
 
         // \w / \W / \b / \B / [_\w] / POSIX under (?d:...)
@@ -15535,7 +15670,7 @@ mod uniprop_tests {
 
         // Nested captures: outer closes after inner
         let (m, err) = run(r"(c(d)e)", "cde");
-        let m = m.unwrap();
+        let m = m.expect("test assertion");
         assert_eq!(err, None);
         assert_eq!(m.last_closed_capture, Some(0));
         assert_eq!(m.captures[0], Some((0, 3)));
@@ -15543,52 +15678,52 @@ mod uniprop_tests {
 
         // Nested captures ending at identical offset: outer (0) closes after inner (1)
         let (m, _) = run(r"(c(d))", "cd");
-        let m = m.unwrap();
+        let m = m.expect("test assertion");
         assert_eq!(m.last_closed_capture, Some(0));
 
         // Multiple nested children ending at outer end: outer (0) closes last
         let (m, _) = run(r"((a)(b))", "ab");
-        let m = m.unwrap();
+        let m = m.expect("test assertion");
         assert_eq!(m.last_closed_capture, Some(0));
 
         // Sibling zero-width group after non-empty group: group 1 closes after group 0
         let (m, _) = run(r"(a)()", "a");
-        let m = m.unwrap();
+        let m = m.expect("test assertion");
         assert_eq!(m.last_closed_capture, Some(1));
 
         // Alternation / optional captures
         let (m, _) = run(r"(a)|(b)", "a");
-        assert_eq!(m.unwrap().last_closed_capture, Some(0));
+        assert_eq!(m.expect("test assertion").last_closed_capture, Some(0));
         let (m, _) = run(r"(a)|(b)", "b");
-        assert_eq!(m.unwrap().last_closed_capture, Some(1));
+        assert_eq!(m.expect("test assertion").last_closed_capture, Some(1));
         let (m, _) = run(r"(c(d)e)(abc)?", "cde");
-        assert_eq!(m.unwrap().last_closed_capture, Some(0));
+        assert_eq!(m.expect("test assertion").last_closed_capture, Some(0));
 
         // Backtracking undoes SaveEnd for $^N
         let (m, _) = run(r"^(.)(?:(..)|B)[CX]", "ABCDE");
-        assert_eq!(m.unwrap().last_closed_capture, Some(0));
+        assert_eq!(m.expect("test assertion").last_closed_capture, Some(0));
         let (m, _) = run(r"^(.)(B)*.[CX]", "ABCDE");
-        assert_eq!(m.unwrap().last_closed_capture, Some(0));
+        assert_eq!(m.expect("test assertion").last_closed_capture, Some(0));
         let (m, _) = run(r"^(.)(B)*.[DX]", "ABCDE");
-        assert_eq!(m.unwrap().last_closed_capture, Some(1));
+        assert_eq!(m.expect("test assertion").last_closed_capture, Some(1));
 
         // (*MARK:NAME), (*:NAME), (*ACCEPT:NAME) and backtrack undo
         let (m, err) = run(r"a(*MARK:foo)b", "abc");
         assert_eq!(err, None);
-        assert_eq!(m.unwrap().regmark.as_deref(), Some("foo"));
+        assert_eq!(m.expect("test assertion").regmark.as_deref(), Some("foo"));
 
         let (m, _) = run(r"a(*:bar)b", "abc");
-        assert_eq!(m.unwrap().regmark.as_deref(), Some("bar"));
+        assert_eq!(m.expect("test assertion").regmark.as_deref(), Some("bar"));
 
         let (m, _) = run(r"a(?:(*MARK:foo)b|(*MARK:baz)c)", "ac");
-        assert_eq!(m.unwrap().regmark.as_deref(), Some("baz"));
+        assert_eq!(m.expect("test assertion").regmark.as_deref(), Some("baz"));
 
         let (m, _) = run(r"a(?:(*MARK:foo)b|c)", "ac");
-        assert_eq!(m.unwrap().regmark, None);
+        assert_eq!(m.expect("test assertion").regmark, None);
 
         // (*ACCEPT:bar) inside nested open groups closes innermost -> outermost
         let (m, _) = run(r"(A(A|B(*ACCEPT:bar)|C)D)(E)", "AB");
-        let m = m.unwrap();
+        let m = m.expect("test assertion");
         assert_eq!(m.regmark.as_deref(), Some("bar"));
         assert_eq!(m.last_closed_capture, Some(0));
         assert_eq!(m.captures[0], Some((0, 2)));
@@ -15609,13 +15744,13 @@ mod uniprop_tests {
 
         // Positive vs negative lookahead mark propagation
         let (m, _) = run(r"(?=(*MARK:la)a)ab", "ab");
-        assert_eq!(m.unwrap().regmark.as_deref(), Some("la"));
+        assert_eq!(m.expect("test assertion").regmark.as_deref(), Some("la"));
         let (m, _) = run(r"(?!(*MARK:nla)x)ab", "ab");
-        assert_eq!(m.unwrap().regmark, None);
+        assert_eq!(m.expect("test assertion").regmark, None);
 
         // Subroutine call (?1): preserves REGMARK, rolls back $^N
         let (m, _) = run(r"(a(*MARK:s1)|b(*MARK:s2))(?1)", "ab");
-        let m = m.unwrap();
+        let m = m.expect("test assertion");
         assert_eq!(m.regmark.as_deref(), Some("s2"));
         assert_eq!(m.last_closed_capture, Some(0));
     }
@@ -15710,9 +15845,9 @@ mod uniprop_tests {
         assert!(!prog.can_memo_fail);
         assert!(prog.find_from("ab", 0, &[]).is_none());
         let mut h = TestHook::default();
-        let (m, err) = prog.find_from_with_eval("ab", 0, &[], &mut h).unwrap();
+        let (m, err) = prog.find_from_with_eval("ab", 0, &[], &mut h).expect("test assertion");
         assert_eq!(err, None);
-        let m = m.unwrap();
+        let m = m.expect("test assertion");
         assert_eq!(m.full_span, (0, 2));
         assert_eq!(m.last_reg_val, Some(1));
         assert_eq!(h.seen_caps[0], vec![Some((0, 1))]);
@@ -15721,40 +15856,40 @@ mod uniprop_tests {
 
         // 2. Backtracking unwinds undo_mark and restores previous last_reg_val
         let prog_bt = try_compile_mini("(?:a\x01REEVAL:0\x01x|a\x01REEVAL:1\x01b)", (false, false, false, false, false), true)
-            .unwrap();
+            .expect("test assertion");
         let mut h_bt = TestHook::default();
-        let (m, _) = prog_bt.find_from_with_eval("ab", 0, &[], &mut h_bt).unwrap();
-        let m = m.unwrap();
+        let (m, _) = prog_bt.find_from_with_eval("ab", 0, &[], &mut h_bt).expect("test assertion");
+        let m = m.expect("test assertion");
         assert_eq!(m.full_span, (0, 2));
         assert_eq!(m.last_reg_val, Some(2));
         assert_eq!(h_bt.unwound, vec![0]);
 
         // 3. Negative lookahead unwinds code eval when inner matches
         let prog_nla = try_compile_mini("(?!(a)\x01REEVAL:0\x01)ab|ab", (false, false, false, false, false), false)
-            .unwrap();
+            .expect("test assertion");
         let mut h_nla = TestHook::default();
-        let (m, _) = prog_nla.find_from_with_eval("ab", 0, &[], &mut h_nla).unwrap();
-        assert_eq!(m.unwrap().full_span, (0, 2));
+        let (m, _) = prog_nla.find_from_with_eval("ab", 0, &[], &mut h_nla).expect("test assertion");
+        assert_eq!(m.expect("test assertion").full_span, (0, 2));
         assert_eq!(h_nla.unwound, vec![0]);
 
         // 4. CondCode: truthy -> yes branch; truthy with failing yes does NOT fall into no branch!
         let prog_cond = try_compile_mini("(?(\x01RECOND:0\x01)yes|no)", (false, false, false, false, false), false)
-            .unwrap();
+            .expect("test assertion");
         let mut h_y = TestHook { cond_answers: vec![true], ..Default::default() };
-        assert_eq!(prog_cond.find_from_with_eval("yes", 0, &[], &mut h_y).unwrap().0.unwrap().full_span, (0, 3));
+        assert_eq!(prog_cond.find_from_with_eval("yes", 0, &[], &mut h_y).expect("test assertion").0.expect("test assertion").full_span, (0, 3));
         let mut h_n = TestHook { cond_answers: vec![false], ..Default::default() };
-        assert_eq!(prog_cond.find_from_with_eval("no", 0, &[], &mut h_n).unwrap().0.unwrap().full_span, (0, 2));
+        assert_eq!(prog_cond.find_from_with_eval("no", 0, &[], &mut h_n).expect("test assertion").0.expect("test assertion").full_span, (0, 2));
         let mut h_no_fall = TestHook { cond_answers: vec![true, true], ..Default::default() };
-        assert!(prog_cond.find_from_with_eval("no", 0, &[], &mut h_no_fall).unwrap().0.is_none());
+        assert!(prog_cond.find_from_with_eval("no", 0, &[], &mut h_no_fall).expect("test assertion").0.is_none());
         assert!(!h_no_fall.unwound.is_empty());
 
         // 5. Postponed REPOST advances position and unwinds on failure
         let prog_post = try_compile_mini("a\x01REPOST:0\x01d", (false, false, false, false, false), false)
-            .unwrap();
+            .expect("test assertion");
         let mut h_p = TestHook::default();
-        assert_eq!(prog_post.find_from_with_eval("abcd", 0, &[], &mut h_p).unwrap().0.unwrap().full_span, (0, 4));
+        assert_eq!(prog_post.find_from_with_eval("abcd", 0, &[], &mut h_p).expect("test assertion").0.expect("test assertion").full_span, (0, 4));
         let mut h_pf = TestHook::default();
-        assert!(prog_post.find_from_with_eval("abcx", 0, &[], &mut h_pf).unwrap().0.is_none());
+        assert!(prog_post.find_from_with_eval("abcx", 0, &[], &mut h_pf).expect("test assertion").0.is_none());
         assert_eq!(h_pf.unwound, vec![0]);
 
         // 6. Err aborts entire search immediately (eval_block and match_postponed)
@@ -15771,7 +15906,7 @@ mod uniprop_tests {
             (false, false, false, false, false),
             true,
         )
-        .unwrap();
+        .expect("test assertion");
         assert!(prog_raw.has_code_eval);
         assert!(!prog_raw.is_linear);
         assert_eq!(prog_raw.raw_code_blocks.len(), 3);
@@ -15784,9 +15919,9 @@ mod uniprop_tests {
 
         // 8. 65 sibling (?{...}) blocks succeed (depth decrements per return)
         let siblings = "\x01REEVAL:0\x01".repeat(65);
-        let prog_sib = try_compile_mini(&siblings, (false, false, false, false, false), false).unwrap();
+        let prog_sib = try_compile_mini(&siblings, (false, false, false, false, false), false).expect("test assertion");
         let mut h_sib = TestHook::default();
-        assert!(prog_sib.find_from_with_eval("", 0, &[], &mut h_sib).unwrap().0.is_some());
+        assert!(prog_sib.find_from_with_eval("", 0, &[], &mut h_sib).expect("test assertion").0.is_some());
         assert_eq!(h_sib.events.len(), 65);
     }
 
@@ -15841,29 +15976,29 @@ mod uniprop_tests {
         }
 
         // Backtracking through postponed end positions (2 -> 1)
-        let prog_bt = try_compile_mini("^\x01REPOST:0\x01a", (false, false, false, false, false), false).unwrap();
+        let prog_bt = try_compile_mini("^\x01REPOST:0\x01a", (false, false, false, false, false), false).expect("test assertion");
         let mut h_bt = MultiHook {
             alts: vec![(2, vec![]), (1, vec![])],
             unwound: Vec::new(),
         };
-        let m = prog_bt.find_from_with_eval("aa", 0, &[], &mut h_bt).unwrap().0.unwrap();
+        let m = prog_bt.find_from_with_eval("aa", 0, &[], &mut h_bt).expect("test assertion").0.expect("test assertion");
         assert_eq!(m.full_span, (0, 2));
         assert!(h_bt.unwound.is_empty());
 
         // Capture isolation: sub-pattern captures must NOT overwrite outer $1/$2
-        let prog_iso = try_compile_mini("^(.)\x01REPOST:0\x01(.)$", (false, false, false, false, false), false).unwrap();
+        let prog_iso = try_compile_mini("^(.)\x01REPOST:0\x01(.)$", (false, false, false, false, false), false).expect("test assertion");
         let mut h_iso = MultiHook {
             alts: vec![(3, vec![Some((1, 2)), Some((2, 3))])],
             unwound: Vec::new(),
         };
-        let m = prog_iso.find_from_with_eval("abcd", 0, &[], &mut h_iso).unwrap().0.unwrap();
+        let m = prog_iso.find_from_with_eval("abcd", 0, &[], &mut h_iso).expect("test assertion").0.expect("test assertion");
         assert_eq!(m.captures, vec![Some((0, 1)), Some((3, 4))]);
         assert_eq!(m.last_closed_capture, Some(1));
 
         // find_all_ends_anchored preserves Perl greedy order (longest first)
-        let prog_ends = try_compile_mini("a+", (false, false, false, false, false), false).unwrap();
+        let prog_ends = try_compile_mini("a+", (false, false, false, false, false), false).expect("test assertion");
         assert_eq!(prog_ends.find_all_ends_anchored("aaa", 0, &[]), vec![3, 2, 1]);
-        let prog_lazy = try_compile_mini("a+?", (false, false, false, false, false), false).unwrap();
+        let prog_lazy = try_compile_mini("a+?", (false, false, false, false, false), false).expect("test assertion");
         assert_eq!(prog_lazy.find_all_ends_anchored("aaa", 0, &[]), vec![1, 2, 3]);
     }
 
@@ -15905,54 +16040,54 @@ mod uniprop_tests {
             fn commit_mark(&mut self, _undo_mark: usize) {}
         }
 
-        let prog = try_compile_mini("a\x01REEVAL:0\x01c", (false, false, false, false, false), false).unwrap();
+        let prog = try_compile_mini("a\x01REEVAL:0\x01c", (false, false, false, false, false), false).expect("test assertion");
         for no_hit in ["abc", "axc", "abxc"] {
             let mut h = CountHook { calls: 0 };
-            assert!(prog.find_from_with_eval(no_hit, 0, &[], &mut h).unwrap().0.is_none());
+            assert!(prog.find_from_with_eval(no_hit, 0, &[], &mut h).expect("test assertion").0.is_none());
             assert_eq!(h.calls, 0, "expected preflight skip on {no_hit}");
         }
         let mut h_aac = CountHook { calls: 0 };
-        assert!(prog.find_from_with_eval("aac", 0, &[], &mut h_aac).unwrap().0.is_some());
+        assert!(prog.find_from_with_eval("aac", 0, &[], &mut h_aac).expect("test assertion").0.is_some());
         assert!(h_aac.calls >= 1);
     }
 
     #[test]
     fn floating_g_pos_semantics() {
         let flags = (false, false, false, false, false);
-        let p1 = try_compile_mini(r"^..\G", flags, false).unwrap();
+        let p1 = try_compile_mini(r"^..\G", flags, false).expect("test assertion");
         assert!(p1.has_g_anchor());
         assert!(p1.find_from_with_gpos("abcde", 0, 2, &[]).0.is_some());
         assert!(p1.find_from_with_gpos("abcde", 0, 1, &[]).0.is_none());
         assert!(p1.find_from_with_gpos("abcde", 0, 3, &[]).0.is_none());
 
-        let p2 = try_compile_mini(r"a+\G(..)", flags, false).unwrap();
-        let m = p2.find_from_with_gpos("aabbccddeeffgg", 0, 1, &[]).0.unwrap();
+        let p2 = try_compile_mini(r"a+\G(..)", flags, false).expect("test assertion");
+        let m = p2.find_from_with_gpos("aabbccddeeffgg", 0, 1, &[]).0.expect("test assertion");
         assert_eq!(m.full_span, (0, 3));
         assert_eq!(m.captures[0], Some((1, 3)));
 
-        let p3 = try_compile_mini(r"(?=a+\G)(..)", flags, false).unwrap();
-        let m = p3.find_from_with_gpos("aabbccddeeffgg", 0, 1, &[]).0.unwrap();
+        let p3 = try_compile_mini(r"(?=a+\G)(..)", flags, false).expect("test assertion");
+        let m = p3.find_from_with_gpos("aabbccddeeffgg", 0, 1, &[]).0.expect("test assertion");
         assert_eq!(m.full_span, (0, 2));
         assert_eq!(m.captures[0], Some((0, 2)));
 
-        let p4 = try_compile_mini(r"a(?=a+\G)(..)", flags, false).unwrap();
-        let m = p4.find_from_with_gpos("aabbccddeeffgg", 0, 2, &[]).0.unwrap();
+        let p4 = try_compile_mini(r"a(?=a+\G)(..)", flags, false).expect("test assertion");
+        let m = p4.find_from_with_gpos("aabbccddeeffgg", 0, 2, &[]).0.expect("test assertion");
         assert_eq!(m.full_span, (0, 3));
         assert_eq!(m.captures[0], Some((1, 3)));
 
-        let p5 = try_compile_mini(r"(?:\G|.)[b]", flags, false).unwrap();
-        let m = p5.find_from_with_gpos("ab", 0, 1, &[]).0.unwrap();
+        let p5 = try_compile_mini(r"(?:\G|.)[b]", flags, false).expect("test assertion");
+        let m = p5.find_from_with_gpos("ab", 0, 1, &[]).0.expect("test assertion");
         assert_eq!(m.full_span, (1, 2));
 
-        let p6 = try_compile_mini(r"(\G|.)[ac]", flags, false).unwrap();
-        let m = p6.find_from_with_gpos("abc", 0, 1, &[]).0.unwrap();
+        let p6 = try_compile_mini(r"(\G|.)[ac]", flags, false).expect("test assertion");
+        let m = p6.find_from_with_gpos("abc", 0, 1, &[]).0.expect("test assertion");
         assert_eq!(m.full_span, (1, 3));
 
         // Backwards-compatible find_from passes g_pos = start_byte (no match before start_byte)
-        let p7 = try_compile_mini(r"bc|(.)\G(.)", flags, false).unwrap();
+        let p7 = try_compile_mini(r"bc|(.)\G(.)", flags, false).expect("test assertion");
         assert!(p7.find_from("abcdef", 3, &[]).is_none());
         assert!(p7.find_from_with_gpos("abcdef", 3, 0, &[]).0.is_none());
-        let m7 = p7.find_from_with_gpos("abcdef", 0, 0, &[]).0.unwrap();
+        let m7 = p7.find_from_with_gpos("abcdef", 0, 0, &[]).0.expect("test assertion");
         assert_eq!(m7.full_span, (1, 3));
     }
 
@@ -15961,7 +16096,7 @@ mod uniprop_tests {
         // Prefix-free literal alternation (>=16 branches) compiles into LiteralTrie node.
         let alts: Vec<String> = (1000..1040).map(|n| n.to_string()).collect();
         let pat = format!("a(?:{})z", alts.join("|"));
-        let prog = try_compile_mini(&pat, (false, false, false, false, false), false).unwrap();
+        let prog = try_compile_mini(&pat, (false, false, false, false, false), false).expect("test assertion");
         assert!(prog.code.iter().any(|inst| matches!(inst, MiniInst::LiteralTrie(_))));
         assert!(prog.find_from("xxa1025zyy", 0, &[]).is_some());
         assert!(prog.find_from("xxa1099zyy", 0, &[]).is_none());
@@ -15970,7 +16105,7 @@ mod uniprop_tests {
         let mut var_alts: Vec<String> = (8120..8150).map(|n| n.to_string()).collect();
         var_alts.extend((10000..10020).map(|n| n.to_string()));
         let var_pat = format!("a(?:{})z", var_alts.join("|"));
-        let var_prog = try_compile_mini(&var_pat, (false, false, false, false, false), false).unwrap();
+        let var_prog = try_compile_mini(&var_pat, (false, false, false, false, false), false).expect("test assertion");
         assert!(var_prog.code.iter().any(|inst| matches!(inst, MiniInst::LiteralTrie(_))));
         assert!(var_prog.find_from("a8135z", 0, &[]).is_some());
         assert!(var_prog.find_from("a10012z", 0, &[]).is_some());
@@ -15981,9 +16116,9 @@ mod uniprop_tests {
         non_pf.insert(0, "ab".to_owned());
         non_pf.insert(1, "abc".to_owned());
         let npf_pat = format!("({})", non_pf.join("|"));
-        let npf_prog = try_compile_mini(&npf_pat, (false, false, false, false, false), false).unwrap();
+        let npf_prog = try_compile_mini(&npf_pat, (false, false, false, false, false), false).expect("test assertion");
         assert!(!npf_prog.code.iter().any(|inst| matches!(inst, MiniInst::LiteralTrie(_))));
-        let m = npf_prog.find_from("abc", 0, &[]).unwrap();
+        let m = npf_prog.find_from("abc", 0, &[]).expect("test assertion");
         assert_eq!(m.full_span, (0, 2));
 
         // `/d` -> `/u` promotion predicate.
