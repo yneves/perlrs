@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T04:40:33.563Z",
-  "seq": 27,
-  "clearances": [
-    {
-      "id": "clr-ab45bb693dde",
-      "flightId": "land-r8e-vm",
-      "flightName": "land-r8e-vm",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T04:40:33.563Z",
-      "initialAcquiredAtMs": 1798346433563,
-      "renewCount": 0,
-      "ownerPid": 98467,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T04:45:33.563Z",
-      "expiresAtMs": 1798346733563,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T04:40:46.349Z",
+  "seq": 28,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -60,6 +38,18 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight land-r8d-md landed 892b76d0 touching zones [src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-8d6f93ee1a",
+      "ts": "2026-12-27T04:40:46.349Z",
+      "kind": "LANDED",
+      "flightId": "land-r8e-vm",
+      "headSha": "e0db0dc21f1ee5033df69cbd95bbb4d62a0cd85b",
+      "zones": [
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "summary": "Flight land-r8e-vm landed e0db0dc2 touching zones [src/vm.rs, src/vm_hot.rs]"
     }
   ],
   "waiters": []
