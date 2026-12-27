@@ -786,7 +786,8 @@ window.addEventListener('resize', () => requestAnimationFrame(redrawActiveCharts
 
 async function loadBenchData() {
   try {
-    const resp = await fetch('./data/benchmarks.json', { cache: 'no-cache' });
+    const benchUrl = new URL('./data/benchmarks.json', import.meta.url);
+    const resp = await fetch(benchUrl, { cache: 'no-cache' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status} loading benchmarks.json`);
     benchData = await resp.json();
     renderBenchTable();
@@ -1179,7 +1180,8 @@ applyTheme(savedTheme);
 
 async function loadOnelinersData() {
   try {
-    const resp = await fetch('./data/oneliners.json', { cache: 'no-cache' });
+    const onelinersUrl = new URL('./data/oneliners.json', import.meta.url);
+    const resp = await fetch(onelinersUrl, { cache: 'no-cache' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     CATEGORIES = Array.isArray(data.categories) ? data.categories : [];
@@ -1433,7 +1435,8 @@ if (resCanvas) {
 
 async function loadResearchData() {
   try {
-    const resp = await fetch('./data/research.json', { cache: 'no-cache' });
+    const researchUrl = new URL('./data/research.json', import.meta.url);
+    const resp = await fetch(researchUrl, { cache: 'no-cache' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     researchData = await resp.json();
     renderResearchTables();
