@@ -1,0 +1,29 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-docs-governance",
+  "clearanceId": "clr-0901a3b99786",
+  "commitSha": "72a24ce666973bd977d6e0b95f529c404e617f70",
+  "treeSha": "0df07a453fedf03529f0e6e34a0183616e438f6f",
+  "zones": [
+    "AGENTS.md",
+    "SECURITY.md",
+    "README.md",
+    "CONTRIBUTING.md",
+    "docs/README.md",
+    "docs/architecture",
+    "docs/code",
+    "docs/spec",
+    "docs/guides",
+    "docs/iso",
+    "scripts/check-docs.mjs",
+    "scripts/verify-iso.sh",
+    "fbw/repo.map.fbw",
+    ".github/workflows/ci.yml"
+  ],
+  "mapHash": "65d778a4c4edf7b636fb2ae875703e0c35cf2fd4983573df00589dd98393bc1b",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T19:18:31.663Z"
+}
