@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:22:18.543Z",
-  "seq": 376,
+  "updatedAt": "2026-12-27T17:22:52.031Z",
+  "seq": 377,
   "clearances": [
     {
       "id": "clr-4f970a2bcef1",
@@ -27,6 +27,27 @@
       "ownerHost": "host-664a173f0b81",
       "expiresAt": "2026-12-27T17:26:49.063Z",
       "expiresAtMs": 1798392409063,
+      "missionId": null
+    },
+    {
+      "id": "clr-97e95339ed3a",
+      "flightId": "land-web-wasm-urls",
+      "flightName": "land-web-wasm-urls",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "web/app.js",
+        "web/pkg/perlrs.wasm"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T17:22:52.031Z",
+      "initialAcquiredAtMs": 1798392172031,
+      "renewCount": 0,
+      "ownerPid": 57905,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T17:27:52.031Z",
+      "expiresAtMs": 1798392472031,
       "missionId": null
     }
   ],
