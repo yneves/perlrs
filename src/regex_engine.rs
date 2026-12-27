@@ -20142,6 +20142,23 @@ impl RegexCache {
         }
     }
 
+    #[inline]
+    pub fn get_cached(&self, pattern: &str, flags: RegexFlags) -> Option<Rc<CompiledRegex>> {
+        self.get_cached_with_locale(pattern, flags, false)
+    }
+
+    #[inline]
+    pub fn get_cached_with_locale(
+        &self,
+        pattern: &str,
+        flags: RegexFlags,
+        locale_is_utf8: bool,
+    ) -> Option<Rc<CompiledRegex>> {
+        let cache_key = (flags.cache_key() as u32) | ((locale_is_utf8 as u32) << 16);
+        let key = (pattern.to_owned(), cache_key);
+        self.map.get(&key).map(Rc::clone)
+    }
+
     pub fn get_or_compile(
         &mut self,
         pattern: &str,

@@ -3074,16 +3074,27 @@ impl Vm {
         utf8_mode: bool,
         eval_ctx: Context,
     ) -> VmResult<u32> {
+        if self.budget.max_steps != u64::MAX {
+            let eval_step_cost = 50u64.saturating_add((code.len() as u64) >> 2);
+            self.steps_executed = self.steps_executed.saturating_add(eval_step_cost);
+            if self.steps_executed > self.budget.max_steps {
+                return Err("Execution step limit exceeded\n".to_owned());
+            }
+        }
         if self.heap.max_heap_bytes != 0 {
             // Bound transient lex/parse/compile amplification (Tokens + AST + bytecode +
-            // closure subs + qw/list items can expand sharply on dense token sequences)
-            // before allocating token/AST vectors.
+            // closure subs + qw/list items + interpolated `$`/`@` sigils can expand sharply
+            // on dense token sequences) before allocating token/AST vectors.
             let mut stmt_or_block = 0usize;
+            let mut sigil_ops = 0usize;
             let mut sep_tokens = 0usize;
             let mut prev_ws = true;
             for &b in code.as_bytes() {
                 if b == b';' || b == b'{' {
                     stmt_or_block += 1;
+                    prev_ws = false;
+                } else if b == b'$' || b == b'@' {
+                    sigil_ops += 1;
                     prev_ws = false;
                 } else if b == b',' {
                     sep_tokens += 1;
@@ -3101,40 +3112,181 @@ impl Vm {
                 .len()
                 .saturating_mul(48)
                 .saturating_add(stmt_or_block.saturating_mul(256))
+                .saturating_add(sigil_ops.saturating_mul(320))
                 .saturating_add(sep_tokens.saturating_mul(128));
             self.check_heap_budget_add(compile_peak)?;
         }
         let mut extra_subs = Vec::new();
-        for (&(spkg, sname), &gid) in &self.stashes {
-            if matches!(self.heap.get(gid), Some(HeapObj::Glob(g)) if g.code.is_some()) {
-                let s = self.interner.resolve(sname);
-                if !code.contains(s) {
-                    continue;
-                }
-                if spkg == pkg || spkg == SymId::MAIN {
-                    extra_subs.push(s.to_owned());
-                }
-                let p = self.interner.resolve(spkg);
-                if code.contains(p) {
-                    extra_subs.push(format!("{}::{}", p, s));
+        let mut existing_protos: Vec<(SymId, SymId, String)> = Vec::new();
+        let core_sub_aliases: Vec<(String, String)>;
+        if self.stashes.len() <= 256 && self.sub_proto_cache.len() <= 256 {
+            for (&(spkg, sname), &gid) in &self.stashes {
+                if matches!(self.heap.get(gid), Some(HeapObj::Glob(g)) if g.code.is_some()) {
+                    let s = self.interner.resolve(sname);
+                    if !code.contains(s) {
+                        continue;
+                    }
+                    if spkg == pkg || spkg == SymId::MAIN {
+                        extra_subs.push(s.to_owned());
+                    }
+                    let p = self.interner.resolve(spkg);
+                    if code.contains(p) {
+                        extra_subs.push(format!("{}::{}", p, s));
+                    }
                 }
             }
+            if !self.sub_proto_cache.is_empty() {
+                existing_protos = self
+                    .sub_proto_cache
+                    .iter()
+                    .filter(|(&(_, s), _)| code.contains(self.interner.resolve(s)))
+                    .map(|(&(p, s), pr)| (p, s, pr.clone()))
+                    .collect();
+            }
+            core_sub_aliases = self.collect_eval_core_sub_protos(code, &mut existing_protos);
+        } else {
+            // O(|code|) indexed lookup when stash/proto tables are large so repeated
+            // evals cannot trigger O(S * E) linear stash scans.
+            let mut cand_pkgs: Vec<SymId> = vec![pkg];
+            if pkg != SymId::MAIN {
+                cand_pkgs.push(SymId::MAIN);
+            }
+            let mut bare_idents: Vec<&str> = Vec::new();
+            let mut qual_idents: Vec<(&str, &str)> = Vec::new();
+            let mut seen_bare: HashSet<&str> = HashSet::default();
+            let mut seen_qual: HashSet<(&str, &str)> = HashSet::default();
+            let bytes = code.as_bytes();
+            let mut idx = 0usize;
+            while idx < bytes.len() {
+                let b = bytes[idx];
+                if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
+                    let start = idx;
+                    while idx < bytes.len() {
+                        let c = bytes[idx];
+                        if c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 {
+                            idx += 1;
+                        } else if c == b':' && idx + 1 < bytes.len() && bytes[idx + 1] == b':' {
+                            idx += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    let tok = &code[start..idx];
+                    if tok == "package" {
+                        let mut j = idx;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let ps = j;
+                        while j < bytes.len() {
+                            let c = bytes[j];
+                            if c.is_ascii_alphanumeric()
+                                || c == b'_'
+                                || c >= 0x80
+                                || (c == b':' && j + 1 < bytes.len() && bytes[j + 1] == b':')
+                            {
+                                j += if c == b':' { 2 } else { 1 };
+                            } else {
+                                break;
+                            }
+                        }
+                        if j > ps {
+                            let pname = &code[ps..j];
+                            if let Some(psym) = self.interner.get(pname) {
+                                if !cand_pkgs.contains(&psym) {
+                                    cand_pkgs.push(psym);
+                                }
+                            }
+                        }
+                    } else if let Some((p_part, s_part)) = tok.rsplit_once("::") {
+                        if !p_part.is_empty() && !s_part.is_empty() && seen_qual.insert((p_part, s_part)) {
+                            qual_idents.push((p_part, s_part));
+                        }
+                        if !s_part.is_empty() && seen_bare.insert(s_part) {
+                            bare_idents.push(s_part);
+                        }
+                    } else if seen_bare.insert(tok) {
+                        bare_idents.push(tok);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            let mut seen_extra: HashSet<String> = HashSet::default();
+            let mut seen_proto: HashSet<(SymId, SymId)> = HashSet::default();
+            let mut aliases: Vec<(String, String)> = Vec::new();
+            let mut check_pair = |spkg: SymId, sname: SymId, bare_s: &str, qual_p: Option<&str>| {
+                if let Some(&gid) = self.stashes.get(&(spkg, sname)) {
+                    if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                        if let Some(cv) = g.code {
+                            if spkg == pkg || spkg == SymId::MAIN {
+                                if seen_extra.insert(bare_s.to_owned()) {
+                                    extra_subs.push(bare_s.to_owned());
+                                }
+                            }
+                            if let Some(p_str) = qual_p {
+                                let full = format!("{}::{}", p_str, bare_s);
+                                if seen_extra.insert(full.clone()) {
+                                    extra_subs.push(full);
+                                }
+                            }
+                            if let Some(cid) = cv.as_heap() {
+                                if let Some(HeapObj::Closure { func_id, .. }) = self.heap.get(cid) {
+                                    if *func_id != u32::MAX && (*func_id & 0x8000_0000) != 0 {
+                                        let nidx = (*func_id & 0x7FFF_FFFF) as usize;
+                                        if let Some(SubEntry::CoreSub(core_sym)) = self.native_entries.get(nidx) {
+                                            let core_word = self.interner.resolve(*core_sym);
+                                            let eff_proto = crate::builtins::core_keyword_proto(core_word)
+                                                .flatten()
+                                                .or(match core_word {
+                                                    "defined" => Some(";$"),
+                                                    "delete" | "exists" => Some("$"),
+                                                    "select" => Some(";$$$$"),
+                                                    "split" => Some(";$$$"),
+                                                    _ => None,
+                                                });
+                                            if let Some(proto) = eff_proto {
+                                                if code.contains(&format!("{}(", bare_s)) {
+                                                    if seen_proto.insert((spkg, sname)) {
+                                                        existing_protos.push((spkg, sname, proto.to_owned()));
+                                                    }
+                                                    let p_str = self.interner.resolve(spkg);
+                                                    aliases.push((format!("{}::{}", p_str, bare_s), core_word.to_owned()));
+                                                    aliases.push((bare_s.to_owned(), core_word.to_owned()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(pr) = self.sub_proto_cache.get(&(spkg, sname)) {
+                    if seen_proto.insert((spkg, sname)) {
+                        existing_protos.push((spkg, sname, pr.clone()));
+                    }
+                }
+            };
+            for &s in &bare_idents {
+                if let Some(sname) = self.interner.get(s) {
+                    for &cp in &cand_pkgs {
+                        check_pair(cp, sname, s, None);
+                    }
+                }
+            }
+            for &(p_str, s_str) in &qual_idents {
+                if let (Some(spkg), Some(sname)) = (self.interner.get(p_str), self.interner.get(s_str)) {
+                    check_pair(spkg, sname, s_str, Some(p_str));
+                }
+            }
+            core_sub_aliases = aliases;
         }
         self.eval_seq += 1;
         let eval_name = self.format_eval_filename_cold(self.eval_seq);
         let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
         let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let caller_wmask = self.caller_warnings_mask(0);
-        let mut existing_protos: Vec<(SymId, SymId, String)> = if self.sub_proto_cache.is_empty() {
-            Vec::new()
-        } else {
-            self.sub_proto_cache
-                .iter()
-                .filter(|(&(_, s), _)| code.contains(self.interner.resolve(s)))
-                .map(|(&(p, s), pr)| (p, s, pr.clone()))
-                .collect()
-        };
-        let core_sub_aliases = self.collect_eval_core_sub_protos(code, &mut existing_protos);
         let compiled = {
             let prog = match Parser::parse_source_with_subs_utf8(code, &extra_subs, utf8_mode) {
                 Ok(p) => p,
@@ -3281,12 +3433,27 @@ impl Vm {
     }
 
     #[inline]
-    fn eval_regex_compile_step_cost(pat: &str) -> u64 {
+    pub fn eval_regex_compile_step_cost(pat: &str) -> u64 {
         let bytes = pat.as_bytes();
         let mut quant_weight = 0u64;
+        let mut unicode_props = 0u64;
+        let mut meta_bytes = 0u64;
         let mut i = 0usize;
         while i < bytes.len() {
-            if bytes[i] == b'{' {
+            let b = bytes[i];
+            if b == b'\\'
+                && i + 2 < bytes.len()
+                && (bytes[i + 1] == b'p' || bytes[i + 1] == b'P')
+                && bytes[i + 2] == b'{'
+            {
+                unicode_props = unicode_props.saturating_add(1);
+                i += 3;
+                continue;
+            }
+            if matches!(b, b'\\' | b'[' | b'(' | b'|' | b'*' | b'+' | b'?') {
+                meta_bytes = meta_bytes.saturating_add(1);
+            }
+            if b == b'{' {
                 let mut j = i + 1;
                 let mut n = 0u64;
                 let mut has_digit = false;
@@ -3301,9 +3468,40 @@ impl Vm {
             }
             i += 1;
         }
+        let prop_cost = unicode_props
+            .saturating_mul(3_000)
+            .saturating_mul(quant_weight.min(256).saturating_add(1));
         2_000u64
-            .saturating_add((pat.len() as u64).saturating_mul(200))
-            .saturating_add(quant_weight.saturating_mul(4_000))
+            .saturating_add((pat.len() as u64) >> 3)
+            .saturating_add(meta_bytes.saturating_mul(4))
+            .saturating_add(quant_weight.saturating_mul(30))
+            .saturating_add(prop_cost)
+    }
+
+    #[inline]
+    pub fn charge_regex_compile_steps(&mut self, pat: &str) -> VmResult<()> {
+        if self.budget.max_steps != u64::MAX {
+            self.steps_executed = self
+                .steps_executed
+                .saturating_add(Self::eval_regex_compile_step_cost(pat));
+            if self.steps_executed > self.budget.max_steps {
+                return Err("Execution step limit exceeded\n".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn get_or_compile_regex_cached(
+        &mut self,
+        pat: &str,
+        flags: RegexFlags,
+    ) -> Result<Rc<CompiledRegex>, String> {
+        if let Some(rx) = self.regex_cache.get_cached(pat, flags) {
+            return Ok(rx);
+        }
+        self.charge_regex_compile_steps(pat)?;
+        self.regex_cache.get_or_compile(pat, flags)
     }
 
     #[inline(never)]
@@ -3357,7 +3555,7 @@ impl Vm {
                         if self.budget.max_steps != u64::MAX {
                             self.steps_executed = self
                                 .steps_executed
-                                .saturating_add(Self::eval_regex_compile_step_cost(&pat));
+                                .saturating_add(Self::eval_regex_compile_step_cost(&pat).saturating_mul(4));
                             if self.steps_executed > self.budget.max_steps {
                                 return Err("Execution step limit exceeded\n".to_owned());
                             }
@@ -3415,7 +3613,7 @@ impl Vm {
                     if self.budget.max_steps != u64::MAX {
                         self.steps_executed = self
                             .steps_executed
-                            .saturating_add(Self::eval_regex_compile_step_cost(&pat));
+                            .saturating_add(Self::eval_regex_compile_step_cost(&pat).saturating_mul(4));
                         if self.steps_executed > self.budget.max_steps {
                             return Err("Execution step limit exceeded\n".to_owned());
                         }
@@ -7890,16 +8088,91 @@ impl Vm {
                     return Ok(true);
                 }
                 TargetKind::Other => {
-                    if let Some(HeapObj::Io(io)) = self.heap.get(io_id) {
-                        if let Some(proj) = io.in_memory_projected_len(data.len()) {
-                            self.check_str_budget(proj)?;
-                            self.check_heap_budget_add(data.len())?;
-                        }
-                    }
                     let old_io_bytes = match self.heap.get(io_id) {
                         Some(HeapObj::Io(io)) => io.in_memory_bytes(),
                         _ => 0,
                     };
+                    let mut in_place_str_id: Option<GcId> = None;
+                    if let Some(HeapObj::Io(io)) = self.heap.get(io_id) {
+                        if let Some(proj) = io.in_memory_projected_len(data.len()) {
+                            self.check_str_budget(proj)?;
+                            let defer_perlio = !io.utf8_layer
+                                && !io.binmode
+                                && !io.crlf_layer
+                                && io.layers.iter().any(|(l, _, _)| l == "perlio");
+                            let (sync_cell_opt, is_inmem_write, cur_buf_len, is_sparse_seek) =
+                                match &io.inner {
+                                    IoInner::InMemoryWrite(buf, cell_opt) => {
+                                        (*cell_opt, true, buf.len(), false)
+                                    }
+                                    IoInner::InMemoryRw(cursor, cell_opt) => {
+                                        let cur_len = cursor.get_ref().len();
+                                        let extra = proj.saturating_sub(cur_len);
+                                        (
+                                            *cell_opt,
+                                            false,
+                                            cur_len,
+                                            extra > data.len() && proj > 64 * 1024,
+                                        )
+                                    }
+                                    _ => (None, false, 0, false),
+                                };
+                            let will_sync_cell = !defer_perlio && sync_cell_opt.is_some();
+                            let next_io_cap = if proj > old_io_bytes {
+                                if is_sparse_seek {
+                                    proj
+                                } else {
+                                    proj.checked_next_power_of_two().unwrap_or(proj)
+                                }
+                            } else {
+                                old_io_bytes
+                            };
+                            let io_add = next_io_cap.saturating_sub(old_io_bytes);
+                            let str_add = if will_sync_cell {
+                                if is_inmem_write && std::str::from_utf8(data).is_ok() {
+                                    if let Some(cell_id) = sync_cell_opt {
+                                        let cur_val = self.heap.cell_get(cell_id);
+                                        if let Some(sid) = cur_val.as_heap() {
+                                            if let Some(slot) = self.heap.slot(sid) {
+                                                if slot.header.rc == 1 {
+                                                    if let HeapObj::Str(ref s) = slot.obj {
+                                                        if s.len() == cur_buf_len {
+                                                            in_place_str_id = Some(sid);
+                                                            let old_cap = s.capacity();
+                                                            let next_cap = if proj > old_cap {
+                                                                proj.checked_next_power_of_two()
+                                                                    .unwrap_or(proj)
+                                                            } else {
+                                                                old_cap
+                                                            };
+                                                            next_cap.saturating_sub(old_cap)
+                                                        } else {
+                                                            proj
+                                                        }
+                                                    } else {
+                                                        proj
+                                                    }
+                                                } else {
+                                                    proj
+                                                }
+                                            } else {
+                                                proj
+                                            }
+                                        } else {
+                                            proj
+                                        }
+                                    } else {
+                                        proj
+                                    }
+                                } else {
+                                    proj
+                                }
+                            } else {
+                                0
+                            };
+                            self.check_heap_budget_add(io_add.saturating_add(str_add))?;
+                        }
+                    }
                     let mut new_io_bytes = old_io_bytes;
                     let mut write_err: Option<i32> = None;
                     let mut oom_err = false;
@@ -7916,7 +8189,7 @@ impl Vm {
                             && !io.binmode
                             && !io.crlf_layer
                             && io.layers.iter().any(|(l, _, _)| l == "perlio");
-                        if oom_err || defer_perlio {
+                        if oom_err || defer_perlio || in_place_str_id.is_some() {
                             None
                         } else if let IoInner::InMemoryWrite(ref buf, Some(cell_id)) = io.inner {
                             Some((cell_id, String::from_utf8_lossy(buf).into_owned()))
@@ -7938,7 +8211,35 @@ impl Vm {
                         crate::builtins::set_os_errno(self, eno);
                         return Ok(false);
                     }
-                    if let Some((cell_id, data_str)) = sync {
+                    if let Some(sid) = in_place_str_id {
+                        if let Ok(chunk) = std::str::from_utf8(data) {
+                            let mut cap_delta: Option<(usize, usize)> = None;
+                            let mut append_oom = false;
+                            if let Some(slot) = self.heap.slot_mut(sid) {
+                                if let HeapObj::Str(ref mut s) = slot.obj {
+                                    let old_cap = s.capacity();
+                                    if s.try_reserve(chunk.len()).is_err() {
+                                        append_oom = true;
+                                    } else {
+                                        s.push_str(chunk);
+                                        let new_cap = s.capacity();
+                                        if new_cap != old_cap {
+                                            cap_delta = Some((old_cap, new_cap));
+                                        }
+                                        if !chunk.is_ascii() {
+                                            slot.header.ascii_state = 2;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((old_cap, new_cap)) = cap_delta {
+                                self.heap.record_string_delta(old_cap, new_cap);
+                            }
+                            if append_oom {
+                                return Err("Out of memory during string extend\n".to_owned());
+                            }
+                        }
+                    } else if let Some((cell_id, data_str)) = sync {
                         self.check_str_budget(data_str.len())?;
                         self.check_heap_budget_add(data_str.len())?;
                         let sv = self.heap.alloc_str(data_str);
@@ -16664,12 +16965,14 @@ impl Vm {
         let eff_pat = expanded_opt.as_deref().unwrap_or(&pat);
         self.check_re_compile_recursion_limit(eff_pat, flags)?;
         let mut rx = if eff_pat.contains("\\N{") && self.active_charname_resolver_cb().is_some() {
+            self.charge_regex_compile_steps(eff_pat)?;
             self.compile_regex_with_charname_hook(eff_pat, flags, true, true)?
         } else if eff_pat.contains("(?{")
             || eff_pat.contains("(??{")
             || crate::regex_vm::has_code_eval_sentinel(eff_pat)
             || flags.keep_pos
         {
+            self.charge_regex_compile_steps(eff_pat)?;
             match CompiledRegex::compile_static(eff_pat, flags) {
                 Ok(r) => Rc::new(r),
                 Err(e) => {
@@ -16678,8 +16981,9 @@ impl Vm {
                 }
             }
         } else {
-            match self.regex_cache.get_or_compile(eff_pat, flags) {
+            match self.get_or_compile_regex_cached(eff_pat, flags) {
                 Ok(r) => r,
+                Err(e) if Self::is_fatal_budget_err(&e) => return Err(e),
                 Err(e) => {
                     let formatted = self.format_regex_compile_err_for_pat(eff_pat, e);
                     return Err(self.maybe_emit_re_debug_on_compile_err(&pat, formatted));
@@ -21817,6 +22121,7 @@ impl Vm {
             let eff_pat = expanded_opt.as_deref().unwrap_or(&pat);
             self.check_re_compile_recursion_limit(eff_pat, fl)?;
             let rx = if eff_pat.contains("\\N{") && self.active_charname_resolver_cb().is_some() {
+                self.charge_regex_compile_steps(eff_pat)?;
                 self.compile_regex_with_charname_hook(
                     eff_pat,
                     fl,
@@ -21824,6 +22129,7 @@ impl Vm {
                     false,
                 )?
             } else if has_re_eval || crate::regex_vm::has_code_eval_sentinel(eff_pat) {
+                self.charge_regex_compile_steps(eff_pat)?;
                 match CompiledRegex::compile_with_eval(eff_pat, fl, allow_re_eval || trusted_qr_eval) {
                     Ok(r) => Rc::new(r),
                     Err(e) => {
@@ -21832,8 +22138,9 @@ impl Vm {
                     }
                 }
             } else {
-                match self.regex_cache.get_or_compile(eff_pat, fl) {
+                match self.get_or_compile_regex_cached(eff_pat, fl) {
                     Ok(r) => r,
+                    Err(e) if Self::is_fatal_budget_err(&e) => return Err(e),
                     Err(e) => {
                         let formatted = self.format_regex_compile_err_for_pat(eff_pat, e);
                         return Err(self.maybe_emit_re_debug_on_compile_err(&pat, formatted));

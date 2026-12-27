@@ -2241,3 +2241,104 @@ fn final_closure_r5_lazy_ascii_dfa_pinned_sub_regex_eval_budget_and_amortized_ha
         );
     }
 }
+
+#[test]
+fn final_closure_v2_eval_sigils_dyn_regex_steps_indexed_stash_and_inmem_seek_g24_g27_g28_g29() {
+    // G24: Dense interpolated `$`/`@` sigils inside eval strings/qq/qr/heredocs are bounded pre-lex.
+    for (label, code) in [
+        (
+            "eval_interp_array_sigil",
+            r#"eval('"' . ('@a' x 330000) . '"'); die "DONE:$@\n";"#,
+        ),
+        (
+            "eval_interp_scalar_sigil",
+            r#"eval('"' . ('$a' x 330000) . '"'); die "DONE:$@\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G24 {label} bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G24 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G27: Runtime dynamic regex compilation (m//, s///, split, qr//) charges step budget on cache misses.
+    for (label, code) in [
+        (
+            "dyn_regex_unicode_prop",
+            r#"for my $i (1..4000) { "a" =~ /\p{L}{20}$i/; } die "DONE_4K\n";"#,
+        ),
+        (
+            "dyn_regex_quant_loop",
+            r#"for my $i (1..20000) { "a" =~ /[\x{0}-\x{ffff}]{200}$i/; } die "DONE_20K\n";"#,
+        ),
+        (
+            "dyn_split_quant_loop",
+            r#"for my $i (1..10000) { my @x = split /[\x{0}-\x{ffff}]{200}$i/, "a"; } die "DONE_SPLIT\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G27 {label} bypassed step budget");
+        assert!(
+            run.stderr.contains("Execution step limit exceeded"),
+            "G27 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G28: Indexed O(|code|) stash/proto lookup prevents O(S * E) eval CPU stalls.
+    {
+        let t0 = std::time::Instant::now();
+        let code = r#"for my $i (1..5000) { no strict "refs"; *{"f_$i"} = sub {}; } for my $j (1..5000) { eval "("; } print "OK\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(run.exit_code, 0, "G28 indexed eval failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OK\n");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "G28 eval stash scan regressed to O(S*E): elapsed={elapsed:?}"
+        );
+    }
+
+    // G29: In-memory scalar-ref IO checks projected seek+write growth BEFORE allocating buffer or String clone.
+    for (label, code) in [
+        (
+            "inmem_seek_print",
+            r#"my $f1 = "a" x (14*1024*1024); my $f2 = "b" x (14*1024*1024); my $b = ""; open my $fh, "+>", \$b or die $!; seek($fh, 15*1024*1024, 0); print $fh "x"; die "DONE\n";"#,
+        ),
+        (
+            "inmem_seek_syswrite",
+            r#"my $f1 = "a" x (14*1024*1024); my $f2 = "b" x (14*1024*1024); my $b = ""; open my $fh, "+>", \$b or die $!; seek($fh, 15*1024*1024, 0); syswrite($fh, "x"); die "DONE\n";"#,
+        ),
+        (
+            "inmem_seq_1mb_prints",
+            r#"my $buf = ""; open my $fh, ">", \$buf or die $!; my $c = "a" x (1024*1024); for (1..25) { print $fh $c; } die "DONE\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G29 {label} bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G29 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+}

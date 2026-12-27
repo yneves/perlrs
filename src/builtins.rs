@@ -3899,12 +3899,13 @@ fn call_builtin_rest(
                             if crate::regex_vm::has_code_eval_sentinel(&ps) {
                                 let trusted = vm.lookup_qr_interp_info(pv) == Some(false);
                                 let allow = trusted || vm.current_frame_re_eval_hint();
+                                vm.charge_regex_compile_steps(&ps)?;
                                 let rx = std::rc::Rc::new(
                                     crate::regex_engine::CompiledRegex::compile_with_eval(&ps, fl, allow)?,
                                 );
                                 vm.exec_split_with_eval_cold(None, Some(pv), &rx, &text, limit)?
                             } else {
-                                let rx = vm.regex_cache.get_or_compile(&ps, fl)?;
+                                let rx = vm.get_or_compile_regex_cached(&ps, fl)?;
                                 let mut mctx = vm.make_match_context();
                                 let out = split_regex_vals(&rx, &text, limit, &mut mctx, split_max_parts)?;
                                 if mctx.fallback_bytes_added != 0 {
@@ -7297,16 +7298,16 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         vm.write_stderr(slice)?;
         return Ok(Value::from_i64(slice.len() as i64, &mut vm.heap));
     }
-    if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
-        if let Some(proj) = io.in_memory_projected_len(slice.len()) {
-            vm.check_str_budget(proj)?;
-            vm.check_heap_budget_add(slice.len())?;
-        }
-    }
     let old_io_bytes = match vm.heap.get(io_id) {
         Some(HeapObj::Io(io)) => io.in_memory_bytes(),
         _ => 0,
     };
+    if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+        if let Some(proj) = io.in_memory_projected_len(slice.len()) {
+            vm.check_str_budget(proj)?;
+            vm.check_heap_budget_add(proj.saturating_sub(old_io_bytes))?;
+        }
+    }
     let sysops = std::sync::Arc::clone(&vm.sysops);
     let mut new_io_bytes = old_io_bytes;
     let res = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
@@ -8236,16 +8237,16 @@ fn builtin_send(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
         }
     }
-    if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
-        if let Some(proj) = io.in_memory_projected_len(bytes.len()) {
-            vm.check_str_budget(proj)?;
-            vm.check_heap_budget_add(bytes.len())?;
-        }
-    }
     let old_io_bytes = match vm.heap.get(io_id) {
         Some(HeapObj::Io(io)) => io.in_memory_bytes(),
         _ => 0,
     };
+    if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+        if let Some(proj) = io.in_memory_projected_len(bytes.len()) {
+            vm.check_str_budget(proj)?;
+            vm.check_heap_budget_add(proj.saturating_sub(old_io_bytes))?;
+        }
+    }
     let sysops = std::sync::Arc::clone(&vm.sysops);
     let mut new_io_bytes = old_io_bytes;
     let res = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {

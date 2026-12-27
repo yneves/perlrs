@@ -1417,15 +1417,19 @@ impl IoObj {
                 let end = (cursor.position() as usize).saturating_add(data.len());
                 let cur_len = cursor.get_ref().len();
                 if end > cur_len {
-                    cursor
-                        .get_mut()
-                        .try_reserve(end - cur_len)
-                        .map_err(|_| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::OutOfMemory,
-                                "Out of memory during string extend",
-                            )
-                        })?;
+                    let extra = end - cur_len;
+                    let is_sparse_seek = extra > data.len() && end > 64 * 1024;
+                    let res = if is_sparse_seek {
+                        cursor.get_mut().try_reserve_exact(extra)
+                    } else {
+                        cursor.get_mut().try_reserve(extra)
+                    };
+                    res.map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::OutOfMemory,
+                            "Out of memory during string extend",
+                        )
+                    })?;
                 }
                 cursor.write_all(data)?;
                 Ok(data.len())
@@ -1604,15 +1608,19 @@ impl IoObj {
                 let end = (cursor.position() as usize).saturating_add(data.len());
                 let cur_len = cursor.get_ref().len();
                 if end > cur_len {
-                    cursor
-                        .get_mut()
-                        .try_reserve(end - cur_len)
-                        .map_err(|_| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::OutOfMemory,
-                                "Out of memory during string extend",
-                            )
-                        })?;
+                    let extra = end - cur_len;
+                    let is_sparse_seek = extra > data.len() && end > 64 * 1024;
+                    let res = if is_sparse_seek {
+                        cursor.get_mut().try_reserve_exact(extra)
+                    } else {
+                        cursor.get_mut().try_reserve(extra)
+                    };
+                    res.map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::OutOfMemory,
+                            "Out of memory during string extend",
+                        )
+                    })?;
                 }
                 cursor.write_all(data)?;
                 Ok(data.len())
@@ -5532,6 +5540,22 @@ impl Heap {
             self.stats.live_container_bytes = self
                 .stats
                 .live_container_bytes
+                .saturating_sub((old_bytes - new_bytes) as u64);
+        }
+    }
+
+    /// Update `live_string_bytes` after an in-place `HeapObj::Str` capacity change.
+    #[inline]
+    pub fn record_string_delta(&mut self, old_bytes: usize, new_bytes: usize) {
+        if new_bytes >= old_bytes {
+            self.stats.live_string_bytes = self
+                .stats
+                .live_string_bytes
+                .saturating_add((new_bytes - old_bytes) as u64);
+        } else {
+            self.stats.live_string_bytes = self
+                .stats
+                .live_string_bytes
                 .saturating_sub((old_bytes - new_bytes) as u64);
         }
     }
