@@ -5050,6 +5050,7 @@ fn call_builtin_rest(
             if vm.taint_mode != 0 {
                 check_taint_args(vm, &args, "dependency in chmod")?;
             }
+            #[cfg_attr(not(unix), allow(unused_variables))]
             let mode = args[0].to_i64(&vm.heap) as u32;
             #[cfg_attr(not(unix), allow(unused_mut))]
             let mut n = 0i64;
@@ -17907,7 +17908,8 @@ fn builtin_truncate(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
     let len = raw_len;
     if let Some(io_id) = resolve_io_id_ext(vm, args[0]) {
-        let mut raw_fd_opt = None;
+        #[cfg_attr(not(all(unix, not(target_arch = "wasm32"))), allow(unused_mut, unused_variables))]
+        let mut raw_fd_opt: Option<i32> = None;
         if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
             match &mut io.inner {
                 IoInner::File(f) => {
