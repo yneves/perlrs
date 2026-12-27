@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:08:40.834Z",
-  "seq": 186,
+  "updatedAt": "2026-12-27T14:09:35.613Z",
+  "seq": 187,
   "clearances": [
-    {
-      "id": "clr-2e94ed4383d7",
-      "flightId": "research-corpus",
-      "flightName": "research-corpus",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".gitignore",
-        "research/REDACTION_AUDIT.md",
-        "research/data",
-        "research/paper.md",
-        "research/report.md",
-        "research/scripts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:03:21.118Z",
-      "initialAcquiredAtMs": 1798380201118,
-      "renewCount": 1,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:11:03.154Z",
-      "expiresAtMs": 1798380663154,
-      "missionId": null
-    },
     {
       "id": "clr-e14c9ea71457",
       "flightId": "sec-plan-r14",
@@ -46,6 +22,31 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:11:01.458Z",
       "expiresAtMs": 1798380661458,
+      "missionId": null
+    },
+    {
+      "id": "clr-4385ad65c9ec",
+      "flightId": "land-research-corpus",
+      "flightName": "land-research-corpus",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        ".gitignore",
+        "research/REDACTION_AUDIT.md",
+        "research/data",
+        "research/paper.md",
+        "research/report.md",
+        "research/scripts"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T14:09:35.613Z",
+      "initialAcquiredAtMs": 1798380575613,
+      "renewCount": 0,
+      "ownerPid": 42707,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T14:14:35.613Z",
+      "expiresAtMs": 1798380875613,
       "missionId": null
     }
   ],
