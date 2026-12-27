@@ -3414,9 +3414,21 @@ impl VmHotExt for Vm {
                             && self.plus_hash_id == GcId(u32::MAX)
                             && self.minus_hash_id == GcId(u32::MAX)
                             && self.readonly_hash_keys.is_empty()
-                            && self.list_buf.len() <= 8
+                            && self.list_buf.len() <= 512
                             && (self.list_buf.len() & 1) == 0
                             && fast_assign_list_to_hash_hot(self, base, dst)
+                        {
+                            continue;
+                        }
+                    }
+                    Op::PushListFlatten { src, sigil } => {
+                        if matches!(sigil, GlobalSigil::Array | GlobalSigil::Hash)
+                            && self.overloads.is_empty()
+                            && self.tied_hashes.is_empty()
+                            && self.tied_arrays.is_empty()
+                            && self.stash_hashes.is_empty()
+                            && self.hash_utf8_keys.as_ref().is_none_or(|m| m.is_empty())
+                            && fast_push_list_flatten_hot(self, base, src, sigil)
                         {
                             continue;
                         }
@@ -14781,40 +14793,111 @@ fn fast_assign_list_to_hash_hot(vm: &mut Vm, base: usize, dst: Reg) -> bool {
         }
         i += 2;
     }
-    let mut entries = [(Value::UNDEF, Value::UNDEF); 4];
-    let mut elen = 0u8;
-    let mut j = 0usize;
-    while j < len {
-        let kv = vm.list_buf[j];
-        let vv = vm.list_buf[j + 1];
-        let mut found = false;
-        for k in 0..(elen as usize) {
-            if entries[k].0 == kv {
-                let old = entries[k].1;
-                entries[k].1 = vv;
+    if len <= 8 {
+        let mut entries = [(Value::UNDEF, Value::UNDEF); 4];
+        let mut elen = 0u8;
+        let mut j = 0usize;
+        while j < len {
+            let kv = vm.list_buf[j];
+            let vv = vm.list_buf[j + 1];
+            let mut found = false;
+            for k in 0..(elen as usize) {
+                if entries[k].0 == kv {
+                    let old = entries[k].1;
+                    entries[k].1 = vv;
+                    if old.is_heap() {
+                        vm.heap.release(old);
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                entries[elen as usize] = (kv, vv);
+                elen += 1;
+            }
+            j += 2;
+        }
+        vm.list_buf.clear();
+        vm.list_written = false;
+        vm.last_hash_assign_order = None;
+        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(id) {
+            **m = PerlHash::Small { entries, len: elen };
+        }
+    } else {
+        let mut sm = crate::gc::SmallKeyMap::with_capacity(len);
+        let mut j = 0usize;
+        while j < len {
+            if let Some(old) = sm.insert(vm.list_buf[j], vm.list_buf[j + 1]) {
                 if old.is_heap() {
                     vm.heap.release(old);
                 }
-                found = true;
-                break;
             }
+            j += 2;
         }
-        if !found {
-            entries[elen as usize] = (kv, vv);
-            elen += 1;
+        vm.list_buf.clear();
+        vm.list_written = false;
+        vm.last_hash_assign_order = None;
+        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(id) {
+            **m = PerlHash::SmallKeys(sm);
         }
-        j += 2;
-    }
-    vm.list_buf.clear();
-    vm.list_written = false;
-    vm.last_hash_assign_order = None;
-    if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(id) {
-        **m = PerlHash::Small { entries, len: elen };
     }
     if !vm.heap.pending_destroys.is_empty() {
         vm.drain_destroys();
     }
     true
+}
+
+#[inline(never)]
+fn fast_push_list_flatten_hot(vm: &mut Vm, base: usize, src: Reg, sigil: GlobalSigil) -> bool {
+    let v = vm.regs[base + src as usize];
+    let Some(tid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
+        return false;
+    };
+    match sigil {
+        GlobalSigil::Array => {
+            let start = vm.list_buf.len();
+            let pushed = match vm.heap.get(tid) {
+                Some(HeapObj::Array(a)) => {
+                    vm.list_buf.extend_from_slice(a);
+                    true
+                }
+                _ => false,
+            };
+            if !pushed {
+                return false;
+            }
+            let end = vm.list_buf.len();
+            for idx in start..end {
+                let x = vm.list_buf[idx];
+                if x.is_heap() {
+                    vm.heap.retain(x);
+                }
+            }
+            vm.list_written = true;
+            true
+        }
+        GlobalSigil::Hash => {
+            let start = vm.list_buf.len();
+            let pushed = match vm.heap.get(tid) {
+                Some(HeapObj::Hash(m)) => m.push_small_entries_to(&mut vm.list_buf),
+                _ => false,
+            };
+            if !pushed {
+                return false;
+            }
+            let end = vm.list_buf.len();
+            for idx in (start + 1..end).step_by(2) {
+                let x = vm.list_buf[idx];
+                if x.is_heap() {
+                    vm.heap.retain(x);
+                }
+            }
+            vm.list_written = true;
+            true
+        }
+        _ => false,
+    }
 }
 
 #[inline(never)]
