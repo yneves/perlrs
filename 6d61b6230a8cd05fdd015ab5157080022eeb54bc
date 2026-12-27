@@ -1,0 +1,14 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-bytecode-linksec",
+  "clearanceId": "clr-d3dfe5bc2ba7",
+  "zones": [
+    "src/bytecode.rs"
+  ],
+  "mapHash": "d2b40ec213e7e5a6ccd30d7b3563c32bdfe2f569eabdfb8dd4177c80f36ede27",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T14:41:45.637Z"
+}
