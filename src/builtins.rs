@@ -4251,7 +4251,7 @@ fn call_builtin_rest(
             if ctx == Context::List {
                 vm.list_buf.clear();
                 for k in keys {
-                    let sv = vm.heap.alloc_str(k);
+                    let sv = vm.alloc_hash_key_str(id, k);
                     vm.list_buf.push(sv);
                 }
             }
@@ -4437,7 +4437,7 @@ fn call_builtin_rest(
             let (k, raw_v) = pairs[idx].clone();
             let v = read_lvalue_slot(vm, raw_v);
             vm.each_iters.insert(id.0, idx + 1);
-            let kv = vm.heap.alloc_str(k);
+            let kv = vm.alloc_hash_key_str(id, k);
             if ctx == Context::List {
                 vm.list_buf.clear();
                 vm.list_buf.push(kv);

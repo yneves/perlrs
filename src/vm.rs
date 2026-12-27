@@ -947,6 +947,28 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
     static LAST_QR_OVERLOAD_VAL: std::cell::Cell<Option<Value>> =
         const { std::cell::Cell::new(None) };
+    static LAST_DEFAULT_MATCH_UTF8: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(true) };
+    static LAST_FAST_DOT_CLOSED: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn default_match_is_utf8_hint() -> bool {
+    LAST_DEFAULT_MATCH_UTF8.with(|c| c.get())
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn set_fast_dot_closed_capture(slot: Option<usize>) {
+    LAST_FAST_DOT_CLOSED.with(|c| c.set(slot));
+}
+
+#[inline]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+pub fn take_fast_dot_closed_capture() -> Option<usize> {
+    LAST_FAST_DOT_CLOSED.with(|c| c.replace(None))
 }
 
 pub struct Vm {
@@ -964,6 +986,10 @@ pub struct Vm {
     pub plus_arr_id: GcId,
     pub minus_arr_id: GcId,
     pub capture_arr_id: GcId,
+    pub caret_n_sym: SymId,
+    pub caret_n_cell: GcId,
+    pub last_paren_cell: GcId,
+    pub hash_utf8_keys: FxHashMap<(GcId, u32), FxHashSet<String>>,
     pub a_cell: GcId,
     pub b_cell: GcId,
     pub irs_cell: GcId,
@@ -1162,6 +1188,10 @@ impl Vm {
             plus_arr_id: GcId(u32::MAX),
             minus_arr_id: GcId(u32::MAX),
             capture_arr_id: GcId(u32::MAX),
+            caret_n_sym: SymId::EMPTY,
+            caret_n_cell: GcId(u32::MAX),
+            last_paren_cell: GcId(u32::MAX),
+            hash_utf8_keys: FxHashMap::default(),
             a_cell: GcId(u32::MAX),
             b_cell: GcId(u32::MAX),
             irs_cell: GcId(0),
@@ -8591,31 +8621,42 @@ impl Vm {
                     self.last_postmatch = postmatch;
                     self.match_saved_depth = saved_mark_depth;
                     self.last_successful_regex = last_successful_regex;
-                    let caret_n_sym = self.interner.intern("^N");
-                    self.set_global_scalar(SymId::MAIN, caret_n_sym, caret_n);
+                    if self.caret_n_cell != GcId(u32::MAX)
+                        && matches!(self.heap.get(self.caret_n_cell), Some(HeapObj::ScalarCell(_)))
+                    {
+                        self.heap.cell_set(self.caret_n_cell, caret_n);
+                    } else {
+                        let caret_n_sym = self.get_caret_n_sym();
+                        self.set_global_scalar(SymId::MAIN, caret_n_sym, caret_n);
+                    }
                     if caret_n.is_heap() {
                         self.heap.release(caret_n);
                     }
                     if self.uses_match_vars {
-                        let amp = self.heap.alloc_str(self.last_match.clone());
+                        let amp = self.heap.alloc_str_slice(&self.last_match);
                         self.set_global_scalar(SymId::MAIN, SymId::AMP, amp);
-                        self.heap.release(amp);
-                        let pre = self.heap.alloc_str(self.last_prematch.clone());
+                        if amp.is_heap() { self.heap.release(amp); }
+                        let pre = self.heap.alloc_str_slice(&self.last_prematch);
                         self.set_global_scalar(SymId::MAIN, SymId::PREMATCH, pre);
-                        self.heap.release(pre);
-                        let post = self.heap.alloc_str(self.last_postmatch.clone());
+                        if pre.is_heap() { self.heap.release(pre); }
+                        let post = self.heap.alloc_str_slice(&self.last_postmatch);
                         self.set_global_scalar(SymId::MAIN, SymId::POSTMATCH, post);
-                        self.heap.release(post);
-                        let pre_s = self.last_prematch.clone();
-                        let m_s = self.last_match.clone();
-                        let post_s = self.last_postmatch.clone();
-                        self.set_caret_match_vars(preserve_match, &pre_s, &m_s, &post_s);
-                        if let Some(lp) = self.last_captures.last_valid_val(&mut self.heap) {
-                            self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, lp);
-                            self.heap.release(lp);
-                        } else {
-                            self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, Value::UNDEF);
+                        if post.is_heap() { self.heap.release(post); }
+                        if preserve_match || self.last_preserve_match {
+                            let pre_s = self.last_prematch.clone();
+                            let m_s = self.last_match.clone();
+                            let post_s = self.last_postmatch.clone();
+                            self.set_caret_match_vars(preserve_match, &pre_s, &m_s, &post_s);
                         }
+                        let lp = self.last_captures.last_valid_val(&mut self.heap).unwrap_or(Value::UNDEF);
+                        if self.last_paren_cell != GcId(u32::MAX)
+                            && matches!(self.heap.get(self.last_paren_cell), Some(HeapObj::ScalarCell(_)))
+                        {
+                            self.heap.cell_set(self.last_paren_cell, lp);
+                        } else {
+                            self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, lp);
+                        }
+                        if lp.is_heap() { self.heap.release(lp); }
                         self.set_match_offset_arrays(&starts, &ends);
                         self.sync_caret_capture_array();
                     } else {
@@ -8817,6 +8858,11 @@ impl Vm {
                     }
                     let is_sig = id == self.sig_hash_id;
                     let sig_key = if is_sig { Some(key.clone()) } else { None };
+                    let remove_utf8_key = if old.is_none() && !self.hash_utf8_keys.is_empty() {
+                        Some(key.clone())
+                    } else {
+                        None
+                    };
                     if let Some(HeapObj::Hash(m)) = self.heap.get_mut(id) {
                         if let Some(ov) = old {
                             if let Some(prev) = m.insert(key, ov) {
@@ -8827,6 +8873,9 @@ impl Vm {
                         }
                     } else if let Some(ov) = old {
                         self.heap.release(ov);
+                    }
+                    if let Some(rk) = remove_utf8_key {
+                        self.remove_hash_utf8_key(id, &rk);
                     }
                     if let Some(sk) = sig_key {
                         let _ = self.sync_sig_entry(&sk, old.unwrap_or(Value::UNDEF));
@@ -11692,12 +11741,21 @@ impl Vm {
                     }
                 }
                 let mut map = PerlHash::new();
+                let mut utf8_keys: Vec<String> = Vec::new();
                 let mut i = 0;
                 while i < len {
                     let kv = items[i];
                     let v = if i + 1 < len { items[i + 1] } else { Value::UNDEF };
                     let old = {
                         let k = kv.to_perl_string(&self.heap, &self.interner);
+                        if !k.as_bytes().iter().any(|&b| b >= 0xC4) {
+                            let is_u = kv.is_heap() && crate::stdlib::is_utf8_flagged(self, kv);
+                            if is_u {
+                                utf8_keys.push(k.as_ref().to_owned());
+                            } else if !utf8_keys.is_empty() {
+                                utf8_keys.retain(|ek| ek != k.as_ref());
+                            }
+                        }
                         map.insert_borrowed(&k, v)
                     };
                     if let Some(old_v) = old {
@@ -11709,6 +11767,15 @@ impl Vm {
                     i += 2;
                 }
                 let rv = self.heap.alloc_hash_ref(map);
+                if !utf8_keys.is_empty() {
+                    if let Some(hid) = rv.as_ref_target(&self.heap) {
+                        let gen = self.heap.gen_of(hid);
+                        let set = self.hash_utf8_keys.entry((hid, gen)).or_default();
+                        for uk in utf8_keys {
+                            set.insert(uk);
+                        }
+                    }
+                }
                 self.set_reg_owned(base, dst, rv);
             }
             Op::NewHashRef1 { dst, key_idx, val } => {
@@ -12207,7 +12274,7 @@ impl Vm {
                             }
                         };
                         for (k, val) in pairs {
-                            let kv = self.heap.alloc_str(k);
+                            let kv = self.alloc_hash_key_str(id, k);
                             self.list_buf.push(kv);
                             self.heap.retain(val);
                             self.list_buf.push(val);
@@ -12331,18 +12398,33 @@ impl Vm {
                     } else {
                         PerlHash::new()
                     };
+                    self.clear_hash_utf8_keys(id);
                     let mut i = f;
                     while i < self.list_buf.len() {
                         let v = self.list_buf.get(i + 1).copied().unwrap_or(Value::UNDEF);
                         let old = {
-                            let k = self.list_buf[i].to_perl_string(&self.heap, &self.interner);
-                            if id == self.sig_hash_id {
+                            let kv = self.list_buf[i];
+                            let k = kv.to_perl_string(&self.heap, &self.interner);
+                            let maybe_latin1 = !k.as_bytes().iter().any(|&b| b >= 0xC4);
+                            let key_is_flagged = maybe_latin1
+                                && kv.is_heap()
+                                && crate::stdlib::is_utf8_flagged(self, kv);
+                            let sync_key = if key_is_flagged || (maybe_latin1 && !self.hash_utf8_keys.is_empty()) {
+                                Some((k.as_ref().to_owned(), key_is_flagged))
+                            } else {
+                                None
+                            };
+                            let prev = if id == self.sig_hash_id {
                                 let ks = k.into_owned();
                                 self.sync_sig_entry(&ks, v)?;
                                 map.insert(ks, v)
                             } else {
                                 map.insert_borrowed(&k, v)
+                            };
+                            if let Some((sk, flagged)) = sync_key {
+                                self.set_hash_key_utf8_flag(id, &sk, flagged);
                             }
+                            prev
                         };
                         self.heap.retain(v);
                         if let Some(old) = old {
@@ -15845,7 +15927,96 @@ impl Vm {
     #[inline]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn set_default_match_is_utf8_hook(is_utf8: bool) {
+        LAST_DEFAULT_MATCH_UTF8.with(|c| c.set(is_utf8));
         crate::regex_engine::set_default_match_is_utf8(is_utf8);
+    }
+
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    pub fn set_hash_key_utf8_flag(&mut self, hid: GcId, key_str: &str, key_is_flagged: bool) {
+        if key_is_flagged {
+            let gen = self.heap.gen_of(hid);
+            self.hash_utf8_keys
+                .entry((hid, gen))
+                .or_default()
+                .insert(key_str.to_owned());
+        } else if !self.hash_utf8_keys.is_empty() {
+            let gen = self.heap.gen_of(hid);
+            let empty = if let Some(set) = self.hash_utf8_keys.get_mut(&(hid, gen)) {
+                set.remove(key_str);
+                set.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.hash_utf8_keys.remove(&(hid, gen));
+            }
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    pub fn sync_hash_key_utf8_flag(&mut self, hid: GcId, key_val: Value, key_str: &str) {
+        if key_str.as_bytes().iter().any(|&b| b >= 0xC4) {
+            return;
+        }
+        let key_is_flagged = key_val.is_heap() && crate::stdlib::is_utf8_flagged(self, key_val);
+        self.set_hash_key_utf8_flag(hid, key_str, key_is_flagged);
+    }
+
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    pub fn remove_hash_utf8_key(&mut self, hid: GcId, key_str: &str) {
+        if self.hash_utf8_keys.is_empty() {
+            return;
+        }
+        let gen = self.heap.gen_of(hid);
+        let empty = if let Some(set) = self.hash_utf8_keys.get_mut(&(hid, gen)) {
+            set.remove(key_str);
+            set.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.hash_utf8_keys.remove(&(hid, gen));
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    pub fn clear_hash_utf8_keys(&mut self, hid: GcId) {
+        if self.hash_utf8_keys.is_empty() {
+            return;
+        }
+        let gen = self.heap.gen_of(hid);
+        self.hash_utf8_keys.remove(&(hid, gen));
+    }
+
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    pub fn alloc_hash_key_str(&mut self, hid: GcId, k: String) -> Value {
+        if !self.hash_utf8_keys.is_empty() {
+            let gen = self.heap.gen_of(hid);
+            if self.hash_utf8_keys.get(&(hid, gen)).is_some_and(|s| s.contains(&k)) {
+                let sid = self.heap.alloc(HeapObj::Str(k));
+                if let Some(slot) = self.heap.slot_mut(sid) {
+                    slot.header.ascii_state = 2;
+                }
+                let sv = Value::from_heap(sid);
+                crate::stdlib::mark_utf8_str_val(self, sv);
+                return sv;
+            }
+        }
+        self.heap.alloc_str(k)
+    }
+
+    #[inline]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    fn get_caret_n_sym(&mut self) -> SymId {
+        if self.caret_n_sym == SymId::EMPTY {
+            self.caret_n_sym = self.interner.intern("^N");
+        }
+        self.caret_n_sym
     }
 
     #[inline(never)]
@@ -16184,7 +16355,7 @@ impl Vm {
     #[inline]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn regex_pat_is_utf8(&self, rx: &CompiledRegex, pv: Option<Value>) -> bool {
-        if rx.pattern.as_bytes().iter().any(|&b| b >= 0xC4) {
+        if !rx.pattern.is_ascii() && rx.pattern.as_bytes().iter().any(|&b| b >= 0xC4) {
             return true;
         }
         if rx.pattern.contains('\\') && Self::regex_pat_has_wide_escape(&rx.pattern) {
@@ -17116,39 +17287,88 @@ impl Vm {
         starts: &[Option<i64>],
         ends: &[Option<i64>],
     ) {
-        let minus_sym = self.interner.intern("-");
-        let plus_sym = self.interner.intern("+");
-        let minus_id = self.get_global_array(SymId::MAIN, minus_sym);
-        let plus_id = self.get_global_array(SymId::MAIN, plus_sym);
+        let minus_id = if self.minus_arr_id != GcId(u32::MAX)
+            && matches!(self.heap.get(self.minus_arr_id), Some(HeapObj::Array(_)))
+        {
+            self.minus_arr_id
+        } else {
+            let minus_sym = self.interner.intern("-");
+            let id = self.get_global_array(SymId::MAIN, minus_sym);
+            self.minus_arr_id = id;
+            id
+        };
+        let plus_id = if self.plus_arr_id != GcId(u32::MAX)
+            && matches!(self.heap.get(self.plus_arr_id), Some(HeapObj::Array(_)))
+        {
+            self.plus_arr_id
+        } else {
+            let plus_sym = self.interner.intern("+");
+            let id = self.get_global_array(SymId::MAIN, plus_sym);
+            self.plus_arr_id = id;
+            id
+        };
         let mut s_len = starts.len();
         while s_len > 1 && starts[s_len - 1].is_none() {
             s_len -= 1;
         }
-        let mut s_vals = Vec::with_capacity(s_len);
-        for &o in &starts[..s_len] {
-            s_vals.push(match o {
+        let mut old_to_release: Vec<Value> = Vec::new();
+        for i in 0..s_len {
+            let v = match starts[i] {
                 Some(n) => Value::from_i64(n, &mut self.heap),
                 None => Value::UNDEF,
-            });
-        }
-        let mut e_vals = Vec::with_capacity(ends.len());
-        for &o in ends {
-            e_vals.push(match o {
-                Some(n) => Value::from_i64(n, &mut self.heap),
-                None => Value::UNDEF,
-            });
+            };
+            if let Some(HeapObj::Array(a)) = self.heap.get_mut(minus_id) {
+                if i < a.len() {
+                    let prev = std::mem::replace(&mut a[i], v);
+                    if prev.is_heap() {
+                        old_to_release.push(prev);
+                    }
+                } else {
+                    a.push(v);
+                }
+            } else if v.is_heap() {
+                self.heap.release(v);
+            }
         }
         if let Some(HeapObj::Array(a)) = self.heap.get_mut(minus_id) {
-            let old = std::mem::replace(a, s_vals);
-            for v in old {
+            if a.len() > s_len {
+                for ov in a.drain(s_len..) {
+                    if ov.is_heap() {
+                        old_to_release.push(ov);
+                    }
+                }
+            }
+        }
+        let e_len = ends.len();
+        for i in 0..e_len {
+            let v = match ends[i] {
+                Some(n) => Value::from_i64(n, &mut self.heap),
+                None => Value::UNDEF,
+            };
+            if let Some(HeapObj::Array(a)) = self.heap.get_mut(plus_id) {
+                if i < a.len() {
+                    let prev = std::mem::replace(&mut a[i], v);
+                    if prev.is_heap() {
+                        old_to_release.push(prev);
+                    }
+                } else {
+                    a.push(v);
+                }
+            } else if v.is_heap() {
                 self.heap.release(v);
             }
         }
         if let Some(HeapObj::Array(a)) = self.heap.get_mut(plus_id) {
-            let old = std::mem::replace(a, e_vals);
-            for v in old {
-                self.heap.release(v);
+            if a.len() > e_len {
+                for ov in a.drain(e_len..) {
+                    if ov.is_heap() {
+                        old_to_release.push(ov);
+                    }
+                }
             }
+        }
+        for ov in old_to_release {
+            self.heap.release(ov);
         }
     }
 
@@ -17157,44 +17377,74 @@ impl Vm {
     fn sync_caret_capture_array(&mut self) {
         // Resolve @^CAPTURE directly without flushing pending_match_vars:
         // apply_match_info_val calls this on every match while deferring $`/$&/$'/@-/@+.
-        let cap_sym = self.interner.intern("^CAPTURE");
-        let gid = self.get_or_create_glob(SymId::MAIN, cap_sym);
-        let cap_id = if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
-            if let Some(existing) = g.array {
-                existing
+        let cap_id = if self.capture_arr_id != GcId(u32::MAX)
+            && matches!(self.heap.get(self.capture_arr_id), Some(HeapObj::Array(_)))
+        {
+            self.capture_arr_id
+        } else {
+            let cap_sym = self.interner.intern("^CAPTURE");
+            let gid = self.get_or_create_glob(SymId::MAIN, cap_sym);
+            let id = if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                if let Some(existing) = g.array {
+                    existing
+                } else {
+                    let a = self.heap.alloc(HeapObj::Array(Vec::new()));
+                    if let Some(HeapObj::Glob(gm)) = self.heap.get_mut(gid) {
+                        gm.array = Some(a);
+                    }
+                    a
+                }
             } else {
                 let a = self.heap.alloc(HeapObj::Array(Vec::new()));
                 if let Some(HeapObj::Glob(gm)) = self.heap.get_mut(gid) {
                     gm.array = Some(a);
                 }
                 a
-            }
-        } else {
-            let a = self.heap.alloc(HeapObj::Array(Vec::new()));
-            if let Some(HeapObj::Glob(gm)) = self.heap.get_mut(gid) {
-                gm.array = Some(a);
-            }
-            a
+            };
+            self.capture_arr_id = id;
+            id
         };
-        self.capture_arr_id = cap_id;
         let mut new_len = self.last_captures.len;
         while new_len > 0 && !self.last_captures.slots[new_len - 1].valid {
             new_len -= 1;
         }
-        let mut vals = Vec::with_capacity(new_len);
-        for i in 0..new_len {
-            let v = self.last_captures.load_val(i, &mut self.heap);
-            vals.push(v);
-        }
-        if let Some(HeapObj::Array(a)) = self.heap.get_mut(cap_id) {
-            let old = std::mem::replace(a, vals);
+        if new_len == 0 {
+            let old = match self.heap.get_mut(cap_id) {
+                Some(HeapObj::Array(a)) if !a.is_empty() => std::mem::take(a),
+                _ => return,
+            };
             for ov in old {
                 self.heap.release(ov);
             }
-        } else {
-            for v in vals {
+            return;
+        }
+        let mut old_to_release: Vec<Value> = Vec::new();
+        for i in 0..new_len {
+            let v = self.last_captures.load_val(i, &mut self.heap);
+            if let Some(HeapObj::Array(a)) = self.heap.get_mut(cap_id) {
+                if i < a.len() {
+                    let prev = std::mem::replace(&mut a[i], v);
+                    if prev.is_heap() {
+                        old_to_release.push(prev);
+                    }
+                } else {
+                    a.push(v);
+                }
+            } else {
                 self.heap.release(v);
             }
+        }
+        if let Some(HeapObj::Array(a)) = self.heap.get_mut(cap_id) {
+            if a.len() > new_len {
+                for ov in a.drain(new_len..) {
+                    if ov.is_heap() {
+                        old_to_release.push(ov);
+                    }
+                }
+            }
+        }
+        for ov in old_to_release {
+            self.heap.release(ov);
         }
     }
 
@@ -17223,19 +17473,21 @@ impl Vm {
         self.last_prematch = text[..s].to_owned();
         self.last_match = text[s..e].to_owned();
         self.last_postmatch = text[e..].to_owned();
-        let amp = self.heap.alloc_str(self.last_match.clone());
+        let amp = self.heap.alloc_str_slice(&self.last_match);
         self.set_global_scalar(SymId::MAIN, SymId::AMP, amp);
-        self.heap.release(amp);
-        let pre_v = self.heap.alloc_str(self.last_prematch.clone());
+        if amp.is_heap() { self.heap.release(amp); }
+        let pre_v = self.heap.alloc_str_slice(&self.last_prematch);
         self.set_global_scalar(SymId::MAIN, SymId::PREMATCH, pre_v);
-        self.heap.release(pre_v);
-        let post_v = self.heap.alloc_str(self.last_postmatch.clone());
+        if pre_v.is_heap() { self.heap.release(pre_v); }
+        let post_v = self.heap.alloc_str_slice(&self.last_postmatch);
         self.set_global_scalar(SymId::MAIN, SymId::POSTMATCH, post_v);
-        self.heap.release(post_v);
-        let pre_s = self.last_prematch.clone();
-        let m_s = self.last_match.clone();
-        let post_s = self.last_postmatch.clone();
-        self.set_caret_match_vars(pm.preserve_match, &pre_s, &m_s, &post_s);
+        if post_v.is_heap() { self.heap.release(post_v); }
+        if pm.preserve_match || self.last_preserve_match {
+            let pre_s = self.last_prematch.clone();
+            let m_s = self.last_match.clone();
+            let post_s = self.last_postmatch.clone();
+            self.set_caret_match_vars(pm.preserve_match, &pre_s, &m_s, &post_s);
+        }
         let (starts, ends) = spans_to_char_offsets(&text, (s, e), &pm.cap_spans);
         self.set_match_offset_arrays(&starts, &ends);
         self.sync_caret_capture_array();
@@ -17284,32 +17536,57 @@ impl Vm {
         let saved_mark_depth = self.match_saved_depth;
         self.match_saved_depth = depth;
         let (starts, ends) = if self.uses_match_vars {
-            let minus_sym = self.interner.intern("-");
-            let plus_sym = self.interner.intern("+");
-            let read_off_arr = |vm: &Vm, sym: SymId| -> Vec<Option<i64>> {
-                vm.get_global_array_opt(SymId::MAIN, sym)
-                    .and_then(|aid| match vm.heap.get(aid) {
-                        Some(HeapObj::Array(a)) => Some(
-                            a.iter()
-                                .map(|v| {
-                                    if v.is_defined(&vm.heap) {
-                                        Some(v.to_i64(&vm.heap))
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect(),
-                        ),
-                        _ => None,
-                    })
-                    .unwrap_or_default()
+            let read_off_arr_by_id = |vm: &Vm, aid: GcId| -> Vec<Option<i64>> {
+                match vm.heap.get(aid) {
+                    Some(HeapObj::Array(a)) if !a.is_empty() => a
+                        .iter()
+                        .map(|v| {
+                            if v.is_defined(&vm.heap) {
+                                Some(v.to_i64(&vm.heap))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                }
             };
-            (read_off_arr(self, minus_sym), read_off_arr(self, plus_sym))
+            let s = if self.minus_arr_id != GcId(u32::MAX) {
+                read_off_arr_by_id(self, self.minus_arr_id)
+            } else {
+                let minus_sym = self.interner.intern("-");
+                match self.get_global_array_opt(SymId::MAIN, minus_sym) {
+                    Some(aid) => {
+                        self.minus_arr_id = aid;
+                        read_off_arr_by_id(self, aid)
+                    }
+                    None => Vec::new(),
+                }
+            };
+            let e = if self.plus_arr_id != GcId(u32::MAX) {
+                read_off_arr_by_id(self, self.plus_arr_id)
+            } else {
+                let plus_sym = self.interner.intern("+");
+                match self.get_global_array_opt(SymId::MAIN, plus_sym) {
+                    Some(aid) => {
+                        self.plus_arr_id = aid;
+                        read_off_arr_by_id(self, aid)
+                    }
+                    None => Vec::new(),
+                }
+            };
+            (s, e)
         } else {
             (Vec::new(), Vec::new())
         };
-        let caret_n_sym = self.interner.intern("^N");
-        let caret_n = self.get_global_scalar(SymId::MAIN, caret_n_sym);
+        let caret_n = if self.caret_n_cell != GcId(u32::MAX)
+            && matches!(self.heap.get(self.caret_n_cell), Some(HeapObj::ScalarCell(_)))
+        {
+            self.heap.cell_get(self.caret_n_cell)
+        } else {
+            let caret_n_sym = self.get_caret_n_sym();
+            self.get_global_scalar(SymId::MAIN, caret_n_sym)
+        };
         self.heap.retain(caret_n);
         self.local_undo.push(LocalUndo::MatchState {
             captures: self.last_captures.clone(),
@@ -17443,11 +17720,33 @@ impl Vm {
             }
         }
         if self.uses_match_vars {
-            if let Some(lp) = self.last_captures.last_valid_val(&mut self.heap) {
-                self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, lp);
-                self.heap.release(lp);
+            let lp = self
+                .last_captures
+                .last_valid_val(&mut self.heap)
+                .unwrap_or(Value::UNDEF);
+            if self.last_paren_cell != GcId(u32::MAX)
+                && matches!(self.heap.get(self.last_paren_cell), Some(HeapObj::ScalarCell(_)))
+            {
+                self.heap.cell_set(self.last_paren_cell, lp);
             } else {
-                self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, Value::UNDEF);
+                let gid = self.get_or_create_glob(SymId::MAIN, SymId::LAST_PAREN);
+                let cell_id = match self.heap.get(gid) {
+                    Some(HeapObj::Glob(g)) => g.scalar,
+                    _ => None,
+                };
+                if let Some(cid) = cell_id {
+                    self.last_paren_cell = cid;
+                    self.heap.cell_set(cid, lp);
+                } else {
+                    let cid = self.heap.alloc_cell(lp);
+                    if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
+                        g.scalar = Some(cid);
+                    }
+                    self.last_paren_cell = cid;
+                }
+            }
+            if lp.is_heap() {
+                self.heap.release(lp);
             }
             self.sync_caret_capture_array();
         }
@@ -17503,9 +17802,11 @@ impl Vm {
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn maybe_set_unnamed_verb_regmark(&mut self, rx: &CompiledRegex) {
-        if rx.pattern.contains("(*PRUNE)")
-            || rx.pattern.contains("(*SKIP)")
-            || rx.pattern.contains("(*COMMIT)")
+        if rx.pattern.len() >= 8
+            && rx.pattern.contains("(*")
+            && (rx.pattern.contains("(*PRUNE)")
+                || rx.pattern.contains("(*SKIP)")
+                || rx.pattern.contains("(*COMMIT)"))
         {
             // Workaround until regex_vm records regmark=Some("") for unnamed verbs.
             self.set_reg_verb_pair("REGMARK", "REGERROR", "");
@@ -17515,20 +17816,48 @@ impl Vm {
     #[inline(never)]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
     fn update_match_caret_n_and_regmark(&mut self) {
-        let caret_n_sym = self.interner.intern("^N");
-        let n_val = if let Some(slot) = crate::regex_engine::last_closed_capture_slot() {
+        let closed_slot = take_fast_dot_closed_capture()
+            .or_else(crate::regex_engine::last_closed_capture_slot);
+        let n_val = if let Some(slot) = closed_slot {
             self.last_captures.load_val(slot, &mut self.heap)
         } else {
             Value::UNDEF
         };
-        self.set_global_scalar(SymId::MAIN, caret_n_sym, n_val);
+        if self.caret_n_cell != GcId(u32::MAX)
+            && matches!(self.heap.get(self.caret_n_cell), Some(HeapObj::ScalarCell(_)))
+        {
+            self.heap.cell_set(self.caret_n_cell, n_val);
+        } else {
+            let caret_n_sym = self.get_caret_n_sym();
+            let gid = self.get_or_create_glob(SymId::MAIN, caret_n_sym);
+            let cell_id = match self.heap.get(gid) {
+                Some(HeapObj::Glob(g)) => g.scalar,
+                _ => None,
+            };
+            if let Some(cid) = cell_id {
+                self.caret_n_cell = cid;
+                self.heap.cell_set(cid, n_val);
+            } else {
+                let cid = self.heap.alloc_cell(n_val);
+                if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
+                    g.scalar = Some(cid);
+                }
+                self.caret_n_cell = cid;
+            }
+        }
         if n_val.is_heap() {
             self.heap.release(n_val);
         }
         if let Some(mk) = crate::regex_engine::last_match_regmark() {
             self.set_reg_verb_pair("REGMARK", "REGERROR", &mk);
-        } else if let Some(rx) = self.last_successful_regex.clone() {
-            self.maybe_set_unnamed_verb_regmark(&rx);
+        } else if self.last_successful_regex.as_ref().is_some_and(|rx| {
+            rx.pattern.len() >= 8
+                && rx.pattern.contains("(*")
+                && (rx.pattern.contains("(*PRUNE)")
+                    || rx.pattern.contains("(*SKIP)")
+                    || rx.pattern.contains("(*COMMIT)"))
+        }) {
+            self.set_reg_verb_pair("REGMARK", "REGERROR", "");
         }
     }
 
@@ -18218,6 +18547,7 @@ impl Vm {
                         }
                     } else {
                         let k = idx_v.to_perl_string(&self.heap, &self.interner).into_owned();
+                        self.remove_hash_utf8_key(id, &k);
                         if id == self.sig_hash_id {
                             let _ = self.sync_sig_entry(&k, Value::UNDEF);
                         }
@@ -19007,6 +19337,7 @@ impl Vm {
                             Some(HeapObj::Hash(m)) => std::mem::replace(m, PerlHash::new()),
                             _ => PerlHash::new(),
                         };
+                        self.clear_hash_utf8_keys(id);
                         if !self.each_iters.is_empty() {
                             self.each_iters.remove(&id.0);
                         }
@@ -19038,6 +19369,7 @@ impl Vm {
                     if !self.each_iters.is_empty() {
                         self.each_iters.remove(&id.0);
                     }
+                    self.clear_hash_utf8_keys(id);
                     if let Some(HeapObj::Hash(m)) = self.heap.get_mut(id) {
                         *m = PerlHash::new();
                     }
@@ -19047,6 +19379,7 @@ impl Vm {
             if !self.each_iters.is_empty() {
                 self.each_iters.remove(&id.0);
             }
+            self.clear_hash_utf8_keys(id);
             let old_buckets = if !items.is_empty() {
                 match self.heap.get(id) {
                     Some(HeapObj::Hash(m)) => m.bucket_stats().1,
@@ -19068,7 +19401,17 @@ impl Vm {
             };
             let mut i = 0;
             while i < items.len() {
-                let k = items[i].to_perl_string(&self.heap, &self.interner);
+                let kv = items[i];
+                let k = kv.to_perl_string(&self.heap, &self.interner);
+                let maybe_latin1 = !k.as_bytes().iter().any(|&b| b >= 0xC4);
+                let key_is_flagged = maybe_latin1
+                    && kv.is_heap()
+                    && crate::stdlib::is_utf8_flagged(self, kv);
+                let sync_key = if key_is_flagged || (maybe_latin1 && !self.hash_utf8_keys.is_empty()) {
+                    Some((k.as_ref().to_owned(), key_is_flagged))
+                } else {
+                    None
+                };
                 let v = items.get(i + 1).copied().unwrap_or(Value::UNDEF);
                 let old_opt = if id == self.sig_hash_id {
                     let ks = k.into_owned();
@@ -19083,6 +19426,9 @@ impl Vm {
                     }
                     map.insert_borrowed(&k, v)
                 };
+                if let Some((sk, flagged)) = sync_key {
+                    self.set_hash_key_utf8_flag(id, &sk, flagged);
+                }
                 if let Some(old) = old_opt {
                     self.heap.release(old);
                 }
@@ -19785,6 +20131,14 @@ impl Vm {
     #[inline(never)]
     fn resolve_dyn_regex(&mut self, fid: usize, ip: usize, base: usize, pat_reg: Reg, flags_str: u32) -> VmResult<Rc<CompiledRegex>> {
         let raw_fs = &self.sub_at(fid).const_strs[flags_str as usize];
+        if raw_fs.is_empty() && self.overloads.is_empty() {
+            let pv = self.reg_at(base + pat_reg as usize);
+            if let Some(id) = pv.as_blessable_or_target(&self.heap) {
+                if let Some(HeapObj::Regex(rx)) = self.heap.get(id) {
+                    return Ok(Rc::clone(rx));
+                }
+            }
+        }
         let (_recode_rx_idx, real_fs) = split_recode_flags(raw_fs);
         let fs = real_fs.to_owned();
         let is_once = fs.contains('o');
@@ -20580,6 +20934,7 @@ impl Vm {
                             }
                         }
                     }
+                    self.remove_hash_utf8_key(id, k_ref);
                     let ret_val = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(id) {
                         m.remove(k_ref).unwrap_or(Value::UNDEF)
                     } else {
@@ -24809,7 +25164,7 @@ impl Vm {
                             }
                         };
                         for (k, val) in pairs {
-                            let kv = self.heap.alloc_str(k);
+                            let kv = self.alloc_hash_key_str(tid, k);
                             self.list_buf.push(kv);
                             self.heap.retain(val);
                             self.list_buf.push(val);
@@ -24952,7 +25307,7 @@ impl Vm {
                 _ => Vec::new(),
             };
             for k in keys {
-                let kv = self.heap.alloc_str(k);
+                let kv = self.alloc_hash_key_str(cid, k);
                 let lv = self.get_or_create_elem_ref_id(cid, kv, true);
                 self.heap.release(kv);
                 let rv = self.heap.alloc_ref(lv);
@@ -25290,11 +25645,13 @@ impl Vm {
                         _ => None,
                     };
                     if let Some(cid) = existing_cell {
+                        self.sync_hash_key_utf8_flag(id, kv, k_ref);
                         let res = self.write_cell_maybe_tied(cid, vv);
                         if let Some(ov) = ov_opt { self.heap.release(ov); }
                         return res;
                     }
                 }
+                self.sync_hash_key_utf8_flag(id, kv, k_ref);
                 self.heap.retain(vv);
                 let old = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(id) {
                     m.insert_borrowed(k_ref, vv)
@@ -27687,7 +28044,7 @@ impl Vm {
         };
         let mut out = Vec::with_capacity(raw_keys.len());
         for k in raw_keys {
-            out.push(self.heap.alloc_str(k));
+            out.push(self.alloc_hash_key_str(hid, k));
         }
         Ok(out)
     }
