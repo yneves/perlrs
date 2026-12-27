@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T15:34:34.640Z",
-  "seq": 302,
+  "updatedAt": "2026-12-27T15:34:46.209Z",
+  "seq": 303,
   "clearances": [
     {
       "id": "clr-86790f20350d",
@@ -21,26 +21,6 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T15:44:20.597Z",
       "expiresAtMs": 1798386260597,
-      "missionId": null
-    },
-    {
-      "id": "clr-13be02431a08",
-      "flightId": "land-stdlib-fn-cast",
-      "flightName": "land-stdlib-fn-cast",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/stdlib.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T15:34:34.640Z",
-      "initialAcquiredAtMs": 1798385674640,
-      "renewCount": 0,
-      "ownerPid": 68585,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T15:39:34.640Z",
-      "expiresAtMs": 1798385974640,
       "missionId": null
     }
   ],
@@ -603,6 +583,17 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight land-wasm-imports landed 06238564 touching zones [src/cli.rs, src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-0065ed392c",
+      "ts": "2026-12-27T15:34:46.209Z",
+      "kind": "LANDED",
+      "flightId": "land-stdlib-fn-cast",
+      "headSha": "e0b889f20a7aaeedcbefa9c7a1c9ee265b82d9da",
+      "zones": [
+        "src/stdlib.rs"
+      ],
+      "summary": "Flight land-stdlib-fn-cast landed e0b889f2 touching zones [src/stdlib.rs]"
     }
   ],
   "waiters": []
