@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:05:05.096Z",
-  "seq": 322,
-  "clearances": [],
+  "updatedAt": "2026-12-27T16:10:37.104Z",
+  "seq": 323,
+  "clearances": [
+    {
+      "id": "clr-aeb34dd18d9e",
+      "flightId": "r2-vmhot-cold-budget",
+      "flightName": "r2-vmhot-cold-budget",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T16:10:37.104Z",
+      "initialAcquiredAtMs": 1798387837104,
+      "renewCount": 0,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T16:20:37.104Z",
+      "expiresAtMs": 1798388437104,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
