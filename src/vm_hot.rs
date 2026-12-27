@@ -10503,72 +10503,6 @@ fn fast_split_lit_to_array(
         }
         return false;
     }
-    if sep.len() == 1 {
-        let mut small_arr = [Value::UNDEF; 16];
-        let mut small_cnt = usize::MAX;
-        let mut sbuf_tiny = [0u8; 8];
-        let bytes_opt: Option<&[u8]> = if let Some((b, l)) = str_v.as_small_str() {
-            sbuf_tiny[..l].copy_from_slice(&b[..l]);
-            Some(&sbuf_tiny[..l])
-        } else if let Some(sid) = str_v.as_heap() {
-            if let Some(HeapObj::Str(s)) = heap.get(sid) {
-                Some(s.as_bytes())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(bytes) = bytes_opt {
-            if bytes.len() <= 128
-                && matches!(heap.get(arr_id), Some(HeapObj::Array(a)) if a.is_empty())
-            {
-                let sb = sep[0];
-                let sl = bytes.len();
-                let mut start = 0usize;
-                let mut cnt = 0usize;
-                let mut fits = true;
-                let mut pos = 0usize;
-                while pos < sl {
-                    if bytes[pos] == sb {
-                        let tok = &bytes[start..pos];
-                        if tok.len() <= 6 && cnt < 16 {
-                            small_arr[cnt] = unsafe { Value::from_small_bytes_unchecked(tok) };
-                            cnt += 1;
-                            start = pos + 1;
-                        } else {
-                            fits = false;
-                            break;
-                        }
-                    }
-                    pos += 1;
-                }
-                if fits && start <= sl {
-                    let tok = &bytes[start..];
-                    if tok.len() <= 6 && cnt < 16 {
-                        small_arr[cnt] = unsafe { Value::from_small_bytes_unchecked(tok) };
-                        cnt += 1;
-                    } else {
-                        fits = false;
-                    }
-                }
-                if fits {
-                    let empty_v = Value::from_small_str("").unwrap();
-                    while cnt > 0 && small_arr[cnt - 1] == empty_v {
-                        cnt -= 1;
-                    }
-                    small_cnt = cnt;
-                }
-            }
-        }
-        if small_cnt != usize::MAX {
-            if let Some(HeapObj::Array(a)) = heap.get_mut(arr_id) {
-                a.extend_from_slice(&small_arr[..small_cnt]);
-                return true;
-            }
-            return false;
-        }
-    }
     let mut sbuf = std::mem::MaybeUninit::<[u8; 512]>::uninit();
     let sbuf_ptr = sbuf.as_mut_ptr() as *mut u8;
     let mut ok = false;
@@ -10600,34 +10534,16 @@ fn fast_split_lit_to_array(
     let sep_len = sep.len();
     if prev_len == 0 && sep_len == 1 {
         let sb = sep[0];
-        if sl <= 128 {
-            let mut pos = 0usize;
-            while pos < sl {
-                if bytes[pos] == sb {
-                    let tok_bytes = &bytes[start..pos];
-                    let sv = if tok_bytes.len() <= 6 {
-                        unsafe { Value::from_small_bytes_unchecked(tok_bytes) }
-                    } else {
-                        let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
-                        heap.alloc_str_val(tok)
-                    };
-                    vec.push(sv);
-                    start = pos + 1;
-                }
-                pos += 1;
-            }
-        } else {
-            while let Some(rel) = memchr::memchr(sb, &bytes[start..]) {
-                let tok_bytes = &bytes[start..start + rel];
-                let sv = if tok_bytes.len() <= 6 {
-                    unsafe { Value::from_small_bytes_unchecked(tok_bytes) }
-                } else {
-                    let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
-                    heap.alloc_str_val(tok)
-                };
-                vec.push(sv);
-                start += rel + 1;
-            }
+        while let Some(rel) = memchr::memchr(sb, &bytes[start..]) {
+            let tok_bytes = &bytes[start..start + rel];
+            let sv = if tok_bytes.len() <= 6 {
+                unsafe { Value::from_small_bytes_unchecked(tok_bytes) }
+            } else {
+                let tok = unsafe { std::str::from_utf8_unchecked(tok_bytes) };
+                heap.alloc_str_val(tok)
+            };
+            vec.push(sv);
+            start += rel + 1;
         }
         if start <= sl {
             let tok_bytes = &bytes[start..];
