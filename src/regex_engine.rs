@@ -908,7 +908,7 @@ fn extract_class_sep_class_capture(pattern: &str, flags: RegexFlags) -> Option<R
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_simple_non_greedy(
     pattern: &str,
     flags: RegexFlags,
@@ -1417,7 +1417,7 @@ fn extract_unicode_prop(pattern: &str, flags: RegexFlags) -> Option<(RegexBacken
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_non_greedy_delimited(
     pattern: &str,
     flags: RegexFlags,
@@ -3706,7 +3706,7 @@ fn extract_trim_ends(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn extract_word_alt_class(pattern: &str, flags: RegexFlags) -> Option<RegexBackend> {
     if flags.case_insensitive
         || flags.multiline
@@ -7248,7 +7248,7 @@ fn fold_static_pure_code_blocks(pattern: &str, flags: RegexFlags) -> Option<Stri
 
 /// Normalize a Unicode property name/value for loose matching (strip `_`, `-`, ASCII whitespace, lowercase).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn loose_norm_uniprop(s: &str, buf: &mut [u8; 64]) -> usize {
     let mut n = 0usize;
     for b in s.bytes() {
@@ -7267,7 +7267,7 @@ fn loose_norm_uniprop(s: &str, buf: &mut [u8; 64]) -> usize {
 /// (`\p{Hyphen}`, `\p{Hyphen=...}`, `\p{Is_Hyphen=...}`, `\p{Line_Break=surrogate}`, `\p{Lb=sg}`).
 /// Does not trigger on non-deprecated `\p{Line_Break=hyphen}` / `\p{Lb=hy}`.
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn collect_deprecated_uniprop_warnings(pattern: &str) -> Vec<String> {
     let mut out = Vec::new();
     if !pattern.contains(r"\p{") && !pattern.contains(r"\P{") {
@@ -7345,7 +7345,7 @@ pub fn collect_deprecated_uniprop_warnings(pattern: &str) -> Vec<String> {
 /// Collect Perl 5 `Useless (?c)/(?g)/(?o)` compile-time warnings for inline modifiers
 /// (with `c`-before-`g` suppression in the same modifier group, matching Perl 5 `regcomp.c`).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn collect_useless_modifier_warnings(pattern: &str) -> Vec<String> {
     let mut out = Vec::new();
     if !pattern.contains("(?") {
@@ -7982,7 +7982,7 @@ fn format_ctrl_c_replacement(ctrl: u8) -> String {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_known_perl_escape_outside(b: u8) -> bool {
     matches!(
         b,
@@ -8016,7 +8016,7 @@ enum ClassAtomKind {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn parse_warn_class_atom(
     pattern: &str,
     pos: usize,
@@ -8247,7 +8247,7 @@ fn check_strict_range_warnings(
 /// Collect Perl 5 regex compile-time warnings with their warning category
 /// (`"syntax"`, `"deprecated"`, `"digit"`, `"regexp"`, `"experimental::regex_sets"`, `"experimental::uniprop_wildcards"`).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn collect_regex_compile_warnings(pattern: &str, flags: RegexFlags) -> Vec<(&'static str, String)> {
     if validate_perl_regex_syntax(pattern, flags).is_err() {
         return Vec::new();
@@ -9171,7 +9171,7 @@ fn collect_deferred_user_props(pattern: &str) -> Option<Box<[String]>> {
 /// user-defined property syntax) whose name is illegal in Perl 5 (final component
 /// does not start with `Is` or `In`, or package/name segments are malformed).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_illegal_user_defined_prop(inner: &str) -> bool {
     let s = inner.trim().strip_prefix('^').unwrap_or(inner.trim()).trim();
     if !s.contains("::") || s.contains('=') {
@@ -9294,7 +9294,7 @@ pub fn validate_strict_false_posix_range(pattern: &str) -> Result<(), String> {
 /// or contributory `Is_Other_*` property together with a `=value` / `:value`
 /// specification, which Perl 5 rejects, while allowing valid `Is_*=...` properties.
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_invalid_is_in_prop_with_value(inner: &str) -> bool {
     let Some(sep) = inner.find(['=', ':']) else {
         return false;
@@ -10045,13 +10045,13 @@ fn is_valid_posix_class(name: &str) -> bool {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_valid_group_name_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn is_valid_group_name_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
@@ -11036,7 +11036,7 @@ pub fn check_paren_nesting_limit(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), String> {
     let bytes = pattern.as_bytes();
     let len = bytes.len();
@@ -13096,7 +13096,7 @@ fn validate_perl_regex_syntax(pattern: &str, flags: RegexFlags) -> Result<(), St
 /// Compute the maximum character length matched by a lookbehind body, used to enforce
 /// Perl 5's 255-character lookbehind limit (`Lookbehind longer than 255 not implemented`).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookbehind_max_fixed_len(body: &str, mut x_mode: bool) -> usize {
     let bytes = body.as_bytes();
     let len = bytes.len();
@@ -19697,7 +19697,7 @@ fn apply_tr_ext_utf8(input: &str, search: &str, replace: &str, flags: RegexFlags
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn apply_tr(input: &str, search: &str, replace: &str, flags: RegexFlags) -> (String, usize) {
     // Fast ASCII stack-table path: zero FxHashMap / Vec<char> allocation.
     if input.is_ascii() && search.is_ascii() && replace.is_ascii() {

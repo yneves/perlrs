@@ -1456,7 +1456,7 @@ fn match_backref_ci_full(text: &str, pos: usize, sub: &str, mode: FoldMode) -> O
     Some(cur)
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn multifold_peer_for_cp(cp: u32, mode: FoldMode) -> Option<&'static str> {
     if (is_ascii_only_latin1_fold(mode) || mode == FoldMode::PerlDefault)
@@ -1518,7 +1518,7 @@ fn multifold_expansion_for_cp_aa(cp: u32) -> Option<(&'static str, &'static str)
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn multifold_expansion_for_cp(cp: u32) -> Option<(&'static str, &'static str)> {
     match cp {
@@ -1599,7 +1599,7 @@ fn multifold_expansion_for_cp(cp: u32) -> Option<(&'static str, &'static str)> {
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn parse_pat_atom_cp(pattern: &str, i: usize) -> Option<(u32, usize)> {
     let bytes = pattern.as_bytes();
@@ -1788,7 +1788,7 @@ fn multifold_seq_expansion(c1: u32, c2: u32, c3: Option<u32>) -> Option<&'static
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 #[inline(never)]
 fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Option<(&'static str, usize)> {
     let bytes = pattern.as_bytes();
@@ -1890,7 +1890,7 @@ fn try_expand_ci_multifold_seq(pattern: &str, i: usize, mode: FoldMode) -> Optio
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn try_expand_ci_multifold_class(pattern: &str, start: usize, mode: FoldMode) -> Option<(String, usize)> {
     let bytes = pattern.as_bytes();
     if bytes.get(start) != Some(&b'[') {
@@ -2157,10 +2157,12 @@ impl LiteralTrie {
         if branches.len() < 16 {
             return None;
         }
-        // Build prefix-free byte trie; bail out to ordered AltSplit if any branch
-        // is non-literal, empty, or a strict prefix of another branch.
-        let mut build_edges: Vec<Vec<(u8, u32)>> = vec![Vec::new()];
+        // Build prefix-free byte trie in a flat arena (eliminates per-node Vec heap allocs
+        // on large alternations such as 20,000+ numeric branches in re/pat.t).
+        // Bail out to ordered AltSplit if any branch is non-literal, empty, or a strict prefix.
+        let mut head: Vec<u32> = vec![u32::MAX];
         let mut build_accept: Vec<bool> = vec![false];
+        let mut pool: Vec<(u8, u32, u32)> = Vec::with_capacity(branches.len().saturating_mul(2));
         let mut min_len = usize::MAX;
         let mut max_len = 0usize;
 
@@ -2176,21 +2178,33 @@ impl LiteralTrie {
                 if build_accept[node] {
                     return None;
                 }
-                let next = if let Some(&(_, ni)) = build_edges[node].iter().find(|&&(eb, _)| eb == b) {
-                    ni as usize
+                let mut e = head[node];
+                let mut found = None;
+                while e != u32::MAX {
+                    let (eb, child, next_e) = pool[e as usize];
+                    if eb == b {
+                        found = Some(child as usize);
+                        break;
+                    }
+                    e = next_e;
+                }
+                let next = if let Some(ni) = found {
+                    ni
                 } else {
-                    let ni = build_edges.len();
-                    if ni >= u32::MAX as usize {
+                    let ni = head.len();
+                    let ei = pool.len();
+                    if ni >= u32::MAX as usize || ei >= u32::MAX as usize {
                         return None;
                     }
-                    build_edges.push(Vec::new());
+                    head.push(u32::MAX);
                     build_accept.push(false);
-                    build_edges[node].push((b, ni as u32));
+                    pool.push((b, ni as u32, head[node]));
+                    head[node] = ei as u32;
                     ni
                 };
                 node = next;
                 if idx + 1 == branch.len() {
-                    if !build_edges[node].is_empty() {
+                    if head[node] != u32::MAX {
                         return None;
                     }
                     build_accept[node] = true;
@@ -2200,15 +2214,25 @@ impl LiteralTrie {
             max_len = max_len.max(branch.len());
         }
 
-        let mut nodes = Vec::with_capacity(build_edges.len());
-        let mut edges = Vec::new();
-        for (mut list, accept) in build_edges.into_iter().zip(build_accept) {
-            if list.len() > 12 {
-                list.sort_unstable_by_key(|&(eb, _)| eb);
+        let mut nodes = Vec::with_capacity(head.len());
+        let mut edges = Vec::with_capacity(pool.len());
+        let mut scratch: Vec<(u8, u32)> = Vec::new();
+        for (first_e, accept) in head.into_iter().zip(build_accept) {
+            scratch.clear();
+            let mut e = first_e;
+            while e != u32::MAX {
+                let (eb, child, next_e) = pool[e as usize];
+                scratch.push((eb, child));
+                e = next_e;
+            }
+            if scratch.len() > 12 {
+                scratch.sort_unstable_by_key(|&(eb, _)| eb);
+            } else {
+                scratch.reverse();
             }
             let edges_start = u32::try_from(edges.len()).ok()?;
-            let edges_len = u16::try_from(list.len()).ok()?;
-            edges.extend_from_slice(&list);
+            let edges_len = u16::try_from(scratch.len()).ok()?;
+            edges.extend_from_slice(&scratch);
             nodes.push(LiteralTrieNode {
                 edges_start,
                 edges_len,
@@ -8872,7 +8896,7 @@ fn emit_backref_num(out: &mut String, num: usize, next_is_digit: bool) {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_named_backref(
     out: &mut String,
     name: &str,
@@ -8904,7 +8928,7 @@ fn emit_named_backref(
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_numbered_backref(
     out: &mut String,
     num: usize,
@@ -8928,7 +8952,7 @@ fn emit_numbered_backref(
 /// Expand `\d`, `\w`, `\s`, `\b` to pure ASCII character classes when compiling
 /// ASCII-only `fancy_regex` patterns (avoiding `regex_syntax` Unicode table page-ins).
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
 pub fn expand_ascii_shorthands(norm: &str) -> Option<String> {
     let bytes = norm.as_bytes();
     let mut out = String::with_capacity(norm.len() + 32);
@@ -11574,7 +11598,7 @@ fn scan_braced_prop_end(pattern: &str, open_brace: usize) -> Option<usize> {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn unescape_prop_hex(raw: &str) -> std::borrow::Cow<'_, str> {
     if !raw.contains(r"\x{") {
         return std::borrow::Cow::Borrowed(raw);
@@ -11607,7 +11631,7 @@ fn unescape_prop_hex(raw: &str) -> std::borrow::Cow<'_, str> {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn canonicalize_prop_token(s: &str, allow_amp: bool) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -11895,7 +11919,7 @@ fn lookup_trans_cls(table: &[u32], cp: u32) -> Option<u8> {
 
 impl StandaloneUniProp {
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     pub fn matches_cp(&self, cp: u64) -> bool {
         let hit = match self.kind {
             StandaloneUniPropKind::Always => true,
@@ -12357,7 +12381,7 @@ fn push_safe_cp_range(lo: u32, hi: u32, body: &mut String) {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn emit_u32_packed_slice(data: &'static [u32], neg: bool, in_char_class: bool, sink: &mut UniPropSink<'_>) {
     if let UniPropSink::Direct(slot) = sink {
         *slot = Some(StandaloneUniProp {
@@ -12707,7 +12731,7 @@ fn emit_dt_non_canonical(neg: bool, in_char_class: bool, sink: &mut UniPropSink<
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_perl_rejected_contributory_prop(name: &str) -> bool {
     matches!(
         name,
@@ -12893,7 +12917,7 @@ fn normalize_perl_uniprop(raw: &str, is_upper_p: bool, in_char_class: bool, out:
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn try_compile_standalone_uniprop(pattern: &str, flags: RegexFlags) -> Option<StandaloneUniProp> {
     if flags.case_insensitive || flags.is_ascii_a() || flags.is_ascii_aa() || flags.extended {
         return None;
@@ -12935,7 +12959,7 @@ pub fn try_compile_standalone_uniprop(pattern: &str, flags: RegexFlags) -> Optio
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn normalize_perl_uniprop_sink(
     raw: &str,
     is_upper_p: bool,
@@ -14021,7 +14045,7 @@ fn lookup_nv_slice(num: i64, den: i64) -> Option<(usize, usize)> {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_block_colliding_name(canon: &str) -> bool {
     matches!(
         canon,
@@ -14180,7 +14204,7 @@ fn is_block_colliding_name(canon: &str) -> bool {
 }
 
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn lookup_unicode_block(canon: &str) -> Option<(u32, u32)> {
     match canon {
         "ascii" | "basiclatin" => Some((0x0, 0x7F)),
