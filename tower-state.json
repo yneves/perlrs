@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T05:46:37.346Z",
-  "seq": 48,
-  "clearances": [],
+  "updatedAt": "2026-12-27T05:46:41.795Z",
+  "seq": 49,
+  "clearances": [
+    {
+      "id": "clr-1b0b923fe699",
+      "flightId": "r9-lazy-rx",
+      "flightName": "r9-lazy-rx",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/regex_engine.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T05:46:41.795Z",
+      "initialAcquiredAtMs": 1798350401795,
+      "renewCount": 0,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T05:51:41.795Z",
+      "expiresAtMs": 1798350701795,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
