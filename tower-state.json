@@ -1,9 +1,38 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:16:56.032Z",
-  "seq": 328,
-  "clearances": [],
+  "updatedAt": "2026-12-27T16:18:11.880Z",
+  "seq": 329,
+  "clearances": [
+    {
+      "id": "clr-0a8f2a41c1d5",
+      "flightId": "land-research-web-v2",
+      "flightName": "land-research-web-v2",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "research/REDACTION_AUDIT.md",
+        "research/data",
+        "research/paper.md",
+        "research/report.md",
+        "research/scripts/build_corpus.py",
+        "web/app.js",
+        "web/data/research.json",
+        "web/index.html",
+        "web/style.css"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T16:18:11.880Z",
+      "initialAcquiredAtMs": 1798388291880,
+      "renewCount": 0,
+      "ownerPid": 38930,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T16:23:11.880Z",
+      "expiresAtMs": 1798388591880,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
