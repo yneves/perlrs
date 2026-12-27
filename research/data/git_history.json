@@ -1,13 +1,15 @@
 {
-  "total_commits": 324,
-  "total_insertions": 407415,
-  "total_deletions": 101350,
-  "net_loc_delta": 306065,
+  "head_sha": "3a404f29fa",
+  "total_commits": 358,
+  "total_insertions": 439581,
+  "total_deletions": 109687,
+  "net_loc_delta": 329894,
   "by_type": {
-    "fix": 131,
+    "fix": 141,
     "feat": 59,
-    "perf": 53,
-    "other": 28,
+    "perf": 54,
+    "other": 29,
+    "security": 19,
     "chore": 17,
     "test": 11,
     "parity": 4,
@@ -18,37 +20,39 @@
     "gc": 2,
     "cli": 2,
     "frontend": 2,
+    "docs": 2,
     "wip": 1,
     "regex": 1,
-    "vm": 1
+    "vm": 1,
+    "style": 1
   },
   "by_subsystem_churn": {
-    "vm_compiler": 205684,
-    "regex": 65396,
+    "vm_compiler": 210096,
+    "regex": 67982,
+    "builtins_stdlib": 64081,
     "benchmarks_examples": 58568,
-    "builtins_stdlib": 57943,
-    "lexer_parser": 47153,
-    "build_pgo_ci": 32542,
-    "gc_value": 13606,
-    "cli_platform_wasm": 12066,
-    "tests_scripts": 10964,
-    "jit": 3155,
-    "other": 1268,
-    "docs_specs": 420
+    "lexer_parser": 47766,
+    "build_pgo_ci": 32679,
+    "cli_platform_wasm": 22741,
+    "gc_value": 14635,
+    "tests_formal_scripts": 14181,
+    "docs_iso_research": 11784,
+    "jit": 3666,
+    "other": 1089
   },
   "by_subsystem_commits": {
-    "vm_compiler": 168,
-    "builtins_stdlib": 92,
-    "lexer_parser": 86,
-    "regex": 72,
-    "cli_platform_wasm": 61,
-    "gc_value": 46,
-    "tests_scripts": 44,
-    "build_pgo_ci": 33,
+    "vm_compiler": 182,
+    "builtins_stdlib": 99,
+    "lexer_parser": 88,
+    "cli_platform_wasm": 73,
+    "regex": 73,
+    "gc_value": 56,
+    "tests_formal_scripts": 51,
+    "build_pgo_ci": 34,
     "other": 25,
-    "benchmarks_examples": 12,
-    "docs_specs": 12,
-    "jit": 12
+    "docs_iso_research": 17,
+    "jit": 13,
+    "benchmarks_examples": 12
   },
   "hourly_commits": {
     "2026-12-23 14:00": 1,
@@ -105,7 +109,10 @@
     "2026-12-27 05:00": 4,
     "2026-12-27 06:00": 4,
     "2026-12-27 12:00": 2,
-    "2026-12-27 13:00": 1
+    "2026-12-27 13:00": 1,
+    "2026-12-27 14:00": 17,
+    "2026-12-27 15:00": 15,
+    "2026-12-27 16:00": 2
   },
   "commits": [
     {
@@ -128,7 +135,7 @@
         "cli_platform_wasm": 356,
         "gc_value": 1748,
         "regex": 517,
-        "tests_scripts": 895
+        "tests_formal_scripts": 895
       },
       "cumulative_net_loc": 19316,
       "primary_subsystem": "vm_compiler"
@@ -146,9 +153,9 @@
       "subsystems": {
         "other": 2,
         "build_pgo_ci": 2,
-        "docs_specs": 18,
+        "docs_iso_research": 18,
         "benchmarks_examples": 373,
-        "tests_scripts": 1471,
+        "tests_formal_scripts": 1471,
         "lexer_parser": 641,
         "builtins_stdlib": 224,
         "vm_compiler": 9463,
@@ -171,8 +178,8 @@
       "deletions": 48,
       "subsystems": {
         "build_pgo_ci": 3,
-        "docs_specs": 3,
-        "tests_scripts": 70,
+        "docs_iso_research": 3,
+        "tests_formal_scripts": 70,
         "builtins_stdlib": 142,
         "cli_platform_wasm": 2640,
         "other": 5,
@@ -208,10 +215,10 @@
       "insertions": 536,
       "deletions": 7,
       "subsystems": {
-        "docs_specs": 173,
+        "docs_iso_research": 173,
         "build_pgo_ci": 259,
         "other": 21,
-        "tests_scripts": 90,
+        "tests_formal_scripts": 90,
         "cli_platform_wasm": 0
       },
       "cumulative_net_loc": 37379,
@@ -244,10 +251,10 @@
       "insertions": 2,
       "deletions": 2,
       "subsystems": {
-        "tests_scripts": 4
+        "tests_formal_scripts": 4
       },
       "cumulative_net_loc": 37379,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "dcf7844a03",
@@ -261,9 +268,9 @@
       "deletions": 5477,
       "subsystems": {
         "build_pgo_ci": 10,
-        "docs_specs": 58,
+        "docs_iso_research": 58,
         "benchmarks_examples": 40,
-        "tests_scripts": 4029,
+        "tests_formal_scripts": 4029,
         "lexer_parser": 2292,
         "builtins_stdlib": 5911,
         "vm_compiler": 22338,
@@ -335,10 +342,10 @@
       "insertions": 4902,
       "deletions": 708,
       "subsystems": {
-        "docs_specs": 17,
+        "docs_iso_research": 17,
         "benchmarks_examples": 3220,
         "other": 0,
-        "tests_scripts": 577,
+        "tests_formal_scripts": 577,
         "builtins_stdlib": 37,
         "vm_compiler": 618,
         "gc_value": 110,
@@ -376,7 +383,7 @@
       "deletions": 548,
       "subsystems": {
         "build_pgo_ci": 4,
-        "docs_specs": 30,
+        "docs_iso_research": 30,
         "benchmarks_examples": 859,
         "builtins_stdlib": 743,
         "vm_compiler": 1626,
@@ -384,7 +391,7 @@
         "jit": 1323,
         "cli_platform_wasm": 91,
         "regex": 462,
-        "tests_scripts": 480
+        "tests_formal_scripts": 480
       },
       "cumulative_net_loc": 100110,
       "primary_subsystem": "vm_compiler"
@@ -401,7 +408,7 @@
       "deletions": 48,
       "subsystems": {
         "build_pgo_ci": 12,
-        "docs_specs": 19,
+        "docs_iso_research": 19,
         "cli_platform_wasm": 89
       },
       "cumulative_net_loc": 100134,
@@ -424,7 +431,7 @@
         "cli_platform_wasm": 369,
         "regex": 573,
         "vm_compiler": 47,
-        "tests_scripts": 60
+        "tests_formal_scripts": 60
       },
       "cumulative_net_loc": 105418,
       "primary_subsystem": "benchmarks_examples"
@@ -441,9 +448,9 @@
       "deletions": 1128,
       "subsystems": {
         "build_pgo_ci": 6,
-        "docs_specs": 29,
+        "docs_iso_research": 29,
         "benchmarks_examples": 1094,
-        "tests_scripts": 498,
+        "tests_formal_scripts": 498,
         "lexer_parser": 458,
         "builtins_stdlib": 3219,
         "vm_compiler": 2567,
@@ -467,7 +474,7 @@
       "deletions": 1757,
       "subsystems": {
         "build_pgo_ci": 8,
-        "docs_specs": 24,
+        "docs_iso_research": 24,
         "benchmarks_examples": 142,
         "builtins_stdlib": 109,
         "cli_platform_wasm": 93,
@@ -491,9 +498,9 @@
       "insertions": 8242,
       "deletions": 787,
       "subsystems": {
-        "docs_specs": 20,
+        "docs_iso_research": 20,
         "benchmarks_examples": 2748,
-        "tests_scripts": 32,
+        "tests_formal_scripts": 32,
         "lexer_parser": 1368,
         "builtins_stdlib": 927,
         "vm_compiler": 3349,
@@ -517,11 +524,11 @@
       "deletions": 14,
       "subsystems": {
         "build_pgo_ci": 10,
-        "docs_specs": 25,
+        "docs_iso_research": 25,
         "benchmarks_examples": 6
       },
       "cumulative_net_loc": 123761,
-      "primary_subsystem": "docs_specs"
+      "primary_subsystem": "docs_iso_research"
     },
     {
       "hash": "8918f465ba",
@@ -535,7 +542,7 @@
       "deletions": 29,
       "subsystems": {
         "build_pgo_ci": 20,
-        "docs_specs": 4,
+        "docs_iso_research": 4,
         "builtins_stdlib": 20,
         "vm_compiler": 25,
         "lexer_parser": 3,
@@ -562,7 +569,7 @@
         "gc_value": 16,
         "lexer_parser": 128,
         "regex": 68,
-        "tests_scripts": 24
+        "tests_formal_scripts": 24
       },
       "cumulative_net_loc": 124914,
       "primary_subsystem": "vm_compiler"
@@ -597,7 +604,7 @@
       "insertions": 2033,
       "deletions": 225,
       "subsystems": {
-        "tests_scripts": 84,
+        "tests_formal_scripts": 84,
         "lexer_parser": 121,
         "builtins_stdlib": 74,
         "vm_compiler": 1819,
@@ -618,7 +625,7 @@
       "insertions": 1836,
       "deletions": 339,
       "subsystems": {
-        "tests_scripts": 160,
+        "tests_formal_scripts": 160,
         "lexer_parser": 354,
         "builtins_stdlib": 489,
         "vm_compiler": 1035,
@@ -640,7 +647,7 @@
       "insertions": 1418,
       "deletions": 307,
       "subsystems": {
-        "tests_scripts": 81,
+        "tests_formal_scripts": 81,
         "builtins_stdlib": 177,
         "vm_compiler": 1333,
         "gc_value": 67,
@@ -663,12 +670,12 @@
       "deletions": 199,
       "subsystems": {
         "build_pgo_ci": 12,
-        "other": 21,
-        "tests_scripts": 73,
-        "lexer_parser": 192,
+        "lexer_parser": 207,
+        "tests_formal_scripts": 73,
         "builtins_stdlib": 303,
         "vm_compiler": 1148,
         "gc_value": 46,
+        "other": 6,
         "regex": 29,
         "cli_platform_wasm": 0
       },
@@ -687,14 +694,14 @@
       "deletions": 4934,
       "subsystems": {
         "build_pgo_ci": 51,
-        "other": 72,
+        "vm_compiler": 869,
+        "gc_value": 36,
         "regex": 9654,
+        "cli_platform_wasm": 14,
         "builtins_stdlib": 145,
-        "vm_compiler": 853,
-        "cli_platform_wasm": 4,
-        "gc_value": 6,
+        "other": 16,
         "lexer_parser": 94,
-        "tests_scripts": 104
+        "tests_formal_scripts": 104
       },
       "cumulative_net_loc": 133028,
       "primary_subsystem": "regex"
@@ -715,7 +722,7 @@
         "gc_value": 195,
         "lexer_parser": 108,
         "regex": 51,
-        "tests_scripts": 184,
+        "tests_formal_scripts": 184,
         "cli_platform_wasm": 0
       },
       "cumulative_net_loc": 134637,
@@ -737,7 +744,7 @@
         "cli_platform_wasm": 148,
         "lexer_parser": 71,
         "regex": 337,
-        "tests_scripts": 144
+        "tests_formal_scripts": 144
       },
       "cumulative_net_loc": 137149,
       "primary_subsystem": "vm_compiler"
@@ -760,7 +767,7 @@
         "gc_value": 180,
         "jit": 9,
         "regex": 122,
-        "tests_scripts": 144
+        "tests_formal_scripts": 144
       },
       "cumulative_net_loc": 139169,
       "primary_subsystem": "vm_compiler"
@@ -783,7 +790,7 @@
         "cli_platform_wasm": 120,
         "gc_value": 9,
         "regex": 41,
-        "tests_scripts": 146
+        "tests_formal_scripts": 146
       },
       "cumulative_net_loc": 141333,
       "primary_subsystem": "vm_compiler"
@@ -804,7 +811,7 @@
         "cli_platform_wasm": 47,
         "vm_compiler": 2061,
         "regex": 95,
-        "tests_scripts": 152
+        "tests_formal_scripts": 152
       },
       "cumulative_net_loc": 143338,
       "primary_subsystem": "vm_compiler"
@@ -825,7 +832,7 @@
         "gc_value": 19,
         "lexer_parser": 84,
         "cli_platform_wasm": 53,
-        "tests_scripts": 30
+        "tests_formal_scripts": 30
       },
       "cumulative_net_loc": 143995,
       "primary_subsystem": "vm_compiler"
@@ -843,12 +850,11 @@
       "subsystems": {
         "build_pgo_ci": 4,
         "benchmarks_examples": 20096,
-        "other": 4,
-        "tests_scripts": 88,
+        "gc_value": 126,
+        "tests_formal_scripts": 88,
         "builtins_stdlib": 3363,
         "vm_compiler": 1977,
         "cli_platform_wasm": 1003,
-        "gc_value": 122,
         "lexer_parser": 872,
         "regex": 976
       },
@@ -867,15 +873,15 @@
       "deletions": 5829,
       "subsystems": {
         "build_pgo_ci": 2,
-        "other": 122,
+        "gc_value": 113,
         "lexer_parser": 4208,
         "builtins_stdlib": 4185,
         "vm_compiler": 11019,
         "cli_platform_wasm": 432,
-        "gc_value": 111,
+        "other": 120,
         "jit": 11,
         "regex": 7264,
-        "tests_scripts": 51
+        "tests_formal_scripts": 51
       },
       "cumulative_net_loc": 185171,
       "primary_subsystem": "vm_compiler"
@@ -892,13 +898,12 @@
       "deletions": 1644,
       "subsystems": {
         "build_pgo_ci": 2,
-        "other": 2,
+        "gc_value": 403,
         "regex": 4191,
-        "tests_scripts": 147,
+        "tests_formal_scripts": 147,
         "builtins_stdlib": 2210,
         "vm_compiler": 4380,
         "cli_platform_wasm": 358,
-        "gc_value": 401,
         "lexer_parser": 2278
       },
       "cumulative_net_loc": 195852,
@@ -916,7 +921,7 @@
       "deletions": 91,
       "subsystems": {
         "build_pgo_ci": 2,
-        "other": 2,
+        "gc_value": 2,
         "builtins_stdlib": 9,
         "vm_compiler": 176,
         "jit": 12,
@@ -937,10 +942,10 @@
       "insertions": 50,
       "deletions": 0,
       "subsystems": {
-        "tests_scripts": 50
+        "tests_formal_scripts": 50
       },
       "cumulative_net_loc": 195942,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "91d9d46c08",
@@ -1133,10 +1138,10 @@
       "subsystems": {
         "lexer_parser": 10,
         "builtins_stdlib": 10,
-        "tests_scripts": 64
+        "tests_formal_scripts": 64
       },
       "cumulative_net_loc": 203177,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "10b5003d47",
@@ -1150,13 +1155,13 @@
       "deletions": 3830,
       "subsystems": {
         "build_pgo_ci": 2,
-        "other": 2,
+        "gc_value": 2,
         "regex": 2903,
         "builtins_stdlib": 261,
         "vm_compiler": 4850,
         "jit": 2,
         "lexer_parser": 2029,
-        "tests_scripts": 11
+        "tests_formal_scripts": 11
       },
       "cumulative_net_loc": 205577,
       "primary_subsystem": "vm_compiler"
@@ -1402,10 +1407,10 @@
       "deletions": 3,
       "subsystems": {
         "lexer_parser": 82,
-        "tests_scripts": 129
+        "tests_formal_scripts": 129
       },
       "cumulative_net_loc": 212511,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "ed14fa916e",
@@ -1419,13 +1424,13 @@
       "deletions": 21911,
       "subsystems": {
         "build_pgo_ci": 48,
-        "other": 189,
+        "gc_value": 133,
         "regex": 152,
+        "vm_compiler": 43756,
         "builtins_stdlib": 67,
         "cli_platform_wasm": 5,
-        "vm_compiler": 43607,
-        "gc_value": 130,
-        "lexer_parser": 63
+        "lexer_parser": 63,
+        "other": 37
       },
       "cumulative_net_loc": 212950,
       "primary_subsystem": "vm_compiler"
@@ -1656,10 +1661,10 @@
         "vm_compiler": 69,
         "lexer_parser": 28,
         "regex": 12,
-        "tests_scripts": 95
+        "tests_formal_scripts": 95
       },
       "cumulative_net_loc": 218957,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "38bc877c73",
@@ -2159,10 +2164,10 @@
       "insertions": 4,
       "deletions": 2,
       "subsystems": {
-        "tests_scripts": 6
+        "tests_formal_scripts": 6
       },
       "cumulative_net_loc": 234414,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "9f1957fa2e",
@@ -2271,7 +2276,7 @@
       "insertions": 1838,
       "deletions": 170,
       "subsystems": {
-        "other": 16,
+        "vm_compiler": 16,
         "cli_platform_wasm": 233,
         "builtins_stdlib": 1759
       },
@@ -2289,10 +2294,10 @@
       "insertions": 68,
       "deletions": 0,
       "subsystems": {
-        "tests_scripts": 68
+        "tests_formal_scripts": 68
       },
       "cumulative_net_loc": 238605,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "e8d8e031d9",
@@ -2594,11 +2599,11 @@
       "insertions": 46,
       "deletions": 0,
       "subsystems": {
-        "other": 42,
+        "vm_compiler": 42,
         "builtins_stdlib": 4
       },
       "cumulative_net_loc": 251087,
-      "primary_subsystem": "other"
+      "primary_subsystem": "vm_compiler"
     },
     {
       "hash": "6e7b37084e",
@@ -2659,10 +2664,10 @@
       "insertions": 85,
       "deletions": 0,
       "subsystems": {
-        "tests_scripts": 85
+        "tests_formal_scripts": 85
       },
       "cumulative_net_loc": 251540,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "f5744ee814",
@@ -2965,10 +2970,10 @@
       "insertions": 68,
       "deletions": 0,
       "subsystems": {
-        "tests_scripts": 68
+        "tests_formal_scripts": 68
       },
       "cumulative_net_loc": 257936,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "d25880bc9d",
@@ -3062,10 +3067,10 @@
       "insertions": 55,
       "deletions": 0,
       "subsystems": {
-        "tests_scripts": 55
+        "tests_formal_scripts": 55
       },
       "cumulative_net_loc": 261442,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "6567cd4303",
@@ -3160,10 +3165,10 @@
       "insertions": 88,
       "deletions": 0,
       "subsystems": {
-        "tests_scripts": 88
+        "tests_formal_scripts": 88
       },
       "cumulative_net_loc": 263286,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "7efaaebb41",
@@ -3241,10 +3246,10 @@
       "insertions": 75,
       "deletions": 0,
       "subsystems": {
-        "tests_scripts": 75
+        "tests_formal_scripts": 75
       },
       "cumulative_net_loc": 265257,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "fdd683ee01",
@@ -3392,10 +3397,10 @@
       "subsystems": {
         "cli_platform_wasm": 20,
         "vm_compiler": 6,
-        "tests_scripts": 113
+        "tests_formal_scripts": 113
       },
       "cumulative_net_loc": 268580,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "7f064f5a44",
@@ -3718,7 +3723,7 @@
       "insertions": 104,
       "deletions": 0,
       "subsystems": {
-        "tests_scripts": 13,
+        "tests_formal_scripts": 13,
         "lexer_parser": 14,
         "vm_compiler": 12,
         "gc_value": 16,
@@ -3839,7 +3844,7 @@
       "subsystems": {
         "builtins_stdlib": 88,
         "vm_compiler": 916,
-        "tests_scripts": 31
+        "tests_formal_scripts": 31
       },
       "cumulative_net_loc": 276831,
       "primary_subsystem": "vm_compiler"
@@ -3871,8 +3876,9 @@
       "insertions": 420,
       "deletions": 38,
       "subsystems": {
-        "other": 6,
-        "vm_compiler": 452
+        "gc_value": 2,
+        "vm_compiler": 454,
+        "other": 2
       },
       "cumulative_net_loc": 278319,
       "primary_subsystem": "vm_compiler"
@@ -3953,10 +3959,10 @@
       "insertions": 14,
       "deletions": 11,
       "subsystems": {
-        "tests_scripts": 25
+        "tests_formal_scripts": 25
       },
       "cumulative_net_loc": 279619,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "d2438c50b2",
@@ -4762,10 +4768,10 @@
       "insertions": 1,
       "deletions": 2,
       "subsystems": {
-        "tests_scripts": 3
+        "tests_formal_scripts": 3
       },
       "cumulative_net_loc": 290097,
-      "primary_subsystem": "tests_scripts"
+      "primary_subsystem": "tests_formal_scripts"
     },
     {
       "hash": "72ef75b23c",
@@ -5220,11 +5226,12 @@
       "deletions": 5,
       "subsystems": {
         "build_pgo_ci": 2,
-        "other": 6,
-        "regex": 2
+        "gc_value": 2,
+        "regex": 2,
+        "vm_compiler": 4
       },
       "cumulative_net_loc": 293359,
-      "primary_subsystem": "other"
+      "primary_subsystem": "vm_compiler"
     },
     {
       "hash": "6c293fd1a7",
@@ -5582,13 +5589,13 @@
       "deletions": 7650,
       "subsystems": {
         "build_pgo_ci": 16438,
-        "other": 25,
+        "gc_value": 1060,
         "regex": 1126,
-        "tests_scripts": 167,
+        "vm_compiler": 1825,
+        "tests_formal_scripts": 167,
         "builtins_stdlib": 967,
-        "vm_compiler": 1816,
         "cli_platform_wasm": 168,
-        "gc_value": 1057,
+        "other": 13,
         "jit": 69,
         "lexer_parser": 400
       },
@@ -5630,6 +5637,576 @@
       },
       "cumulative_net_loc": 306065,
       "primary_subsystem": "build_pgo_ci"
+    },
+    {
+      "hash": "1bb4bf6af5",
+      "timestamp": "2026-12-27T11:09:40-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "docs(research): add redacted 379-session corpus pipeline, empirical report, and IMRaD paper",
+      "type": "docs",
+      "scope": "research",
+      "files_changed": 11,
+      "insertions": 9699,
+      "deletions": 0,
+      "subsystems": {
+        "other": 2,
+        "docs_iso_research": 9697
+      },
+      "cumulative_net_loc": 315764,
+      "primary_subsystem": "docs_iso_research"
+    },
+    {
+      "hash": "ba9b0a0cf8",
+      "timestamp": "2026-12-27T11:12:29-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "docs(iso),web: adopt all 11 ISO standards and rework website as technical research monograph",
+      "type": "other",
+      "scope": "",
+      "files_changed": 21,
+      "insertions": 6804,
+      "deletions": 1138,
+      "subsystems": {
+        "docs_iso_research": 1416,
+        "tests_formal_scripts": 452,
+        "cli_platform_wasm": 6074
+      },
+      "cumulative_net_loc": 321430,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "8f85a6fcc5",
+      "timestamp": "2026-12-27T11:18:19-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "style(web): switch monograph light and dark backgrounds to Perl slate-blue and navy palette",
+      "type": "style",
+      "scope": "web",
+      "files_changed": 4,
+      "insertions": 59,
+      "deletions": 59,
+      "subsystems": {
+        "docs_iso_research": 60,
+        "cli_platform_wasm": 58
+      },
+      "cumulative_net_loc": 321430,
+      "primary_subsystem": "docs_iso_research"
+    },
+    {
+      "hash": "f85ce8ed6c",
+      "timestamp": "2026-12-27T11:23:53-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "docs(security): add HEAD 19cae7e security master plan and 17-task spec DAG",
+      "type": "docs",
+      "scope": "security",
+      "files_changed": 2,
+      "insertions": 157,
+      "deletions": 0,
+      "subsystems": {
+        "docs_iso_research": 157
+      },
+      "cumulative_net_loc": 321587,
+      "primary_subsystem": "docs_iso_research"
+    },
+    {
+      "hash": "b2fa17dd46",
+      "timestamp": "2026-12-27T11:29:01-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(stdlib): fix File::Temp CWE-377 tempdir/tempfile and remove from_utf8_unchecked (SEC-04)",
+      "type": "security",
+      "scope": "stdlib",
+      "files_changed": 1,
+      "insertions": 96,
+      "deletions": 33,
+      "subsystems": {
+        "builtins_stdlib": 129
+      },
+      "cumulative_net_loc": 321650,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "246b114a62",
+      "timestamp": "2026-12-27T11:29:54-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(core): release-check Value small_bytes, add to_bits, forbid unsafe & remove transmute/FxHash in bytecode (SEC-02)",
+      "type": "security",
+      "scope": "core",
+      "files_changed": 2,
+      "insertions": 289,
+      "deletions": 19,
+      "subsystems": {
+        "vm_compiler": 229,
+        "gc_value": 79
+      },
+      "cumulative_net_loc": 321920,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "c535575803",
+      "timestamp": "2026-12-27T11:30:06-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(wasm): add ALLOC_TABLE validation, wasm_result_copy, caps, and host cfg(test) Miri tests (SEC-05)",
+      "type": "security",
+      "scope": "wasm",
+      "files_changed": 2,
+      "insertions": 349,
+      "deletions": 24,
+      "subsystems": {
+        "other": 2,
+        "cli_platform_wasm": 371
+      },
+      "cumulative_net_loc": 322245,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "e40b1b611b",
+      "timestamp": "2026-12-27T11:30:24-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(frontend,compiler): forbid unsafe_code in perlrs-frontend, perlrs-compiler, and main (SEC-01)",
+      "type": "security",
+      "scope": "frontend,compiler",
+      "files_changed": 4,
+      "insertions": 6,
+      "deletions": 3,
+      "subsystems": {
+        "vm_compiler": 2,
+        "lexer_parser": 4,
+        "other": 3
+      },
+      "cumulative_net_loc": 322248,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "e1ad2dcfac",
+      "timestamp": "2026-12-27T11:33:22-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(jit): make MAP_JIT opt-in feature, add RAII JitWriteGuard, MAX_JIT_PAGES, ArrSlot alias check, and checked ARM64 encoders (SEC-03)",
+      "type": "security",
+      "scope": "jit",
+      "files_changed": 3,
+      "insertions": 431,
+      "deletions": 146,
+      "subsystems": {
+        "gc_value": 66,
+        "jit": 511
+      },
+      "cumulative_net_loc": 322533,
+      "primary_subsystem": "jit"
+    },
+    {
+      "hash": "19ea6dfe75",
+      "timestamp": "2026-12-27T11:36:53-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(sys): add SysOps capability trait, libc FFI structs, os_getgid/egid, and thread-safe TZ (SEC-06)",
+      "type": "security",
+      "scope": "sys",
+      "files_changed": 5,
+      "insertions": 2764,
+      "deletions": 1203,
+      "subsystems": {
+        "cli_platform_wasm": 2916,
+        "builtins_stdlib": 1051
+      },
+      "cumulative_net_loc": 324094,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "4b8a61f0e4",
+      "timestamp": "2026-12-27T11:41:23-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(gc,intern): CSPRNG-seed PerlHash, fix resolve_hash_mut aliasing, remove raw GC OS/OOM/FxHash, forbid unsafe in intern (SEC-07)",
+      "type": "security",
+      "scope": "gc,intern",
+      "files_changed": 2,
+      "insertions": 509,
+      "deletions": 199,
+      "subsystems": {
+        "gc_value": 697,
+        "other": 11
+      },
+      "cumulative_net_loc": 324404,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "6d61b6230a",
+      "timestamp": "2026-12-27T11:41:39-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(bytecode): remove macOS link_section under #![forbid(unsafe_code)] for nightly Miri",
+      "type": "fix",
+      "scope": "bytecode",
+      "files_changed": 1,
+      "insertions": 0,
+      "deletions": 1,
+      "subsystems": {
+        "vm_compiler": 1
+      },
+      "cumulative_net_loc": 324403,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "5375126343",
+      "timestamp": "2026-12-27T11:43:04-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(frontend,compiler): remove ambient BEGIN FS reads, regex TLS, FxHash, and panics (SEC-10)",
+      "type": "security",
+      "scope": "frontend,compiler",
+      "files_changed": 5,
+      "insertions": 579,
+      "deletions": 554,
+      "subsystems": {
+        "vm_compiler": 539,
+        "lexer_parser": 594
+      },
+      "cumulative_net_loc": 324428,
+      "primary_subsystem": "lexer_parser"
+    },
+    {
+      "hash": "a416575ef1",
+      "timestamp": "2026-12-27T11:47:39-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(platform): guard libc::fflush under cfg(not(miri)) so host Miri wasm tests pass cleanly",
+      "type": "fix",
+      "scope": "platform",
+      "files_changed": 1,
+      "insertions": 1,
+      "deletions": 0,
+      "subsystems": {
+        "cli_platform_wasm": 1
+      },
+      "cumulative_net_loc": 324429,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "0c1c8aaae2",
+      "timestamp": "2026-12-27T11:49:03-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(web): eliminate chart-hover and interactive layout shifts (CLS=0)",
+      "type": "fix",
+      "scope": "web",
+      "files_changed": 4,
+      "insertions": 303,
+      "deletions": 41,
+      "subsystems": {
+        "tests_formal_scripts": 2,
+        "cli_platform_wasm": 342
+      },
+      "cumulative_net_loc": 324691,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "e3524be065",
+      "timestamp": "2026-12-27T11:49:52-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(formal): add Kani harnesses, Z3 ARM64 JIT TV, Verus GC slot invariants, and verify-formal.sh (SEC-13)",
+      "type": "security",
+      "scope": "formal",
+      "files_changed": 6,
+      "insertions": 1836,
+      "deletions": 0,
+      "subsystems": {
+        "tests_formal_scripts": 1836
+      },
+      "cumulative_net_loc": 326527,
+      "primary_subsystem": "tests_formal_scripts"
+    },
+    {
+      "hash": "dcc345a1a4",
+      "timestamp": "2026-12-27T11:52:03-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(regex): forbid unsafe, eliminate CHARNAME_RESOLVER transmute & regex TLS, add RegexBudget, drop FxHash/unwraps (SEC-08)",
+      "type": "security",
+      "scope": "regex",
+      "files_changed": 5,
+      "insertions": 1456,
+      "deletions": 1130,
+      "subsystems": {
+        "regex": 2586
+      },
+      "cumulative_net_loc": 326853,
+      "primary_subsystem": "regex"
+    },
+    {
+      "hash": "bcca9db308",
+      "timestamp": "2026-12-27T12:04:26-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(proofs): use unsigned Z3 BitVec predicates (ULE/ULT/UGT) in jit_arm64_tv.py \u2014 all 23 SMT obligations UNSAT",
+      "type": "fix",
+      "scope": "proofs",
+      "files_changed": 1,
+      "insertions": 13,
+      "deletions": 10,
+      "subsystems": {
+        "tests_formal_scripts": 23
+      },
+      "cumulative_net_loc": 326856,
+      "primary_subsystem": "tests_formal_scripts"
+    },
+    {
+      "hash": "6cc559f3a2",
+      "timestamp": "2026-12-27T12:12:24-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(vm): add SysOps, TaintTable, ResourceBudget, @INC CVE-2016-1238, CWE-377 -i, resize OOM caps, and eliminate VM TLS (SEC-11)",
+      "type": "security",
+      "scope": "vm",
+      "files_changed": 1,
+      "insertions": 825,
+      "deletions": 590,
+      "subsystems": {
+        "vm_compiler": 1415
+      },
+      "cumulative_net_loc": 327091,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "105b936596",
+      "timestamp": "2026-12-27T12:17:55-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(gc): eliminate wasm32 unused_mut warning under -D warnings",
+      "type": "fix",
+      "scope": "gc",
+      "files_changed": 1,
+      "insertions": 9,
+      "deletions": 4,
+      "subsystems": {
+        "gc_value": 13
+      },
+      "cumulative_net_loc": 327096,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "42bc032d15",
+      "timestamp": "2026-12-27T12:23:37-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(cli,lib): forbid unsafe in cli, setuid/setgid auto-taint, --no-jit/budget flags, actual_hash_name, RunConfig::hardened + SysOps API (SEC-12)",
+      "type": "security",
+      "scope": "cli,lib",
+      "files_changed": 2,
+      "insertions": 739,
+      "deletions": 21,
+      "subsystems": {
+        "cli_platform_wasm": 701,
+        "other": 59
+      },
+      "cumulative_net_loc": 327814,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "50c4471a15",
+      "timestamp": "2026-12-27T12:24:59-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(platform): guard getuid/geteuid/getgid/getegid under cfg(not(miri)) for macOS Miri wasm tests",
+      "type": "fix",
+      "scope": "platform",
+      "files_changed": 1,
+      "insertions": 32,
+      "deletions": 4,
+      "subsystems": {
+        "cli_platform_wasm": 36
+      },
+      "cumulative_net_loc": 327842,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "93a38a177d",
+      "timestamp": "2026-12-27T12:25:59-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(wasm): use ptr::without_provenance_mut in Miri forged-pointer unit tests",
+      "type": "fix",
+      "scope": "wasm",
+      "files_changed": 1,
+      "insertions": 2,
+      "deletions": 2,
+      "subsystems": {
+        "cli_platform_wasm": 4
+      },
+      "cumulative_net_loc": 327842,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "2ffe35e472",
+      "timestamp": "2026-12-27T12:30:27-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(vm_hot): cut unsafe 151->4 and unwrap 56->0, route SysOps, move 5 TLS caches to Vm, drop FxHash/rustc-hash (SEC-17)",
+      "type": "security",
+      "scope": "vm_hot",
+      "files_changed": 2,
+      "insertions": 799,
+      "deletions": 750,
+      "subsystems": {
+        "vm_compiler": 1549
+      },
+      "cumulative_net_loc": 327891,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "4eb6e3c7f1",
+      "timestamp": "2026-12-27T12:31:57-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(stdlib): forbid unsafe, route POSIX::_exit/threads/FS/Net/DNS via SysOps, guard 5 recursive sinks, migrate 17 TLS/OnceLock stores to Vm, drop FxHash, fix AnyDBM_File (SEC-15)",
+      "type": "security",
+      "scope": "stdlib",
+      "files_changed": 1,
+      "insertions": 1242,
+      "deletions": 1071,
+      "subsystems": {
+        "builtins_stdlib": 2313
+      },
+      "cumulative_net_loc": 328062,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "0623856462",
+      "timestamp": "2026-12-27T12:33:05-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(wasm): gate host-only Path/fs imports under cfg(not(target_arch = wasm32)) for -D warnings",
+      "type": "fix",
+      "scope": "wasm",
+      "files_changed": 2,
+      "insertions": 2,
+      "deletions": 0,
+      "subsystems": {
+        "cli_platform_wasm": 1,
+        "vm_compiler": 1
+      },
+      "cumulative_net_loc": 328064,
+      "primary_subsystem": "cli_platform_wasm"
+    },
+    {
+      "hash": "e0b889f20a",
+      "timestamp": "2026-12-27T12:34:39-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(stdlib): cast function item via *const () for 0-warning nightly Miri",
+      "type": "fix",
+      "scope": "stdlib",
+      "files_changed": 1,
+      "insertions": 1,
+      "deletions": 1,
+      "subsystems": {
+        "builtins_stdlib": 2
+      },
+      "cumulative_net_loc": 328064,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "ed9776227d",
+      "timestamp": "2026-12-27T12:36:36-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(builtins): route all FS/FFI/Net/IPC/DBM/dump via SysOps, move 14 TLS caches to Vm, cap pack/unpack recursion & OOM sinks, enforce -T, drop FxHash/unwraps (SEC-09)",
+      "type": "security",
+      "scope": "builtins",
+      "files_changed": 1,
+      "insertions": 1557,
+      "deletions": 1080,
+      "subsystems": {
+        "builtins_stdlib": 2637
+      },
+      "cumulative_net_loc": 328541,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "e6cf2fc5aa",
+      "timestamp": "2026-12-27T12:38:45-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(core,vm): seal Value(u64), flip final 24 Vm maps off FxHash, drop rustc-hash from perlrs-core & perlrs-vm (SEC-16, SEC-11)",
+      "type": "security",
+      "scope": "core,vm",
+      "files_changed": 5,
+      "insertions": 54,
+      "deletions": 57,
+      "subsystems": {
+        "gc_value": 3,
+        "vm_compiler": 106,
+        "tests_formal_scripts": 2
+      },
+      "cumulative_net_loc": 328538,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "6cc81642e8",
+      "timestamp": "2026-12-27T12:40:09-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "fix(builtins): annotate raw_fd_opt type and gate wasm32 warnings under -D warnings",
+      "type": "fix",
+      "scope": "builtins",
+      "files_changed": 1,
+      "insertions": 3,
+      "deletions": 1,
+      "subsystems": {
+        "builtins_stdlib": 4
+      },
+      "cumulative_net_loc": 328540,
+      "primary_subsystem": "builtins_stdlib"
+    },
+    {
+      "hash": "777ece8aa1",
+      "timestamp": "2026-12-27T12:43:32-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(parity,fuzz,ci): drop root rustc-hash, add opt-in jit & hardened unwind profile, security_parity suite, diff_perl5 fuzzer, security-formal CI (SEC-14)",
+      "type": "security",
+      "scope": "parity,fuzz,ci",
+      "files_changed": 8,
+      "insertions": 931,
+      "deletions": 36,
+      "subsystems": {
+        "build_pgo_ci": 137,
+        "docs_iso_research": 34,
+        "other": 35,
+        "tests_formal_scripts": 761
+      },
+      "cumulative_net_loc": 329435,
+      "primary_subsystem": "tests_formal_scripts"
+    },
+    {
+      "hash": "9909bf9b1c",
+      "timestamp": "2026-12-27T12:59:49-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(r2): seal Value::from_raw_bits, atomic CSPRNG temps, no host set_var UB, honor PERL_HASH_SEED (G1,G2,G6,G8)",
+      "type": "security",
+      "scope": "r2",
+      "files_changed": 4,
+      "insertions": 145,
+      "deletions": 87,
+      "subsystems": {
+        "cli_platform_wasm": 76,
+        "gc_value": 119,
+        "vm_compiler": 37
+      },
+      "cumulative_net_loc": 329493,
+      "primary_subsystem": "gc_value"
+    },
+    {
+      "hash": "5e18348efb",
+      "timestamp": "2026-12-27T13:04:53-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "security(r2): enforce max_steps/max_heap_bytes, sandbox wasm_run, new_with_sysops, atomic -i 0600, cumulative /g MatchContext (G2,G3,G4,G5,G7)",
+      "type": "security",
+      "scope": "r2",
+      "files_changed": 7,
+      "insertions": 452,
+      "deletions": 66,
+      "subsystems": {
+        "cli_platform_wasm": 85,
+        "other": 24,
+        "builtins_stdlib": 2,
+        "vm_compiler": 266,
+        "tests_formal_scripts": 141
+      },
+      "cumulative_net_loc": 329879,
+      "primary_subsystem": "vm_compiler"
+    },
+    {
+      "hash": "3a404f29fa",
+      "timestamp": "2026-12-27T13:11:21-03:00",
+      "author": "<REDACTED_AUTHOR>",
+      "subject": "perf(r2): outline check_limits_cold in vm_hot.rs to keep hot loop CFG minimal",
+      "type": "perf",
+      "scope": "r2",
+      "files_changed": 1,
+      "insertions": 22,
+      "deletions": 7,
+      "subsystems": {
+        "vm_compiler": 29
+      },
+      "cumulative_net_loc": 329894,
+      "primary_subsystem": "vm_compiler"
     }
   ]
 }

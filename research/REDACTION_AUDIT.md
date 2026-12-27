@@ -1,9 +1,10 @@
 # Redaction & Privacy Verification Audit
 
-- **Audit Timestamp (UTC):** `2026-12-27T14:08:46.486692+00:00`
-- **Sessions Verified:** `379`
-- **Files Scanned:** `389`
-- **Total Bytes Scanned:** `243,998,889` (244.00 MB)
+- **Audit Timestamp (UTC):** `2026-12-27T16:16:40.467399+00:00`
+- **Git Snapshot:** `3a404f29fa`
+- **Sessions Verified:** `399`
+- **Files Scanned:** `410` (including `web/data/research.json`)
+- **Total Bytes Scanned:** `250,295,532` (250.30 MB)
 - **Residual Private Data Findings:** **`0`**
 
 ## Pattern Scan Results
@@ -22,10 +23,11 @@
 
 | Redaction Category | Replacements |
 | --- | ---: |
-| `home_path` | 155,509 |
-| `username_handle` | 16,579 |
-| `author_name` | 1,057 |
-| `email` | 920 |
-| `personal_domain` | 699 |
+| `home_path` | 160,940 |
+| `username_handle` | 16,830 |
+| `author_name` | 1,108 |
+| `email` | 922 |
+| `personal_domain` | 779 |
 | `private_ipv4` | 97 |
+| `local_hostname` | 8 |
 | `api_token` | 1 |

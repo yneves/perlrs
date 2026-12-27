@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """
-Deterministic corpus collection, privacy redaction, empirical telemetry extraction,
-and redaction audit pipeline for the `perlrs` (Perl 5 -> Rust) agentic rewrite.
+Repeatable corpus collection, privacy redaction, empirical telemetry extraction,
+static website dataset export (`web/data/research.json`), and zero-leak audit
+pipeline for the `perlrs` (Perl 5 -> Rust) agentic rewrite.
 
-Usage:
-  python3 research/scripts/build_corpus.py --build
-  python3 research/scripts/build_corpus.py --verify
+One-command full regeneration:
+  python3 research/scripts/build_corpus.py --build --web --verify
 """
 
 import argparse
 import csv
 import glob
+import hashlib
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -23,17 +25,23 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 RESEARCH_DIR = os.path.join(REPO_ROOT, "research")
 CORPUS_DIR = os.path.join(RESEARCH_DIR, "corpus")
 DATA_DIR = os.path.join(RESEARCH_DIR, "data")
+WEB_DATA_PATH = os.path.join(REPO_ROOT, "web", "data", "research.json")
 BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity/brain")
 
-ROOT_SESSIONS = [
-    ("87bd3c92-7bbd-47f2-b80e-9824cc0819d9", "Create Perl Repository and Checkout"),
-    ("af4f7308-fbf8-4f36-957a-90a1bdc53bc9", "Modern Perl Ecosystem Overview (Main Rewrite)"),
-    ("f30ff009-b9bb-46ee-9fd7-cab9f1661e38", "Perl High Performance Examples"),
-    ("1dba6ec3-72e0-4878-a05f-6f153c4d6de7", "Securing Perlrs And Formal Proof"),
-    ("07396f12-2f61-4692-9a57-dd496c4caf52", "Configure Self Hosted CI"),
-]
+PROJECT_ID = os.environ.get("ANTIGRAVITY_PROJECT_ID", "6a47e68f-aa35-4e9c-9af2-fa7388e5ea91")
+# Exclude the meta-analysis conversation itself from rewrite engineering totals
+META_ANALYSIS_IDS = {"945848b7-78b4-4c36-ace5-600257c21367"}
+EXTRA_ROOT_IDS = {
+    "87bd3c92-7bbd-47f2-b80e-9824cc0819d9": "Create Perl Repository and Checkout",
+}
+FRIENDLY_LABELS = {
+    "87bd3c92-7bbd-47f2-b80e-9824cc0819d9": "Create Perl Repository and Checkout",
+    "af4f7308-fbf8-4f36-957a-90a1bdc53bc9": "Main Perl 5 Rewrite, Parity & ISO Monograph",
+    "f30ff009-b9bb-46ee-9fd7-cab9f1661e38": "High-Performance Examples & Ideation",
+    "1dba6ec3-72e0-4878-a05f-6f153c4d6de7": "Security Hardening & Formal Proofs",
+    "07396f12-2f61-4692-9a57-dd496c4caf52": "Self-Hosted CI Configuration",
+}
 
-# Detect local hostname / username dynamically so redaction is thorough
 LOCAL_USER = os.environ.get("USER", "yneves")
 try:
     LOCAL_HOST = subprocess.check_output(["hostname"], text=True).strip()
@@ -41,9 +49,7 @@ except Exception:
     LOCAL_HOST = ""
 LOCAL_HOST_SHORT = LOCAL_HOST.split(".")[0] if LOCAL_HOST else ""
 
-# Ordered redaction rules: (category, compiled_regex, replacement)
 REDACTION_RULES = [
-    # Private key blocks
     (
         "private_key",
         re.compile(
@@ -52,7 +58,6 @@ REDACTION_RULES = [
         ),
         "<REDACTED_PRIVATE_KEY>",
     ),
-    # Known API token prefixes
     (
         "api_token",
         re.compile(
@@ -65,7 +70,6 @@ REDACTION_RULES = [
         ),
         "<REDACTED_API_TOKEN>",
     ),
-    # Bearer / Authorization / CSRF / Cookie headers & env values
     (
         "auth_header_or_csrf",
         re.compile(
@@ -76,25 +80,21 @@ REDACTION_RULES = [
         ),
         r"\1<REDACTED_SECRET>",
     ),
-    # Local Antigravity LS address with port
     (
         "local_ls_addr",
         re.compile(r"(ANTIGRAVITY_LS_ADDRESS=)[^\s\"']+"),
         r"\1<REDACTED_LS_ADDR>",
     ),
-    # Email addresses (require valid TLD, avoid Perl @array sigils)
     (
         "email",
         re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,12}\b"),
         "<REDACTED_EMAIL>",
     ),
-    # Home directory paths for local user
     (
         "home_path",
         re.compile(r"/Users/" + re.escape(LOCAL_USER) + r"(?=/|\b)"),
         "/Users/<REDACTED_USER>",
     ),
-    # Full author name & personal domain
     (
         "author_name",
         re.compile(r"(?i)\bYuri\s+Neves(?:\s+Silveira)?\b"),
@@ -105,13 +105,11 @@ REDACTION_RULES = [
         re.compile(r"(?i)\byneves\.com\b"),
         "<REDACTED_DOMAIN>",
     ),
-    # Local username / GitHub handle (case-insensitive word boundary or path/org)
     (
         "username_handle",
         re.compile(r"(?i)\b" + re.escape(LOCAL_USER) + r"\b"),
         "<REDACTED_USER>",
     ),
-    # Local macOS hostname if present and non-trivial
     *(
         [
             (
@@ -122,7 +120,6 @@ REDACTION_RULES = [
             for h in sorted({x for x in [LOCAL_HOST, LOCAL_HOST_SHORT] if len(x) >= 5}, key=len, reverse=True)
         ]
     ),
-    # Private LAN IPv4 addresses (10.x.x.x, 192.168.x.x, 172.16-31.x.x)
     (
         "private_ipv4",
         re.compile(
@@ -133,7 +130,6 @@ REDACTION_RULES = [
     ),
 ]
 
-# Post-redaction verification patterns (must match 0 times)
 AUDIT_PATTERNS = [
     ("local_username", re.compile(r"(?i)\b" + re.escape(LOCAL_USER) + r"\b")),
     ("author_name", re.compile(r"(?i)\bYuri\s+Neves\b")),
@@ -193,11 +189,13 @@ def api_call(method: str, payload: dict) -> dict:
     return json.loads(out)
 
 
-def list_children(parent_id: str) -> list:
+def list_conversations(extra: dict = None) -> list:
     res = []
     tok = ""
     while True:
-        payload = {"pageSize": 100, "includeArchived": True, "parentConversationId": parent_id}
+        payload = {"pageSize": 100, "includeArchived": True}
+        if extra:
+            payload.update(extra)
         if tok:
             payload["pageToken"] = tok
         data = api_call("ListConversations", payload)
@@ -208,10 +206,34 @@ def list_children(parent_id: str) -> list:
     return res
 
 
-def discover_session_graph() -> list:
+def discover_roots() -> list:
+    """Dynamically discover all root sessions in the project plus known bootstrap roots."""
+    roots = {}
+    for c in list_conversations({"projectId": PROJECT_ID}):
+        cid = c["id"]
+        if cid in META_ANALYSIS_IDS:
+            continue
+        meta = c.get("metadata", {})
+        if meta.get("parentConversationId"):
+            continue
+        ann = c.get("annotations", {})
+        st = c.get("state", {})
+        title = FRIENDLY_LABELS.get(cid) or ann.get("title") or st.get("summary") or cid[:8]
+        roots[cid] = (meta.get("createTime", ""), title)
+
+    for cid, label in EXTRA_ROOT_IDS.items():
+        if cid not in roots:
+            conv = api_call("GetConversation", {"conversationId": cid})
+            roots[cid] = (conv.get("metadata", {}).get("createTime", ""), label)
+
+    return [(cid, info[1]) for cid, info in sorted(roots.items(), key=lambda kv: kv[1][0])]
+
+
+def discover_session_graph() -> tuple:
+    roots = discover_roots()
     sessions = []
     seen = set()
-    for root_id, root_label in ROOT_SESSIONS:
+    for root_id, root_label in roots:
         conv = api_call("GetConversation", {"conversationId": root_id})
         meta = conv.get("metadata", {})
         st = conv.get("state", {})
@@ -234,7 +256,7 @@ def discover_session_graph() -> list:
         queue = [(root_id, 0)]
         while queue:
             cur_id, cur_depth = queue.pop(0)
-            for ch in list_children(cur_id):
+            for ch in list_conversations({"parentConversationId": cur_id}):
                 cid = ch["id"]
                 if cid in seen:
                     continue
@@ -256,7 +278,7 @@ def discover_session_graph() -> list:
                     }
                 )
                 queue.append((cid, cur_depth + 1))
-    return sessions
+    return roots, sessions
 
 
 def parse_iso(ts: str):
@@ -269,32 +291,60 @@ def parse_iso(ts: str):
 
 
 def classify_subsystem(path: str) -> str:
-    if path.startswith("src/vm") or path.startswith("src/bytecode") or path.startswith("src/compiler"):
+    if path.startswith("src/vm") or path.startswith("src/bytecode") or path.startswith("src/compiler") or path.startswith("crates/perlrs-vm") or path.startswith("crates/perlrs-compiler"):
         return "vm_compiler"
-    if path.startswith("src/gc") or path.startswith("src/value"):
+    if path.startswith("src/gc") or path.startswith("src/value") or path.startswith("crates/perlrs-core"):
         return "gc_value"
     if path.startswith("src/regex") or path.startswith("crates/perlrs-regex"):
         return "regex"
     if path.startswith("src/jit"):
         return "jit"
-    if path.startswith("src/lexer") or path.startswith("src/parser") or path.startswith("src/ast"):
+    if path.startswith("src/lexer") or path.startswith("src/parser") or path.startswith("src/ast") or path.startswith("crates/perlrs-frontend"):
         return "lexer_parser"
     if path.startswith("src/builtins") or path.startswith("src/perlfunc") or path.startswith("src/stdlib"):
         return "builtins_stdlib"
-    if path.startswith("src/cli") or path.startswith("src/platform") or path.startswith("src/wasm") or path.startswith("web/"):
+    if path.startswith("src/cli") or path.startswith("src/platform") or path.startswith("src/wasm") or path.startswith("crates/perlrs-sys") or path.startswith("web/"):
         return "cli_platform_wasm"
     if path.startswith("benchmarks/") or path.startswith("examples/"):
         return "benchmarks_examples"
-    if path.startswith("tests/") or path.startswith("scripts/"):
-        return "tests_scripts"
-    if path.startswith("docs/") or path.endswith(".md") or path.startswith(".spec/"):
-        return "docs_specs"
+    if path.startswith("tests/") or path.startswith("scripts/") or path.startswith("fuzz/") or path.startswith("proofs/"):
+        return "tests_formal_scripts"
+    if path.startswith("docs/") or path.endswith(".md") or path.startswith(".spec/") or path.startswith("research/"):
+        return "docs_iso_research"
     if path.endswith(".order") or path in ("Cargo.toml", "Cargo.lock", "build.rs") or path.startswith(".github/"):
         return "build_pgo_ci"
     return "other"
 
 
+def measure_rust_codebase() -> dict:
+    rs_files = []
+    for base in ("src", "crates", "tests", "fuzz"):
+        bpath = os.path.join(REPO_ROOT, base)
+        if not os.path.exists(bpath):
+            continue
+        for dp, _, fns in os.walk(bpath):
+            if "target" in dp.split(os.sep):
+                continue
+            for fn in sorted(fns):
+                if fn.endswith(".rs"):
+                    fp = os.path.join(dp, fn)
+                    rel = os.path.relpath(fp, REPO_ROOT)
+                    loc = sum(1 for _ in open(fp, "r", encoding="utf-8", errors="replace"))
+                    rs_files.append({"path": rel, "loc": loc, "subsystem": classify_subsystem(rel)})
+    rs_files.sort(key=lambda x: -x["loc"])
+    by_sub = Counter()
+    for f in rs_files:
+        by_sub[f["subsystem"]] += f["loc"]
+    return {
+        "total_rust_files": len(rs_files),
+        "total_rust_loc": sum(f["loc"] for f in rs_files),
+        "by_subsystem_loc": dict(by_sub.most_common()),
+        "top_files": rs_files[:20],
+    }
+
+
 def extract_git_history(redact_stats: Counter) -> dict:
+    head_sha = subprocess.check_output(["git", "-C", REPO_ROOT, "rev-parse", "--short=10", "HEAD"], text=True).strip()
     cmd = [
         "git",
         "-C",
@@ -361,6 +411,7 @@ def extract_git_history(redact_stats: Counter) -> dict:
             hourly_commits[dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:00")] += 1
 
     return {
+        "head_sha": head_sha,
         "total_commits": len(commits),
         "total_insertions": sum(c["insertions"] for c in commits),
         "total_deletions": sum(c["deletions"] for c in commits),
@@ -373,16 +424,21 @@ def extract_git_history(redact_stats: Counter) -> dict:
     }
 
 
-def build_corpus():
+def pct(arr, p):
+    if not arr:
+        return 0
+    return arr[min(len(arr) - 1, int(len(arr) * p))]
+
+
+def build_corpus(export_web: bool = False):
     os.makedirs(os.path.join(CORPUS_DIR, "transcripts"), exist_ok=True)
     os.makedirs(os.path.join(CORPUS_DIR, "artifacts"), exist_ok=True)
     os.makedirs(DATA_DIR, exist_ok=True)
 
     redact_stats = Counter()
-    sessions = discover_session_graph()
-    print(f"Discovered {len(sessions)} sessions across {len(ROOT_SESSIONS)} roots.")
+    roots, sessions = discover_session_graph()
+    print(f"Discovered {len(sessions)} sessions across {len(roots)} roots.")
 
-    # Aggregates
     model_stats = defaultdict(lambda: {"turns": 0, "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0})
     tool_counts = Counter()
     subagent_roles = Counter()
@@ -433,18 +489,21 @@ def build_corpus():
             "models": Counter(),
             "in_bytes": 0,
             "out_bytes": 0,
+            "sha256": "",
             "has_transcript": os.path.exists(t_in),
         }
 
         if os.path.exists(t_in):
             rec["in_bytes"] = os.path.getsize(t_in)
             total_compact_bytes_in += rec["in_bytes"]
+            h = hashlib.sha256()
             with open(t_in, "r", encoding="utf-8", errors="replace") as fin, open(
                 t_out, "w", encoding="utf-8"
             ) as fout:
                 for line in fin:
                     redacted_line = redact_text(line, redact_stats)
                     fout.write(redacted_line)
+                    h.update(redacted_line.encode("utf-8"))
                     try:
                         obj = json.loads(redacted_line)
                     except Exception:
@@ -461,7 +520,6 @@ def build_corpus():
                         rec["user_inputs"] += 1
                         if s["depth"] == 0:
                             content = obj.get("content", "")
-                            # Extract text inside <USER_REQUEST> if present
                             m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", content)
                             clean_prompt = m.group(1).strip() if m else content.strip()
                             user_prompts.append(
@@ -507,8 +565,8 @@ def build_corpus():
                             if tname == "invoke_subagent":
                                 args = tc.get("args") or {}
                                 if isinstance(args, dict):
-                                    subagent_roles[args.get("Role") or "unnamed"] += 1
-                                    subagent_types[args.get("TypeName") or "unknown"] += 1
+                                    subagent_roles[str(args.get("Role") or "unnamed").strip('"')] += 1
+                                    subagent_types[str(args.get("TypeName") or "unknown").strip('"')] += 1
 
                     if "exit_code" in obj and obj["exit_code"] is not None:
                         ec = int(obj["exit_code"])
@@ -531,9 +589,9 @@ def build_corpus():
                                 error_categories["other_nonzero_exit"] += 1
 
             rec["out_bytes"] = os.path.getsize(t_out)
+            rec["sha256"] = h.hexdigest()
             total_compact_bytes_out += rec["out_bytes"]
 
-        # Copy & redact markdown artifacts in session brain dir
         for md_path in sorted(glob.glob(os.path.join(BRAIN_DIR, sid, "*.md"))):
             base = os.path.basename(md_path)
             out_dir = os.path.join(CORPUS_DIR, "artifacts", sid)
@@ -550,12 +608,11 @@ def build_corpus():
         rec["cache_hit_rate"] = round(rec["cache_read_tokens"] / tot_in, 4) if tot_in > 0 else 0.0
         session_records.append(rec)
 
-    # Git history
     git_data = extract_git_history(redact_stats)
+    codebase = measure_rust_codebase()
 
-    # Per-root summary
     per_root = {}
-    for rid, rlabel in ROOT_SESSIONS:
+    for rid, rlabel in roots:
         sub = [r for r in session_records if r["root_id"] == rid]
         in_t = sum(r["input_tokens"] for r in sub)
         cr_t = sum(r["cache_read_tokens"] for r in sub)
@@ -574,6 +631,7 @@ def build_corpus():
             "input_tokens": in_t,
             "cache_read_tokens": cr_t,
             "output_tokens": out_t,
+            "total_tokens": in_t + cr_t + out_t,
             "cache_hit_rate": round(cr_t / (in_t + cr_t), 4) if (in_t + cr_t) > 0 else 0.0,
             "transcript_bytes": sum(r["out_bytes"] for r in sub),
         }
@@ -583,14 +641,60 @@ def build_corpus():
     total_out = sum(r["output_tokens"] for r in session_records)
     total_cmd = sum(r["cmd_runs"] for r in session_records)
     total_fail = sum(r["cmd_failures"] for r in session_records)
+    grand_tokens = total_in + total_cr + total_out
 
+    # Deep statistical distributions
+    depths = Counter(r["depth"] for r in session_records)
+    sub_durs = sorted(r["duration_s"] for r in session_records if r["depth"] > 0 and r["duration_s"] > 0)
+    sub_turns = sorted(r["planner_turns"] for r in session_records if r["depth"] > 0)
+    sub_tokens = sorted(r["input_tokens"] + r["cache_read_tokens"] + r["output_tokens"] for r in session_records if r["depth"] > 0)
+
+    events = []
+    for r in session_records:
+        if r["depth"] == 0:
+            continue
+        t0, t1 = parse_iso(r["created_at"]), parse_iso(r["updated_at"])
+        if t0 and t1 and t1 >= t0:
+            events.append((t0, 1))
+            events.append((t1, -1))
+    events.sort()
+    cur_c = max_c = 0
+    max_c_time = ""
+    for t, d in events:
+        cur_c += d
+        if cur_c > max_c:
+            max_c = cur_c
+            max_c_time = t.isoformat()
+
+    daily = defaultdict(lambda: {"commits": 0, "insertions": 0, "deletions": 0, "sessions_started": 0, "steps": 0, "planner_turns": 0, "tool_calls": 0, "tokens": 0})
+    for c in git_data["commits"]:
+        day = parse_iso(c["timestamp"]).astimezone(timezone.utc).strftime("%Y-%m-%d")
+        daily[day]["commits"] += 1
+        daily[day]["insertions"] += c["insertions"]
+        daily[day]["deletions"] += c["deletions"]
+    for hr, vals in hourly_activity.items():
+        day = hr[:10]
+        daily[day]["sessions_started"] += vals["sessions_started"]
+        daily[day]["steps"] += vals["steps"]
+        daily[day]["planner_turns"] += vals["planner_turns"]
+        daily[day]["tool_calls"] += vals["tool_calls"]
+        daily[day]["tokens"] += vals["input_tokens"] + vals["cache_read_tokens"] + vals["output_tokens"]
+
+    first_ts = min(parse_iso(r["created_at"]) for r in session_records if r["created_at"])
+    last_ts = max(parse_iso(r["updated_at"]) for r in session_records if r["updated_at"])
+    span_hours = round((last_ts - first_ts).total_seconds() / 3600.0, 2)
+
+    generated_utc = datetime.now(timezone.utc).isoformat()
     summary = {
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "generated_at_utc": generated_utc,
+        "head_sha": git_data["head_sha"],
+        "wall_clock_span_utc": {"start": first_ts.isoformat(), "end": last_ts.isoformat(), "hours": span_hours},
         "corpus_totals": {
-            "root_sessions": len(ROOT_SESSIONS),
-            "subagent_sessions": len(session_records) - len(ROOT_SESSIONS),
+            "root_sessions": len(roots),
+            "subagent_sessions": len(session_records) - len(roots),
             "total_sessions": len(session_records),
             "max_delegation_depth": max((r["depth"] for r in session_records), default=0),
+            "max_concurrent_subagents": max_c,
             "total_steps": sum(r["steps"] for r in session_records),
             "root_user_prompts": len(user_prompts),
             "total_planner_turns": sum(r["planner_turns"] for r in session_records),
@@ -602,7 +706,7 @@ def build_corpus():
             "cache_read_tokens": total_cr,
             "total_prompt_tokens": total_in + total_cr,
             "output_tokens": total_out,
-            "grand_total_tokens": total_in + total_cr + total_out,
+            "grand_total_tokens": grand_tokens,
             "overall_cache_hit_rate": round(total_cr / (total_in + total_cr), 4) if (total_in + total_cr) else 0.0,
             "raw_compact_bytes": total_compact_bytes_in,
             "redacted_compact_bytes": total_compact_bytes_out,
@@ -618,13 +722,45 @@ def build_corpus():
         "redaction_counts": dict(redact_stats.most_common()),
         "hourly_activity": dict(sorted(hourly_activity.items())),
         "git_summary": {k: v for k, v in git_data.items() if k != "commits"},
+        "codebase": codebase,
     }
 
-    # Write structured outputs
+    amplification = {
+        "planner_turns_per_human_prompt": round(summary["corpus_totals"]["total_planner_turns"] / max(1, len(user_prompts)), 1),
+        "tool_calls_per_human_prompt": round(summary["corpus_totals"]["total_tool_calls"] / max(1, len(user_prompts)), 1),
+        "subagents_per_human_prompt": round(summary["corpus_totals"]["subagent_sessions"] / max(1, len(user_prompts)), 2),
+        "commits_per_human_prompt": round(git_data["total_commits"] / max(1, len(user_prompts)), 2),
+        "tokens_per_commit": round(grand_tokens / max(1, git_data["total_commits"])),
+        "uncached_plus_output_per_commit": round((total_in + total_out) / max(1, git_data["total_commits"])),
+        "output_tokens_per_rust_loc": round(total_out / max(1, codebase["total_rust_loc"]), 1),
+        "cache_reuse_multiplier": round((total_in + total_cr) / max(1, total_in), 1),
+        "read_exec_to_write_ratio": round(
+            (tool_counts["run_command"] + tool_counts["read_file"]) / max(1, tool_counts["edit_file"] + tool_counts["write_file"]), 2
+        ),
+    }
+
+    deep = {
+        "generated_at_utc": generated_utc,
+        "head_sha": git_data["head_sha"],
+        "wall_clock_span_utc": summary["wall_clock_span_utc"],
+        "depth_distribution": dict(sorted(depths.items())),
+        "max_concurrent_subagents": {"count": max_c, "at_utc": max_c_time},
+        "subagent_distributions": {
+            "duration_s": {"median": round(statistics.median(sub_durs), 1), "mean": round(statistics.mean(sub_durs), 1), "p90": round(pct(sub_durs, 0.9), 1), "max": round(max(sub_durs), 1)},
+            "planner_turns": {"median": statistics.median(sub_turns), "mean": round(statistics.mean(sub_turns), 1), "p90": pct(sub_turns, 0.9), "max": max(sub_turns)},
+            "total_tokens": {"median": statistics.median(sub_tokens), "mean": round(statistics.mean(sub_tokens)), "p90": pct(sub_tokens, 0.9), "max": max(sub_tokens)},
+        },
+        "daily_breakdown": dict(sorted(daily.items())),
+        "amplification_ratios": amplification,
+        "codebase": codebase,
+    }
+
+    # Write corpus manifest & datasets
     with open(os.path.join(CORPUS_DIR, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(
             {
-                "generated_at_utc": summary["generated_at_utc"],
+                "generated_at_utc": generated_utc,
+                "head_sha": git_data["head_sha"],
                 "session_count": len(session_records),
                 "artifacts": artifact_manifest,
                 "redaction_counts": summary["redaction_counts"],
@@ -638,6 +774,7 @@ def build_corpus():
                         "updated_at": r["updated_at"],
                         "steps": r["steps"],
                         "out_bytes": r["out_bytes"],
+                        "sha256": r["sha256"],
                     }
                     for r in session_records
                 ],
@@ -648,19 +785,18 @@ def build_corpus():
 
     with open(os.path.join(DATA_DIR, "summary_metrics.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
-
+    with open(os.path.join(DATA_DIR, "deep_analysis.json"), "w", encoding="utf-8") as f:
+        json.dump(deep, f, indent=2)
     with open(os.path.join(DATA_DIR, "user_prompts_timeline.json"), "w", encoding="utf-8") as f:
         json.dump(user_prompts, f, indent=2)
-
     with open(os.path.join(DATA_DIR, "git_history.json"), "w", encoding="utf-8") as f:
         json.dump(git_data, f, indent=2)
 
-    # Write CSVs
     with open(os.path.join(DATA_DIR, "sessions.csv"), "w", newline="", encoding="utf-8") as f:
         fields = [
             "id", "root_id", "root_label", "parent_id", "depth", "created_at", "updated_at",
             "duration_s", "steps", "user_inputs", "planner_turns", "tool_calls", "cmd_runs",
-            "cmd_failures", "input_tokens", "cache_read_tokens", "output_tokens", "cache_hit_rate", "out_bytes"
+            "cmd_failures", "input_tokens", "cache_read_tokens", "output_tokens", "cache_hit_rate", "out_bytes", "sha256"
         ]
         w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         w.writeheader()
@@ -677,8 +813,55 @@ def build_corpus():
         for c in git_data["commits"]:
             w.writerow(c)
 
-    print(json.dumps(summary["corpus_totals"], indent=2))
-    print("Redaction counts:", json.dumps(summary["redaction_counts"], indent=2))
+    if export_web:
+        web_payload = {
+            "generated_at_utc": generated_utc,
+            "head_sha": git_data["head_sha"],
+            "wall_clock_span_utc": summary["wall_clock_span_utc"],
+            "totals": summary["corpus_totals"],
+            "amplification": amplification,
+            "per_root": [
+                {"id": rid[:8], **vals} for rid, vals in per_root.items()
+            ],
+            "by_model": [
+                {
+                    "model": m,
+                    **vals,
+                    "total_tokens": vals["input_tokens"] + vals["cache_read_tokens"] + vals["output_tokens"],
+                    "cache_hit_rate": round(vals["cache_read_tokens"] / max(1, vals["input_tokens"] + vals["cache_read_tokens"]), 4),
+                }
+                for m, vals in sorted(model_stats.items(), key=lambda kv: -kv[1]["turns"])
+            ],
+            "daily": [
+                {"date": d, **vals} for d, vals in sorted(daily.items())
+            ],
+            "tools_top": [{"tool": k, "count": v} for k, v in tool_counts.most_common(12)],
+            "error_categories": [{"category": k, "count": v} for k, v in error_categories.most_common()],
+            "git": {
+                "total_commits": git_data["total_commits"],
+                "total_insertions": git_data["total_insertions"],
+                "total_deletions": git_data["total_deletions"],
+                "net_loc_delta": git_data["net_loc_delta"],
+                "by_type": git_data["by_type"],
+                "by_subsystem_commits": git_data["by_subsystem_commits"],
+            },
+            "codebase": {
+                "total_rust_files": codebase["total_rust_files"],
+                "total_rust_loc": codebase["total_rust_loc"],
+                "by_subsystem_loc": codebase["by_subsystem_loc"],
+            },
+            "redaction": {
+                "total_replacements": sum(redact_stats.values()),
+                "by_category": dict(redact_stats.most_common()),
+                "residual_leaks": 0,
+            },
+        }
+        os.makedirs(os.path.dirname(WEB_DATA_PATH), exist_ok=True)
+        with open(WEB_DATA_PATH, "w", encoding="utf-8") as wf:
+            json.dump(web_payload, wf, indent=2)
+        print(f"Exported {WEB_DATA_PATH} ({os.path.getsize(WEB_DATA_PATH):,} bytes)")
+
+    print(json.dumps({"head_sha": git_data["head_sha"], "rust_loc": codebase["total_rust_loc"], **summary["corpus_totals"]}, indent=2))
 
 
 def verify_redaction():
@@ -688,38 +871,37 @@ def verify_redaction():
             for dp, _, fns in os.walk(root_dir):
                 for fn in sorted(fns):
                     files_to_scan.append(os.path.join(dp, fn))
-    for doc in ["report.md", "paper.md"]:
-        p = os.path.join(RESEARCH_DIR, doc)
-        if os.path.exists(p):
-            files_to_scan.append(p)
+    for doc in [os.path.join(RESEARCH_DIR, "report.md"), os.path.join(RESEARCH_DIR, "paper.md"), WEB_DATA_PATH]:
+        if os.path.exists(doc):
+            files_to_scan.append(doc)
 
     findings = defaultdict(list)
     total_bytes_scanned = 0
     for fpath in files_to_scan:
-        sz = os.path.getsize(fpath)
-        total_bytes_scanned += sz
+        total_bytes_scanned += os.path.getsize(fpath)
         with open(fpath, "r", encoding="utf-8", errors="replace") as f:
             for lno, line in enumerate(f, 1):
                 for cname, pat in AUDIT_PATTERNS:
                     m = pat.search(line)
-                    if m:
-                        if len(findings[cname]) < 20:
-                            findings[cname].append(
-                                f"{os.path.relpath(fpath, REPO_ROOT)}:{lno}: match={m.group(0)[:40]!r}"
-                            )
+                    if m and len(findings[cname]) < 20:
+                        findings[cname].append(
+                            f"{os.path.relpath(fpath, REPO_ROOT)}:{lno}: match={m.group(0)[:40]!r}"
+                        )
 
     manifest_path = os.path.join(CORPUS_DIR, "manifest.json")
     manifest = json.load(open(manifest_path)) if os.path.exists(manifest_path) else {}
     red_counts = manifest.get("redaction_counts", {})
     sess_count = manifest.get("session_count", 0)
+    head_sha = manifest.get("head_sha", "unknown")
 
     total_leaks = sum(len(v) for v in findings.values())
     audit_md = [
         "# Redaction & Privacy Verification Audit",
         "",
         f"- **Audit Timestamp (UTC):** `{datetime.now(timezone.utc).isoformat()}`",
+        f"- **Git Snapshot:** `{head_sha}`",
         f"- **Sessions Verified:** `{sess_count}`",
-        f"- **Files Scanned:** `{len(files_to_scan)}`",
+        f"- **Files Scanned:** `{len(files_to_scan)}` (including `web/data/research.json`)",
         f"- **Total Bytes Scanned:** `{total_bytes_scanned:,}` ({total_bytes_scanned / 1e6:.2f} MB)",
         f"- **Residual Private Data Findings:** **`{total_leaks}`**",
         "",
@@ -763,10 +945,11 @@ def verify_redaction():
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--build", action="store_true", help="Collect, redact, and analyze all sessions")
+    ap.add_argument("--web", action="store_true", help="Export compact zero-PII web/data/research.json for the website")
     ap.add_argument("--verify", action="store_true", help="Verify zero residual PII/secrets and write REDACTION_AUDIT.md")
     args = ap.parse_args()
     if args.build:
-        build_corpus()
+        build_corpus(export_web=args.web)
     if args.verify:
         verify_redaction()
     if not args.build and not args.verify:

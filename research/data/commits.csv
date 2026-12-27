@@ -5,7 +5,7 @@ hash,timestamp,type,scope,primary_subsystem,files_changed,insertions,deletions,c
 cabe5730b0,2026-12-23T17:18:43-03:00,chore,web,cli_platform_wasm,3,18,16,36850,"chore(web): resolve worker/wasm URLs cleanly, drop HEAD fetch, add favicon & OG tags"
 bcfa6a77e4,2026-12-23T17:26:26-03:00,chore,,build_pgo_ci,11,536,7,37379,"chore: add MIT license, CI/release workflows, docs, and wasm verifier for v0.1.0"
 7dfa51b9e8,2026-12-23T17:49:03-03:00,chore,ci,build_pgo_ci,2,3,3,37379,chore(ci): use macos-15-intel for x86_64 macOS CI and release builds
-ddcb170ac4,2026-12-23T17:55:44-03:00,test,differential,tests_scripts,1,2,2,37379,test(differential): use core JSON::PP instead of CPAN JSON
+ddcb170ac4,2026-12-23T17:55:44-03:00,test,differential,tests_formal_scripts,1,2,2,37379,test(differential): use core JSON::PP instead of CPAN JSON
 dcf7844a03,2026-12-24T08:00:45-03:00,feat,,vm_compiler,53,38937,5477,70839,"feat: release perlrs v0.2.0 — M1 100%, 25/25 stress suite, C3 MRO, POSIX IPC & security hardening"
 2e57b4de2c,2026-12-24T08:14:51-03:00,chore,release,build_pgo_ci,1,1,1,70839,chore(release): switch aarch64-apple-darwin runner from macos-14 to macos-15
 9e0d4d251d,2026-12-24T08:39:43-03:00,chore,web,cli_platform_wasm,3,70,67,70842,chore(web): apply lexicon-matrix PERLDOC cleanup and fix stale metrics/blurbs
@@ -18,7 +18,7 @@ c85bd33f56,2026-12-24T13:38:37-03:00,other,,vm_compiler,27,5274,548,100110,"Expa
 c6ce3a5e0c,2026-12-24T17:35:37-03:00,feat,"runtime,regex,examples",regex,30,11391,1128,115681,"feat(runtime,regex,examples): 100% perlfunc.pod (249/249), 100% re_tests (1440/1440), 100% examples VM/BuiltinId coverage, and 06-sysmon"
 4ca298609a,2026-12-24T20:22:33-03:00,perf,"vm,compiler,jit,regex",vm_compiler,17,2369,1757,116293,"perf(vm,compiler,jit,regex): achieve zero-loss benchmarks across all 125 workloads vs perl v5.34.1"
 397855f428,2026-12-24T22:21:55-03:00,feat,"benchmarks,vm,gc",vm_compiler,37,8242,787,123748,"feat(benchmarks,vm,gc): add 15 hardcore pure-Perl benchmarks, 50 one-liners, and eliminate GC/substr/sub-call cliffs"
-7b545f26e7,2026-12-24T22:24:26-03:00,chore,"ci,docs",docs_specs,6,27,14,123761,"chore(ci,docs): update CI WASM job label to 50 one-liners, changelog, and benchmark suite naming"
+7b545f26e7,2026-12-24T22:24:26-03:00,chore,"ci,docs",docs_iso_research,6,27,14,123761,"chore(ci,docs): update CI WASM job label to 50 one-liners, changelog, and benchmark suite naming"
 8918f465ba,2026-12-24T22:30:45-03:00,chore,release,vm_compiler,11,47,29,123779,"chore(release): prepare perlrs v0.4.0 (hardcore suite, 50 one-liners, 100% perlfunc & re_tests, WASM)"
 5b0970c541,2026-12-24T23:50:33-03:00,other,,vm_compiler,14,1322,187,124914,"Expand Perl 5 t/ parity to 189/517 active (0 crashes, 1440/1440 re_tests)"
 f98f64d5a6,2026-12-25T00:17:07-03:00,other,,vm_compiler,8,1293,136,126071,"Push Perl 5 t/ parity past 206/517 active (+17 files, 313/517 non-fail)"
@@ -37,7 +37,7 @@ a71021625b,2026-12-25T17:36:01-03:00,other,,benchmarks_examples,534,26967,1538,1
 a668508392,2026-12-25T21:59:19-03:00,feat,perlrs,vm_compiler,23,21576,5829,185171,"feat(perlrs): Wave 2 Round 3 — 364/517 parity (+23), 0 false skips, TZ NUL safety, RSS layout & heap tuning"
 d13f1ba07b,2026-12-26T00:53:21-03:00,other,,vm_compiler,20,12325,1644,195852,"Wave 2 Round 4: 375/517 t/ parity (+11), SvREADONLY/lvalue/threads isolation, Mach-O RSS & regex_vm Unicode scripts"
 fe5aad56ec,2026-12-26T01:12:44-03:00,fix,r5-base,vm_compiler,11,131,91,195892,"fix(r5-base): restore regex Unicode tables (GAP-12), widen const pool to u32, fix GAP-13 & GAP-14"
-cc3293fff7,2026-12-26T01:20:30-03:00,test,r5,tests_scripts,1,50,0,195942,"test(r5): add differential regression tests for GAP-12, GAP-13, and GAP-14"
+cc3293fff7,2026-12-26T01:20:30-03:00,test,r5,tests_formal_scripts,1,50,0,195942,"test(r5): add differential regression tests for GAP-12, GAP-13, and GAP-14"
 91d9d46c08,2026-12-26T01:23:18-03:00,fix,r5-lane7,cli_platform_wasm,1,206,49,196099,"fix(r5-lane7): cli run/switches, switchd-78586, switchd, runenv, fresh_perl"
 c58aea859f,2026-12-26T01:24:55-03:00,fix,r5-lane10,builtins_stdlib,2,117,56,196160,"fix(r5-lane10): value/perlfunc_ext inc, 64bitint, form_scope, write, bop"
 84ebc63239,2026-12-26T01:26:04-03:00,fix,r5-lane1,lexer_parser,1,490,23,196627,"fix(r5-lane1): lexer charnames, op/lex, uni/parser, uni/variables, op/lc"
@@ -49,7 +49,7 @@ bca9967396,2026-12-26T01:28:41-03:00,fix,r5-lane3,builtins_stdlib,1,840,84,19829
 0ed0c3bf02,2026-12-26T01:32:29-03:00,fix,r5-lane6,vm_compiler,2,456,29,200963,"fix(r5-lane6): vm/gc GAP-06 lvalue tied/keys, inccode-tie, require, range, runlevel, switches"
 ab33c71c63,2026-12-26T01:34:52-03:00,fix,r5-polish,lexer_parser,1,32,2,200993,fix(r5-polish): wire :shared variable attr and require version override dispatch
 50edbc5194,2026-12-26T01:34:34-03:00,fix,r5-lane8,regex,1,2303,201,203095,"fix(r5-lane8): regex_vm uniprops, UAX29/14 boundaries, and /a flag"
-13755f653f,2026-12-26T01:49:52-03:00,fix,r5-polish,tests_scripts,3,83,1,203177,"fix(r5-polish): v-string require override dualvar, ts_lock unshared croak, R5 differential test"
+13755f653f,2026-12-26T01:49:52-03:00,fix,r5-polish,tests_formal_scripts,3,83,1,203177,"fix(r5-polish): v-string require override dualvar, ts_lock unshared croak, R5 differential test"
 10b5003d47,2026-12-26T03:53:16-03:00,feat,r5,vm_compiler,14,6230,3830,205577,"feat(r5): native Perl 5.34.1 Unicode 13.0 unidata tables (__TEXT,__const_uni) & Mach-O RSS layout"
 0ea573abd1,2026-12-26T04:06:55-03:00,fix,r5,vm_compiler,6,102,5,205674,fix(r5): resolve 7 parity regressions (chdir/chr/hash/numconvert/reset/reg_fold/lex_utf8) and 1440/1440 re_tests
 d83e6b1b77,2026-12-26T04:19:26-03:00,perf,r5,vm_compiler,3,59,28,205705,perf(r5): isolate cold helpers and align preprocess_perl_pattern in __text_regex for 25/25 Stress RSS
@@ -65,7 +65,7 @@ a96f1d4de2,2026-12-26T05:01:38-03:00,fix,r6-lane3,builtins_stdlib,1,467,49,20745
 5a91350521,2026-12-26T05:03:58-03:00,compiler,,vm_compiler,1,1009,64,210921,"compiler: R6 Lane 4 - decl-refs/hashassign/aassign 100% pass, lvref +25, do FREETMPS, GAP-04 lock guard"
 40c3a00bc0,2026-12-26T05:05:02-03:00,parser,,lexer_parser,1,819,26,211714,"parser: fix GAP-16 eval __PACKAGE__ attrs, proto checks/warnings, binding LHS, switch when, sort CORE::"
 f7782940b5,2026-12-26T05:06:31-03:00,other,,vm_compiler,1,647,55,212306,"R6 Lane 6 (VM): 100% comp/require, comp/retainedlines, run/switches + range/pos/runlevel/require_errors/subst parity"
-016ec5fbee,2026-12-26T05:07:57-03:00,test,r6,tests_scripts,2,208,3,212511,test(r6): add Round 6 GAP-04/15/16/17 differential suite and guard state var attr init once
+016ec5fbee,2026-12-26T05:07:57-03:00,test,r6,tests_formal_scripts,2,208,3,212511,test(r6): add Round 6 GAP-04/15/16/17 differential suite and guard state var attr init once
 ed14fa916e,2026-12-26T06:16:08-03:00,other,,vm_compiler,22,22350,21911,212950,"perf+fix: split perlrs-vm/perlrs-vm-hot, isolate text sections, add sort fast path, fix R6 regressions"
 c8cf013989,2026-12-26T06:31:16-03:00,perf,,vm_compiler,4,2286,2057,213179,perf: move hot frame/match/list/builtin paths to perlrs-vm-hot (opt-level=2) and skip unused match-var saves
 798fe21b83,2026-12-26T06:33:29-03:00,perf,,build_pgo_ci,1,1,1,213179,perf: tune perlrs-vm-hot to opt-level=s so __text_hot stays under 12 pages for 50/50 Core 50 RSS
@@ -80,7 +80,7 @@ d20077ed01,2026-12-26T07:18:00-03:00,other,,builtins_stdlib,1,134,22,214735,R7 L
 53ed25ffc8,2026-12-26T07:18:01-03:00,other,,regex,2,827,145,217506,"regex-vm/unidata: EXT_UTF8 sentinel decoding, _Perl_IDStart/_Perl_IDCont, and runtime /d charset mode"
 8591be68e3,2026-12-26T07:18:01-03:00,other,,regex,1,1191,58,218639,regex_engine: pure static (??{})/noop/cond folding + deprecated uniprop & strict POSIX range helpers
 01ff69fcb9,2026-12-26T07:18:01-03:00,fix,"value,perlfunc_ext",builtins_stdlib,2,236,80,218795,"fix(value,perlfunc_ext): 64-bit NV/IV/UV & WeakRef coercions, ASCII ws, Latin-1 crypt, and formline parity"
-671fcec1fb,2026-12-26T07:24:05-03:00,feat,r7,tests_scripts,6,183,21,218957,"feat(r7): wire GAP-20 re/strict, deprecated uniprop warnings, EXT_UTF8 escapes, IndexDelete list & consolidated R7 tests"
+671fcec1fb,2026-12-26T07:24:05-03:00,feat,r7,tests_formal_scripts,6,183,21,218957,"feat(r7): wire GAP-20 re/strict, deprecated uniprop warnings, EXT_UTF8 escapes, IndexDelete list & consolidated R7 tests"
 38bc877c73,2026-12-26T07:44:27-03:00,fix,builtins,builtins_stdlib,1,241,14,219184,"fix(builtins): tie AUTOLOAD, pack/unpack 'w' bigints/floats, unpack use-bytes, and __text_cold hygiene"
 3d7a184ab8,2026-12-26T07:44:27-03:00,fix,compiler,vm_compiler,1,196,62,219318,fix(compiler): preserve undefined stub semantics for prototyped SubDecl and cold-section hygiene
 dbf57aaa1f,2026-12-26T07:44:27-03:00,lexer,,lexer_parser,1,311,127,219502,"lexer: stat/lstat _, script_run charnames, Perl 5.30 $#/$* croaks, 64-bit UV literals & __text_cold hygiene"
@@ -111,7 +111,7 @@ e81b462c61,2026-12-26T08:38:45-03:00,fix,vm,vm_compiler,1,2530,253,228710,"fix(v
 dde8da311d,2026-12-26T08:53:02-03:00,feat,regex,regex,2,1152,84,233624,"feat(regex): R9 Lane 7 last_closed_capture ($^N), regmark/regerror, and reg_mesg.t strict fixes"
 223f72542c,2026-12-26T08:55:04-03:00,fix,gc,gc_value,1,62,18,233668,fix(gc): preserve raw invalid UTF-8 bytes as 0xDC80..=0xDCFF sentinels on :utf8 reads (t/io/utf8.t 62/62)
 359c528484,2026-12-26T09:01:10-03:00,other,,builtins_stdlib,1,905,161,234412,"R9 Lane 2: builtins parity (croak, tie, lexsub proto, write, pack/unpack + R8 regression fixes)"
-be3af19c94,2026-12-26T09:05:31-03:00,chore,parity,tests_scripts,1,4,2,234414,chore(parity): raise per-file sweep timeout to 35s for 9s-sleep io/through.t and 38k-eval uniprops
+be3af19c94,2026-12-26T09:05:31-03:00,chore,parity,tests_formal_scripts,1,4,2,234414,chore(parity): raise per-file sweep timeout to 35s for 9s-sleep io/through.t and 38k-eval uniprops
 9f1957fa2e,2026-12-26T09:06:22-03:00,feat,r9-lane8,lexer_parser,2,1061,89,235386,"feat(r9-lane8): frontend parity (proto 100%, base/lex 100%, croak +36, lexsub/sub/tie/fresh_perl/uni)"
 ad38ddc3de,2026-12-26T09:07:44-03:00,fix,compiler,vm_compiler,1,1549,82,236853,"fix(compiler): R9 Lane 1 compiler parity (+4,490+ tests: pack ^R, strict utf8/F, eval_env, const-optree, ref/pos/bytes, ^N, croaks, stat -t, R8 regression fixes)"
 5a72cd0319,2026-12-26T09:08:57-03:00,fix,compiler,vm_compiler,2,4,3,236854,fix(compiler): separate warn_flags::AMBIGUOUS (1<<25) from REGEXP (1<<24) and remove legacy INC local guard
@@ -119,7 +119,7 @@ a28a417b79,2026-12-26T09:12:42-03:00,fix,vm_hot,vm_compiler,1,8,2,236860,fix(vm_
 9f5eeeab42,2026-12-26T09:13:11-03:00,feat,bytecode,vm_compiler,1,9,3,236866,"feat(bytecode): add warn_flags DIGIT, REGEX_SETS_OFF, UNIPROP_WILDCARDS_OFF for regex compile warnings"
 6e31212dd7,2026-12-26T09:18:07-03:00,feat,bytecode,vm_compiler,1,4,1,236869,feat(bytecode): add warn_flags IMPRECISION and IMPRECISION_OFF for op/inc.t
 3abb9b5406,2026-12-26T09:17:06-03:00,feat,r9-lane5,builtins_stdlib,3,1838,170,238537,"feat(r9-lane5): GAP-04 user-prop expansion hook, thread deadlock fixes, and stdlib/CLI parity"
-6657a599c8,2026-12-26T09:20:55-03:00,test,differential,tests_scripts,1,68,0,238605,test(differential): add wave2_round8_r9_parity_and_regressions covering R8/R9 parity fixes
+6657a599c8,2026-12-26T09:20:55-03:00,test,differential,tests_formal_scripts,1,68,0,238605,test(differential): add wave2_round8_r9_parity_and_regressions covering R8/R9 parity fixes
 e8d8e031d9,2026-12-26T09:23:06-03:00,fix,vm_hot,vm_compiler,1,17,9,238613,fix(vm_hot): bail on env_hash_id writes (op/magic.t %ENV) and hash LvalueElem reads (op/lvref.t)
 869bdf0822,2026-12-26T09:31:58-03:00,fix,vm,vm_compiler,1,1180,236,239557,"fix(vm): R9 Lane 3 VM parity, R8 regressions, abigail hang, and fold_grind_d/alpha_assertions/form_scope/overload full passes"
 5c2886d830,2026-12-26T09:32:23-03:00,feat,r10-lane8,lexer_parser,2,366,24,239899,"feat(r10-lane8): frontend parser/lexer polish (coresubs +259, tr +34, smartmatch +3, use 100%, parser +2, local +1, croak/uni diag)"
@@ -138,11 +138,11 @@ cbf354db9f,2026-12-26T10:07:45-03:00,feat,vm,vm_compiler,1,1159,242,247845,"feat
 227433b3eb,2026-12-26T10:11:02-03:00,feat,builtins,builtins_stdlib,1,1200,210,248835,"feat(builtins): R11 Lane 2 CORE::* dispatch parity, pack %65c* 100%, chdir/tie/write/croak fixes"
 698304b9cc,2026-12-26T10:15:17-03:00,other,,regex,1,2157,0,250992,regex_engine: implement full Perl 5 re/anyof.t debug node formatter (1185/1185)
 f3f648ca19,2026-12-26T10:15:38-03:00,cli,,cli_platform_wasm,1,58,9,251041,cli: fix exists/delete croak footer and raw Latin-1 decoding on '-' stdin
-7264c4c386,2026-12-26T10:20:51-03:00,feat,stdlib,other,2,46,0,251087,feat(stdlib): expose Filter::Util::Call StdlibHooks to perlrs-vm for op/incfilter.t
+7264c4c386,2026-12-26T10:20:51-03:00,feat,stdlib,vm_compiler,2,46,0,251087,feat(stdlib): expose Filter::Util::Call StdlibHooks to perlrs-vm for op/incfilter.t
 6e7b37084e,2026-12-26T10:20:49-03:00,fix,compiler,vm_compiler,1,313,63,251337,"fix(compiler): R11 Lane 1 final polish (comp/use, op/closure, op/eval, mro/*_utf8, op/my, op/bop, op/substr, op/lvref, op/lexsub, lib/croak, warnings)"
 81e0671552,2026-12-26T10:22:17-03:00,gc,,gc_value,1,49,18,251368,gc: default non-:utf8 I/O handles to raw 1-byte octet decoding
 8230ed9ca2,2026-12-26T10:25:11-03:00,feat,regex,regex,1,87,0,251455,feat(regex): add check_paren_nesting_limit for ^RE_COMPILE_RECURSION_LIMIT (lib/croak #98)
-b973d2d58e,2026-12-26T10:31:20-03:00,test,differential,tests_scripts,1,85,0,251540,test(differential): add wave2_round9_r10_r12_parity_and_regressions (83/83)
+b973d2d58e,2026-12-26T10:31:20-03:00,test,differential,tests_formal_scripts,1,85,0,251540,test(differential): add wave2_round9_r10_r12_parity_and_regressions (83/83)
 f5744ee814,2026-12-26T10:37:23-03:00,fix,stdlib,builtins_stdlib,1,22,0,251562,fix(stdlib): tie %! to Errno and preserve $! on load (op/magic.t #108)
 af9292c89d,2026-12-26T10:37:25-03:00,feat,builtins,builtins_stdlib,1,485,78,251969,feat(builtins): R12 Lane 2B final-tail parity (+229 tests: coreamp/coresubs/write/bop/substr)
 0fb189c69c,2026-12-26T10:37:55-03:00,frontend,,lexer_parser,2,485,22,252432,"frontend: R12 Lane 8B final-tail parity (tr utf8 croak, attrs 100%, our @a->{0}, lexsub #line, lock arity, new {})"
@@ -161,24 +161,24 @@ d4992e1923,2026-12-26T11:11:57-03:00,fix,compiler,vm_compiler,1,708,183,254481,"
 eb0bd2eec1,2026-12-26T11:37:55-03:00,other,,builtins_stdlib,3,690,84,256757,"R13 Lane 5: CLI -T/-M startup, constant->import, Scalar::Util, Filter::Util::Call & pkg constant parsing"
 23a10c721c,2026-12-26T11:45:22-03:00,feat,builtins,builtins_stdlib,1,163,32,256888,feat(builtins): R13 Lane 2E coreamp lvalue substr/vec/not/select/write & write.t FH key gen
 867f6cd0b2,2026-12-26T11:47:07-03:00,fix,compiler,vm_compiler,1,1051,71,257868,"fix(compiler): R13 Lane 1D lvref 100%, lexsub +21, sub +3, goto +1, uni/goto 100%"
-4bf699ac46,2026-12-26T11:51:37-03:00,test,differential,tests_scripts,1,68,0,257936,"test(differential): add R13 parity milestone regression tests (lvref, uni/goto, coreamp, grep alias, constant)"
+4bf699ac46,2026-12-26T11:51:37-03:00,test,differential,tests_formal_scripts,1,68,0,257936,"test(differential): add R13 parity milestone regression tests (lvref, uni/goto, coreamp, grep alias, constant)"
 d25880bc9d,2026-12-26T11:55:39-03:00,feat,vm,vm_compiler,1,1062,86,258912,"feat(vm): R13 Lane 3D final-tail sweep (kvaslice/kvhslice/coresubs 100%, magic #151, blocks #9-18, goto #70-77, local #253-256, ref #75-76, tie #75, gv #264, taint +100)"
 72d0ba7035,2026-12-26T12:02:08-03:00,feat,builtins,builtins_stdlib,1,299,22,259189,"feat(builtins): R14 Lane 2F csh glob, core_sub_undef singleton, lexsub caller, pos/ref lvalue"
 9a4ce7470c,2026-12-26T12:04:58-03:00,feat,"parser,stdlib",lexer_parser,2,302,27,259464,"feat(parser,stdlib): R14 Lane 5B require/File::Spec::Functions, user-prop taint, readonly constants, main globs, tie diag"
 e14de5f998,2026-12-26T12:08:07-03:00,other,,vm_compiler,1,1280,36,260708,"vm_hot: fix taint propagation, gmagic/return/delete copy, tie FETCH, sub ref identity, and foreach local $_"
 5eb118c4e3,2026-12-26T12:09:29-03:00,fix,compiler,vm_compiler,1,768,89,261387,"fix(compiler): R14 Lane 1E write +32, local 100%, taint +13, gmagic +11, coreamp +5, sort +3"
-bc05cb6d1b,2026-12-26T12:21:11-03:00,test,differential,tests_scripts,1,55,0,261442,"test(differential): add R14 parity milestone regression tests (vec, readonly const, local tie, kvaslice, glob, coresubs)"
+bc05cb6d1b,2026-12-26T12:21:11-03:00,test,differential,tests_formal_scripts,1,55,0,261442,"test(differential): add R14 parity milestone regression tests (vec, readonly const, local tie, kvaslice, glob, coresubs)"
 6567cd4303,2026-12-26T12:23:17-03:00,builtins,,builtins_stdlib,1,272,81,261633,"builtins: Perl 5 pp_leavewrite pagination, tied each/scalar/untie parity, and CORE::undef(*_)"
 e264f562f7,2026-12-26T12:26:31-03:00,feat,vm,vm_compiler,1,732,110,262255,"feat(vm): R14 Lane 3E final 100% unlock sweep (bop 100%, sub 100% non-TODO, goto 100% VM, write #570 + ^L, method 160/162, coreamp +23, taint +54 -> 1045/1054, sort +3, lexsub #72/#135, tie CLEAR)"
 1eba556094,2026-12-26T12:35:47-03:00,fix,"parser,stdlib,cli",lexer_parser,3,451,68,262638,"fix(parser,stdlib,cli): R14 Lane 5C incfilter 100% (+3), gv +2, fresh_perl +2, taint +2, write +1, lexsub +1"
 dfd87f2361,2026-12-26T12:36:23-03:00,fix,compiler,vm_compiler,1,446,101,262983,"fix(compiler): R14 Lane 1F P0 regressions 100% + gv +5, tie +3, coreamp -23, sort/write/method/uni-gv"
 8daf7409fc,2026-12-26T12:41:40-03:00,perf,vm_hot,vm_compiler,1,2130,1915,263198,"perf(vm_hot): compact __text_hot by -27.6 KB (192,096 -> 164,524 B) for GAP-19 opt-level=2 prep"
-98324bd3fa,2026-12-26T12:50:23-03:00,test,differential,tests_scripts,1,88,0,263286,"test(differential): lock R14b milestones (write, bop, incfilter, P0 regressions)"
+98324bd3fa,2026-12-26T12:50:23-03:00,test,differential,tests_formal_scripts,1,88,0,263286,"test(differential): lock R14b milestones (write, bop, incfilter, P0 regressions)"
 7efaaebb41,2026-12-26T12:54:34-03:00,compiler,,vm_compiler,1,370,66,263590,"compiler: per-anon-closure lexsub cloning, tied-hash scalar/bool dispatch, and sub *_{ARRAY} args ref"
 8b7a1014fe,2026-12-26T12:56:51-03:00,other,,builtins_stdlib,2,406,47,263949,"R14 Lane 5D: parser/stdlib fixes for sort(fn(x)), overload qr, eval 10-err recovery, tied utf8, constant glob"
 8c6646c40c,2026-12-26T12:58:33-03:00,feat,vm,vm_compiler,1,1239,166,265022,"feat(vm): R14 Lane 3F coreamp 100%, method 100% VM, ref 100% VM, gv 280/283, uni/gv 205/206, sort 198/204, lexsub qr overload, fresh_perl DESTROY (+73 tests, +0 B hot)"
 6a3f8ec428,2026-12-26T13:01:59-03:00,builtins,,builtins_stdlib,1,226,66,265182,"builtins: preserve lvalue tie constructors, guard active-sub CORE::undef, tighten tied array & prototype handling"
-c51c468511,2026-12-26T13:06:10-03:00,test,differential,tests_scripts,1,75,0,265257,"test(differential): lock R15 milestones (coreamp/method 100%, gv PCS, sort, tied hash SCALAR)"
+c51c468511,2026-12-26T13:06:10-03:00,test,differential,tests_formal_scripts,1,75,0,265257,"test(differential): lock R15 milestones (coreamp/method 100%, gv PCS, sort, tied hash SCALAR)"
 fdd683ee01,2026-12-26T13:09:01-03:00,fix,"parser,compiler",vm_compiler,2,285,27,265515,"fix(parser,compiler): R15 Lane 1H tie #41/#87 and lexsub state-vs-my #46-#48/#112"
 a4faccc1c3,2026-12-26T13:20:58-03:00,builtins,,builtins_stdlib,1,561,110,265966,builtins: harden math/atan2/readline overload dispatch and tied $_ single-FETCH
 9d387e89ee,2026-12-26T13:27:45-03:00,feat,vm,vm_compiler,1,1155,132,266989,"feat(vm): R15 Lane 3G final 15 VM assertions (gv/uni-gv/sort 100%, lexsub #147, fresh_perl #74/#76, tie #28/#45/#70/#78/#79/#85, +0 B hot)"
@@ -187,7 +187,7 @@ aba7ad13d0,2026-12-26T13:31:59-03:00,feat,core,vm_compiler,6,24,0,267145,"feat(c
 f74775ff6f,2026-12-26T13:40:19-03:00,feat,"frontend,cli",lexer_parser,3,84,13,267216,"feat(frontend,cli): emit TokenKind::VStr/ExprKind::VStr, fix ::sub LIST in eval, enable CLI debugger single-step"
 0bc4a4674b,2026-12-26T13:47:18-03:00,feat,compiler,vm_compiler,1,414,51,267579,"feat(compiler): complete VStr compilation, Op::DebugLine emission, and op/ref.t temp-reg/LIFO fixes"
 37b67ebdeb,2026-12-26T13:58:04-03:00,feat,vm,vm_compiler,2,961,61,268479,"feat(vm): complete debugger hooks (DebugLine/DB::DB/DB::sub/DB::goto/^P&0x100), lexsub AUTOLOAD, gv_downgrade, and LoadVStr"
-bc30a3e6b9,2026-12-26T14:06:10-03:00,fix,"debugger,wasm",tests_scripts,4,120,19,268580,"fix(debugger,wasm): achieve 100% pure non-(?{}) Perl 5.34.1 t/ parity (switchd 21/21, gv 284/284, ref 254/254, lexsub 150/150) and refresh WASM"
+bc30a3e6b9,2026-12-26T14:06:10-03:00,fix,"debugger,wasm",tests_formal_scripts,4,120,19,268580,"fix(debugger,wasm): achieve 100% pure non-(?{}) Perl 5.34.1 t/ parity (switchd 21/21, gv 284/284, ref 254/254, lexsub 150/150) and refresh WASM"
 7f064f5a44,2026-12-26T14:41:05-03:00,other,,lexer_parser,4,1705,889,269396,R17 Lane 3: fix 6 frontend/compiler parity suites & trim cold __text (-221 KB)
 9369507e65,2026-12-26T14:50:10-03:00,fix,vm,vm_compiler,1,511,48,269859,"fix(vm): restore 12 Perl 5.34.1 VM parity suites, fix aliased numeric symref, and trim 63 cold helpers to __text_cold"
 f2ffb4bac3,2026-12-26T15:06:00-03:00,perf,"vm_hot,cli,builtins",cli_platform_wasm,3,1144,521,270482,"perf(vm_hot,cli,builtins): restore #38 OO forwarding (3.2x) & -n -a/split fusion (2.0-2.3x), cold-split cli/builtins (-35 KB __text), fix coreamp #45 (776/776)"
@@ -220,7 +220,7 @@ c358671658,2026-12-26T17:44:06-03:00,feat,vm,vm_compiler,5,1030,5,276831,"feat(v
 9b080c4fd5,2026-12-26T17:56:08-03:00,fix,compiler,vm_compiler,1,216,3,278673,"fix(compiler): fix (?{...}) list-context match, pseudo-block goto, SubstRegexDyn reg leak, and alias checks"
 6ce33a4ab9,2026-12-26T17:58:22-03:00,fix,r24-lane3,regex,2,403,381,278695,"fix(r24-lane3): iterative MiniProg backtrack stack, linear (?:) routing, REG_INFTY 65534, CodeEval length precheck"
 8b245317f9,2026-12-26T18:01:47-03:00,fix,r24-lane4,vm_compiler,2,973,52,279616,"fix(r24-lane4): fix diff tests, (?{}) match vars/$_, subst_amp, split qr re-eval, pos, taint /bin/sh, and qr interpolation recovery"
-cd73378577,2026-12-26T18:04:18-03:00,test,security,tests_scripts,1,14,11,279619,test(security): align dynamic_regex_cannot_execute_code_eval with Perl 5.34.1 trust boundary
+cd73378577,2026-12-26T18:04:18-03:00,test,security,tests_formal_scripts,1,14,11,279619,test(security): align dynamic_regex_cannot_execute_code_eval with Perl 5.34.1 trust boundary
 d2438c50b2,2026-12-26T18:09:56-03:00,fix,r25-lane1,lexer_parser,2,153,19,279753,"fix(r25-lane1): respect \Q/\U/\L/\F/\u/\l in regex code-block lexing, patch heredocs in (?{}), add VRACHY/SNOWFLAKE charnames"
 e2e60bec43,2026-12-26T18:11:04-03:00,fix,r25-lane2,vm_compiler,1,129,33,279849,fix(r25-lane2): guard split literal fast-path against re-eval code_blocks and apply qr overloading in regex interpolation
 7a2f52778e,2026-12-26T18:11:57-03:00,fix,r25-lane3,regex,2,460,47,280262,"fix(r25-lane3): postponed (??{...}) backtracking, capture isolation, /a shorthands, display helper, \x{0x9b}, SNOWFLAKE"
@@ -270,7 +270,7 @@ feb33b708a,2026-12-26T20:53:34-03:00,fix,regex,regex,2,43,4,289504,fix(regex): e
 bf9dd23771,2026-12-26T20:54:13-03:00,fix,parser,lexer_parser,1,194,17,289681,"fix(parser): defer unmatched ( without trailing ), pass through (?(??{})), and emit re Debug trace for GH #19350"
 ec07129f31,2026-12-26T20:56:36-03:00,fix,vm,vm_compiler,1,210,14,289877,"fix(vm): preserve $_ pos on (?{})/g, warn malformed UTF-8 m//, eager BEGIN/UNITCHECK, in-place concat, re debug trace"
 83a6f7e3cd,2026-12-26T20:56:37-03:00,fix,vm-hot,vm_compiler,1,225,4,290098,"fix(vm-hot): guard malformed UTF-8 m//, O(N) in-place concat, and propagate UTF-8 flag on non-ASCII concat"
-4c6fc61967,2026-12-26T21:02:09-03:00,parity,,tests_scripts,1,1,2,290097,parity: remove all 12 re/re_tests skip_tokens (1587/1587 pass)
+4c6fc61967,2026-12-26T21:02:09-03:00,parity,,tests_formal_scripts,1,1,2,290097,parity: remove all 12 re/re_tests skip_tokens (1587/1587 pass)
 72ef75b23c,2026-12-26T21:08:13-03:00,fix,vm,vm_compiler,2,175,32,290240,"fix(vm): empty-match /g retry (#326), eval UTF-8 regex flag (#552-553), lvalue arg forwarding, and #990 diagnostic"
 edddf6bf34,2026-12-26T21:10:58-03:00,fix,regex,regex,2,304,70,290474,"fix(regex): gate implicit /d shorthands, preserve /l POSIX classes, and emit GH #17371 wildcard error"
 bb6db7c0c4,2026-12-26T21:14:54-03:00,fix,compiler,vm_compiler,1,45,0,290519,"fix(compiler): preserve ScalarCell lvalue alias for $ prototype args (re/pat.t #263, #265)"
@@ -298,7 +298,7 @@ ec20fd766c,2026-12-26T23:23:28-03:00,perf,regex,regex,1,15,5,292948,"perf(regex)
 87f9202428,2026-12-26T23:26:27-03:00,fix,"vm,vm-hot,value",vm_compiler,3,138,99,292987,"fix(vm,vm-hot,value): drop bogus overloads guard in Op::Concat O(1) state, move ^TAINT lookup to Readline, and evict 27 cold Value fns"
 0dba91a7e1,2026-12-26T23:28:41-03:00,perf,"frontend,compiler,bytecode",lexer_parser,4,2317,1945,293359,"perf(frontend,compiler,bytecode): outline 2730 LOC of rare compile/parse/lex paths to __text_cold"
 0137dd73d0,2026-12-26T23:40:25-03:00,fix,parser,lexer_parser,1,1,1,293359,fix(parser): start is_c_for_header scan after LParen
-46cfbbab6b,2026-12-26T23:46:48-03:00,perf,deps,other,5,5,5,293359,perf(deps): drop regex unicode-perl to eliminate 38KB dirty __DATA_CONST tables (-2372 dyld fixups)
+46cfbbab6b,2026-12-26T23:46:48-03:00,perf,deps,vm_compiler,5,5,5,293359,perf(deps): drop regex unicode-perl to eliminate 38KB dirty __DATA_CONST tables (-2372 dyld fixups)
 6c293fd1a7,2026-12-26T23:53:49-03:00,fix,regex-vm,regex,1,6,2,293363,fix(regex-vm): expand whitespace natively inside unicode graph classes without unicode-perl
 d8dd6df11a,2026-12-27T00:12:31-03:00,perf,vm-hot,vm_compiler,1,324,2,293685,"perf(vm-hot): batch literal-match count (#28), -n -a hash aggregation (#27), and fast usize fmt in affix_gt15 (#17)"
 81965e7584,2026-12-27T00:29:46-03:00,chore,wasm,cli_platform_wasm,1,0,0,293685,chore(wasm): rebuild perlrs.wasm after 100% parity & 50/50 benchmark wave
@@ -323,3 +323,37 @@ b848a0a2a7,2026-12-27T01:47:23-03:00,perf,vm-hot,vm_compiler,1,50,0,295541,perf(
 ca353d4da0,2026-12-27T09:24:29-03:00,perf,"gc,regex,vm,layout",build_pgo_ci,31,14583,7650,306057,"perf(gc,regex,vm,layout): compact 48B slots, close GAP-19 memory/speed & GAP-02 Perl baseline calibration"
 ef359ec863,2026-12-27T09:55:11-03:00,perf,"vm_hot,layout",vm_compiler,3,115,27,306145,"perf(vm_hot,layout): fast-path PushListFlatten, pre-sized SmallKeyMap AssignListToHash, and pack subst hot path"
 19cae7ecdf,2026-12-27T10:38:40-03:00,perf,"vm_hot,layout",build_pgo_ci,3,6142,6222,306065,"perf(vm_hot,layout): SIMD single-pass fast_split_lit_to_array and PGO Band 0c for subst/split hot paths"
+1bb4bf6af5,2026-12-27T11:09:40-03:00,docs,research,docs_iso_research,11,9699,0,315764,"docs(research): add redacted 379-session corpus pipeline, empirical report, and IMRaD paper"
+ba9b0a0cf8,2026-12-27T11:12:29-03:00,other,,cli_platform_wasm,21,6804,1138,321430,"docs(iso),web: adopt all 11 ISO standards and rework website as technical research monograph"
+8f85a6fcc5,2026-12-27T11:18:19-03:00,style,web,docs_iso_research,4,59,59,321430,style(web): switch monograph light and dark backgrounds to Perl slate-blue and navy palette
+f85ce8ed6c,2026-12-27T11:23:53-03:00,docs,security,docs_iso_research,2,157,0,321587,docs(security): add HEAD 19cae7e security master plan and 17-task spec DAG
+b2fa17dd46,2026-12-27T11:29:01-03:00,security,stdlib,builtins_stdlib,1,96,33,321650,security(stdlib): fix File::Temp CWE-377 tempdir/tempfile and remove from_utf8_unchecked (SEC-04)
+246b114a62,2026-12-27T11:29:54-03:00,security,core,vm_compiler,2,289,19,321920,"security(core): release-check Value small_bytes, add to_bits, forbid unsafe & remove transmute/FxHash in bytecode (SEC-02)"
+c535575803,2026-12-27T11:30:06-03:00,security,wasm,cli_platform_wasm,2,349,24,322245,"security(wasm): add ALLOC_TABLE validation, wasm_result_copy, caps, and host cfg(test) Miri tests (SEC-05)"
+e40b1b611b,2026-12-27T11:30:24-03:00,security,"frontend,compiler",lexer_parser,4,6,3,322248,"security(frontend,compiler): forbid unsafe_code in perlrs-frontend, perlrs-compiler, and main (SEC-01)"
+e1ad2dcfac,2026-12-27T11:33:22-03:00,security,jit,jit,3,431,146,322533,"security(jit): make MAP_JIT opt-in feature, add RAII JitWriteGuard, MAX_JIT_PAGES, ArrSlot alias check, and checked ARM64 encoders (SEC-03)"
+19ea6dfe75,2026-12-27T11:36:53-03:00,security,sys,cli_platform_wasm,5,2764,1203,324094,"security(sys): add SysOps capability trait, libc FFI structs, os_getgid/egid, and thread-safe TZ (SEC-06)"
+4b8a61f0e4,2026-12-27T11:41:23-03:00,security,"gc,intern",gc_value,2,509,199,324404,"security(gc,intern): CSPRNG-seed PerlHash, fix resolve_hash_mut aliasing, remove raw GC OS/OOM/FxHash, forbid unsafe in intern (SEC-07)"
+6d61b6230a,2026-12-27T11:41:39-03:00,fix,bytecode,vm_compiler,1,0,1,324403,fix(bytecode): remove macOS link_section under #![forbid(unsafe_code)] for nightly Miri
+5375126343,2026-12-27T11:43:04-03:00,security,"frontend,compiler",lexer_parser,5,579,554,324428,"security(frontend,compiler): remove ambient BEGIN FS reads, regex TLS, FxHash, and panics (SEC-10)"
+a416575ef1,2026-12-27T11:47:39-03:00,fix,platform,cli_platform_wasm,1,1,0,324429,fix(platform): guard libc::fflush under cfg(not(miri)) so host Miri wasm tests pass cleanly
+0c1c8aaae2,2026-12-27T11:49:03-03:00,fix,web,cli_platform_wasm,4,303,41,324691,fix(web): eliminate chart-hover and interactive layout shifts (CLS=0)
+e3524be065,2026-12-27T11:49:52-03:00,security,formal,tests_formal_scripts,6,1836,0,326527,"security(formal): add Kani harnesses, Z3 ARM64 JIT TV, Verus GC slot invariants, and verify-formal.sh (SEC-13)"
+dcc345a1a4,2026-12-27T11:52:03-03:00,security,regex,regex,5,1456,1130,326853,"security(regex): forbid unsafe, eliminate CHARNAME_RESOLVER transmute & regex TLS, add RegexBudget, drop FxHash/unwraps (SEC-08)"
+bcca9db308,2026-12-27T12:04:26-03:00,fix,proofs,tests_formal_scripts,1,13,10,326856,fix(proofs): use unsigned Z3 BitVec predicates (ULE/ULT/UGT) in jit_arm64_tv.py — all 23 SMT obligations UNSAT
+6cc559f3a2,2026-12-27T12:12:24-03:00,security,vm,vm_compiler,1,825,590,327091,"security(vm): add SysOps, TaintTable, ResourceBudget, @INC CVE-2016-1238, CWE-377 -i, resize OOM caps, and eliminate VM TLS (SEC-11)"
+105b936596,2026-12-27T12:17:55-03:00,fix,gc,gc_value,1,9,4,327096,fix(gc): eliminate wasm32 unused_mut warning under -D warnings
+42bc032d15,2026-12-27T12:23:37-03:00,security,"cli,lib",cli_platform_wasm,2,739,21,327814,"security(cli,lib): forbid unsafe in cli, setuid/setgid auto-taint, --no-jit/budget flags, actual_hash_name, RunConfig::hardened + SysOps API (SEC-12)"
+50c4471a15,2026-12-27T12:24:59-03:00,fix,platform,cli_platform_wasm,1,32,4,327842,fix(platform): guard getuid/geteuid/getgid/getegid under cfg(not(miri)) for macOS Miri wasm tests
+93a38a177d,2026-12-27T12:25:59-03:00,fix,wasm,cli_platform_wasm,1,2,2,327842,fix(wasm): use ptr::without_provenance_mut in Miri forged-pointer unit tests
+2ffe35e472,2026-12-27T12:30:27-03:00,security,vm_hot,vm_compiler,2,799,750,327891,"security(vm_hot): cut unsafe 151->4 and unwrap 56->0, route SysOps, move 5 TLS caches to Vm, drop FxHash/rustc-hash (SEC-17)"
+4eb6e3c7f1,2026-12-27T12:31:57-03:00,security,stdlib,builtins_stdlib,1,1242,1071,328062,"security(stdlib): forbid unsafe, route POSIX::_exit/threads/FS/Net/DNS via SysOps, guard 5 recursive sinks, migrate 17 TLS/OnceLock stores to Vm, drop FxHash, fix AnyDBM_File (SEC-15)"
+0623856462,2026-12-27T12:33:05-03:00,fix,wasm,cli_platform_wasm,2,2,0,328064,fix(wasm): gate host-only Path/fs imports under cfg(not(target_arch = wasm32)) for -D warnings
+e0b889f20a,2026-12-27T12:34:39-03:00,fix,stdlib,builtins_stdlib,1,1,1,328064,fix(stdlib): cast function item via *const () for 0-warning nightly Miri
+ed9776227d,2026-12-27T12:36:36-03:00,security,builtins,builtins_stdlib,1,1557,1080,328541,"security(builtins): route all FS/FFI/Net/IPC/DBM/dump via SysOps, move 14 TLS caches to Vm, cap pack/unpack recursion & OOM sinks, enforce -T, drop FxHash/unwraps (SEC-09)"
+e6cf2fc5aa,2026-12-27T12:38:45-03:00,security,"core,vm",vm_compiler,5,54,57,328538,"security(core,vm): seal Value(u64), flip final 24 Vm maps off FxHash, drop rustc-hash from perlrs-core & perlrs-vm (SEC-16, SEC-11)"
+6cc81642e8,2026-12-27T12:40:09-03:00,fix,builtins,builtins_stdlib,1,3,1,328540,fix(builtins): annotate raw_fd_opt type and gate wasm32 warnings under -D warnings
+777ece8aa1,2026-12-27T12:43:32-03:00,security,"parity,fuzz,ci",tests_formal_scripts,8,931,36,329435,"security(parity,fuzz,ci): drop root rustc-hash, add opt-in jit & hardened unwind profile, security_parity suite, diff_perl5 fuzzer, security-formal CI (SEC-14)"
+9909bf9b1c,2026-12-27T12:59:49-03:00,security,r2,gc_value,4,145,87,329493,"security(r2): seal Value::from_raw_bits, atomic CSPRNG temps, no host set_var UB, honor PERL_HASH_SEED (G1,G2,G6,G8)"
+5e18348efb,2026-12-27T13:04:53-03:00,security,r2,vm_compiler,7,452,66,329879,"security(r2): enforce max_steps/max_heap_bytes, sandbox wasm_run, new_with_sysops, atomic -i 0600, cumulative /g MatchContext (G2,G3,G4,G5,G7)"
+3a404f29fa,2026-12-27T13:11:21-03:00,perf,r2,vm_compiler,1,22,7,329894,perf(r2): outline check_limits_cold in vm_hot.rs to keep hot loop CFG minimal

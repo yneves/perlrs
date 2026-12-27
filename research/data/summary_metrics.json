@@ -1,25 +1,32 @@
 {
-  "generated_at_utc": "2026-12-27T14:05:33.770113+00:00",
+  "generated_at_utc": "2026-12-27T16:13:25.260248+00:00",
+  "head_sha": "3a404f29fa",
+  "wall_clock_span_utc": {
+    "start": "2026-12-23T13:55:42.012821+00:00",
+    "end": "2026-12-27T16:12:33.440460+00:00",
+    "hours": 98.28
+  },
   "corpus_totals": {
     "root_sessions": 5,
-    "subagent_sessions": 374,
-    "total_sessions": 379,
+    "subagent_sessions": 394,
+    "total_sessions": 399,
     "max_delegation_depth": 3,
-    "total_steps": 130738,
-    "root_user_prompts": 76,
-    "total_planner_turns": 46701,
-    "total_tool_calls": 78871,
-    "total_cmd_runs": 28293,
-    "total_cmd_failures": 2028,
-    "cmd_failure_rate": 0.0717,
-    "input_tokens_uncached": 242070894,
-    "cache_read_tokens": 9951020533,
-    "total_prompt_tokens": 10193091427,
-    "output_tokens": 45443226,
-    "grand_total_tokens": 10238534653,
-    "overall_cache_hit_rate": 0.9763,
-    "raw_compact_bytes": 241878738,
-    "redacted_compact_bytes": 243423362,
+    "max_concurrent_subagents": 16,
+    "total_steps": 133917,
+    "root_user_prompts": 81,
+    "total_planner_turns": 47765,
+    "total_tool_calls": 80815,
+    "total_cmd_runs": 28757,
+    "total_cmd_failures": 2071,
+    "cmd_failure_rate": 0.072,
+    "input_tokens_uncached": 250700869,
+    "cache_read_tokens": 10183601735,
+    "total_prompt_tokens": 10434302604,
+    "output_tokens": 47027382,
+    "grand_total_tokens": 10481329986,
+    "overall_cache_hit_rate": 0.976,
+    "raw_compact_bytes": 248034483,
+    "redacted_compact_bytes": 249630685,
     "artifacts_collected": 1
   },
   "per_root": {
@@ -37,28 +44,30 @@
       "input_tokens": 57016,
       "cache_read_tokens": 65764,
       "output_tokens": 2191,
+      "total_tokens": 124971,
       "cache_hit_rate": 0.5356,
       "transcript_bytes": 12177
     },
     "af4f7308-fbf8-4f36-957a-90a1bdc53bc9": {
-      "label": "Modern Perl Ecosystem Overview (Main Rewrite)",
-      "total_sessions": 344,
-      "subagent_sessions": 343,
+      "label": "Main Perl 5 Rewrite, Parity & ISO Monograph",
+      "total_sessions": 348,
+      "subagent_sessions": 347,
       "max_depth": 3,
-      "steps": 124528,
-      "root_user_inputs": 39,
-      "planner_turns": 44579,
-      "tool_calls": 75041,
-      "cmd_runs": 26937,
-      "cmd_failures": 1872,
-      "input_tokens": 227189475,
-      "cache_read_tokens": 9546469127,
-      "output_tokens": 41781982,
-      "cache_hit_rate": 0.9768,
-      "transcript_bytes": 230838832
+      "steps": 125123,
+      "root_user_inputs": 43,
+      "planner_turns": 44775,
+      "tool_calls": 75387,
+      "cmd_runs": 27005,
+      "cmd_failures": 1875,
+      "input_tokens": 230267041,
+      "cache_read_tokens": 9599175669,
+      "output_tokens": 42022976,
+      "total_tokens": 9871465686,
+      "cache_hit_rate": 0.9766,
+      "transcript_bytes": 231848802
     },
     "f30ff009-b9bb-46ee-9fd7-cab9f1661e38": {
-      "label": "Perl High Performance Examples",
+      "label": "High-Performance Examples & Ideation",
       "total_sessions": 23,
       "subagent_sessions": 22,
       "max_depth": 1,
@@ -71,28 +80,30 @@
       "input_tokens": 11815519,
       "cache_read_tokens": 354585112,
       "output_tokens": 2926056,
+      "total_tokens": 369326687,
       "cache_hit_rate": 0.9678,
       "transcript_bytes": 10179271
     },
     "1dba6ec3-72e0-4878-a05f-6f153c4d6de7": {
-      "label": "Securing Perlrs And Formal Proof",
-      "total_sessions": 10,
-      "subagent_sessions": 9,
+      "label": "Security Hardening & Formal Proofs",
+      "total_sessions": 26,
+      "subagent_sessions": 25,
       "max_depth": 1,
-      "steps": 944,
-      "root_user_inputs": 4,
-      "planner_turns": 332,
-      "tool_calls": 586,
-      "cmd_runs": 307,
-      "cmd_failures": 24,
-      "input_tokens": 2933513,
-      "cache_read_tokens": 49396175,
-      "output_tokens": 725760,
-      "cache_hit_rate": 0.9439,
-      "transcript_bytes": 2297262
+      "steps": 3528,
+      "root_user_inputs": 5,
+      "planner_turns": 1200,
+      "tool_calls": 2184,
+      "cmd_runs": 703,
+      "cmd_failures": 64,
+      "input_tokens": 8485922,
+      "cache_read_tokens": 229270835,
+      "output_tokens": 2068922,
+      "total_tokens": 239825679,
+      "cache_hit_rate": 0.9643,
+      "transcript_bytes": 7494615
     },
     "07396f12-2f61-4692-9a57-dd496c4caf52": {
-      "label": "Configure Self Hosted CI",
+      "label": "Self-Hosted CI Configuration",
       "total_sessions": 1,
       "subagent_sessions": 0,
       "max_depth": 0,
@@ -105,28 +116,29 @@
       "input_tokens": 75371,
       "cache_read_tokens": 504355,
       "output_tokens": 7237,
+      "total_tokens": 586963,
       "cache_hit_rate": 0.87,
       "transcript_bytes": 95820
     }
   },
   "by_model": {
     "gemini-4-neon-high": {
-      "turns": 33880,
-      "input_tokens": 164678658,
-      "cache_read_tokens": 7477984097,
-      "output_tokens": 32347987
+      "turns": 34759,
+      "input_tokens": 171028535,
+      "cache_read_tokens": 7660931997,
+      "output_tokens": 33712905
     },
     "gemini-helium-high": {
-      "turns": 9442,
-      "input_tokens": 58395103,
-      "cache_read_tokens": 1767086553,
-      "output_tokens": 8843966
+      "turns": 9612,
+      "input_tokens": 60565856,
+      "cache_read_tokens": 1816297164,
+      "output_tokens": 9053304
     },
     "gemini-4-hydrogen-tiered-high": {
-      "turns": 3057,
-      "input_tokens": 17317926,
-      "cache_read_tokens": 674317470,
-      "output_tokens": 3920302
+      "turns": 3072,
+      "input_tokens": 17427271,
+      "cache_read_tokens": 674740161,
+      "output_tokens": 3930202
     },
     "claude-opus-5-5-high": {
       "turns": 296,
@@ -142,23 +154,23 @@
     }
   },
   "tool_counts": {
-    "run_command": 30917,
-    "read_file": 29351,
-    "manage_task": 5111,
-    "edit_file": 4892,
-    "update_focus": 4198,
-    "manage_subagents": 1215,
-    "send_message": 923,
-    "write_file": 660,
-    "update_steps": 368,
-    "invoke_subagent": 366,
-    "schedule": 233,
+    "run_command": 31467,
+    "read_file": 30171,
+    "manage_task": 5192,
+    "edit_file": 5069,
+    "update_focus": 4299,
+    "manage_subagents": 1284,
+    "send_message": 953,
+    "write_file": 700,
+    "update_steps": 393,
+    "invoke_subagent": 386,
+    "schedule": 245,
+    "exit_plan_mode": 202,
     "swarm": 196,
-    "exit_plan_mode": 195,
-    "enter_plan_mode": 178,
+    "enter_plan_mode": 181,
     "search_web": 26,
+    "webview_browser": 20,
     "swarm_wait": 11,
-    "webview_browser": 11,
     "ask_question": 7,
     "read_board": 5,
     "post_message": 5,
@@ -166,67 +178,67 @@
     "rg_search": 1
   },
   "subagent_types": {
-    "\"self\"": 246,
-    "\"research\"": 96,
-    "\"teamwork_implementer\"": 8,
-    "\"teamwork_test_writer\"": 4,
-    "\"teamwork_reviewer\"": 3,
-    "\"browser\"": 2,
-    "\"teamwork_challenger\"": 2,
-    "\"teamwork\"": 1,
-    "\"teamwork_interviewer\"": 1,
-    "\"teamwork_orchestrator\"": 1,
-    "\"teamwork_spec_miner\"": 1,
-    "\"teamwork_spec_reviewer\"": 1
+    "self": 261,
+    "research": 100,
+    "teamwork_implementer": 8,
+    "teamwork_test_writer": 4,
+    "browser": 3,
+    "teamwork_reviewer": 3,
+    "teamwork_challenger": 2,
+    "teamwork": 1,
+    "teamwork_interviewer": 1,
+    "teamwork_orchestrator": 1,
+    "teamwork_spec_miner": 1,
+    "teamwork_spec_reviewer": 1
   },
   "top_subagent_roles": {
-    "\"Independent Converge Verifier\"": 1,
-    "\"Clean Round 1 Verifier\"": 1,
-    "\"Clean Round 2 Verifier\"": 1,
-    "\"Clean Round 3 Verifier\"": 1,
-    "\"Clean Round 4 Verifier\"": 1,
-    "\"Clean Round 5 Verifier\"": 1,
-    "\"Clean Round 6 Verifier\"": 1,
-    "\"Web Playground Verifier\"": 1,
-    "\"Live Production Verifier\"": 1,
-    "\"M1 Round 1 Independent Verifier\"": 1,
-    "\"M1 Round 2 Independent Verifier\"": 1,
-    "\"M1 Round 3 Independent Verifier\"": 1,
-    "\"M1 Round 4 Independent Verifier\"": 1,
-    "\"M1 Round 5 Independent Verifier\"": 1,
-    "\"Perlrs Hardening Team\"": 1,
-    "\"Round 1 Push Verifier\"": 1,
-    "\"Round 2 Push Verifier\"": 1,
-    "\"Round 3 Push Verifier\"": 1,
-    "\"Round 4 Push Verifier\"": 1,
-    "\"Round 4 Final Push Verifier\"": 1,
-    "\"Round 5 Final Push Verifier\"": 1,
-    "\"Parser & Lexer Failure Analyst\"": 1,
-    "\"MRO & Comp Failure Analyst\"": 1,
-    "\"Near-Pass Failure Analyst\"": 1,
-    "\"Near-Pass Batch 2 Analyst\"": 1,
-    "\"Timeout & IO/Signal Analyst\"": 1,
-    "\"MRO Tail & Syntax Analyst\"": 1,
-    "\"Near-Pass 1-2 Failure Analyst\"": 1,
-    "\"Near-Pass 3 Failure Analyst\"": 1,
-    "\"Round 2 Failure Cluster Analyst\"": 1,
-    "\"t517 Round 1 Independent Verifier\"": 1,
-    "\"T517 Skip-All Unlock Analyst\"": 1,
-    "\"T517 Failure Cluster Analyst\"": 1,
-    "\"Converge Round 1 Independent Verifier\"": 1,
-    "\"Converge Round 2 Independent Verifier\"": 1,
-    "\"Round 3 High-Yield Failure Analyst\"": 1,
-    "\"Converge Round 3 Independent Verifier\"": 1,
-    "\"Round 4 Parity Multiplier Analyst\"": 1,
-    "\"Round 5 Parity Blueprint Analyst\"": 1,
-    "\"Converge Round 4 Independent Verifier\"": 1
+    "Independent Converge Verifier": 1,
+    "Clean Round 1 Verifier": 1,
+    "Clean Round 2 Verifier": 1,
+    "Clean Round 3 Verifier": 1,
+    "Clean Round 4 Verifier": 1,
+    "Clean Round 5 Verifier": 1,
+    "Clean Round 6 Verifier": 1,
+    "Web Playground Verifier": 1,
+    "Live Production Verifier": 1,
+    "M1 Round 1 Independent Verifier": 1,
+    "M1 Round 2 Independent Verifier": 1,
+    "M1 Round 3 Independent Verifier": 1,
+    "M1 Round 4 Independent Verifier": 1,
+    "M1 Round 5 Independent Verifier": 1,
+    "Perlrs Hardening Team": 1,
+    "Round 1 Push Verifier": 1,
+    "Round 2 Push Verifier": 1,
+    "Round 3 Push Verifier": 1,
+    "Round 4 Push Verifier": 1,
+    "Round 4 Final Push Verifier": 1,
+    "Round 5 Final Push Verifier": 1,
+    "Parser & Lexer Failure Analyst": 1,
+    "MRO & Comp Failure Analyst": 1,
+    "Near-Pass Failure Analyst": 1,
+    "Near-Pass Batch 2 Analyst": 1,
+    "Timeout & IO/Signal Analyst": 1,
+    "MRO Tail & Syntax Analyst": 1,
+    "Near-Pass 1-2 Failure Analyst": 1,
+    "Near-Pass 3 Failure Analyst": 1,
+    "Round 2 Failure Cluster Analyst": 1,
+    "t517 Round 1 Independent Verifier": 1,
+    "T517 Skip-All Unlock Analyst": 1,
+    "T517 Failure Cluster Analyst": 1,
+    "Converge Round 1 Independent Verifier": 1,
+    "Converge Round 2 Independent Verifier": 1,
+    "Round 3 High-Yield Failure Analyst": 1,
+    "Converge Round 3 Independent Verifier": 1,
+    "Round 4 Parity Multiplier Analyst": 1,
+    "Round 5 Parity Blueprint Analyst": 1,
+    "Converge Round 4 Independent Verifier": 1
   },
   "cmd_exit_codes": {
-    "0": 26265,
-    "1": 1081,
-    "101": 510,
+    "0": 26686,
+    "1": 1098,
+    "101": 533,
     "255": 321,
-    "2": 74,
+    "2": 77,
     "127": 11,
     "128": 10,
     "10": 10,
@@ -240,20 +252,21 @@
     "140": 1
   },
   "error_categories": {
-    "other_nonzero_exit": 1281,
-    "rust_compile_error": 408,
-    "test_assertion_failure": 125,
-    "benchmark_or_parity_fail": 76,
+    "other_nonzero_exit": 1297,
+    "rust_compile_error": 422,
+    "test_assertion_failure": 134,
+    "benchmark_or_parity_fail": 79,
     "timeout": 73,
-    "git_fly_or_lock_contention": 65
+    "git_fly_or_lock_contention": 66
   },
   "redaction_counts": {
-    "home_path": 155509,
-    "username_handle": 16579,
-    "author_name": 1057,
-    "email": 920,
-    "personal_domain": 699,
+    "home_path": 160940,
+    "username_handle": 16830,
+    "author_name": 1108,
+    "email": 922,
+    "personal_domain": 779,
     "private_ipv4": 97,
+    "local_hostname": 8,
     "api_token": 1
   },
   "hourly_activity": {
@@ -1068,25 +1081,45 @@
       "sessions_started": 1
     },
     "2026-12-27 14:00": {
-      "steps": 80,
-      "planner_turns": 21,
-      "tool_calls": 51,
-      "input_tokens": 538176,
-      "cache_read_tokens": 2953937,
-      "output_tokens": 51655,
+      "steps": 1624,
+      "planner_turns": 524,
+      "tool_calls": 990,
+      "input_tokens": 5135054,
+      "cache_read_tokens": 101531330,
+      "output_tokens": 842396,
+      "sessions_started": 15
+    },
+    "2026-12-27 15:00": {
+      "steps": 1462,
+      "planner_turns": 493,
+      "tool_calls": 918,
+      "input_tokens": 3809535,
+      "cache_read_tokens": 118183747,
+      "output_tokens": 748052,
+      "sessions_started": 5
+    },
+    "2026-12-27 16:00": {
+      "steps": 173,
+      "planner_turns": 68,
+      "tool_calls": 87,
+      "input_tokens": 223562,
+      "cache_read_tokens": 15820062,
+      "output_tokens": 45363,
       "sessions_started": 0
     }
   },
   "git_summary": {
-    "total_commits": 324,
-    "total_insertions": 407415,
-    "total_deletions": 101350,
-    "net_loc_delta": 306065,
+    "head_sha": "3a404f29fa",
+    "total_commits": 358,
+    "total_insertions": 439581,
+    "total_deletions": 109687,
+    "net_loc_delta": 329894,
     "by_type": {
-      "fix": 131,
+      "fix": 141,
       "feat": 59,
-      "perf": 53,
-      "other": 28,
+      "perf": 54,
+      "other": 29,
+      "security": 19,
       "chore": 17,
       "test": 11,
       "parity": 4,
@@ -1097,37 +1130,39 @@
       "gc": 2,
       "cli": 2,
       "frontend": 2,
+      "docs": 2,
       "wip": 1,
       "regex": 1,
-      "vm": 1
+      "vm": 1,
+      "style": 1
     },
     "by_subsystem_churn": {
-      "vm_compiler": 205684,
-      "regex": 65396,
+      "vm_compiler": 210096,
+      "regex": 67982,
+      "builtins_stdlib": 64081,
       "benchmarks_examples": 58568,
-      "builtins_stdlib": 57943,
-      "lexer_parser": 47153,
-      "build_pgo_ci": 32542,
-      "gc_value": 13606,
-      "cli_platform_wasm": 12066,
-      "tests_scripts": 10964,
-      "jit": 3155,
-      "other": 1268,
-      "docs_specs": 420
+      "lexer_parser": 47766,
+      "build_pgo_ci": 32679,
+      "cli_platform_wasm": 22741,
+      "gc_value": 14635,
+      "tests_formal_scripts": 14181,
+      "docs_iso_research": 11784,
+      "jit": 3666,
+      "other": 1089
     },
     "by_subsystem_commits": {
-      "vm_compiler": 168,
-      "builtins_stdlib": 92,
-      "lexer_parser": 86,
-      "regex": 72,
-      "cli_platform_wasm": 61,
-      "gc_value": 46,
-      "tests_scripts": 44,
-      "build_pgo_ci": 33,
+      "vm_compiler": 182,
+      "builtins_stdlib": 99,
+      "lexer_parser": 88,
+      "cli_platform_wasm": 73,
+      "regex": 73,
+      "gc_value": 56,
+      "tests_formal_scripts": 51,
+      "build_pgo_ci": 34,
       "other": 25,
-      "benchmarks_examples": 12,
-      "docs_specs": 12,
-      "jit": 12
+      "docs_iso_research": 17,
+      "jit": 13,
+      "benchmarks_examples": 12
     },
     "hourly_commits": {
       "2026-12-23 14:00": 1,
@@ -1184,7 +1219,127 @@
       "2026-12-27 05:00": 4,
       "2026-12-27 06:00": 4,
       "2026-12-27 12:00": 2,
-      "2026-12-27 13:00": 1
+      "2026-12-27 13:00": 1,
+      "2026-12-27 14:00": 17,
+      "2026-12-27 15:00": 15,
+      "2026-12-27 16:00": 2
     }
+  },
+  "codebase": {
+    "total_rust_files": 37,
+    "total_rust_loc": 238534,
+    "by_subsystem_loc": {
+      "vm_compiler": 95386,
+      "regex": 44125,
+      "builtins_stdlib": 41421,
+      "lexer_parser": 29250,
+      "gc_value": 10024,
+      "cli_platform_wasm": 8603,
+      "tests_formal_scripts": 6442,
+      "jit": 2788,
+      "other": 495
+    },
+    "top_files": [
+      {
+        "path": "src/vm.rs",
+        "loc": 41770,
+        "subsystem": "vm_compiler"
+      },
+      {
+        "path": "src/compiler.rs",
+        "loc": 35565,
+        "subsystem": "vm_compiler"
+      },
+      {
+        "path": "src/regex_engine.rs",
+        "loc": 23817,
+        "subsystem": "regex"
+      },
+      {
+        "path": "src/builtins.rs",
+        "loc": 20975,
+        "subsystem": "builtins_stdlib"
+      },
+      {
+        "path": "src/stdlib.rs",
+        "loc": 18752,
+        "subsystem": "builtins_stdlib"
+      },
+      {
+        "path": "src/parser.rs",
+        "loc": 17975,
+        "subsystem": "lexer_parser"
+      },
+      {
+        "path": "src/regex_vm.rs",
+        "loc": 16145,
+        "subsystem": "regex"
+      },
+      {
+        "path": "src/vm_hot.rs",
+        "loc": 14949,
+        "subsystem": "vm_compiler"
+      },
+      {
+        "path": "src/lexer.rs",
+        "loc": 10804,
+        "subsystem": "lexer_parser"
+      },
+      {
+        "path": "src/gc.rs",
+        "loc": 8497,
+        "subsystem": "gc_value"
+      },
+      {
+        "path": "src/cli.rs",
+        "loc": 4705,
+        "subsystem": "cli_platform_wasm"
+      },
+      {
+        "path": "tests/differential.rs",
+        "loc": 4439,
+        "subsystem": "tests_formal_scripts"
+      },
+      {
+        "path": "crates/perlrs-regex-vm/src/unidata.rs",
+        "loc": 4013,
+        "subsystem": "regex"
+      },
+      {
+        "path": "src/bytecode.rs",
+        "loc": 2923,
+        "subsystem": "vm_compiler"
+      },
+      {
+        "path": "src/jit.rs",
+        "loc": 2788,
+        "subsystem": "jit"
+      },
+      {
+        "path": "crates/perlrs-sys/src/sysops.rs",
+        "loc": 1924,
+        "subsystem": "cli_platform_wasm"
+      },
+      {
+        "path": "src/perlfunc_ext.rs",
+        "loc": 1694,
+        "subsystem": "builtins_stdlib"
+      },
+      {
+        "path": "src/platform.rs",
+        "loc": 1482,
+        "subsystem": "cli_platform_wasm"
+      },
+      {
+        "path": "src/value.rs",
+        "loc": 1451,
+        "subsystem": "gc_value"
+      },
+      {
+        "path": "tests/security_parity.rs",
+        "loc": 820,
+        "subsystem": "tests_formal_scripts"
+      }
+    ]
   }
 }

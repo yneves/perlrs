@@ -1,0 +1,391 @@
+{
+  "generated_at_utc": "2026-12-27T16:13:25.260248+00:00",
+  "head_sha": "3a404f29fa",
+  "wall_clock_span_utc": {
+    "start": "2026-12-23T13:55:42.012821+00:00",
+    "end": "2026-12-27T16:12:33.440460+00:00",
+    "hours": 98.28
+  },
+  "totals": {
+    "root_sessions": 5,
+    "subagent_sessions": 394,
+    "total_sessions": 399,
+    "max_delegation_depth": 3,
+    "max_concurrent_subagents": 16,
+    "total_steps": 133917,
+    "root_user_prompts": 81,
+    "total_planner_turns": 47765,
+    "total_tool_calls": 80815,
+    "total_cmd_runs": 28757,
+    "total_cmd_failures": 2071,
+    "cmd_failure_rate": 0.072,
+    "input_tokens_uncached": 250700869,
+    "cache_read_tokens": 10183601735,
+    "total_prompt_tokens": 10434302604,
+    "output_tokens": 47027382,
+    "grand_total_tokens": 10481329986,
+    "overall_cache_hit_rate": 0.976,
+    "raw_compact_bytes": 248034483,
+    "redacted_compact_bytes": 249630685,
+    "artifacts_collected": 1
+  },
+  "amplification": {
+    "planner_turns_per_human_prompt": 589.7,
+    "tool_calls_per_human_prompt": 997.7,
+    "subagents_per_human_prompt": 4.86,
+    "commits_per_human_prompt": 4.42,
+    "tokens_per_commit": 29277458,
+    "uncached_plus_output_per_commit": 831643,
+    "output_tokens_per_rust_loc": 197.2,
+    "cache_reuse_multiplier": 41.6,
+    "read_exec_to_write_ratio": 10.68
+  },
+  "per_root": [
+    {
+      "id": "87bd3c92",
+      "label": "Create Perl Repository and Checkout",
+      "total_sessions": 1,
+      "subagent_sessions": 0,
+      "max_depth": 0,
+      "steps": 9,
+      "root_user_inputs": 1,
+      "planner_turns": 5,
+      "tool_calls": 4,
+      "cmd_runs": 1,
+      "cmd_failures": 0,
+      "input_tokens": 57016,
+      "cache_read_tokens": 65764,
+      "output_tokens": 2191,
+      "total_tokens": 124971,
+      "cache_hit_rate": 0.5356,
+      "transcript_bytes": 12177
+    },
+    {
+      "id": "af4f7308",
+      "label": "Main Perl 5 Rewrite, Parity & ISO Monograph",
+      "total_sessions": 348,
+      "subagent_sessions": 347,
+      "max_depth": 3,
+      "steps": 125123,
+      "root_user_inputs": 43,
+      "planner_turns": 44775,
+      "tool_calls": 75387,
+      "cmd_runs": 27005,
+      "cmd_failures": 1875,
+      "input_tokens": 230267041,
+      "cache_read_tokens": 9599175669,
+      "output_tokens": 42022976,
+      "total_tokens": 9871465686,
+      "cache_hit_rate": 0.9766,
+      "transcript_bytes": 231848802
+    },
+    {
+      "id": "f30ff009",
+      "label": "High-Performance Examples & Ideation",
+      "total_sessions": 23,
+      "subagent_sessions": 22,
+      "max_depth": 1,
+      "steps": 5218,
+      "root_user_inputs": 31,
+      "planner_turns": 1774,
+      "tool_calls": 3212,
+      "cmd_runs": 1037,
+      "cmd_failures": 132,
+      "input_tokens": 11815519,
+      "cache_read_tokens": 354585112,
+      "output_tokens": 2926056,
+      "total_tokens": 369326687,
+      "cache_hit_rate": 0.9678,
+      "transcript_bytes": 10179271
+    },
+    {
+      "id": "1dba6ec3",
+      "label": "Security Hardening & Formal Proofs",
+      "total_sessions": 26,
+      "subagent_sessions": 25,
+      "max_depth": 1,
+      "steps": 3528,
+      "root_user_inputs": 5,
+      "planner_turns": 1200,
+      "tool_calls": 2184,
+      "cmd_runs": 703,
+      "cmd_failures": 64,
+      "input_tokens": 8485922,
+      "cache_read_tokens": 229270835,
+      "output_tokens": 2068922,
+      "total_tokens": 239825679,
+      "cache_hit_rate": 0.9643,
+      "transcript_bytes": 7494615
+    },
+    {
+      "id": "07396f12",
+      "label": "Self-Hosted CI Configuration",
+      "total_sessions": 1,
+      "subagent_sessions": 0,
+      "max_depth": 0,
+      "steps": 39,
+      "root_user_inputs": 1,
+      "planner_turns": 11,
+      "tool_calls": 28,
+      "cmd_runs": 11,
+      "cmd_failures": 0,
+      "input_tokens": 75371,
+      "cache_read_tokens": 504355,
+      "output_tokens": 7237,
+      "total_tokens": 586963,
+      "cache_hit_rate": 0.87,
+      "transcript_bytes": 95820
+    }
+  ],
+  "by_model": [
+    {
+      "model": "gemini-4-neon-high",
+      "turns": 34759,
+      "input_tokens": 171028535,
+      "cache_read_tokens": 7660931997,
+      "output_tokens": 33712905,
+      "total_tokens": 7865673437,
+      "cache_hit_rate": 0.9782
+    },
+    {
+      "model": "gemini-helium-high",
+      "turns": 9612,
+      "input_tokens": 60565856,
+      "cache_read_tokens": 1816297164,
+      "output_tokens": 9053304,
+      "total_tokens": 1885916324,
+      "cache_hit_rate": 0.9677
+    },
+    {
+      "model": "gemini-4-hydrogen-tiered-high",
+      "turns": 3072,
+      "input_tokens": 17427271,
+      "cache_read_tokens": 674740161,
+      "output_tokens": 3930202,
+      "total_tokens": 696097634,
+      "cache_hit_rate": 0.9748
+    },
+    {
+      "model": "claude-opus-5-5-high",
+      "turns": 296,
+      "input_tokens": 1357515,
+      "cache_read_tokens": 27060218,
+      "output_tokens": 229100,
+      "total_tokens": 28646833,
+      "cache_hit_rate": 0.9522
+    },
+    {
+      "model": "gemini-4-carbon-high",
+      "turns": 26,
+      "input_tokens": 321692,
+      "cache_read_tokens": 4572195,
+      "output_tokens": 101871,
+      "total_tokens": 4995758,
+      "cache_hit_rate": 0.9343
+    }
+  ],
+  "daily": [
+    {
+      "date": "2026-12-23",
+      "commits": 7,
+      "insertions": 38407,
+      "deletions": 1028,
+      "sessions_started": 11,
+      "steps": 6048,
+      "planner_turns": 1999,
+      "tool_calls": 3695,
+      "tokens": 500152814
+    },
+    {
+      "date": "2026-12-24",
+      "commits": 11,
+      "insertions": 91327,
+      "deletions": 12413,
+      "sessions_started": 67,
+      "steps": 23981,
+      "planner_turns": 8826,
+      "tool_calls": 14211,
+      "tokens": 2119099404
+    },
+    {
+      "date": "2026-12-25",
+      "commits": 17,
+      "insertions": 64532,
+      "deletions": 11401,
+      "sessions_started": 52,
+      "steps": 28829,
+      "planner_turns": 10192,
+      "tool_calls": 17842,
+      "tokens": 2548990928
+    },
+    {
+      "date": "2026-12-26",
+      "commits": 236,
+      "insertions": 177016,
+      "deletions": 56342,
+      "sessions_started": 211,
+      "steps": 60919,
+      "planner_turns": 21641,
+      "tool_calls": 37018,
+      "tokens": 4184948073
+    },
+    {
+      "date": "2026-12-27",
+      "commits": 87,
+      "insertions": 68299,
+      "deletions": 28503,
+      "sessions_started": 58,
+      "steps": 14140,
+      "planner_turns": 5107,
+      "tool_calls": 8049,
+      "tokens": 1128138767
+    }
+  ],
+  "tools_top": [
+    {
+      "tool": "run_command",
+      "count": 31467
+    },
+    {
+      "tool": "read_file",
+      "count": 30171
+    },
+    {
+      "tool": "manage_task",
+      "count": 5192
+    },
+    {
+      "tool": "edit_file",
+      "count": 5069
+    },
+    {
+      "tool": "update_focus",
+      "count": 4299
+    },
+    {
+      "tool": "manage_subagents",
+      "count": 1284
+    },
+    {
+      "tool": "send_message",
+      "count": 953
+    },
+    {
+      "tool": "write_file",
+      "count": 700
+    },
+    {
+      "tool": "update_steps",
+      "count": 393
+    },
+    {
+      "tool": "invoke_subagent",
+      "count": 386
+    },
+    {
+      "tool": "schedule",
+      "count": 245
+    },
+    {
+      "tool": "exit_plan_mode",
+      "count": 202
+    }
+  ],
+  "error_categories": [
+    {
+      "category": "other_nonzero_exit",
+      "count": 1297
+    },
+    {
+      "category": "rust_compile_error",
+      "count": 422
+    },
+    {
+      "category": "test_assertion_failure",
+      "count": 134
+    },
+    {
+      "category": "benchmark_or_parity_fail",
+      "count": 79
+    },
+    {
+      "category": "timeout",
+      "count": 73
+    },
+    {
+      "category": "git_fly_or_lock_contention",
+      "count": 66
+    }
+  ],
+  "git": {
+    "total_commits": 358,
+    "total_insertions": 439581,
+    "total_deletions": 109687,
+    "net_loc_delta": 329894,
+    "by_type": {
+      "fix": 141,
+      "feat": 59,
+      "perf": 54,
+      "other": 29,
+      "security": 19,
+      "chore": 17,
+      "test": 11,
+      "parity": 4,
+      "builtins": 4,
+      "compiler": 4,
+      "parser": 2,
+      "lexer": 2,
+      "gc": 2,
+      "cli": 2,
+      "frontend": 2,
+      "docs": 2,
+      "wip": 1,
+      "regex": 1,
+      "vm": 1,
+      "style": 1
+    },
+    "by_subsystem_commits": {
+      "vm_compiler": 182,
+      "builtins_stdlib": 99,
+      "lexer_parser": 88,
+      "cli_platform_wasm": 73,
+      "regex": 73,
+      "gc_value": 56,
+      "tests_formal_scripts": 51,
+      "build_pgo_ci": 34,
+      "other": 25,
+      "docs_iso_research": 17,
+      "jit": 13,
+      "benchmarks_examples": 12
+    }
+  },
+  "codebase": {
+    "total_rust_files": 37,
+    "total_rust_loc": 238534,
+    "by_subsystem_loc": {
+      "vm_compiler": 95386,
+      "regex": 44125,
+      "builtins_stdlib": 41421,
+      "lexer_parser": 29250,
+      "gc_value": 10024,
+      "cli_platform_wasm": 8603,
+      "tests_formal_scripts": 6442,
+      "jit": 2788,
+      "other": 495
+    }
+  },
+  "redaction": {
+    "total_replacements": 180685,
+    "by_category": {
+      "home_path": 160940,
+      "username_handle": 16830,
+      "author_name": 1108,
+      "email": 922,
+      "personal_domain": 779,
+      "private_ipv4": 97,
+      "local_hostname": 8,
+      "api_token": 1
+    },
+    "residual_leaks": 0
+  }
+}

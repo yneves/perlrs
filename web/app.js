@@ -9,6 +9,8 @@ const CHAPTER_ORDER = [
   'vm',
   'parity',
   'iso',
+  'security',
+  'research',
   'workbench',
   'oneliners',
   'install',
@@ -22,6 +24,8 @@ const KEY_TO_CHAPTER = {
   '5': 'vm',
   '6': 'parity',
   '7': 'iso',
+  '8': 'security',
+  '9': 'research',
   a: 'workbench',
   b: 'oneliners',
   c: 'install',
@@ -668,6 +672,10 @@ function renderMachoAndParityTables() {
 }
 
 function redrawActiveCharts() {
+  if (activeChapter === 'research') {
+    drawResearchChart();
+    return;
+  }
   if (!benchData) return;
   if (activeChapter === 'benchmarks') drawBenchChart();
   else if (activeChapter === 'cliffs') drawCliffChart();
@@ -1179,3 +1187,237 @@ if (!tryLoadShareHash()) {
 
 spawnWorker();
 loadBenchData();
+loadResearchData();
+
+// ── Empirical Research Study Chapter (09) ──────────────────────────────────
+let researchData = null;
+let activeResMetric = 'commits';
+let hoveredResIdx = -1;
+let resHitRects = [];
+
+const resCanvas = document.getElementById('research-chart');
+const resReadout = document.getElementById('research-readout');
+const resLegendA = document.getElementById('res-legend-a');
+const resLegendB = document.getElementById('res-legend-b');
+const resModelsBody = document.getElementById('res-models-body');
+const resRootsBody = document.getElementById('res-roots-body');
+
+function fmtCompactNum(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '—';
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+  return String(n);
+}
+
+function renderResearchTables() {
+  if (!researchData) return;
+  const t = researchData.totals || {};
+  const amp = researchData.amplification || {};
+  const git = researchData.git || {};
+  const cb = researchData.codebase || {};
+
+  const kicker = document.getElementById('res-kicker');
+  if (kicker && researchData.head_sha) {
+    kicker.textContent = `09 \u00b7 Agentic Systems Engineering Corpus \u00b7 Snapshot ${researchData.head_sha}`;
+  }
+  const sSess = document.getElementById('res-stat-sessions');
+  const sSessDesc = document.getElementById('res-stat-sessions-desc');
+  const sTok = document.getElementById('res-stat-tokens');
+  const sTokDesc = document.getElementById('res-stat-tokens-desc');
+  const sCode = document.getElementById('res-stat-code');
+  const sCodeDesc = document.getElementById('res-stat-code-desc');
+
+  if (sSess) sSess.textContent = `${(t.total_sessions || 0).toLocaleString('en-US')} sessions`;
+  if (sSessDesc) {
+    sSessDesc.textContent = `${t.root_user_prompts || 0} human prompts \u00b7 ${(t.total_planner_turns || 0).toLocaleString('en-US')} turns (${amp.planner_turns_per_human_prompt || 0}\u00d7) \u00b7 peak ${t.max_concurrent_subagents || 0} concurrent`;
+  }
+  if (sTok) sTok.textContent = `${fmtCompactNum(t.grand_total_tokens || 0)} tokens`;
+  if (sTokDesc) {
+    sTokDesc.textContent = `${((t.overall_cache_hit_rate || 0) * 100).toFixed(2)}% prompt cache hit rate \u00b7 ${amp.cache_reuse_multiplier || 0}\u00d7 context reuse`;
+  }
+  if (sCode) sCode.textContent = `${(cb.total_rust_loc || 0).toLocaleString('en-US')} LOC`;
+  if (sCodeDesc) {
+    sCodeDesc.textContent = `${git.total_commits || 0} Git commits \u00b7 ${(t.total_tool_calls || 0).toLocaleString('en-US')} tool calls \u00b7 ${researchData.redaction?.residual_leaks ?? 0} PII leaks`;
+  }
+
+  if (resModelsBody && Array.isArray(researchData.by_model)) {
+    const frag = document.createDocumentFragment();
+    for (const m of researchData.by_model) {
+      frag.appendChild(
+        el(
+          'tr',
+          null,
+          el('td', null, el('code', { text: m.model })),
+          el('td', { class: 'num', text: (m.turns || 0).toLocaleString('en-US') }),
+          el('td', { class: 'num', text: fmtCompactNum(m.input_tokens || 0) }),
+          el('td', { class: 'num', text: fmtCompactNum(m.cache_read_tokens || 0) }),
+          el('td', { class: 'num', text: fmtCompactNum(m.output_tokens || 0) }),
+          el('td', { class: 'num', text: `${((m.cache_hit_rate || 0) * 100).toFixed(2)}%` })
+        )
+      );
+    }
+    resModelsBody.replaceChildren(frag);
+  }
+
+  if (resRootsBody && Array.isArray(researchData.per_root)) {
+    const frag = document.createDocumentFragment();
+    for (const r of researchData.per_root) {
+      frag.appendChild(
+        el(
+          'tr',
+          null,
+          el('td', null, el('code', { text: r.id })),
+          el('td', { text: r.label }),
+          el('td', { class: 'num', text: String(r.total_sessions || 0) }),
+          el('td', { class: 'num', text: String(r.root_user_inputs || 0) }),
+          el('td', { class: 'num', text: (r.planner_turns || 0).toLocaleString('en-US') }),
+          el('td', { class: 'num', text: (r.tool_calls || 0).toLocaleString('en-US') }),
+          el('td', { class: 'num', text: fmtCompactNum(r.total_tokens || 0) })
+        )
+      );
+    }
+    resRootsBody.replaceChildren(frag);
+  }
+}
+
+function drawResearchChart() {
+  if (!resCanvas || !researchData || !Array.isArray(researchData.daily)) return;
+  const prep = prepCanvas(resCanvas);
+  if (!prep) return;
+  const { ctx, w, h } = prep;
+  const rows = researchData.daily;
+  resHitRects = [];
+
+  const padL = 52;
+  const padR = 20;
+  const padT = 18;
+  const padB = 34;
+  const cw = w - padL - padR;
+  const ch = h - padT - padB;
+  if (cw <= 0 || ch <= 0 || !rows.length) return;
+
+  const ink = cssVar('--muted', '#4b5e78');
+  const rule = cssVar('--rule', '#c2d0e0');
+  const navy = cssVar('--perl-navy', '#2b4c7e');
+  const ok = cssVar('--ok', '#047857');
+  const strong = cssVar('--ink', '#162235');
+
+  const isTok = activeResMetric === 'tokens';
+  const maxVal = isTok
+    ? Math.max(1, ...rows.map((r) => (r.tokens || 0) / 1e9))
+    : Math.max(1, ...rows.map((r) => Math.max(r.commits || 0, r.sessions_started || 0)));
+
+  ctx.strokeStyle = rule;
+  ctx.fillStyle = ink;
+  ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+
+  for (let i = 0; i <= 4; i += 1) {
+    const frac = i / 4;
+    const y = padT + ch * (1 - frac);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(padL + cw, y);
+    ctx.stroke();
+    const tick = maxVal * frac;
+    ctx.fillText(isTok ? `${tick.toFixed(1)}B` : String(Math.round(tick)), padL - 8, y);
+  }
+
+  const slotW = cw / rows.length;
+  rows.forEach((r, idx) => {
+    const cx = padL + idx * slotW;
+    const isHov = idx === hoveredResIdx;
+    resHitRects.push({ x: cx, w: slotW, idx, row: r });
+
+    if (isTok) {
+      const bw = Math.min(48, slotW * 0.52);
+      const bx = cx + (slotW - bw) / 2;
+      const val = (r.tokens || 0) / 1e9;
+      const bh = (val / maxVal) * ch;
+      ctx.fillStyle = isHov ? ok : navy;
+      ctx.fillRect(bx, padT + ch - bh, bw, bh);
+    } else {
+      const bw = Math.min(26, slotW * 0.28);
+      const gap = 4;
+      const x1 = cx + slotW / 2 - bw - gap / 2;
+      const x2 = cx + slotW / 2 + gap / 2;
+      const h1 = ((r.commits || 0) / maxVal) * ch;
+      const h2 = ((r.sessions_started || 0) / maxVal) * ch;
+      ctx.fillStyle = navy;
+      ctx.globalAlpha = isHov ? 1 : 0.88;
+      ctx.fillRect(x1, padT + ch - h1, bw, h1);
+      ctx.fillStyle = ok;
+      ctx.fillRect(x2, padT + ch - h2, bw, h2);
+      ctx.globalAlpha = 1;
+    }
+
+    ctx.fillStyle = isHov ? strong : ink;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(r.date.slice(5), cx + slotW / 2, padT + ch + 10);
+  });
+}
+
+document.querySelectorAll('#res-metric-btns .ctrl-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    activeResMetric = btn.dataset.resMetric;
+    document.querySelectorAll('#res-metric-btns .ctrl-btn').forEach((b) => b.classList.toggle('is-active', b === btn));
+    if (resLegendA && resLegendB) {
+      if (activeResMetric === 'tokens') {
+        resLegendA.textContent = 'Gross tokens (Billions)';
+        resLegendB.textContent = 'Highlighted day';
+      } else {
+        resLegendA.textContent = 'Git commits landed';
+        resLegendB.textContent = 'Sessions started';
+      }
+    }
+    hoveredResIdx = -1;
+    setReadout(resReadout, 'Hover or tap a day to inspect');
+    drawResearchChart();
+  });
+});
+
+if (resCanvas) {
+  resCanvas.addEventListener('pointermove', (ev) => {
+    const rect = resCanvas.getBoundingClientRect();
+    const x = ev.clientX - rect.left;
+    const hit = resHitRects.find((item) => x >= item.x && x <= item.x + item.w);
+    if (hit) {
+      if (hoveredResIdx !== hit.idx) {
+        hoveredResIdx = hit.idx;
+        drawResearchChart();
+        const r = hit.row;
+        setReadout(
+          resReadout,
+          r.date,
+          `${r.commits} commits \u00b7 ${r.sessions_started} sessions \u00b7 ${fmtCompactNum(r.tokens)} tok`
+        );
+      }
+    } else if (hoveredResIdx !== -1) {
+      hoveredResIdx = -1;
+      drawResearchChart();
+      setReadout(resReadout, 'Hover or tap a day to inspect');
+    }
+  });
+  resCanvas.addEventListener('pointerleave', () => {
+    if (hoveredResIdx !== -1) {
+      hoveredResIdx = -1;
+      drawResearchChart();
+      setReadout(resReadout, 'Hover or tap a day to inspect');
+    }
+  });
+}
+
+async function loadResearchData() {
+  try {
+    const resp = await fetch('./data/research.json', { cache: 'no-cache' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    researchData = await resp.json();
+    renderResearchTables();
+    if (activeChapter === 'research') drawResearchChart();
+  } catch (_err) {
+    // Non-fatal if research.json is absent
+  }
+}

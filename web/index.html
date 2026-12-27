@@ -30,6 +30,8 @@
           <li><span class="sb-idx">05</span><button type="button" class="sb-nav-btn" data-chapter="vm">VM, Layout &amp; JIT</button></li>
           <li><span class="sb-idx">06</span><button type="button" class="sb-nav-btn" data-chapter="parity">Parity &amp; Methodology</button></li>
           <li><span class="sb-idx">07</span><button type="button" class="sb-nav-btn" data-chapter="iso">ISO Standards (11)</button></li>
+          <li><span class="sb-idx">08</span><button type="button" class="sb-nav-btn" data-chapter="security">Security &amp; Formal Proofs</button></li>
+          <li><span class="sb-idx">09</span><button type="button" class="sb-nav-btn" data-chapter="research">Empirical Study &amp; Paper</button></li>
         </ol>
       </nav>
 
@@ -50,7 +52,7 @@
         </div>
         <div class="sb-kbd-help hidden" id="kbd-help">
           <code>j/k</code> or <code>←/→</code> prev/next<br />
-          <code>1–7</code> / <code>a–d</code> jump<br />
+          <code>1–9</code> / <code>a–d</code> jump<br />
           <code>t</code> theme
         </div>
         <div class="sb-foot-meta">
@@ -72,6 +74,8 @@
           <button type="button" class="sb-nav-btn" data-chapter="vm">05 VM &amp; JIT</button>
           <button type="button" class="sb-nav-btn" data-chapter="parity">06 Parity</button>
           <button type="button" class="sb-nav-btn" data-chapter="iso">07 ISO (11)</button>
+          <button type="button" class="sb-nav-btn" data-chapter="security">08 Security &amp; Proofs</button>
+          <button type="button" class="sb-nav-btn" data-chapter="research">09 Empirical Study</button>
           <button type="button" class="sb-nav-btn" data-chapter="workbench">A Workbench</button>
           <button type="button" class="sb-nav-btn" data-chapter="oneliners">B One-Liners</button>
           <button type="button" class="sb-nav-btn" data-chapter="install">C Install</button>
@@ -123,6 +127,8 @@
           <li><strong>Bounded memory under cyclic graphs:</strong> Combining immediate reference counting with a Bacon-Rajan collector and an uncapped <code>O(n)</code> closed-component pass lowers peak RSS on 250k-ring and 400k-cycle workloads from <code>195.8–219.4 MB</code> in C Perl to <code>5.4–5.5 MB</code> (<code>35.7&times;–40.5&times;</code> lighter).</li>
           <li><strong>Safety against adversarial inputs:</strong> Across the <code>517</code>-test adversarial suite, <code>perlrs</code> passes <code>517/517</code> with <code>0</code> crashes and <code>0</code> timeouts (<code>395/395</code> parity exact, <code>15/15</code> WASM pass), while reference <code>perl v5.34.1</code> records <code>43</code> timeouts, <code>4</code> OOM kills, and <code>4</code> RSS leaks.</li>
           <li><strong>Governance &amp; traceability:</strong> The repository maintains verified artifacts for all <strong>11 ISO standards</strong> (<code>ISO 24495-1/2</code> through <code>ISO 31000/27005</code>), gated by <code>scripts/verify-iso.sh</code>.</li>
+          <li><strong>Formal security hardening:</strong> <code>SEC-01..SEC-17</code> enforce <code>#![forbid(unsafe_code)]</code> across 7 crates/modules, cut <code>vm_hot.rs</code> <code>unsafe</code> blocks from <code>151</code> to <code>4</code>, route all OS/FFI effects through capability <code>SysOps</code>, and verify <code>23/23</code> UNSAT Z3 SMT obligations for ARM64 JIT translation validation.</li>
+          <li><strong>Reproducible empirical corpus:</strong> All <code>399</code> build sessions (<code>10.48B</code> tokens, <code>97.60%</code> prompt cache hit rate, <code>358</code> commits, <code>238,534</code> Rust LOC) are redacted (<code>0</code> leaks), archived, and analyzed in an open IMRaD technical paper.</li>
         </ul>
 
         <hr />
@@ -132,7 +138,9 @@
           <button type="button" class="link-btn" data-jump="benchmarks">02 Benchmarks (190)</button> ·
           <button type="button" class="link-btn" data-jump="cliffs">03 Boundary Cliffs</button> ·
           <button type="button" class="link-btn" data-jump="gc">04 Cycle GC</button> ·
-          <button type="button" class="link-btn" data-jump="parity">06 Parity &amp; Methodology</button><br />
+          <button type="button" class="link-btn" data-jump="parity">06 Parity &amp; Methodology</button> ·
+          <button type="button" class="link-btn" data-jump="security">08 Security &amp; Proofs</button> ·
+          <button type="button" class="link-btn" data-jump="research">09 Empirical Study</button><br />
           Use:
           <button type="button" class="link-btn" data-jump="workbench">Open WASM Workbench</button> ·
           <button type="button" class="link-btn" data-jump="oneliners">50 Verified One-Liners</button> ·
@@ -141,7 +149,7 @@
         </p>
 
         <div class="chapter-nav">
-          <span>01 / 11 · Overview</span>
+          <span>01 / 13 · Overview</span>
           <button type="button" class="link-btn" data-jump="benchmarks">Next: 02 Benchmarks (190) →</button>
         </div>
       </section>
@@ -490,6 +498,163 @@ Quiet-NaN tag space (high 16 bits):
 
         <div class="chapter-nav">
           <button type="button" class="link-btn" data-jump="parity">← Prev: 06 Parity &amp; Methodology</button>
+          <button type="button" class="link-btn" data-jump="security">Next: 08 Security &amp; Formal Proofs →</button>
+        </div>
+      </section>
+
+      <!-- 08. SECURITY & FORMAL PROOFS -->
+      <section class="chapter wide" id="ch-security" data-chapter-id="security">
+        <p class="kicker">08 · Defense-in-Depth &amp; Formal Verification · SEC-01..SEC-17</p>
+        <h2>Security Hardening &amp; Formal Proofs</h2>
+        <p class="measure">Beyond memory safety from Rust, <code>perlrs</code> eliminates ambient authority, hash-flooding vectors, CWE-377 temp races, and unchecked FFI/JIT boundaries through capability-based <code>SysOps</code> sandboxing, sealed NaN-boxed scalars, and machine-checked formal verification harnesses.</p>
+
+        <div class="stat-strip">
+          <div class="stat-cell">
+            <div class="stat-lbl">Z3 ARM64 JIT Proofs</div>
+            <div class="stat-val ok-text">23 / 23 UNSAT</div>
+            <div class="stat-desc">Unsigned BitVec translation validation in <code>proofs/jit_arm64_tv.py</code></div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-lbl">vm_hot.rs Unsafe Audit</div>
+            <div class="stat-val navy-text">151 → 4</div>
+            <div class="stat-desc"><code>unwrap()</code> cut <code>56 → 0</code>; 7 crates/modules on <code>#![forbid(unsafe_code)]</code></div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-lbl">Hash-Flooding &amp; Sandbox</div>
+            <div class="stat-val ok-text">0 FxHash</div>
+            <div class="stat-desc">CSPRNG-seeded <code>PerlHash</code> + <code>SysOps</code> trait + step/heap/regex budgets</div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Layer</th>
+                <th>Control / Artifact</th>
+                <th>Verification Gate</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Unsafe Isolation</strong></td><td><code>#![forbid(unsafe_code)]</code> in frontend, compiler, regex, stdlib, CLI, interner, bytecode</td><td><code>RUSTFLAGS="-D warnings" cargo test</code></td><td><span class="status-tag pass">VERIFIED</span></td></tr>
+              <tr><td><strong>Scalar Integrity</strong></td><td>Sealed <code>Value(u64)</code> &amp; <code>from_raw_bits</code>; release-checked inline bytes</td><td>Kani &amp; unit invariants</td><td><span class="status-tag pass">VERIFIED</span></td></tr>
+              <tr><td><strong>Capability Sandbox</strong></td><td><code>SysOps</code> trait routes FS, Net, DNS, IPC, DBM, FFI, and <code>POSIX::_exit</code>; <code>RunConfig::hardened</code></td><td><code>tests/security_parity.rs</code></td><td><span class="status-tag pass">VERIFIED</span></td></tr>
+              <tr><td><strong>Resource Budgets</strong></td><td><code>max_steps</code>, <code>max_heap_bytes</code>, cumulative <code>/g</code> <code>MatchContext</code>, <code>RegexBudget</code></td><td><code>wasm_run</code> &amp; host sandboxes</td><td><span class="status-tag pass">VERIFIED</span></td></tr>
+              <tr><td><strong>Hash &amp; Temp Safety</strong></td><td>CSPRNG-seeded <code>PerlHash</code> (honors <code>PERL_HASH_SEED</code>); atomic <code>0600</code> CWE-377 <code>-i</code> / <code>File::Temp</code></td><td>Zero <code>rustc-hash</code> in workspace</td><td><span class="status-tag pass">VERIFIED</span></td></tr>
+              <tr><td><strong>ARM64 JIT &amp; GC Proofs</strong></td><td>Opt-in <code>MAP_JIT</code>, RAII <code>JitWriteGuard</code>, 23 Z3 SMT TV obligations, Verus GC slot invariants</td><td><code>scripts/verify-formal.sh</code></td><td><span class="status-tag pass">VERIFIED</span></td></tr>
+              <tr><td><strong>WASM &amp; Fuzzing</strong></td><td><code>ALLOC_TABLE</code> validation, nightly Miri forged-pointer tests, <code>fuzz/fuzz_targets/diff_perl5.rs</code></td><td><code>.github/workflows/security-formal.yml</code></td><td><span class="status-tag pass">VERIFIED</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <pre class="eq-block">$ bash scripts/verify-formal.sh
+$ cargo test --test security --test security_parity</pre>
+
+        <div class="chapter-nav">
+          <button type="button" class="link-btn" data-jump="iso">← Prev: 07 ISO Standards</button>
+          <button type="button" class="link-btn" data-jump="research">Next: 09 Empirical Study &amp; Paper →</button>
+        </div>
+      </section>
+
+      <!-- 09. EMPIRICAL STUDY & PAPER -->
+      <section class="chapter wide" id="ch-research" data-chapter-id="research">
+        <p class="kicker" id="res-kicker">09 · Agentic Systems Engineering Corpus · Snapshot 3a404f29fa</p>
+        <h2>Empirical Study &amp; Research Paper (10B+ Tokens)</h2>
+        <p class="measure">Every session, subagent delegation, tool invocation, compiler error, and Git commit from the clean-room Perl 5 to Rust rewrite is collected, privacy-redacted (<code>0</code> residual leaks verified), and exported into <a href="./data/research.json"><code>web/data/research.json</code></a> for open empirical analysis.</p>
+
+        <div class="stat-strip">
+          <div class="stat-cell">
+            <div class="stat-lbl">Sessions &amp; Amplification</div>
+            <div class="stat-val navy-text" id="res-stat-sessions">399 sessions</div>
+            <div class="stat-desc" id="res-stat-sessions-desc">81 human prompts · 47,765 turns (589.7&times;) · peak 16 concurrent</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-lbl">Token &amp; Cache Economics</div>
+            <div class="stat-val ok-text" id="res-stat-tokens">10.48B tokens</div>
+            <div class="stat-desc" id="res-stat-tokens-desc">97.60% prompt cache hit rate · 41.6&times; context reuse</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-lbl">Engineering Output</div>
+            <div class="stat-val navy-text" id="res-stat-code">238,534 LOC</div>
+            <div class="stat-desc" id="res-stat-code-desc">358 Git commits · 80,815 tool calls · 0 PII leaks</div>
+          </div>
+        </div>
+
+        <div class="ctrl-bar">
+          <div class="ctrl-group" id="res-metric-btns" role="group" aria-label="Research chart metric selector">
+            <span class="muted-text">Daily Series:</span>
+            <button type="button" class="ctrl-btn is-active" data-res-metric="commits">Commits &amp; Subagents</button>
+            <button type="button" class="ctrl-btn" data-res-metric="tokens">Gross Tokens (Billions)</button>
+          </div>
+        </div>
+
+        <div class="legend-bar">
+          <div class="legend-items">
+            <span><span class="swatch" style="background: var(--perl-navy);"></span><span id="res-legend-a">Git commits landed</span></span>
+            <span><span class="swatch" style="background: var(--ok);"></span><span id="res-legend-b">Sessions started</span></span>
+          </div>
+        </div>
+        <div id="research-readout" class="chart-readout tabular" aria-live="polite" title="Hover or tap a day to inspect"><span class="chart-readout-label">Hover or tap a day to inspect</span><span class="chart-readout-metric"></span></div>
+        <div class="canvas-box canvas-box-research">
+          <canvas id="research-chart" aria-label="Daily commits, subagent sessions, and token volume chart"></canvas>
+        </div>
+
+        <h3>Multi-Model Token &amp; Cache Breakdown</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th class="num">Turns</th>
+                <th class="num">Uncached Input</th>
+                <th class="num">Cache Read</th>
+                <th class="num">Output</th>
+                <th class="num">Cache Hit</th>
+              </tr>
+            </thead>
+            <tbody id="res-models-body">
+              <tr><td colspan="6" class="muted-text">Loading empirical dataset...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Session Tracks (5 Roots)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Root</th>
+                <th>Track</th>
+                <th class="num">Sessions</th>
+                <th class="num">Prompts</th>
+                <th class="num">Turns</th>
+                <th class="num">Tool Calls</th>
+                <th class="num">Total Tokens</th>
+              </tr>
+            </thead>
+            <tbody id="res-roots-body">
+              <tr><td colspan="7" class="muted-text">Loading session tracks...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="abstract-box">
+          <strong>IMRaD Technical Paper.</strong> <em>Ten Billion Tokens to Rewrite Perl 5: An Empirical Study of Human-Steered Multi-Agent Systems Engineering</em> analyzes four research questions across the complete redacted corpus: (RQ1) <code>97.60%</code> prefix-cache reuse makes 10B-token systems engineering viable; (RQ2) disjoint-lane path leases drove a <code>13.9&times;</code> daily commit surge with only <code>0.23%</code> lock contention at <code>16</code> concurrent agents; (RQ3) differential oracles (<code>10.68:1</code> read/exec-to-write) and cold-start verifiers drove parity to <code>501/517</code> plus formal Z3/Kani/Verus/Miri security proofs; and (RQ4) human steering remains decisive against skip rationalization, serial stagnation, and prompt-text leakage.
+        </div>
+
+        <p class="mono" style="font-size: 12.2px; line-height: 1.9; color: var(--muted);">
+          Research Package:
+          <a href="https://github.com/yneves/perlrs/blob/main/research/paper.md" target="_blank" rel="noopener">IMRaD Paper (paper.md)</a> ·
+          <a href="https://github.com/yneves/perlrs/blob/main/research/report.md" target="_blank" rel="noopener">Empirical Report (report.md)</a> ·
+          <a href="https://github.com/yneves/perlrs/blob/main/research/REDACTION_AUDIT.md" target="_blank" rel="noopener">Redaction Audit (0 leaks)</a> ·
+          <a href="./data/research.json" target="_blank" rel="noopener">web/data/research.json</a>
+        </p>
+
+        <pre class="eq-block">$ python3 research/scripts/build_corpus.py --build --web --verify</pre>
+
+        <div class="chapter-nav">
+          <button type="button" class="link-btn" data-jump="security">← Prev: 08 Security &amp; Formal Proofs</button>
           <button type="button" class="link-btn" data-jump="workbench">Next: A WASM Workbench →</button>
         </div>
       </section>
@@ -566,7 +731,7 @@ Quiet-NaN tag space (high 16 bits):
         </div>
 
         <div class="chapter-nav">
-          <button type="button" class="link-btn" data-jump="iso">← Prev: 07 ISO Standards</button>
+          <button type="button" class="link-btn" data-jump="research">← Prev: 09 Empirical Study &amp; Paper</button>
           <button type="button" class="link-btn" data-jump="oneliners">Next: B One-Liners (50) →</button>
         </div>
       </section>
@@ -653,9 +818,11 @@ $ bash scripts/verify-iso.sh</pre>
               <tr><td><code>tests/</code></td><td class="dir-desc">Unit, memory-leak, security/fuzzing, and differential parity suites vs system <code>perl v5.34.1</code>.</td></tr>
               <tr><td><code>benchmarks/</code></td><td class="dir-desc">190 workloads across 6 suites: Core 50, Classics 25, Hardcore 15, One-Liners 50, Boundaries 25, Stress 25.</td></tr>
               <tr><td><code>docs/iso/</code></td><td class="dir-desc">All 11 machine-verified ISO compliance registries and summary index.</td></tr>
+              <tr><td><code>proofs/</code> &amp; <code>fuzz/</code></td><td class="dir-desc">Z3 SMT ARM64 JIT translation validation, Verus GC invariants, and <code>diff_perl5</code> libFuzzer target.</td></tr>
+              <tr><td><code>research/</code></td><td class="dir-desc">Repeatable corpus redaction pipeline, structured CSV/JSON telemetry, empirical report, IMRaD paper, and zero-leak audit.</td></tr>
               <tr><td><code>docs/design/</code></td><td class="dir-desc">Interactive monograph design variations and subtraction manifest.</td></tr>
-              <tr><td><code>scripts/</code></td><td class="dir-desc"><code>parity.sh</code>, <code>build-wasm.sh</code>, <code>verify-wasm.mjs</code>, <code>export-web-benchmarks.mjs</code>, <code>verify-iso.sh</code>.</td></tr>
-              <tr><td><code>web/</code></td><td class="dir-desc">Static monograph site, <code>data/benchmarks.json</code>, Web Worker host, and compiled <code>pkg/perlrs.wasm</code>.</td></tr>
+              <tr><td><code>scripts/</code></td><td class="dir-desc"><code>parity.sh</code>, <code>build-wasm.sh</code>, <code>verify-wasm.mjs</code>, <code>export-web-benchmarks.mjs</code>, <code>verify-iso.sh</code>, <code>verify-formal.sh</code>.</td></tr>
+              <tr><td><code>web/</code></td><td class="dir-desc">Static monograph site, <code>data/benchmarks.json</code>, <code>data/research.json</code>, Web Worker host, and compiled <code>pkg/perlrs.wasm</code>.</td></tr>
               <tr><td><code>macos.order</code></td><td class="dir-desc">7-band profile-guided Mach-O linker orderfile.</td></tr>
             </tbody>
           </table>

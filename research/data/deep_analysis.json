@@ -1,12 +1,14 @@
 {
+  "generated_at_utc": "2026-12-27T16:13:25.260248+00:00",
+  "head_sha": "3a404f29fa",
   "wall_clock_span_utc": {
     "start": "2026-12-23T13:55:42.012821+00:00",
-    "end": "2026-12-27T14:04:37.940287+00:00",
-    "hours": 96.15
+    "end": "2026-12-27T16:12:33.440460+00:00",
+    "hours": 98.28
   },
   "depth_distribution": {
     "0": 5,
-    "1": 353,
+    "1": 373,
     "2": 2,
     "3": 19
   },
@@ -16,21 +18,21 @@
   },
   "subagent_distributions": {
     "duration_s": {
-      "median": 595.9,
-      "mean": 1400.3,
-      "p90": 1712.5,
+      "median": 590.6,
+      "mean": 1357.4,
+      "p90": 1687.8,
       "max": 28742.2
     },
     "planner_turns": {
-      "median": 54.0,
-      "mean": 65.1,
-      "p90": 114,
+      "median": 53.0,
+      "mean": 63.2,
+      "p90": 111,
       "max": 1116
     },
     "total_tokens": {
-      "median": 5776592.0,
-      "mean": 10180065,
-      "p90": 20713397,
+      "median": 5636659.5,
+      "mean": 9866988,
+      "p90": 20516580,
       "max": 297016708
     }
   },
@@ -76,323 +78,142 @@
       "tokens": 4184948073
     },
     "2026-12-27": {
-      "commits": 53,
-      "insertions": 36133,
-      "deletions": 20166,
-      "sessions_started": 38,
-      "steps": 10961,
-      "planner_turns": 4043,
-      "tool_calls": 6105,
-      "tokens": 885343434
+      "commits": 87,
+      "insertions": 68299,
+      "deletions": 28503,
+      "sessions_started": 58,
+      "steps": 14140,
+      "planner_turns": 5107,
+      "tool_calls": 8049,
+      "tokens": 1128138767
     }
   },
-  "git_summary": {
-    "total_commits": 324,
-    "total_insertions": 407415,
-    "total_deletions": 101350,
-    "net_loc_delta": 306065,
-    "by_type": {
-      "fix": 131,
-      "feat": 59,
-      "perf": 53,
-      "other": 28,
-      "chore": 17,
-      "test": 11,
-      "parity": 4,
-      "builtins": 4,
-      "compiler": 4,
-      "parser": 2,
-      "lexer": 2,
-      "gc": 2,
-      "cli": 2,
-      "frontend": 2,
-      "wip": 1,
-      "regex": 1,
-      "vm": 1
-    },
-    "by_subsystem_churn": {
-      "vm_compiler": 205684,
-      "regex": 65396,
-      "benchmarks_examples": 58568,
-      "builtins_stdlib": 57943,
-      "lexer_parser": 47153,
-      "build_pgo_ci": 32542,
-      "gc_value": 13606,
-      "cli_platform_wasm": 12066,
-      "tests_scripts": 10964,
-      "jit": 3155,
-      "other": 1268,
-      "docs_specs": 420
-    },
-    "by_subsystem_commits": {
-      "vm_compiler": 168,
-      "builtins_stdlib": 92,
-      "lexer_parser": 86,
-      "regex": 72,
-      "cli_platform_wasm": 61,
-      "gc_value": 46,
-      "tests_scripts": 44,
-      "build_pgo_ci": 33,
-      "other": 25,
-      "benchmarks_examples": 12,
-      "docs_specs": 12,
-      "jit": 12
-    },
-    "hourly_commits": {
-      "2026-12-23 14:00": 1,
-      "2026-12-23 19:00": 1,
-      "2026-12-23 20:00": 5,
-      "2026-12-24 11:00": 4,
-      "2026-12-24 13:00": 1,
-      "2026-12-24 14:00": 1,
-      "2026-12-24 16:00": 2,
-      "2026-12-24 17:00": 1,
-      "2026-12-24 20:00": 1,
-      "2026-12-24 23:00": 1,
-      "2026-12-25 01:00": 3,
-      "2026-12-25 02:00": 1,
-      "2026-12-25 03:00": 1,
-      "2026-12-25 04:00": 1,
-      "2026-12-25 05:00": 1,
-      "2026-12-25 06:00": 1,
-      "2026-12-25 07:00": 1,
-      "2026-12-25 08:00": 1,
-      "2026-12-25 10:00": 1,
-      "2026-12-25 12:00": 1,
-      "2026-12-25 14:00": 1,
-      "2026-12-25 16:00": 1,
-      "2026-12-25 18:00": 1,
-      "2026-12-25 19:00": 1,
-      "2026-12-25 20:00": 1,
-      "2026-12-26 00:00": 1,
-      "2026-12-26 03:00": 1,
-      "2026-12-26 04:00": 14,
-      "2026-12-26 06:00": 1,
-      "2026-12-26 07:00": 4,
-      "2026-12-26 08:00": 11,
-      "2026-12-26 09:00": 4,
-      "2026-12-26 10:00": 21,
-      "2026-12-26 11:00": 19,
-      "2026-12-26 12:00": 22,
-      "2026-12-26 13:00": 18,
-      "2026-12-26 14:00": 13,
-      "2026-12-26 15:00": 14,
-      "2026-12-26 16:00": 10,
-      "2026-12-26 17:00": 3,
-      "2026-12-26 18:00": 5,
-      "2026-12-26 19:00": 8,
-      "2026-12-26 20:00": 16,
-      "2026-12-26 21:00": 21,
-      "2026-12-26 22:00": 13,
-      "2026-12-26 23:00": 17,
-      "2026-12-27 00:00": 11,
-      "2026-12-27 01:00": 6,
-      "2026-12-27 02:00": 13,
-      "2026-12-27 03:00": 5,
-      "2026-12-27 04:00": 7,
-      "2026-12-27 05:00": 4,
-      "2026-12-27 06:00": 4,
-      "2026-12-27 12:00": 2,
-      "2026-12-27 13:00": 1
-    }
-  },
-  "parity_517_trajectory": [
-    {
-      "hash": "5b0970c541",
-      "timestamp": "2026-12-24T23:50:33-03:00",
-      "passing": 189,
-      "subject": "Expand Perl 5 t/ parity to 189/517 active (0 crashes, 1440/1440 re_tests)"
-    },
-    {
-      "hash": "f98f64d5a6",
-      "timestamp": "2026-12-25T00:17:07-03:00",
-      "passing": 206,
-      "subject": "Push Perl 5 t/ parity past 206/517 active (+17 files, 313/517 non-fail)"
-    },
-    {
-      "hash": "a93594cdb2",
-      "timestamp": "2026-12-25T01:05:04-03:00",
-      "passing": 222,
-      "subject": "parity: Round 2 -> 222/517 active PASS (+16), t/mro 71/73 (97.3%), 0 crashes"
-    },
-    {
-      "hash": "21886a1191",
-      "timestamp": "2026-12-25T02:17:34-03:00",
-      "passing": 234,
-      "subject": "parity: Round 3 -> 234/517 active PASS (+12), t/mro 73/73 (100%), 50/50 --assert-2x, 15/15 hardcore faster"
-    },
-    {
-      "hash": "d5b70d3bda",
-      "timestamp": "2026-12-25T03:30:57-03:00",
-      "passing": 250,
-      "subject": "Round 4 parity & correctness push: 250/517 active t/ (+16), 0 crashes, 1 timeout"
-    },
-    {
-      "hash": "8ebd7b4b86",
-      "timestamp": "2026-12-25T04:53:45-03:00",
-      "passing": 267,
-      "subject": "Round 5 parity & verifier-gap push: 267/517 active t/ (+17), 37 skip_all (-70), 0 crashes"
-    },
-    {
-      "hash": "bb496407dd",
-      "timestamp": "2026-12-25T05:51:18-03:00",
-      "passing": 277,
-      "subject": "Round 6 parity, verifier-gap closure & 25/25 stress RSS: 277/517 active t/, 0 crashes"
-    },
-    {
-      "hash": "02d07d2b89",
-      "timestamp": "2026-12-25T07:07:30-03:00",
-      "passing": 289,
-      "subject": "parity: Round 7 \u2014 close GAP-18..21 and reach 289/517 active Perl 5.34.1 t/ (+12, 0 regressions)"
-    },
-    {
-      "hash": "e8c43e89eb",
-      "timestamp": "2026-12-25T09:16:04-03:00",
-      "passing": 302,
-      "subject": "feat(parity): Round 8 \u2014 302/517 active PASS (+13), 0 timeouts, 50/50 oneliners faster, close GAP-18..25"
-    },
-    {
-      "hash": "fd1d4361f4",
-      "timestamp": "2026-12-25T11:50:44-03:00",
-      "passing": 311,
-      "subject": "feat(parity): Round 9 \u2014 311/517 active PASS (+9), 6/6 bench suites, close GAP-24..29"
-    },
-    {
-      "hash": "1e0b8cda37",
-      "timestamp": "2026-12-25T13:56:07-03:00",
-      "passing": 323,
-      "subject": "feat(parity): Round 10 \u2014 323/517 active PASS (+12), 0 timeouts, 6/6 bench suites, close GAP-29..35"
-    },
-    {
-      "hash": "84e793d8b1",
-      "timestamp": "2026-12-25T15:37:46-03:00",
-      "passing": 331,
-      "subject": "Wave 2 Round 1: close GAP-36..40 and unlock 8 Perl 5.34.1 t/ files (331/517 active PASS)"
-    },
-    {
-      "hash": "a71021625b",
-      "timestamp": "2026-12-25T17:36:01-03:00",
-      "passing": 341,
-      "subject": "Wave 2 Round 2: +10 t/ parity (341/517), 517-test adversarial suite, close GAP-01/03/05/06/07"
-    },
-    {
-      "hash": "a668508392",
-      "timestamp": "2026-12-25T21:59:19-03:00",
-      "passing": 364,
-      "subject": "feat(perlrs): Wave 2 Round 3 \u2014 364/517 parity (+23), 0 false skips, TZ NUL safety, RSS layout & heap tuning"
-    },
-    {
-      "hash": "d13f1ba07b",
-      "timestamp": "2026-12-26T00:53:21-03:00",
-      "passing": 375,
-      "subject": "Wave 2 Round 4: 375/517 t/ parity (+11), SvREADONLY/lvalue/threads isolation, Mach-O RSS & regex_vm Unicode scripts"
-    },
-    {
-      "hash": "4d0f8a595f",
-      "timestamp": "2026-12-26T04:26:38-03:00",
-      "passing": 517,
-      "subject": "fix(r5): restore -T taint check on write open() for 517/517 adversarial parity"
-    }
-  ],
-  "top_10_subagents": [
-    {
-      "id": "79392f3e",
-      "root": "Modern Perl Ecosystem Overview (Main Rewrite)",
-      "depth": 3,
-      "duration_s": 16741.0,
-      "turns": 1116,
-      "tool_calls": 1628,
-      "total_tokens": 297016708
-    },
-    {
-      "id": "230f5af2",
-      "root": "Modern Perl Ecosystem Overview (Main Rewrite)",
-      "depth": 3,
-      "duration_s": 17652.8,
-      "turns": 435,
-      "tool_calls": 648,
-      "total_tokens": 108405370
-    },
-    {
-      "id": "7faca69e",
-      "root": "Modern Perl Ecosystem Overview (Main Rewrite)",
-      "depth": 2,
-      "duration_s": 27882.6,
-      "turns": 252,
-      "tool_calls": 290,
-      "total_tokens": 62213603
-    },
-    {
-      "id": "4c626689",
-      "root": "Modern Perl Ecosystem Overview (Main Rewrite)",
-      "depth": 1,
-      "duration_s": 2643.7,
-      "turns": 165,
-      "tool_calls": 296,
-      "total_tokens": 45189446
-    },
-    {
-      "id": "86a3d879",
-      "root": "Modern Perl Ecosystem Overview (Main Rewrite)",
-      "depth": 3,
-      "duration_s": 14959.3,
-      "turns": 206,
-      "tool_calls": 248,
-      "total_tokens": 44008446
-    },
-    {
-      "id": "a2d8047e",
-      "root": "Modern Perl Ecosystem Overview (Main Rewrite)",
-      "depth": 1,
-      "duration_s": 2331.9,
-      "turns": 181,
-      "tool_calls": 310,
-      "total_tokens": 43240694
-    },
-    {
-      "id": "3bc77a61",
-      "root": "Modern Perl Ecosystem Overview (Main Rewrite)",
-      "depth": 3,
-      "duration_s": 14661.5,
-      "turns": 129,
-      "tool_calls": 186,
-      "total_tokens": 40923571
-    },
-    {
-      "id": "30601d01",
-      "root": "Modern Perl Ecosystem Overview (Main Rewrite)",
-      "depth": 1,
-      "duration_s": 2037.0,
-      "turns": 163,
-      "tool_calls": 262,
-      "total_tokens": 38137055
-    },
-    {
-      "id": "f5b1b616",
-      "root": "Modern Perl Ecosystem Overview (Main Rewrite)",
-      "depth": 1,
-      "duration_s": 2012.4,
-      "turns": 160,
-      "tool_calls": 242,
-      "total_tokens": 35737402
-    },
-    {
-      "id": "1843bde5",
-      "root": "Modern Perl Ecosystem Overview (Main Rewrite)",
-      "depth": 1,
-      "duration_s": 2114.6,
-      "turns": 168,
-      "tool_calls": 236,
-      "total_tokens": 33065227
-    }
-  ],
   "amplification_ratios": {
-    "planner_turns_per_human_prompt": 614.5,
-    "tool_calls_per_human_prompt": 1037.8,
-    "subagents_per_human_prompt": 4.92,
-    "commits_per_human_prompt": 4.26,
-    "tokens_per_commit": 31600416,
-    "output_tokens_per_net_loc": 148.5,
-    "cache_reuse_multiplier": 42.1
+    "planner_turns_per_human_prompt": 589.7,
+    "tool_calls_per_human_prompt": 997.7,
+    "subagents_per_human_prompt": 4.86,
+    "commits_per_human_prompt": 4.42,
+    "tokens_per_commit": 29277458,
+    "uncached_plus_output_per_commit": 831643,
+    "output_tokens_per_rust_loc": 197.2,
+    "cache_reuse_multiplier": 41.6,
+    "read_exec_to_write_ratio": 10.68
+  },
+  "codebase": {
+    "total_rust_files": 37,
+    "total_rust_loc": 238534,
+    "by_subsystem_loc": {
+      "vm_compiler": 95386,
+      "regex": 44125,
+      "builtins_stdlib": 41421,
+      "lexer_parser": 29250,
+      "gc_value": 10024,
+      "cli_platform_wasm": 8603,
+      "tests_formal_scripts": 6442,
+      "jit": 2788,
+      "other": 495
+    },
+    "top_files": [
+      {
+        "path": "src/vm.rs",
+        "loc": 41770,
+        "subsystem": "vm_compiler"
+      },
+      {
+        "path": "src/compiler.rs",
+        "loc": 35565,
+        "subsystem": "vm_compiler"
+      },
+      {
+        "path": "src/regex_engine.rs",
+        "loc": 23817,
+        "subsystem": "regex"
+      },
+      {
+        "path": "src/builtins.rs",
+        "loc": 20975,
+        "subsystem": "builtins_stdlib"
+      },
+      {
+        "path": "src/stdlib.rs",
+        "loc": 18752,
+        "subsystem": "builtins_stdlib"
+      },
+      {
+        "path": "src/parser.rs",
+        "loc": 17975,
+        "subsystem": "lexer_parser"
+      },
+      {
+        "path": "src/regex_vm.rs",
+        "loc": 16145,
+        "subsystem": "regex"
+      },
+      {
+        "path": "src/vm_hot.rs",
+        "loc": 14949,
+        "subsystem": "vm_compiler"
+      },
+      {
+        "path": "src/lexer.rs",
+        "loc": 10804,
+        "subsystem": "lexer_parser"
+      },
+      {
+        "path": "src/gc.rs",
+        "loc": 8497,
+        "subsystem": "gc_value"
+      },
+      {
+        "path": "src/cli.rs",
+        "loc": 4705,
+        "subsystem": "cli_platform_wasm"
+      },
+      {
+        "path": "tests/differential.rs",
+        "loc": 4439,
+        "subsystem": "tests_formal_scripts"
+      },
+      {
+        "path": "crates/perlrs-regex-vm/src/unidata.rs",
+        "loc": 4013,
+        "subsystem": "regex"
+      },
+      {
+        "path": "src/bytecode.rs",
+        "loc": 2923,
+        "subsystem": "vm_compiler"
+      },
+      {
+        "path": "src/jit.rs",
+        "loc": 2788,
+        "subsystem": "jit"
+      },
+      {
+        "path": "crates/perlrs-sys/src/sysops.rs",
+        "loc": 1924,
+        "subsystem": "cli_platform_wasm"
+      },
+      {
+        "path": "src/perlfunc_ext.rs",
+        "loc": 1694,
+        "subsystem": "builtins_stdlib"
+      },
+      {
+        "path": "src/platform.rs",
+        "loc": 1482,
+        "subsystem": "cli_platform_wasm"
+      },
+      {
+        "path": "src/value.rs",
+        "loc": 1451,
+        "subsystem": "gc_value"
+      },
+      {
+        "path": "tests/security_parity.rs",
+        "loc": 820,
+        "subsystem": "tests_formal_scripts"
+      }
+    ]
   }
 }

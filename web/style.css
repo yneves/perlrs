@@ -742,6 +742,7 @@ tr:hover td {
 .canvas-box-bench { height: 320px; }
 .canvas-box-cliff { height: 300px; }
 .canvas-box-gc { height: 250px; }
+.canvas-box-research { height: 280px; }
 
 #bench-suite-summary {
   height: 24px;
