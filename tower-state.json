@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T16:48:45.867Z",
-  "seq": 361,
-  "clearances": [],
+  "updatedAt": "2026-12-27T16:54:05.926Z",
+  "seq": 362,
+  "clearances": [
+    {
+      "id": "clr-e3dffe28cb50",
+      "flightId": "portability-semid-fix",
+      "flightName": "portability-semid-fix",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "crates/perlrs-sys/src/sysops.rs",
+        "src/perlfunc_ext.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T16:54:05.926Z",
+      "initialAcquiredAtMs": 1798390445926,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T16:59:05.926Z",
+      "expiresAtMs": 1798390745926,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
