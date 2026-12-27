@@ -1,0 +1,18 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-wave4",
+  "clearanceId": "clr-19bc20f4e3fe",
+  "zones": [
+    "src/value.rs",
+    "crates/perlrs-core/Cargo.toml",
+    "src/vm.rs",
+    "crates/perlrs-vm/Cargo.toml",
+    "tests/unit_core.rs"
+  ],
+  "mapHash": "a161526a8c027fcd764440eb564d0eb1422608b172732d17a264c1e49022e2e9",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T15:38:53.302Z"
+}
