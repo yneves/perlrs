@@ -1,0 +1,16 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-remove-docs-security",
+  "clearanceId": "clr-798747b390db",
+  "zones": [
+    "docs/security/MASTER_PLAN.md",
+    "docs/security/tasks.jsonl",
+    "tests/security_parity.rs"
+  ],
+  "mapHash": "51deb629e3d40d930c4f877ff0522c71b773a17e4b2447721db8a191a279ae13",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T18:30:18.650Z"
+}
