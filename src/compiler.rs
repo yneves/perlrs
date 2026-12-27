@@ -29,6 +29,7 @@ struct LocalVar {
     reg: Reg,
     depth: u32,
     is_cell: bool, // true if captured scalar wrapped in ScalarCell, or Array/Hash container
+    no_proto_lvalue: bool, // true for for-aliases, :shared/attribute locals, and share() targets
     seq: u32,
 }
 
@@ -423,6 +424,18 @@ impl FuncCompiler {
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn mark_local_no_proto_lvalue(&mut self, name: &str) {
+        if let Some(l) = self
+            .locals
+            .iter_mut()
+            .rev()
+            .find(|l| l.sigil == VarSigil::Scalar && l.name == name)
+        {
+            l.no_proto_lvalue = true;
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
     fn lookup_our(&self, sigil: VarSigil, name: &str) -> Option<(SymId, u32, u32)> {
         self.our_vars
             .iter()
@@ -522,6 +535,7 @@ impl FuncCompiler {
             reg,
             depth: self.scope_depth,
             is_cell,
+            no_proto_lvalue: false,
             seq,
         });
         (reg, is_cell)
@@ -568,6 +582,7 @@ impl FuncCompiler {
             reg,
             depth: self.scope_depth,
             is_cell,
+            no_proto_lvalue: false,
             seq,
         });
         (reg, is_cell)
@@ -5448,6 +5463,7 @@ impl<'a> Compiler<'a> {
                             reg: limit_reg,
                             depth: d,
                             is_cell: false,
+                            no_proto_lvalue: false,
                             seq,
                         });
                         limit_reg
@@ -7106,6 +7122,13 @@ impl<'a> Compiler<'a> {
                         self.cur().free_to(dummy);
                         if let VarResolution::Local(yr, true) = self.resolve_var_target(VarSigil::Scalar, yname) {
                             let (lr, _) = self.cur().declare_local(VarSigil::Scalar, lvn, line);
+                            if self
+                                .cur()
+                                .lookup_local(VarSigil::Scalar, yname)
+                                .is_some_and(|l| l.no_proto_lvalue)
+                            {
+                                self.cur().mark_local_no_proto_lvalue(lvn);
+                            }
                             self.cur().sub.emit(Op::Move { dst: lr, src: yr }, line);
                             let redo_target = self.cur().sub.ops.len() as u32;
                             let depth = self.cur().scope_depth;
@@ -7137,6 +7160,7 @@ impl<'a> Compiler<'a> {
                             self.cur().sub.emit(Op::ClearList, line);
                             self.emit_lvalue_cell_arg(single_item, line)?;
                             let (lr, _) = self.cur().declare_local(VarSigil::Scalar, lvn, line);
+                            self.cur().mark_local_no_proto_lvalue(lvn);
                             self.cur().sub.emit(Op::PopListRaw { dst: lr }, line);
                             let redo_target = self.cur().sub.ops.len() as u32;
                             let depth = self.cur().scope_depth;
@@ -7206,6 +7230,7 @@ impl<'a> Compiler<'a> {
                             reg: lr,
                             depth,
                             is_cell: true,
+                            no_proto_lvalue: true,
                             seq,
                         });
                         let redo_target = self.cur().sub.ops.len() as u32;
@@ -7261,6 +7286,7 @@ impl<'a> Compiler<'a> {
                             reg: lr,
                             depth,
                             is_cell: true,
+                            no_proto_lvalue: true,
                             seq,
                         });
                         let redo_target = self.cur().sub.ops.len() as u32;
@@ -9393,6 +9419,7 @@ impl<'a> Compiler<'a> {
                     reg: vr,
                     depth,
                     is_cell: true,
+                    no_proto_lvalue: false,
                     seq: vseq,
                 });
                 let ir = self.cur().alloc_reg();
@@ -9407,6 +9434,7 @@ impl<'a> Compiler<'a> {
                     reg: ir,
                     depth,
                     is_cell: true,
+                    no_proto_lvalue: false,
                     seq: iseq,
                 });
                 temp_regs.push(vr);
@@ -9433,6 +9461,7 @@ impl<'a> Compiler<'a> {
                     reg: vr,
                     depth,
                     is_cell: true,
+                    no_proto_lvalue: false,
                     seq: vseq,
                 });
                 temp_regs.push(vr);
@@ -11416,6 +11445,16 @@ impl<'a> Compiler<'a> {
         line: u32,
     ) -> Result<(), String> {
         let lv_call = std::mem::take(&mut self.next_call_is_lvalue);
+        if matches!(&invocant.kind, ExprKind::Bareword(w) if w == "attributes")
+            && matches!(method, MethodName::Static(m) if m == "import")
+            && args.len() >= 3
+        {
+            if let ExprKind::Unary { op: UnOp::Ref, operand } = &args[1].kind {
+                if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &operand.kind {
+                    self.cur().mark_local_no_proto_lvalue(name);
+                }
+            }
+        }
         let inv = self.cur().alloc_reg();
         if matches!(method, MethodName::Dynamic(_))
             && self.expr_is_callable_lvalue_lhs(invocant)
@@ -24171,6 +24210,22 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), String> {
         let lv_call = std::mem::take(&mut self.next_call_is_lvalue);
         if let ExprKind::Bareword(name) = &callee.kind {
+            if filehandle.is_none()
+                && args.len() == 1
+                && (name == "share" || name == "threads::shared::share")
+            {
+                match &args[0].kind {
+                    ExprKind::Var { sigil: VarSigil::Scalar, name: vname } => {
+                        self.cur().mark_local_no_proto_lvalue(vname);
+                    }
+                    ExprKind::Unary { op: UnOp::Ref, operand } => {
+                        if let ExprKind::Var { sigil: VarSigil::Scalar, name: vname } = &operand.kind {
+                            self.cur().mark_local_no_proto_lvalue(vname);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if filehandle.is_none() && args.len() == 1 && (name == "threads::shared::lock" || name == "lock") {
                 let lg_sym = self.interner.intern("_lock_guard");
                 let in_lock_guard = self.cur().sub.name == lg_sym;
@@ -26208,48 +26263,30 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &a.kind {
-                        let cell_reg = match self.resolve_and_record(
+                        if let VarResolution::Local(cr, true) = self.resolve_and_record(
                             a as *const Expr as usize,
                             VarSigil::Scalar,
                             name,
                             line,
                         ) {
-                            VarResolution::Local(r, true) => Some((r, false)),
-                            VarResolution::Upvalue(uidx) => {
-                                let c = self.cur().alloc_reg();
-                                self.cur().sub.emit(Op::GetUpvalContainer { dst: c, idx: uidx }, line);
-                                Some((c, true))
-                            }
-                            VarResolution::Global(pkg, sym) => {
-                                let c = self.cur().alloc_reg();
+                            let safe_lvalue = (!self.has_tie || !self.tied_scalar_vars.contains(name))
+                                && !self
+                                    .cur()
+                                    .lookup_local(VarSigil::Scalar, name)
+                                    .is_some_and(|l| l.no_proto_lvalue);
+                            if safe_lvalue {
                                 self.cur().sub.emit(
-                                    Op::GetGlobalContainer {
-                                        dst: c,
-                                        sigil: GlobalSigil::Scalar,
-                                        pkg,
-                                        name: sym,
+                                    Op::PushLvalueElem {
+                                        target: cr,
+                                        key: Reg::MAX,
+                                        is_hash: false,
+                                        for_sub_call: true,
                                     },
                                     line,
                                 );
-                                Some((c, true))
+                                idx += 1;
+                                continue;
                             }
-                            _ => None,
-                        };
-                        if let Some((cr, allocated)) = cell_reg {
-                            self.cur().sub.emit(
-                                Op::PushLvalueElem {
-                                    target: cr,
-                                    key: Reg::MAX,
-                                    is_hash: false,
-                                    for_sub_call: true,
-                                },
-                                line,
-                            );
-                            if allocated {
-                                self.cur().free_to(cr);
-                            }
-                            idx += 1;
-                            continue;
                         }
                     }
                     let saved = self.cur().alloc_reg();
