@@ -1119,6 +1119,7 @@ pub struct Vm {
     pub sv_no_cell: Option<GcId>,
     pub sv_undef_cell: Option<GcId>,
     pub has_arg_lvalue_writer: bool,
+    pub has_perl_arg_lvalue_writer: bool,
     pub in_warn_handler: bool,
     pub anonymized_stashes: FxHashSet<SymId>,
     pub materialized_gvs: FxHashSet<(SymId, SymId)>,
@@ -1303,6 +1304,7 @@ impl Vm {
             sv_no_cell: None,
             sv_undef_cell: None,
             has_arg_lvalue_writer: false,
+            has_perl_arg_lvalue_writer: false,
             in_warn_handler: false,
             anonymized_stashes: FxHashSet::default(),
             materialized_gvs: FxHashSet::default(),
@@ -2751,6 +2753,7 @@ impl Vm {
             sub.detect_leaf_method();
             if sub_may_write_arg_lvalue(sub) {
                 self.has_arg_lvalue_writer = true;
+                self.has_perl_arg_lvalue_writer = true;
             }
         }
         if offset == 0 {
@@ -18143,42 +18146,46 @@ impl Vm {
                 }
                 return (out, count);
             }
-            if let crate::regex_engine::RegexBackend::BytesFast { re, .. } = &rx.backend {
-                if text.is_ascii() {
-                    let mut out = String::with_capacity(text.len());
-                    let mut pos = 0usize;
-                    let mut count = 0usize;
-                    let mut last_span: Option<(usize, usize)> = None;
-                    for m in re.find_iter(text.as_bytes()) {
-                        out.push_str(&text[pos..m.start()]);
-                        out.push_str(repl);
-                        pos = m.end();
-                        count += 1;
-                        last_span = Some((m.start(), m.end()));
-                    }
-                    if pos < text.len() {
-                        out.push_str(&text[pos..]);
-                    }
-                    if let Some((s, e)) = last_span {
-                        if let Some(m) = rx.find_from(text, s) {
-                            self.record_match(text, &m, rx.flags.preserve_match);
-                        } else {
-                            let m = crate::regex_engine::MatchResult {
-                                full_span: (s, e),
-                                captures: Vec::new(),
-                                named: Vec::new(),
-                            };
-                            self.record_match(text, &m, rx.flags.preserve_match);
-                        }
-                    }
-                    return (out, count);
+            let fast_bytes_re: Option<&regex::bytes::Regex> = match &rx.backend {
+                crate::regex_engine::RegexBackend::BytesFast { re, .. } if text.is_ascii() => {
+                    Some(re)
                 }
+                crate::regex_engine::RegexBackend::AsciiFast { .. } if text.is_ascii() => {
+                    rx.get_or_upgrade_ascii_bytes_re(text.len())
+                }
+                _ => None,
+            };
+            if let Some(re) = fast_bytes_re {
+                let mut out = String::with_capacity(text.len());
+                let mut pos = 0usize;
+                let mut count = 0usize;
+                let mut last_span: Option<(usize, usize)> = None;
+                for m in re.find_iter(text.as_bytes()) {
+                    out.push_str(&text[pos..m.start()]);
+                    out.push_str(repl);
+                    pos = m.end();
+                    count += 1;
+                    last_span = Some((m.start(), m.end()));
+                }
+                if pos < text.len() {
+                    out.push_str(&text[pos..]);
+                }
+                if let Some((s, e)) = last_span {
+                    if let Some(m) = rx.find_from(text, s) {
+                        self.record_match(text, &m, rx.flags.preserve_match);
+                    } else {
+                        let m = crate::regex_engine::MatchResult {
+                            full_span: (s, e),
+                            captures: Vec::new(),
+                            named: Vec::new(),
+                        };
+                        self.record_match(text, &m, rx.flags.preserve_match);
+                    }
+                }
+                return (out, count);
             }
             let fast_re: Option<&regex::Regex> = match &rx.backend {
                 crate::regex_engine::RegexBackend::Fast(re) => Some(re),
-                crate::regex_engine::RegexBackend::AsciiFast { .. } if text.is_ascii() => {
-                    rx.get_or_upgrade_ascii_re(text.len())
-                }
                 _ => None,
             };
             if let Some(re) = fast_re {
@@ -36950,63 +36957,65 @@ pub fn exec_subst_pure(
             };
             return (out, count, info);
         }
-        if let crate::regex_engine::RegexBackend::BytesFast { re, .. } = &rx.backend {
-            if text.is_ascii() {
-                let mut pos = 0usize;
-                let mut count = 0usize;
-                let mut last_span: Option<(usize, usize)> = None;
-                let mut out: Option<String> = None;
-                for m in re.find_iter(text.as_bytes()) {
-                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                    buf.push_str(&text[pos..m.start()]);
-                    buf.push_str(repl);
-                    pos = m.end();
-                    count += 1;
-                    last_span = Some((m.start(), m.end()));
+        let fast_bytes_re: Option<&regex::bytes::Regex> = match &rx.backend {
+            crate::regex_engine::RegexBackend::BytesFast { re, .. } if text.is_ascii() => Some(re),
+            crate::regex_engine::RegexBackend::AsciiFast { .. } if text.is_ascii() => {
+                rx.get_or_upgrade_ascii_bytes_re(text.len())
+            }
+            _ => None,
+        };
+        if let Some(re) = fast_bytes_re {
+            let mut pos = 0usize;
+            let mut count = 0usize;
+            let mut last_span: Option<(usize, usize)> = None;
+            let mut out: Option<String> = None;
+            for m in re.find_iter(text.as_bytes()) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[pos..m.start()]);
+                buf.push_str(repl);
+                pos = m.end();
+                count += 1;
+                last_span = Some((m.start(), m.end()));
+            }
+            if count == 0 {
+                return (None, 0, None);
+            }
+            if let Some(ref mut buf) = out {
+                if pos < text.len() {
+                    buf.push_str(&text[pos..]);
                 }
-                if count == 0 {
-                    return (None, 0, None);
-                }
-                if let Some(ref mut buf) = out {
-                    if pos < text.len() {
-                        buf.push_str(&text[pos..]);
-                    }
-                }
-                let info = if let Some((s, e)) = last_span {
-                    let mut named = Vec::new();
-                    if re.captures_len() > 1 {
-                        if let Some(m) = rx.find_from(text, s) {
-                            let nc = m.captures.len();
-                            last_captures.set_len(nc);
-                            for (i, c) in m.captures.iter().enumerate() {
-                                set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
-                            }
-                            named = m.named;
+            }
+            let info = if let Some((s, e)) = last_span {
+                let mut named = Vec::new();
+                if re.captures_len() > 1 {
+                    if let Some(m) = rx.find_from(text, s) {
+                        let nc = m.captures.len();
+                        last_captures.set_len(nc);
+                        for (i, c) in m.captures.iter().enumerate() {
+                            set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
                         }
-                    } else {
-                        last_captures.clear();
-                    }
-                    if need_match_vars || !named.is_empty() {
-                        let amp_vars = if need_match_vars {
-                            Some((text[..s].to_owned(), text[s..e].to_owned(), text[e..].to_owned()))
-                        } else {
-                            None
-                        };
-                        Some(MatchInfo { amp_vars, named, offsets: None, lazy_span: None, preserve_match: rx.flags.preserve_match })
-                    } else {
-                        None
+                        named = m.named;
                     }
                 } else {
+                    last_captures.clear();
+                }
+                if need_match_vars || !named.is_empty() {
+                    let amp_vars = if need_match_vars {
+                        Some((text[..s].to_owned(), text[s..e].to_owned(), text[e..].to_owned()))
+                    } else {
+                        None
+                    };
+                    Some(MatchInfo { amp_vars, named, offsets: None, lazy_span: None, preserve_match: rx.flags.preserve_match })
+                } else {
                     None
-                };
-                return (out, count, info);
-            }
+                }
+            } else {
+                None
+            };
+            return (out, count, info);
         }
         let fast_re: Option<&regex::Regex> = match &rx.backend {
             crate::regex_engine::RegexBackend::Fast(re) => Some(re),
-            crate::regex_engine::RegexBackend::AsciiFast { .. } if text.is_ascii() => {
-                rx.get_or_upgrade_ascii_re(text.len())
-            }
             _ => None,
         };
         if let Some(re) = fast_re {
@@ -37089,9 +37098,6 @@ pub fn exec_subst_pure(
     } else {
         match &rx.backend {
             crate::regex_engine::RegexBackend::Fast(re) => Some(re),
-            crate::regex_engine::RegexBackend::AsciiFast { .. } if text.is_ascii() => {
-                rx.get_or_upgrade_ascii_re(text.len())
-            }
             _ => None,
         }
     };
@@ -37181,8 +37187,14 @@ pub fn exec_subst_pure(
     }
 
     if !need_alt_retry {
-        if let crate::regex_engine::RegexBackend::BytesFast { re, .. } = &rx.backend {
-            if text.is_ascii() {
+        let fast_cap_bytes_re: Option<&regex::bytes::Regex> = match &rx.backend {
+            crate::regex_engine::RegexBackend::BytesFast { re, .. } if text.is_ascii() => Some(re),
+            crate::regex_engine::RegexBackend::AsciiFast { .. } if text.is_ascii() => {
+                rx.get_or_upgrade_ascii_bytes_re(text.len())
+            }
+            _ => None,
+        };
+        if let Some(re) = fast_cap_bytes_re {
             let parsed = parse_subst_repl(repl);
             let parts = parsed.as_slice();
             let mut locs = re.capture_locations();
@@ -37265,7 +37277,6 @@ pub fn exec_subst_pure(
             });
             return (out, count, info);
         }
-    }
     }
 
     let use_native_gpos = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
