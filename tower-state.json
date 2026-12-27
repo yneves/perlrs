@@ -1,7 +1,7 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:33:39.877Z",
+  "updatedAt": "2026-12-27T16:33:47.789Z",
   "seq": 349,
   "clearances": [
     {
@@ -773,7 +773,7 @@
       "host": "Yuris-MacBook-Pro.local",
       "since": "2026-12-27T16:33:38.110Z",
       "sinceMs": 1798389218110,
-      "expiresAtMs": 1798389264877
+      "expiresAtMs": 1798389272789
     }
   ]
 }
