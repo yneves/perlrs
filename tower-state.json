@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:07:55.926Z",
-  "seq": 372,
-  "clearances": [
-    {
-      "id": "clr-06c170e3c695",
-      "flightId": "land-fix-linux-diff-tests",
-      "flightName": "land-fix-linux-diff-tests",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "tests/differential.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T17:07:55.926Z",
-      "initialAcquiredAtMs": 1798391275926,
-      "renewCount": 0,
-      "ownerPid": 71445,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T17:12:55.926Z",
-      "expiresAtMs": 1798391575926,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T17:08:54.144Z",
+  "seq": 373,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -799,6 +778,17 @@
         "tests/portability.rs"
       ],
       "summary": "Flight land-portability-23targets landed eb9651e0 touching zones [.github/workflows/ci.yml, .github/workflows/release.yml, Cargo.toml, README.md, build.rs, crates/perlrs-compiler/Cargo.toml, crates/perlrs-core/Cargo.toml, crates/perlrs-frontend/Cargo.toml, crates/perlrs-regex-vm/Cargo.toml, crates/perlrs-sys/Cargo.toml, crates/perlrs-vm-hot/Cargo.toml, crates/perlrs-vm/Cargo.toml, docs/portability.md, scripts/check-targets.sh, src/compiler.rs, src/gc.rs, src/perlfunc_ext.rs, src/platform.rs, src/stdlib.rs, tests/portability.rs]"
+    },
+    {
+      "id": "ntm-f3858ebb1a",
+      "ts": "2026-12-27T17:08:54.144Z",
+      "kind": "LANDED",
+      "flightId": "land-fix-linux-diff-tests",
+      "headSha": "d4afeca8db79561a1121c571b34db2d3fc0a5063",
+      "zones": [
+        "tests/differential.rs"
+      ],
+      "summary": "Flight land-fix-linux-diff-tests landed d4afeca8 touching zones [tests/differential.rs]"
     }
   ],
   "waiters": []
