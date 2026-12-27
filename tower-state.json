@@ -1,36 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T16:04:48.820Z",
-  "seq": 321,
-  "clearances": [
-    {
-      "id": "clr-9ef903296a17",
-      "flightId": "land-r2-vm-wasm-tests",
-      "flightName": "land-r2-vm-wasm-tests",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/cli.rs",
-        "src/lib.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "src/wasm.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T16:04:48.820Z",
-      "initialAcquiredAtMs": 1798387488820,
-      "renewCount": 0,
-      "ownerPid": 7273,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T16:09:48.820Z",
-      "expiresAtMs": 1798387788820,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T16:05:05.096Z",
+  "seq": 322,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -670,6 +643,23 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight land-r2-core-sys landed 9909bf9b touching zones [crates/perlrs-sys/src/sysops.rs, src/gc.rs, src/value.rs, src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-7670312cc6",
+      "ts": "2026-12-27T16:05:05.096Z",
+      "kind": "LANDED",
+      "flightId": "land-r2-vm-wasm-tests",
+      "headSha": "5e18348efb39023f7802183748233db1a0745505",
+      "zones": [
+        "src/cli.rs",
+        "src/lib.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs",
+        "src/wasm.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-r2-vm-wasm-tests landed 5e18348e touching zones [src/cli.rs, src/lib.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, src/wasm.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
