@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:30:14.156Z",
-  "seq": 408,
-  "clearances": [
-    {
-      "id": "clr-798747b390db",
-      "flightId": "land-remove-docs-security",
-      "flightName": "land-remove-docs-security",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "docs/security/MASTER_PLAN.md",
-        "docs/security/tasks.jsonl",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T18:30:07.751Z",
-      "initialAcquiredAtMs": 1798396207751,
-      "renewCount": 0,
-      "ownerPid": 93682,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T18:35:07.751Z",
-      "expiresAtMs": 1798396507751,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T18:30:32.325Z",
+  "seq": 409,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -896,6 +873,19 @@
         "research/scripts/render_trajectory.py"
       ],
       "summary": "Flight land-video-studio landed fe808585 touching zones [.gitignore, research/scripts/render_trajectory.py]"
+    },
+    {
+      "id": "ntm-efc6b5ce3b",
+      "ts": "2026-12-27T18:30:32.325Z",
+      "kind": "LANDED",
+      "flightId": "land-remove-docs-security",
+      "headSha": "36694d029d14188e77dd660db68399db97b76a8e",
+      "zones": [
+        "docs/security/MASTER_PLAN.md",
+        "docs/security/tasks.jsonl",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-remove-docs-security landed 36694d02 touching zones [docs/security/MASTER_PLAN.md, docs/security/tasks.jsonl, tests/security_parity.rs]"
     }
   ],
   "waiters": []
