@@ -1349,118 +1349,21 @@ impl Lexer {
                 }
             }
             '*' => {
-                let after_postfix_sigil = match self.tokens.last().map(|t| &t.kind) {
-                    Some(
-                        TokenKind::At
-                        | TokenKind::Percent
-                        | TokenKind::Dollar
-                        | TokenKind::Amp,
-                    ) => true,
-                    Some(TokenKind::Star) => self
-                        .tokens
-                        .len()
-                        .checked_sub(2)
-                        .is_some_and(|i| matches!(self.tokens[i].kind, TokenKind::Arrow)),
-                    _ => false,
-                };
-                let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
-                let allow_unexpect_glob =
-                    !expect && self.prev_allows_unexpect_sigil(had_ws, was_indirect_var);
-                self.bump();
-                self.prev_word = None;
-                if (expect || allow_unexpect_glob) && self.peek() == Some('\0') {
-                    self.skip_nul_before_ident();
-                }
-                if after_postfix_sigil {
-                    self.expect_term = false;
-                    TokenKind::Star
-                } else if expect
-                    && !after_arrow
-                    && matches!(self.peek(), Some(' ' | '\t'))
-                    && self.peek_after_ws_at(0) == Some('*')
+                if !expect
+                    && !self.prev_allows_unexpect_sigil(had_ws, was_indirect_var)
+                    && self.peek_at(1) != Some('*')
                 {
-                    while matches!(self.peek(), Some(' ' | '\t')) {
-                        self.bump();
-                    }
-                    self.bump(); // second '*'
-                    self.expect_term = false;
-                    TokenKind::VarGlob("*".to_owned())
-                } else if self.peek() == Some('*') {
                     self.bump();
-                    self.expect_term = !after_arrow;
+                    self.prev_word = None;
+                    self.expect_term = true;
                     if self.peek() == Some('=') {
                         self.bump();
-                        TokenKind::StarStarEq
+                        TokenKind::StarEq
                     } else {
-                        TokenKind::StarStar
-                    }
-                } else if self.peek() == Some('=') {
-                    self.bump();
-                    self.expect_term = true;
-                    TokenKind::StarEq
-                } else if (expect
-                    && self
-                        .peek()
-                        .map(|c| {
-                            self.is_ident_start(c)
-                                || c == '{'
-                                || c == ':'
-                                || c == '$'
-                                || c.is_ascii_digit()
-                                || c == '^'
-                                || matches!(
-                                    c,
-                                    '_' | '!' | '@' | '?' | '.' | '/' | '\\' | ',' | '"' | '|'
-                                        | '&' | '`' | '\'' | '+' | '-' | ']' | '[' | ';' | '<'
-                                        | '>' | '%' | '=' | '~' | '#' | '(' | ')'
-                                )
-                        })
-                        .unwrap_or(false))
-                    || (allow_unexpect_glob
-                        && self.peek().is_some_and(|c| {
-                            self.is_ident_start(c) || (c == ':' && self.peek_at(1) == Some(':'))
-                        }))
-                {
-                    let nc = self.peek().unwrap();
-                    if nc == '{' {
-                        if let Some(ctrl_glob) = self.try_lex_braced_ctrl_glob() {
-                            self.expect_term = false;
-                            TokenKind::VarGlob(ctrl_glob)
-                        } else {
-                            self.expect_term = true;
-                            TokenKind::Star
-                        }
-                    } else if nc == '$' {
-                        self.expect_term = true;
                         TokenKind::Star
-                    } else if self.is_ident_start(nc) || nc == ':' {
-                        let name = self.read_qualified_ident();
-                        self.expect_term = false;
-                        TokenKind::VarGlob(name)
-                    } else if nc.is_ascii_digit() {
-                        let mut digits = String::new();
-                        while let Some(d) = self.peek() {
-                            if d.is_ascii_digit() {
-                                digits.push(d);
-                                self.bump();
-                            } else {
-                                break;
-                            }
-                        }
-                        self.expect_term = false;
-                        TokenKind::VarGlob(digits)
-                    } else if nc == '^' {
-                        let name = self.read_var_name('*');
-                        self.expect_term = false;
-                        TokenKind::VarGlob(name)
-                    } else {
-                        self.bump();
-                        self.expect_term = false;
-                        TokenKind::VarGlob(nc.to_string())
                     }
                 } else {
-                    self.expect_term = true;
-                    TokenKind::Star
+                    self.lex_star_cold(expect, had_ws, was_indirect_var)
                 }
             }
             '/' => {
@@ -1593,67 +1496,8 @@ impl Lexer {
                     self.skip_nul_before_ident();
                 }
                 if self.peek() == Some('#') {
-                    if let Some(nc) = self.peek_at(1) {
-                        if nc == '{' && self.peek_at(2) == Some('^') {
-                            // `$#{^CAPTURE}` etc.
-                            self.bump(); // #
-                            self.bump(); // {
-                            let mut name = String::new();
-                            while let Some(c) = self.bump() {
-                                if c == '}' {
-                                    break;
-                                }
-                                name.push(c);
-                            }
-                            self.expect_term = false;
-                            return Ok(Token {
-                                kind: TokenKind::ArrayLastIdx(name),
-                                line,
-                            });
-                        } else if self.is_ident_start(nc) || nc == ':' {
-                            self.bump();
-                            let name = self.read_qualified_ident();
-                            self.expect_term = false;
-                            return Ok(Token {
-                                kind: TokenKind::ArrayLastIdx(name),
-                                line,
-                            });
-                        } else if nc == '*'
-                            && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow))
-                        {
-                            self.bump(); // #
-                            self.bump(); // *
-                            self.expect_term = false;
-                            return Ok(Token {
-                                kind: TokenKind::ArrayLastIdx("\x00STAR".to_owned()),
-                                line,
-                            });
-                        } else if matches!(nc, '+' | '-') {
-                            self.bump(); // #
-                            self.bump(); // + or -
-                            self.expect_term = false;
-                            return Ok(Token {
-                                kind: TokenKind::ArrayLastIdx(nc.to_string()),
-                                line,
-                            });
-                        } else if nc == '$' || nc == '{' {
-                            self.bump();
-                            self.expect_term = true;
-                            return Ok(Token {
-                                kind: TokenKind::ArrayLastIdx("\x00DEREF".to_owned()),
-                                line,
-                            });
-                        }
-                    }
-                    let mut k = self.pos + 1;
-                    while self.chars.get(k).is_some_and(|c| c.is_ascii_whitespace()) {
-                        k += 1;
-                    }
-                    if self.chars.get(k) != Some(&'[') && self.proto_paren_depth == 0 {
-                        return Err(format!(
-                            "$# is no longer supported as of Perl 5.30 at - line {}.",
-                            line
-                        ));
+                    if let Some(tok) = self.lex_dollar_hash_cold(line)? {
+                        return Ok(tok);
                     }
                 }
                 if self.peek() == Some('{')
@@ -3084,58 +2928,9 @@ impl Lexer {
             return Ok(TokenKind::Str("_".to_owned()));
         }
 
-        if self.prev_word.as_deref() == Some("require") && self.peek() == Some('\0') {
-            return Err(format!(
-                "syntax error at - line {}, near \"{}\"",
-                self.line, word
-            ));
-        }
-
-        if word.ends_with("::") && matches!(self.peek(), Some('$' | '@' | '%' | '&' | '*')) {
-            return Err(self.format_bad_name_err_cold(&word, false, expect, self.line));
-        }
-
-        if !expect
-            && !word.is_empty()
-            && self.peek() == Some('\'')
-            && self.last_multiline_str.as_ref().is_some_and(|(d, _, el, _)| *d == '\'' && *el == self.line)
-        {
-            return Err(self.format_bad_name_err_cold(&word, true, expect, self.line));
-        }
-
-        if !word.is_empty()
-            && self.peek() == Some('\'')
-            && self.peek_at(1) == Some('\'')
-            && self.peek_at(2).is_some_and(|c| self.is_ident_start(c))
-            && !matches!(
-                word.as_str(),
-                "q" | "qq" | "qw" | "qx" | "m" | "qr" | "s" | "tr" | "y" | "eval" | "print"
-                    | "say" | "die" | "warn" | "return" | "do" | "require" | "use" | "no" | "if"
-                    | "unless" | "while" | "until" | "for" | "foreach" | "grep" | "map" | "sort"
-                    | "split" | "join" | "push" | "pop" | "shift" | "unshift" | "defined" | "undef"
-                    | "ref" | "bless" | "tie" | "untie" | "open" | "close" | "length" | "substr"
-                    | "index" | "rindex" | "sprintf" | "printf" | "pack" | "unpack" | "chr" | "ord"
-                    | "hex" | "oct" | "int" | "abs" | "scalar" | "keys" | "values" | "each"
-                    | "exists" | "delete" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp"
-                    | "and" | "or" | "xor" | "not" | "x"
-            )
-        {
-            return Err(format!("Bad name after {}' at - line {}.", word, self.line));
-        }
-
         if word == "package" && !after_arrow {
             self.const_subs.clear();
         }
-
-        if self.prev_word.as_deref() == Some("sub")
-            && word.starts_with('v')
-            && word.len() >= 2
-            && word[1..].bytes().all(|b| b.is_ascii_digit())
-            && !self.declared_v_subs.iter().any(|s| s == &word)
-        {
-            self.declared_v_subs.push(word.clone());
-        }
-
         if word == "utf8" {
             if self.prev_word.as_deref() == Some("use") {
                 self.utf8_mode = true;
@@ -3143,59 +2938,29 @@ impl Lexer {
                 self.utf8_mode = false;
             }
         }
-
-        if word == "sub" && !after_arrow {
-            if let Some(decl @ ("my" | "our" | "state")) = self.prev_word.as_deref() {
-                if matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Ident(k)) if k == decl) {
-                    self.check_lexical_sub_missing_name(decl)?;
-                }
-            }
-        }
-
-        // Classic Perl repeat operator without space before digits: `"a" x5`, `(1) x10`
-        if !expect
-            && !after_arrow
-            && !after_sub
-            && word.starts_with('x')
-            && word.len() >= 2
-            && word[1..].bytes().all(|b| b.is_ascii_digit())
+        if word.ends_with("::")
+            || (self.peek() == Some('\'')
+                && (!expect || self.peek_at(1) == Some('\'')))
+            || (self.prev_word.as_deref() == Some("require") && self.peek() == Some('\0'))
+            || (self.prev_word.as_deref() == Some("sub") && word.starts_with('v'))
+            || (word == "sub" && !after_arrow)
+            || (!expect
+                && !after_arrow
+                && !after_sub
+                && word.starts_with('x')
+                && word.len() >= 2
+                && word[1..].bytes().all(|b| b.is_ascii_digit()))
+            || (word == "format" && !after_arrow && !after_sub)
+            || (!after_arrow
+                && !after_sub
+                && matches!(
+                    word.as_str(),
+                    "__DATA__" | "__END__" | "CORE::__DATA__" | "CORE::__END__"
+                ))
         {
-            self.pos = word_start + 1;
-            self.expect_term = true;
-            self.prev_word = Some("x".to_owned());
-            return Ok(TokenKind::Ident("x".to_owned()));
-        }
-
-        // Classic Perl `format [NAME] = \n ... \n .`
-        if word == "format" && !after_arrow && !after_sub {
-            if let Some(tok) = self.lex_format_decl()? {
+            if let Some(tok) = self.lex_word_rare_cold(&word, word_start, expect, after_arrow, after_sub)? {
                 return Ok(tok);
             }
-        }
-
-        // Capture __DATA__ / __END__ / CORE::__DATA__ / CORE::__END__
-        let is_data_end_kw = !after_arrow
-            && !after_sub
-            && (word == "CORE::__DATA__"
-                || word == "CORE::__END__"
-                || ((word == "__DATA__" || word == "__END__") && {
-                    let mut p = self.pos;
-                    while matches!(self.chars.get(p), Some(' ' | '\t')) {
-                        p += 1;
-                    }
-                    !(self.chars.get(p) == Some(&'=') && self.chars.get(p + 1) == Some(&'>'))
-                }));
-        if is_data_end_kw {
-            while let Some(c) = self.bump() {
-                if c == '\n' {
-                    break;
-                }
-            }
-            let rest: String = self.chars[self.pos..].iter().collect();
-            self.data_section = Some(rest);
-            self.pos = self.chars.len();
-            self.expect_term = false;
-            return Ok(TokenKind::Eof);
         }
 
         // Check if followed by `=>` (skipping whitespace & `#...\n` comments when whitespace precedes `#`,
@@ -3212,157 +2977,27 @@ impl Lexer {
         self.pos = saved;
         self.line = saved_line;
 
-        if !followed_by_fat_arrow && (expect || self.prev_word.as_deref() == Some("=~") || matches!(word.as_str(), "s" | "tr" | "y" | "m" | "qr" | "q" | "qq" | "qw" | "qx")) {
-            // Check quote-like operators (including `;` delim for q/qq/qw/qx and comments before delim)
-            let is_quote_op = match word.as_str() {
-                "q" | "qq" | "qw" | "qx" | "m" | "qr" | "s" | "tr" | "y" => {
-                    match after_ws_char {
-                        Some('=') => self.peek_after_ws_at(1) != Some('>') && self.peek_after_ws_at(1) != Some('='),
-                        Some('-') => self.peek_after_ws_at(1) != Some('>'),
-                        Some(';') => {
-                            matches!(word.as_str(), "q" | "qq" | "qw" | "qx")
-                                || had_comment_or_nl
-                                || (self.peek() == Some(';')
-                                    && self.has_enough_closing_delims(
-                                        ';',
-                                        if matches!(word.as_str(), "s" | "tr" | "y") { 2 } else { 1 },
-                                    ))
-                        }
-                        Some(',') => self.peek() == Some(','),
-                        Some(':') => {
-                            let at_stmt_start = matches!(
-                                self.tokens.last().map(|t| &t.kind),
-                                None | Some(TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace)
-                            );
-                            let is_label = at_stmt_start
-                                && self.peek() == Some(':')
-                                && self.peek_at(1).map(|c| c.is_ascii_whitespace() || c == '{').unwrap_or(false);
-                            (self.peek() == Some(':')
-                                || matches!(
-                                    self.tokens.last().map(|t| &t.kind),
-                                    Some(TokenKind::MatchOp | TokenKind::NotMatch)
-                                ))
-                                && !is_label
-                        }
-                        Some(')') | Some('}') | Some(']') => false,
-                        Some(c) if c.is_ascii_alphanumeric() || c == '_' => {
-                            self.peek().map(|ch| ch.is_ascii_whitespace()).unwrap_or(false)
-                                && ((matches!(word.as_str(), "m" | "s" | "tr" | "y" | "qr")
-                                    && matches!(
-                                        self.tokens.last().map(|t| &t.kind),
-                                        Some(TokenKind::MatchOp | TokenKind::NotMatch)
-                                    ))
-                                    || (expect && self.is_alnum_quotelike_delim(word.as_str(), c)))
-                        }
-                        Some(_) => true,
-                        None => false,
-                    }
-                }
-                _ => false,
-            };
-
-            // Only treat bare `q`/`m`/etc. as quote-like if not preceded by `->`
-            let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
-            // Also don't treat `sub s { ... }` or `package q;` as quote-like ops
-            let after_decl_kw = matches!(
-                self.prev_word.as_deref(),
-                Some("sub" | "package")
-            );
-            if self.prev_word.as_deref() == Some("sub")
-                && self.tokens.len() >= 2
-                && matches!(
-                    &self.tokens[self.tokens.len() - 2].kind,
-                    TokenKind::Ident(k) if matches!(k.as_str(), "my" | "state" | "our")
-                )
-            {
-                if let Some(top) = self.lex_sub_scopes.last_mut() {
-                    if !top.iter().any(|n| n == &word) {
-                        top.push(word.clone());
-                    }
-                }
-            }
-            if is_quote_op
-                && !after_arrow
-                && !after_decl_kw
-                && !self.in_attr_list
-                && !word.contains("::")
-                && !self.is_lex_sub(&word)
-            {
-                let kind = self.read_quotelike(&word)?;
-                self.expect_term = false;
-                self.prev_word = None;
-                return Ok(kind);
+        if !followed_by_fat_arrow
+            && matches!(word.as_str(), "s" | "tr" | "y" | "m" | "qr" | "q" | "qq" | "qw" | "qx")
+        {
+            if let Some(tok) = self.try_lex_quotelike_word_cold(
+                &word,
+                expect,
+                after_ws_char,
+                had_comment_or_nl,
+            )? {
+                return Ok(tok);
             }
         }
 
-        // Classic Perl v-strings (`v65`, `v35`, `v10`, `v5.34.1`, `v1.2_3`) when not a label/package/goto/sub target
+        // Classic Perl v-strings (`v65`, `v35`, `v10`, `v5.34.1`, `v1.2_3`)
         if word.starts_with('v')
             && word.len() >= 2
             && word.as_bytes()[1].is_ascii_digit()
-            && word[1..].bytes().all(|b| b.is_ascii_digit() || b == b'_')
             && !followed_by_fat_arrow
-            && !matches!(self.prev_word.as_deref(), Some("goto" | "package" | "use" | "no" | "sub"))
         {
-            let at_stmt_start = matches!(
-                self.tokens.last().map(|t| &t.kind),
-                None | Some(TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace)
-            );
-            let is_label = at_stmt_start && after_ws_char == Some(':');
-            let has_dot = self.peek() == Some('.')
-                && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false);
-            let is_require_bare_v = !has_dot && self.prev_word.as_deref() == Some("require");
-            let is_hash_key_v = !has_dot
-                && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::LBrace))
-                && self.brace_is_stmt.last() == Some(&false)
-                && after_ws_char == Some('}');
-            let is_declared_v_sub = !has_dot && self.declared_v_subs.iter().any(|s| s == &word);
-            if !is_label
-                && !is_require_bare_v
-                && !is_hash_key_v
-                && !is_declared_v_sub
-                && !self.in_attr_list
-                && !word.contains("::")
-            {
-                let mut vs = String::new();
-                let first_seg: String = word[1..].chars().filter(|&c| c != '_').collect();
-                if let Ok(n) = first_seg.parse::<u32>() {
-                    if let Some(ch) = char::from_u32(n) {
-                        vs.push(ch);
-                    }
-                }
-                while self.peek() == Some('.')
-                    && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false)
-                {
-                    self.bump();
-                    let mut seg = String::new();
-                    while let Some(d) = self.peek() {
-                        if d.is_ascii_digit() {
-                            seg.push(d);
-                            self.bump();
-                        } else if d == '_' {
-                            self.bump();
-                        } else {
-                            break;
-                        }
-                    }
-                    if let Ok(n) = seg.parse::<u32>() {
-                        if let Some(ch) = char::from_u32(n) {
-                            vs.push(ch);
-                        }
-                    }
-                }
-                if vs.chars().count() == 2
-                    && self.tokens.len() >= 2
-                    && matches!(&self.tokens[self.tokens.len() - 2].kind, TokenKind::Ident(u) if u == "use")
-                    && matches!(&self.tokens[self.tokens.len() - 1].kind, TokenKind::Ident(_))
-                    && vs.chars().all(|c| c.is_ascii_alphabetic() || c == '_' || c == ':' || c == '-')
-                    && !matches!(self.peek_after_ws_at(0), Some(',') | Some('='))
-                {
-                    vs.push('\0');
-                }
-                self.expect_term = false;
-                self.prev_word = None;
-                return Ok(TokenKind::VStr(vs));
+            if let Some(tok) = self.try_lex_vstring_cold(&word, after_ws_char) {
+                return Ok(tok);
             }
         }
 
@@ -3436,6 +3071,461 @@ impl Lexer {
         );
 
         Ok(TokenKind::Ident(word))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn lex_word_rare_cold(
+        &mut self,
+        word: &str,
+        word_start: usize,
+        expect: bool,
+        after_arrow: bool,
+        after_sub: bool,
+    ) -> Result<Option<TokenKind>, String> {
+        if self.prev_word.as_deref() == Some("require") && self.peek() == Some('\0') {
+            return Err(format!(
+                "syntax error at - line {}, near \"{}\"",
+                self.line, word
+            ));
+        }
+
+        if word.ends_with("::") && matches!(self.peek(), Some('$' | '@' | '%' | '&' | '*')) {
+            return Err(self.format_bad_name_err_cold(word, false, expect, self.line));
+        }
+
+        if !expect
+            && !word.is_empty()
+            && self.peek() == Some('\'')
+            && self.last_multiline_str.as_ref().is_some_and(|(d, _, el, _)| *d == '\'' && *el == self.line)
+        {
+            return Err(self.format_bad_name_err_cold(word, true, expect, self.line));
+        }
+
+        if !word.is_empty()
+            && self.peek() == Some('\'')
+            && self.peek_at(1) == Some('\'')
+            && self.peek_at(2).is_some_and(|c| self.is_ident_start(c))
+            && !matches!(
+                word,
+                "q" | "qq" | "qw" | "qx" | "m" | "qr" | "s" | "tr" | "y" | "eval" | "print"
+                    | "say" | "die" | "warn" | "return" | "do" | "require" | "use" | "no" | "if"
+                    | "unless" | "while" | "until" | "for" | "foreach" | "grep" | "map" | "sort"
+                    | "split" | "join" | "push" | "pop" | "shift" | "unshift" | "defined" | "undef"
+                    | "ref" | "bless" | "tie" | "untie" | "open" | "close" | "length" | "substr"
+                    | "index" | "rindex" | "sprintf" | "printf" | "pack" | "unpack" | "chr" | "ord"
+                    | "hex" | "oct" | "int" | "abs" | "scalar" | "keys" | "values" | "each"
+                    | "exists" | "delete" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp"
+                    | "and" | "or" | "xor" | "not" | "x"
+            )
+        {
+            return Err(format!("Bad name after {}' at - line {}.", word, self.line));
+        }
+
+        if self.prev_word.as_deref() == Some("sub")
+            && word.starts_with('v')
+            && word.len() >= 2
+            && word[1..].bytes().all(|b| b.is_ascii_digit())
+            && !self.declared_v_subs.iter().any(|s| s == word)
+        {
+            self.declared_v_subs.push(word.to_owned());
+        }
+
+        if word == "sub" && !after_arrow {
+            if let Some(decl @ ("my" | "our" | "state")) = self.prev_word.as_deref() {
+                if matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Ident(k)) if k == decl) {
+                    self.check_lexical_sub_missing_name(decl)?;
+                }
+            }
+        }
+
+        if !expect
+            && !after_arrow
+            && !after_sub
+            && word.starts_with('x')
+            && word.len() >= 2
+            && word[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            self.pos = word_start + 1;
+            self.expect_term = true;
+            self.prev_word = Some("x".to_owned());
+            return Ok(Some(TokenKind::Ident("x".to_owned())));
+        }
+
+        if word == "format" && !after_arrow && !after_sub {
+            if let Some(tok) = self.lex_format_decl()? {
+                return Ok(Some(tok));
+            }
+        }
+
+        let is_data_end_kw = !after_arrow
+            && !after_sub
+            && (word == "CORE::__DATA__"
+                || word == "CORE::__END__"
+                || ((word == "__DATA__" || word == "__END__") && {
+                    let mut p = self.pos;
+                    while matches!(self.chars.get(p), Some(' ' | '\t')) {
+                        p += 1;
+                    }
+                    !(self.chars.get(p) == Some(&'=') && self.chars.get(p + 1) == Some(&'>'))
+                }));
+        if is_data_end_kw {
+            while let Some(c) = self.bump() {
+                if c == '\n' {
+                    break;
+                }
+            }
+            let rest: String = self.chars[self.pos..].iter().collect();
+            self.data_section = Some(rest);
+            self.pos = self.chars.len();
+            self.expect_term = false;
+            return Ok(Some(TokenKind::Eof));
+        }
+
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_lex_quotelike_word_cold(
+        &mut self,
+        word: &str,
+        expect: bool,
+        after_ws_char: Option<char>,
+        had_comment_or_nl: bool,
+    ) -> Result<Option<TokenKind>, String> {
+        let is_quote_op = match after_ws_char {
+            Some('=') => self.peek_after_ws_at(1) != Some('>') && self.peek_after_ws_at(1) != Some('='),
+            Some('-') => self.peek_after_ws_at(1) != Some('>'),
+            Some(';') => {
+                matches!(word, "q" | "qq" | "qw" | "qx")
+                    || had_comment_or_nl
+                    || (self.peek() == Some(';')
+                        && self.has_enough_closing_delims(
+                            ';',
+                            if matches!(word, "s" | "tr" | "y") { 2 } else { 1 },
+                        ))
+            }
+            Some(',') => self.peek() == Some(','),
+            Some(':') => {
+                let at_stmt_start = matches!(
+                    self.tokens.last().map(|t| &t.kind),
+                    None | Some(TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace)
+                );
+                let is_label = at_stmt_start
+                    && self.peek() == Some(':')
+                    && self.peek_at(1).map(|c| c.is_ascii_whitespace() || c == '{').unwrap_or(false);
+                (self.peek() == Some(':')
+                    || matches!(
+                        self.tokens.last().map(|t| &t.kind),
+                        Some(TokenKind::MatchOp | TokenKind::NotMatch)
+                    ))
+                    && !is_label
+            }
+            Some(')') | Some('}') | Some(']') => false,
+            Some(c) if c.is_ascii_alphanumeric() || c == '_' => {
+                self.peek().map(|ch| ch.is_ascii_whitespace()).unwrap_or(false)
+                    && ((matches!(word, "m" | "s" | "tr" | "y" | "qr")
+                        && matches!(
+                            self.tokens.last().map(|t| &t.kind),
+                            Some(TokenKind::MatchOp | TokenKind::NotMatch)
+                        ))
+                        || (expect && self.is_alnum_quotelike_delim(word, c)))
+            }
+            Some(_) => true,
+            None => false,
+        };
+
+        let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
+        let after_decl_kw = matches!(self.prev_word.as_deref(), Some("sub" | "package"));
+        if self.prev_word.as_deref() == Some("sub")
+            && self.tokens.len() >= 2
+            && matches!(
+                &self.tokens[self.tokens.len() - 2].kind,
+                TokenKind::Ident(k) if matches!(k.as_str(), "my" | "state" | "our")
+            )
+        {
+            if let Some(top) = self.lex_sub_scopes.last_mut() {
+                if !top.iter().any(|n| n == word) {
+                    top.push(word.to_owned());
+                }
+            }
+        }
+        if is_quote_op
+            && !after_arrow
+            && !after_decl_kw
+            && !self.in_attr_list
+            && !word.contains("::")
+            && !self.is_lex_sub(word)
+        {
+            let kind = self.read_quotelike(word)?;
+            self.expect_term = false;
+            self.prev_word = None;
+            return Ok(Some(kind));
+        }
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_lex_vstring_cold(&mut self, word: &str, after_ws_char: Option<char>) -> Option<TokenKind> {
+        if !word[1..].bytes().all(|b| b.is_ascii_digit() || b == b'_')
+            || matches!(self.prev_word.as_deref(), Some("goto" | "package" | "use" | "no" | "sub"))
+        {
+            return None;
+        }
+        let at_stmt_start = matches!(
+            self.tokens.last().map(|t| &t.kind),
+            None | Some(TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace)
+        );
+        let is_label = at_stmt_start && after_ws_char == Some(':');
+        let has_dot = self.peek() == Some('.')
+            && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false);
+        let is_require_bare_v = !has_dot && self.prev_word.as_deref() == Some("require");
+        let is_hash_key_v = !has_dot
+            && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::LBrace))
+            && self.brace_is_stmt.last() == Some(&false)
+            && after_ws_char == Some('}');
+        let is_declared_v_sub = !has_dot && self.declared_v_subs.iter().any(|s| s == word);
+        if is_label
+            || is_require_bare_v
+            || is_hash_key_v
+            || is_declared_v_sub
+            || self.in_attr_list
+            || word.contains("::")
+        {
+            return None;
+        }
+        let mut vs = String::new();
+        let first_seg: String = word[1..].chars().filter(|&c| c != '_').collect();
+        if let Ok(n) = first_seg.parse::<u32>() {
+            if let Some(ch) = char::from_u32(n) {
+                vs.push(ch);
+            }
+        }
+        while self.peek() == Some('.')
+            && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false)
+        {
+            self.bump();
+            let mut seg = String::new();
+            while let Some(d) = self.peek() {
+                if d.is_ascii_digit() {
+                    seg.push(d);
+                    self.bump();
+                } else if d == '_' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            if let Ok(n) = seg.parse::<u32>() {
+                if let Some(ch) = char::from_u32(n) {
+                    vs.push(ch);
+                }
+            }
+        }
+        if vs.chars().count() == 2
+            && self.tokens.len() >= 2
+            && matches!(&self.tokens[self.tokens.len() - 2].kind, TokenKind::Ident(u) if u == "use")
+            && matches!(&self.tokens[self.tokens.len() - 1].kind, TokenKind::Ident(_))
+            && vs.chars().all(|c| c.is_ascii_alphabetic() || c == '_' || c == ':' || c == '-')
+            && !matches!(self.peek_after_ws_at(0), Some(',') | Some('='))
+        {
+            vs.push('\0');
+        }
+        self.expect_term = false;
+        self.prev_word = None;
+        Some(TokenKind::VStr(vs))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn lex_star_cold(&mut self, expect: bool, had_ws: bool, was_indirect_var: bool) -> TokenKind {
+        let after_postfix_sigil = match self.tokens.last().map(|t| &t.kind) {
+            Some(
+                TokenKind::At
+                | TokenKind::Percent
+                | TokenKind::Dollar
+                | TokenKind::Amp,
+            ) => true,
+            Some(TokenKind::Star) => self
+                .tokens
+                .len()
+                .checked_sub(2)
+                .is_some_and(|i| matches!(self.tokens[i].kind, TokenKind::Arrow)),
+            _ => false,
+        };
+        let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
+        let allow_unexpect_glob =
+            !expect && self.prev_allows_unexpect_sigil(had_ws, was_indirect_var);
+        self.bump();
+        self.prev_word = None;
+        if (expect || allow_unexpect_glob) && self.peek() == Some('\0') {
+            self.skip_nul_before_ident();
+        }
+        if after_postfix_sigil {
+            self.expect_term = false;
+            TokenKind::Star
+        } else if expect
+            && !after_arrow
+            && matches!(self.peek(), Some(' ' | '\t'))
+            && self.peek_after_ws_at(0) == Some('*')
+        {
+            while matches!(self.peek(), Some(' ' | '\t')) {
+                self.bump();
+            }
+            self.bump();
+            self.expect_term = false;
+            TokenKind::VarGlob("*".to_owned())
+        } else if self.peek() == Some('*') {
+            self.bump();
+            self.expect_term = !after_arrow;
+            if self.peek() == Some('=') {
+                self.bump();
+                TokenKind::StarStarEq
+            } else {
+                TokenKind::StarStar
+            }
+        } else if self.peek() == Some('=') {
+            self.bump();
+            self.expect_term = true;
+            TokenKind::StarEq
+        } else if (expect
+            && self
+                .peek()
+                .map(|c| {
+                    self.is_ident_start(c)
+                        || c == '{'
+                        || c == ':'
+                        || c == '$'
+                        || c.is_ascii_digit()
+                        || c == '^'
+                        || matches!(
+                            c,
+                            '_' | '!' | '@' | '?' | '.' | '/' | '\\' | ',' | '"' | '|'
+                                | '&' | '`' | '\'' | '+' | '-' | ']' | '[' | ';' | '<'
+                                | '>' | '%' | '=' | '~' | '#' | '(' | ')'
+                        )
+                })
+                .unwrap_or(false))
+            || (allow_unexpect_glob
+                && self.peek().is_some_and(|c| {
+                    self.is_ident_start(c) || (c == ':' && self.peek_at(1) == Some(':'))
+                }))
+        {
+            let nc = self.peek().unwrap();
+            if nc == '{' {
+                if let Some(ctrl_glob) = self.try_lex_braced_ctrl_glob() {
+                    self.expect_term = false;
+                    TokenKind::VarGlob(ctrl_glob)
+                } else {
+                    self.expect_term = true;
+                    TokenKind::Star
+                }
+            } else if nc == '$' {
+                self.expect_term = true;
+                TokenKind::Star
+            } else if self.is_ident_start(nc) || nc == ':' {
+                let name = self.read_qualified_ident();
+                self.expect_term = false;
+                TokenKind::VarGlob(name)
+            } else if nc.is_ascii_digit() {
+                let mut digits = String::new();
+                while let Some(d) = self.peek() {
+                    if d.is_ascii_digit() {
+                        digits.push(d);
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_term = false;
+                TokenKind::VarGlob(digits)
+            } else if nc == '^' {
+                let name = self.read_var_name('*');
+                self.expect_term = false;
+                TokenKind::VarGlob(name)
+            } else {
+                self.bump();
+                self.expect_term = false;
+                TokenKind::VarGlob(nc.to_string())
+            }
+        } else {
+            self.expect_term = true;
+            TokenKind::Star
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn lex_dollar_hash_cold(&mut self, line: u32) -> Result<Option<Token>, String> {
+        if let Some(nc) = self.peek_at(1) {
+            if nc == '{' && self.peek_at(2) == Some('^') {
+                self.bump();
+                self.bump();
+                let mut name = String::new();
+                while let Some(c) = self.bump() {
+                    if c == '}' {
+                        break;
+                    }
+                    name.push(c);
+                }
+                self.expect_term = false;
+                return Ok(Some(Token {
+                    kind: TokenKind::ArrayLastIdx(name),
+                    line,
+                }));
+            } else if self.is_ident_start(nc) || nc == ':' {
+                self.bump();
+                let name = self.read_qualified_ident();
+                self.expect_term = false;
+                return Ok(Some(Token {
+                    kind: TokenKind::ArrayLastIdx(name),
+                    line,
+                }));
+            } else if nc == '*'
+                && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow))
+            {
+                self.bump();
+                self.bump();
+                self.expect_term = false;
+                return Ok(Some(Token {
+                    kind: TokenKind::ArrayLastIdx("\x00STAR".to_owned()),
+                    line,
+                }));
+            } else if matches!(nc, '+' | '-') {
+                self.bump();
+                self.bump();
+                self.expect_term = false;
+                return Ok(Some(Token {
+                    kind: TokenKind::ArrayLastIdx(nc.to_string()),
+                    line,
+                }));
+            } else if nc == '$' || nc == '{' {
+                self.bump();
+                self.expect_term = true;
+                return Ok(Some(Token {
+                    kind: TokenKind::ArrayLastIdx("\x00DEREF".to_owned()),
+                    line,
+                }));
+            }
+        }
+        let mut k = self.pos + 1;
+        while self.chars.get(k).is_some_and(|c| c.is_ascii_whitespace()) {
+            k += 1;
+        }
+        if self.chars.get(k) != Some(&'[') && self.proto_paren_depth == 0 {
+            return Err(format!(
+                "$# is no longer supported as of Perl 5.30 at - line {}.",
+                line
+            ));
+        }
+        Ok(None)
     }
 
     #[inline(never)]
@@ -3825,8 +3915,9 @@ impl Lexer {
         }
     }
 
-    #[inline]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn is_after_filetest_for_underscore(&self) -> bool {
         let is_ft_or_stat = |k: &TokenKind| {
             matches!(k, TokenKind::FileTest(_))
@@ -5441,249 +5532,18 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                         lit.push('\t');
                     }
                 }
-                'f' => {
-                    if in_regex {
-                        lit.push_str("\\f");
-                    } else {
-                        lit.push('\x0c');
-                    }
-                }
-                'b' => {
-                    if in_regex {
-                        lit.push_str("\\b");
-                    } else {
-                        lit.push('\x08');
-                    }
-                }
-                'a' => {
-                    if in_regex {
-                        lit.push_str("\\a");
-                    } else {
-                        lit.push('\x07');
-                    }
-                }
-                'e' => lit.push('\x1b'),
-                '0'..='7' => {
-                    if in_regex {
-                        lit.push('\\');
-                        lit.push(chars[i]);
-                    } else {
-                        let mut val = (chars[i] as u8 - b'0') as u32;
-                        for _ in 0..2 {
-                            if i + 1 < chars.len() && matches!(chars[i + 1], '0'..='7') {
-                                i += 1;
-                                val = val * 8 + (chars[i] as u8 - b'0') as u32;
-                            } else {
-                                break;
-                            }
-                        }
-                        lit.push(char::from_u32(val).unwrap_or('\0'));
-                    }
-                }
-                'N' => {
-                    if i + 1 < chars.len() && chars[i + 1] == '{' {
-                        let start = i + 2;
-                        let mut end = start;
-                        while end < chars.len() && chars[end] != '}' {
-                            end += 1;
-                        }
-                        if end < chars.len() {
-                            let inner: String = chars[start..end].iter().collect();
-                            let trimmed = inner.trim();
-                            if let Some(hex) = trimmed.strip_prefix("U+").or_else(|| trimmed.strip_prefix("u+")) {
-                                let clean: String = hex.chars().filter(|&c| c != '_').collect();
-                                if let Ok(val) = u32::from_str_radix(&clean, 16) {
-                                    if in_regex {
-                                        lit.push_str(&format!("\\N{{{}}}", inner));
-                                    } else {
-                                        lit.push(char::from_u32(val).unwrap_or('\0'));
-                                        saw_charname = true;
-                                    }
-                                    i = end;
-                                    i += 1;
-                                    continue;
-                                }
-                            } else if let Some(ch) = lookup_unicode_char_name(trimmed) {
-                                if in_regex {
-                                    lit.push_str(&format!("\\N{{U+{:02X}}}", ch as u32));
-                                } else {
-                                    lit.push(ch);
-                                    saw_charname = true;
-                                }
-                                i = end;
-                                i += 1;
-                                continue;
-                            } else if !in_regex && !trimmed.is_empty() {
-                                if !lit.is_empty() {
-                                    parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                                }
-                                parts.push(RawInterpPart::CustomCharName(trimmed.to_owned()));
-                                saw_charname = true;
-                                i = end + 1;
-                                continue;
-                            }
-                        }
-                    }
-                    if in_regex {
-                        lit.push_str("\\N");
-                    } else {
-                        lit.push('N');
-                    }
-                }
-                'o' => {
-                    if in_regex {
-                        lit.push_str("\\o");
-                    } else if i + 1 < chars.len() && chars[i + 1] == '{' {
-                        let start = i + 2;
-                        let mut end = start;
-                        while end < chars.len() && chars[end] != '}' {
-                            end += 1;
-                        }
-                        let mut j = start;
-                        while j < end && chars[j].is_ascii_whitespace() {
-                            j += 1;
-                        }
-                        let mut val: u64 = 0;
-                        let mut prev_underscore = false;
-                        while j < end {
-                            let c = chars[j];
-                            if c == '_' {
-                                if prev_underscore {
-                                    break;
-                                }
-                                prev_underscore = true;
-                                j += 1;
-                                continue;
-                            }
-                            if let Some(d) = c.to_digit(8) {
-                                prev_underscore = false;
-                                val = val.saturating_mul(8).saturating_add(d as u64);
-                                j += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if val > 0x10_FFFF || (0xD800..=0xDFFF).contains(&val) {
-                            push_ext_utf8_sentinel_cold(&mut lit, val);
-                        } else {
-                            lit.push(char::from_u32(val as u32).unwrap_or('\0'));
-                        }
-                        i = end;
-                    } else {
-                        lit.push('o');
-                    }
-                }
-                'c' => {
-                    if i + 1 < chars.len() {
-                        i += 1;
-                        let c = chars[i];
-                        lit.push(((c.to_ascii_uppercase() as u8) ^ 0x40) as char);
-                    }
-                }
-                'x' => {
-                    if in_regex {
-                        lit.push_str("\\x");
-                    } else if i + 1 < chars.len() && chars[i + 1] == '{' {
-                        let start = i + 2;
-                        let mut end = start;
-                        while end < chars.len() && chars[end] != '}' {
-                            end += 1;
-                        }
-                        let mut j = start;
-                        while j < end && chars[j].is_ascii_whitespace() {
-                            j += 1;
-                        }
-                        let mut val: u64 = 0;
-                        let mut prev_underscore = false;
-                        while j < end {
-                            let c = chars[j];
-                            if c == '_' {
-                                if prev_underscore {
-                                    break;
-                                }
-                                prev_underscore = true;
-                                j += 1;
-                                continue;
-                            }
-                            if let Some(d) = c.to_digit(16) {
-                                prev_underscore = false;
-                                val = val.saturating_mul(16).saturating_add(d as u64);
-                                j += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if val > 0x10_FFFF || (0xD800..=0xDFFF).contains(&val) {
-                            push_ext_utf8_sentinel_cold(&mut lit, val);
-                        } else {
-                            lit.push(char::from_u32(val as u32).unwrap_or('\0'));
-                        }
-                        i = end;
-                    } else {
-                        let mut val: u8 = 0;
-                        for _ in 0..2 {
-                            if i + 1 < chars.len() && chars[i + 1].is_ascii_hexdigit() {
-                                i += 1;
-                                val = (val << 4) | chars[i].to_digit(16).unwrap() as u8;
-                            } else {
-                                break;
-                            }
-                        }
-                        lit.push(val as char);
-                    }
-                }
-                'u' => {
-                    if !lit.is_empty() {
-                        parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                    }
-                    parts.push(RawInterpPart::CaseMode(CaseMode::UpperNext));
-                    after_single_case = true;
-                }
-                'l' => {
-                    if !lit.is_empty() {
-                        parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                    }
-                    parts.push(RawInterpPart::CaseMode(CaseMode::LowerNext));
-                    after_single_case = true;
-                }
-                'U' => {
-                    if !lit.is_empty() {
-                        parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                    }
-                    parts.push(RawInterpPart::CaseMode(CaseMode::UpperAll));
-                    in_quote_or_case = true;
-                    after_single_case = false;
-                }
-                'L' => {
-                    if !lit.is_empty() {
-                        parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                    }
-                    parts.push(RawInterpPart::CaseMode(CaseMode::LowerAll));
-                    in_quote_or_case = true;
-                    after_single_case = false;
-                }
-                'F' => {
-                    if !lit.is_empty() {
-                        parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                    }
-                    parts.push(RawInterpPart::CaseMode(CaseMode::LowerAll));
-                    parts.push(RawInterpPart::Lit("\u{FDD0}\u{FDD1}FC\u{FDD0}".to_owned()));
-                    in_quote_or_case = true;
-                    after_single_case = false;
-                }
-                'Q' => {
-                    if !lit.is_empty() {
-                        parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                    }
-                    parts.push(RawInterpPart::CaseMode(CaseMode::QuoteMeta));
-                    in_quote_or_case = true;
-                }
-                'E' => {
-                    if !lit.is_empty() {
-                        parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                    }
-                    parts.push(RawInterpPart::CaseMode(CaseMode::End));
-                    in_quote_or_case = false;
+                '0'..='7' | 'N' | 'o' | 'c' | 'x' | 'u' | 'l' | 'U' | 'L' | 'F' | 'Q' | 'E'
+                | 'f' | 'b' | 'a' | 'e' => {
+                    interp_backslash_rare_cold(
+                        &chars,
+                        &mut i,
+                        in_regex,
+                        &mut lit,
+                        &mut parts,
+                        &mut saw_charname,
+                        &mut in_quote_or_case,
+                        &mut after_single_case,
+                    );
                 }
                 other => {
                     if in_regex {
@@ -5810,54 +5670,12 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
             }
             // Caret variables: $^X, $^O, $^V, etc.
             if next == '^' && i + 2 < chars.len() && chars[i + 2].is_ascii_alphabetic() {
-                if !lit.is_empty() {
-                    parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                }
-                let cv = format!("^{}", chars[i + 2]);
-                i += 3;
-                parts.push(RawInterpPart::VarScalar(cv));
+                interp_dollar_caret_cold(&chars, &mut i, &mut lit, &mut parts);
                 continue;
             }
             // $$ref scalar deref interpolation (including `$$ref{key}`, `$$ref[0]`) vs $$ (PID)
             if next == '$' {
-                if !lit.is_empty() {
-                    parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                }
-                if i + 2 < chars.len()
-                    && (chars[i + 2].is_ascii_alphabetic() || chars[i + 2] == '_')
-                {
-                    let start_d = i;
-                    i += 2;
-                    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_')
-                    {
-                        i += 1;
-                    }
-                    // Optional trailing `{...}` or `[...]` subscript (`$$_{code}`, `$$r[0]`)
-                    while i < chars.len() && (chars[i] == '{' || chars[i] == '[') {
-                        let open = chars[i];
-                        let close = if open == '{' { '}' } else { ']' };
-                        let mut depth = 1usize;
-                        let mut k = i + 1;
-                        while k < chars.len() && depth > 0 {
-                            if chars[k] == open {
-                                depth += 1;
-                            } else if chars[k] == close {
-                                depth -= 1;
-                            }
-                            k += 1;
-                        }
-                        if depth == 0 {
-                            i = k;
-                        } else {
-                            break;
-                        }
-                    }
-                    let expr_str: String = chars[start_d..i].iter().collect();
-                    parts.push(RawInterpPart::ExprCode(expr_str));
-                } else {
-                    i += 2;
-                    parts.push(RawInterpPart::VarScalar("$".to_owned()));
-                }
+                interp_dollar_dollar_cold(&chars, &mut i, &mut lit, &mut parts);
                 continue;
             }
             // $#arr, $#-, $#+, $#{^CAPTURE}, $#{arr}, $#{$ref} interpolation
@@ -5868,34 +5686,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                     || chars[i + 2] == '{'
                     || matches!(chars[i + 2], '-' | '+'))
             {
-                if chars[i + 2] == '{' {
-                    if let Some(end) = scan_interp_brace_end_char(raw, &chars, i + 2) {
-                        if !lit.is_empty() {
-                            parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                        }
-                        let expr_str: String = chars[i..end].iter().collect();
-                        i = end;
-                        parts.push(RawInterpPart::ExprCode(expr_str));
-                        continue;
-                    }
-                } else {
-                    if !lit.is_empty() {
-                        parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                    }
-                    i += 2;
-                    let mut name = String::new();
-                    if matches!(chars[i], '-' | '+') {
-                        name.push(chars[i]);
-                        i += 1;
-                    } else {
-                        while i < chars.len()
-                            && (chars[i].is_ascii_alphanumeric() || chars[i] == '_')
-                        {
-                            name.push(chars[i]);
-                            i += 1;
-                        }
-                    }
-                    parts.push(RawInterpPart::ExprCode(format!("$#{}", name)));
+                if interp_dollar_hash_cold(raw, &chars, &mut i, &mut lit, &mut parts) {
                     continue;
                 }
             }
@@ -6022,39 +5813,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
         }
 
         if ch == '@' && i + 1 < chars.len() && chars[i + 1] == '{' {
-            if !lit.is_empty() {
-                parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-            }
-            let start = i;
-            let brace_end = if let Some(end) = scan_interp_brace_end_char(raw, &chars, i + 1) {
-                end
-            } else {
-                chars.len()
-            };
-            i = brace_end;
-            if !in_regex && brace_end > start + 2 && chars[brace_end - 1] == '}' {
-                let inner: String = chars[start + 2..brace_end - 1].iter().collect();
-                let trimmed = inner.trim();
-                let is_deref_block = trimmed.starts_with('*')
-                    || trimmed.starts_with('$')
-                    || trimmed.starts_with('\\')
-                    || trimmed.starts_with('{')
-                    || trimmed.starts_with('(')
-                    || trimmed.contains(';');
-                if is_deref_block && i < chars.len() {
-                    if chars[i] == '{' {
-                        if let Some(sub_end) = scan_interp_brace_end_char(raw, &chars, i) {
-                            i = sub_end;
-                        }
-                    } else if chars[i] == '[' {
-                        if let Some(sub_end) = scan_interp_bracket_end_char(&chars, i) {
-                            i = sub_end;
-                        }
-                    }
-                }
-            }
-            let expr_str: String = chars[start..i].iter().collect();
-            parts.push(RawInterpPart::ExprCode(expr_str));
+            interp_at_brace_cold(raw, &chars, &mut i, in_regex, &mut lit, &mut parts);
             continue;
         }
 
@@ -7707,6 +7466,383 @@ fn validate_interp_charname_cold(inner: &str, line: u32) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+#[allow(clippy::too_many_arguments)]
+fn interp_backslash_rare_cold(
+    chars: &[char],
+    i: &mut usize,
+    in_regex: bool,
+    lit: &mut String,
+    parts: &mut Vec<RawInterpPart>,
+    saw_charname: &mut bool,
+    in_quote_or_case: &mut bool,
+    after_single_case: &mut bool,
+) {
+    match chars[*i] {
+        'f' => {
+            if in_regex { lit.push_str("\\f"); } else { lit.push('\x0c'); }
+        }
+        'b' => {
+            if in_regex { lit.push_str("\\b"); } else { lit.push('\x08'); }
+        }
+        'a' => {
+            if in_regex { lit.push_str("\\a"); } else { lit.push('\x07'); }
+        }
+        'e' => lit.push('\x1b'),
+        '0'..='7' => {
+            if in_regex {
+                lit.push('\\');
+                lit.push(chars[*i]);
+            } else {
+                let mut val = (chars[*i] as u8 - b'0') as u32;
+                for _ in 0..2 {
+                    if *i + 1 < chars.len() && matches!(chars[*i + 1], '0'..='7') {
+                        *i += 1;
+                        val = val * 8 + (chars[*i] as u8 - b'0') as u32;
+                    } else {
+                        break;
+                    }
+                }
+                lit.push(char::from_u32(val).unwrap_or('\0'));
+            }
+        }
+        'N' => {
+            if *i + 1 < chars.len() && chars[*i + 1] == '{' {
+                let start = *i + 2;
+                let mut end = start;
+                while end < chars.len() && chars[end] != '}' {
+                    end += 1;
+                }
+                if end < chars.len() {
+                    let inner: String = chars[start..end].iter().collect();
+                    let trimmed = inner.trim();
+                    if let Some(hex) = trimmed.strip_prefix("U+").or_else(|| trimmed.strip_prefix("u+")) {
+                        let clean: String = hex.chars().filter(|&c| c != '_').collect();
+                        if let Ok(val) = u32::from_str_radix(&clean, 16) {
+                            if in_regex {
+                                lit.push_str(&format!("\\N{{{}}}", inner));
+                            } else {
+                                lit.push(char::from_u32(val).unwrap_or('\0'));
+                                *saw_charname = true;
+                            }
+                            *i = end;
+                            return;
+                        }
+                    } else if let Some(ch) = lookup_unicode_char_name(trimmed) {
+                        if in_regex {
+                            lit.push_str(&format!("\\N{{U+{:02X}}}", ch as u32));
+                        } else {
+                            lit.push(ch);
+                            *saw_charname = true;
+                        }
+                        *i = end;
+                        return;
+                    } else if !in_regex && !trimmed.is_empty() {
+                        if !lit.is_empty() {
+                            parts.push(RawInterpPart::Lit(std::mem::take(lit)));
+                        }
+                        parts.push(RawInterpPart::CustomCharName(trimmed.to_owned()));
+                        *saw_charname = true;
+                        *i = end;
+                        return;
+                    }
+                }
+            }
+            if in_regex { lit.push_str("\\N"); } else { lit.push('N'); }
+        }
+        'o' => {
+            if in_regex {
+                lit.push_str("\\o");
+            } else if *i + 1 < chars.len() && chars[*i + 1] == '{' {
+                let start = *i + 2;
+                let mut end = start;
+                while end < chars.len() && chars[end] != '}' {
+                    end += 1;
+                }
+                let mut j = start;
+                while j < end && chars[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let mut val: u64 = 0;
+                let mut prev_underscore = false;
+                while j < end {
+                    let c = chars[j];
+                    if c == '_' {
+                        if prev_underscore { break; }
+                        prev_underscore = true;
+                        j += 1;
+                        continue;
+                    }
+                    if let Some(d) = c.to_digit(8) {
+                        prev_underscore = false;
+                        val = val.saturating_mul(8).saturating_add(d as u64);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if val > 0x10_FFFF || (0xD800..=0xDFFF).contains(&val) {
+                    push_ext_utf8_sentinel_cold(lit, val);
+                } else {
+                    lit.push(char::from_u32(val as u32).unwrap_or('\0'));
+                }
+                *i = end;
+            } else {
+                lit.push('o');
+            }
+        }
+        'c' => {
+            if *i + 1 < chars.len() {
+                *i += 1;
+                let c = chars[*i];
+                lit.push(((c.to_ascii_uppercase() as u8) ^ 0x40) as char);
+            }
+        }
+        'x' => {
+            if in_regex {
+                lit.push_str("\\x");
+            } else if *i + 1 < chars.len() && chars[*i + 1] == '{' {
+                let start = *i + 2;
+                let mut end = start;
+                while end < chars.len() && chars[end] != '}' {
+                    end += 1;
+                }
+                let mut j = start;
+                while j < end && chars[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let mut val: u64 = 0;
+                let mut prev_underscore = false;
+                while j < end {
+                    let c = chars[j];
+                    if c == '_' {
+                        if prev_underscore { break; }
+                        prev_underscore = true;
+                        j += 1;
+                        continue;
+                    }
+                    if let Some(d) = c.to_digit(16) {
+                        prev_underscore = false;
+                        val = val.saturating_mul(16).saturating_add(d as u64);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if val > 0x10_FFFF || (0xD800..=0xDFFF).contains(&val) {
+                    push_ext_utf8_sentinel_cold(lit, val);
+                } else {
+                    lit.push(char::from_u32(val as u32).unwrap_or('\0'));
+                }
+                *i = end;
+            } else {
+                let mut val: u8 = 0;
+                for _ in 0..2 {
+                    if *i + 1 < chars.len() && chars[*i + 1].is_ascii_hexdigit() {
+                        *i += 1;
+                        val = (val << 4) | chars[*i].to_digit(16).unwrap() as u8;
+                    } else {
+                        break;
+                    }
+                }
+                lit.push(val as char);
+            }
+        }
+        'u' => {
+            if !lit.is_empty() { parts.push(RawInterpPart::Lit(std::mem::take(lit))); }
+            parts.push(RawInterpPart::CaseMode(CaseMode::UpperNext));
+            *after_single_case = true;
+        }
+        'l' => {
+            if !lit.is_empty() { parts.push(RawInterpPart::Lit(std::mem::take(lit))); }
+            parts.push(RawInterpPart::CaseMode(CaseMode::LowerNext));
+            *after_single_case = true;
+        }
+        'U' => {
+            if !lit.is_empty() { parts.push(RawInterpPart::Lit(std::mem::take(lit))); }
+            parts.push(RawInterpPart::CaseMode(CaseMode::UpperAll));
+            *in_quote_or_case = true;
+            *after_single_case = false;
+        }
+        'L' => {
+            if !lit.is_empty() { parts.push(RawInterpPart::Lit(std::mem::take(lit))); }
+            parts.push(RawInterpPart::CaseMode(CaseMode::LowerAll));
+            *in_quote_or_case = true;
+            *after_single_case = false;
+        }
+        'F' => {
+            if !lit.is_empty() { parts.push(RawInterpPart::Lit(std::mem::take(lit))); }
+            parts.push(RawInterpPart::CaseMode(CaseMode::LowerAll));
+            parts.push(RawInterpPart::Lit("\u{FDD0}\u{FDD1}FC\u{FDD0}".to_owned()));
+            *in_quote_or_case = true;
+            *after_single_case = false;
+        }
+        'Q' => {
+            if !lit.is_empty() { parts.push(RawInterpPart::Lit(std::mem::take(lit))); }
+            parts.push(RawInterpPart::CaseMode(CaseMode::QuoteMeta));
+            *in_quote_or_case = true;
+        }
+        'E' => {
+            if !lit.is_empty() { parts.push(RawInterpPart::Lit(std::mem::take(lit))); }
+            parts.push(RawInterpPart::CaseMode(CaseMode::End));
+            *in_quote_or_case = false;
+        }
+        _ => {}
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn interp_dollar_caret_cold(
+    chars: &[char],
+    i: &mut usize,
+    lit: &mut String,
+    parts: &mut Vec<RawInterpPart>,
+) {
+    if !lit.is_empty() {
+        parts.push(RawInterpPart::Lit(std::mem::take(lit)));
+    }
+    let cv = format!("^{}", chars[*i + 2]);
+    *i += 3;
+    parts.push(RawInterpPart::VarScalar(cv));
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn interp_dollar_dollar_cold(
+    chars: &[char],
+    i: &mut usize,
+    lit: &mut String,
+    parts: &mut Vec<RawInterpPart>,
+) {
+    if !lit.is_empty() {
+        parts.push(RawInterpPart::Lit(std::mem::take(lit)));
+    }
+    if *i + 2 < chars.len()
+        && (chars[*i + 2].is_ascii_alphabetic() || chars[*i + 2] == '_')
+    {
+        let start_d = *i;
+        *i += 2;
+        while *i < chars.len() && (chars[*i].is_ascii_alphanumeric() || chars[*i] == '_') {
+            *i += 1;
+        }
+        while *i < chars.len() && (chars[*i] == '{' || chars[*i] == '[') {
+            let open = chars[*i];
+            let close = if open == '{' { '}' } else { ']' };
+            let mut depth = 1usize;
+            let mut k = *i + 1;
+            while k < chars.len() && depth > 0 {
+                if chars[k] == open {
+                    depth += 1;
+                } else if chars[k] == close {
+                    depth -= 1;
+                }
+                k += 1;
+            }
+            if depth == 0 {
+                *i = k;
+            } else {
+                break;
+            }
+        }
+        let expr_str: String = chars[start_d..*i].iter().collect();
+        parts.push(RawInterpPart::ExprCode(expr_str));
+    } else {
+        *i += 2;
+        parts.push(RawInterpPart::VarScalar("$".to_owned()));
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn interp_dollar_hash_cold(
+    raw: &str,
+    chars: &[char],
+    i: &mut usize,
+    lit: &mut String,
+    parts: &mut Vec<RawInterpPart>,
+) -> bool {
+    if chars[*i + 2] == '{' {
+        if let Some(end) = scan_interp_brace_end_char(raw, chars, *i + 2) {
+            if !lit.is_empty() {
+                parts.push(RawInterpPart::Lit(std::mem::take(lit)));
+            }
+            let expr_str: String = chars[*i..end].iter().collect();
+            *i = end;
+            parts.push(RawInterpPart::ExprCode(expr_str));
+            return true;
+        }
+        return false;
+    }
+    if !lit.is_empty() {
+        parts.push(RawInterpPart::Lit(std::mem::take(lit)));
+    }
+    *i += 2;
+    let mut name = String::new();
+    if matches!(chars[*i], '-' | '+') {
+        name.push(chars[*i]);
+        *i += 1;
+    } else {
+        while *i < chars.len() && (chars[*i].is_ascii_alphanumeric() || chars[*i] == '_') {
+            name.push(chars[*i]);
+            *i += 1;
+        }
+    }
+    parts.push(RawInterpPart::ExprCode(format!("$#{}", name)));
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+fn interp_at_brace_cold(
+    raw: &str,
+    chars: &[char],
+    i: &mut usize,
+    in_regex: bool,
+    lit: &mut String,
+    parts: &mut Vec<RawInterpPart>,
+) {
+    if !lit.is_empty() {
+        parts.push(RawInterpPart::Lit(std::mem::take(lit)));
+    }
+    let start = *i;
+    let brace_end = if let Some(end) = scan_interp_brace_end_char(raw, chars, *i + 1) {
+        end
+    } else {
+        chars.len()
+    };
+    *i = brace_end;
+    if !in_regex && brace_end > start + 2 && chars[brace_end - 1] == '}' {
+        let inner: String = chars[start + 2..brace_end - 1].iter().collect();
+        let trimmed = inner.trim();
+        let is_deref_block = trimmed.starts_with('*')
+            || trimmed.starts_with('$')
+            || trimmed.starts_with('\\')
+            || trimmed.starts_with('{')
+            || trimmed.starts_with('(')
+            || trimmed.contains(';');
+        if is_deref_block && *i < chars.len() {
+            if chars[*i] == '{' {
+                if let Some(sub_end) = scan_interp_brace_end_char(raw, chars, *i) {
+                    *i = sub_end;
+                }
+            } else if chars[*i] == '[' {
+                if let Some(sub_end) = scan_interp_bracket_end_char(chars, *i) {
+                    *i = sub_end;
+                }
+            }
+        }
+    }
+    let expr_str: String = chars[start..*i].iter().collect();
+    parts.push(RawInterpPart::ExprCode(expr_str));
 }
 
 #[inline]

@@ -1331,6 +1331,13 @@ impl Parser {
                 });
             }
         }
+        self.parse_primary_glob_cold(line)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_primary_glob_cold(&mut self, line: u32) -> Result<Expr, String> {
         let mut glob_pat = String::new();
         while !self.at(&TokenKind::Gt) && !self.at(&TokenKind::Eof) {
             let tok = self.bump();
@@ -2068,6 +2075,51 @@ impl Parser {
         let line = self.line();
         self.bump(); // for/foreach
 
+        if self.at(&TokenKind::LParen) && self.is_c_for_header() {
+            self.bump(); // (
+            let init = if self.at(&TokenKind::Semi) {
+                None
+            } else {
+                Some(Box::new(self.parse_expr(0)?))
+            };
+            self.expect(&TokenKind::Semi, "';'")?;
+            let cond = if self.at(&TokenKind::Semi) {
+                None
+            } else {
+                Some(Box::new(self.parse_expr(0)?))
+            };
+            self.expect(&TokenKind::Semi, "';'")?;
+            let step = if self.at(&TokenKind::RParen) {
+                None
+            } else {
+                Some(Box::new(self.parse_expr(0)?))
+            };
+            self.expect(&TokenKind::RParen, "')'")?;
+            let body = self.parse_block()?;
+            let continue_block = if self.eat_word("continue") {
+                Some(self.parse_block()?)
+            } else {
+                None
+            };
+            return Ok(Stmt {
+                kind: StmtKind::CFor {
+                    init,
+                    cond,
+                    step,
+                    body,
+                    continue_block,
+                    label: None,
+                },
+                line,
+            });
+        }
+        self.parse_foreach_cold(line)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_foreach_cold(&mut self, line: u32) -> Result<Stmt, String> {
         // Check foreach with explicit loop variable: `for my $x (@list)`, `for $x (@list)`,
         // or refaliasing `for \%_ (@list)` / `for \my $x (@list)` / `for my \$x (@list)`
         let mut decl = None;
@@ -2192,7 +2244,6 @@ impl Parser {
             });
         }
 
-        // [perl #130814]: `foreach m0\n$vvvv...` where lookahead sees an overly long identifier
         if let TokenKind::Ident(bad_word) = &self.peek().kind {
             if let TokenKind::VarScalar(vn) = &self.peek_at(1).kind {
                 if vn.len() > 251 {
@@ -2211,65 +2262,26 @@ impl Parser {
             }
         }
 
-        // Distinguish C-style `for (init; cond; step)` from `for (@list)`
         self.expect(&TokenKind::LParen, "'('")?;
-        if self.is_c_for_header() {
-            let init = if self.at(&TokenKind::Semi) {
-                None
-            } else {
-                Some(Box::new(self.parse_expr(0)?))
-            };
-            self.expect(&TokenKind::Semi, "';'")?;
-            let cond = if self.at(&TokenKind::Semi) {
-                None
-            } else {
-                Some(Box::new(self.parse_expr(0)?))
-            };
-            self.expect(&TokenKind::Semi, "';'")?;
-            let step = if self.at(&TokenKind::RParen) {
-                None
-            } else {
-                Some(Box::new(self.parse_expr(0)?))
-            };
-            self.expect(&TokenKind::RParen, "')'")?;
-            let body = self.parse_block()?;
-            let continue_block = if self.eat_word("continue") {
-                Some(self.parse_block()?)
-            } else {
-                None
-            };
-            Ok(Stmt {
-                kind: StmtKind::CFor {
-                    init,
-                    cond,
-                    step,
-                    body,
-                    continue_block,
-                    label: None,
-                },
-                line,
-            })
+        let list = self.parse_expr(0)?;
+        self.expect(&TokenKind::RParen, "')'")?;
+        let body = self.parse_block()?;
+        let continue_block = if self.eat_word("continue") {
+            Some(self.parse_block()?)
         } else {
-            let list = self.parse_expr(0)?;
-            self.expect(&TokenKind::RParen, "')'")?;
-            let body = self.parse_block()?;
-            let continue_block = if self.eat_word("continue") {
-                Some(self.parse_block()?)
-            } else {
-                None
-            };
-            Ok(Stmt {
-                kind: StmtKind::Foreach {
-                    var: None,
-                    decl: None,
-                    list: Box::new(list),
-                    body,
-                    continue_block,
-                    label: None,
-                },
-                line,
-            })
-        }
+            None
+        };
+        Ok(Stmt {
+            kind: StmtKind::Foreach {
+                var: None,
+                decl: None,
+                list: Box::new(list),
+                body,
+                continue_block,
+                label: None,
+            },
+            line,
+        })
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
@@ -4141,142 +4153,8 @@ impl Parser {
 
             // Special handling for `=~` / `!~` with regex/subst/translit
             if matches!(op, BinOp::Match | BinOp::NotMatch) {
-                let negated = op == BinOp::NotMatch;
-                match self.peek().kind.clone() {
-                    TokenKind::Regex(rt) => {
-                        self.bump();
-                        let followed_by_rparen = self.at(&TokenKind::RParen);
-                        let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
-                        lhs = Expr {
-                            kind: ExprKind::Match {
-                                target: Some(Box::new(lhs)),
-                                regex: Box::new(lit),
-                                negated,
-                            },
-                            line,
-                        };
-                        continue;
-                    }
-                    TokenKind::Subst(st) => {
-                        self.bump();
-                        if !st.flags.contains('r')
-                            && !matches!(
-                                lhs.kind,
-                                ExprKind::Var { sigil: VarSigil::Scalar, .. }
-                                    | ExprKind::Index { .. }
-                                    | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
-                            )
-                        {
-                            if let Some(err) = check_binding_lhs_modifiable(
-                                &lhs,
-                                "substitution (s///)",
-                                &self.current_file,
-                                line,
-                                self.in_eval,
-                                &self.lexical_arrays,
-                                &self.lexical_hashes,
-                            ) {
-                                return Err(err);
-                            }
-                        }
-                        let lit = self.make_subst_lit(
-                            st.pattern,
-                            st.pattern_interp,
-                            st.replace,
-                            st.replace_interp,
-                            st.flags,
-                            line,
-                        )?;
-                        lhs = Expr {
-                            kind: ExprKind::Subst {
-                                target: Some(Box::new(lhs)),
-                                subst: Box::new(lit),
-                                negated,
-                            },
-                            line,
-                        };
-                        continue;
-                    }
-                    TokenKind::Translit(tt) => {
-                        self.bump();
-                        let is_count_only = !tt.flags.contains('d')
-                            && !tt.flags.contains('s')
-                            && (tt.replace.is_empty()
-                                || (!tt.flags.contains('c') && tt.replace == tt.search));
-                        if !tt.flags.contains('r')
-                            && !is_count_only
-                            && !matches!(
-                                lhs.kind,
-                                ExprKind::Var { sigil: VarSigil::Scalar, .. }
-                                    | ExprKind::Index { .. }
-                                    | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
-                            )
-                        {
-                            if let Some(err) = check_binding_lhs_modifiable(
-                                &lhs,
-                                "transliteration (tr///)",
-                                &self.current_file,
-                                line,
-                                self.in_eval,
-                                &self.lexical_arrays,
-                                &self.lexical_hashes,
-                            ) {
-                                return Err(err);
-                            }
-                        }
-                        lhs = Expr {
-                            kind: ExprKind::Translit {
-                                target: Some(Box::new(lhs)),
-                                translit: Box::new(TranslitLit {
-                                    search: tt.search,
-                                    replace: tt.replace,
-                                    flags: tt.flags,
-                                }),
-                                negated,
-                            },
-                            line,
-                        };
-                        continue;
-                    }
-                    _ => {
-                        if self.has_use_overload {
-                            let rhs_raw = self.parse_expr(r_bp)?;
-                            let rhs = if matches!(
-                                rhs_raw.kind,
-                                ExprKind::Str(_)
-                                    | ExprKind::VStr(_)
-                                    | ExprKind::Int(_)
-                                    | ExprKind::Float(_)
-                                    | ExprKind::Qr(_)
-                            ) {
-                                rhs_raw
-                            } else {
-                                Expr {
-                                    kind: ExprKind::Call {
-                                        callee: Box::new(Expr {
-                                            kind: ExprKind::Bareword(
-                                                "overload::_resolve_qr".to_owned(),
-                                            ),
-                                            line,
-                                        }),
-                                        args: vec![rhs_raw],
-                                        filehandle: None,
-                                    },
-                                    line,
-                                }
-                            };
-                            lhs = Expr {
-                                kind: ExprKind::Binary {
-                                    op,
-                                    lhs: Box::new(lhs),
-                                    rhs: Box::new(rhs),
-                                },
-                                line,
-                            };
-                            continue;
-                        }
-                    }
-                }
+                lhs = self.parse_match_rhs_cold(lhs, op, r_bp, line)?;
+                continue;
             }
 
             // Chained / non-associative comparison operators (Perl 5.32+):
@@ -5016,7 +4894,153 @@ impl Parser {
         })
     }
 
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_match_rhs_cold(
+        &mut self,
+        lhs: Expr,
+        op: BinOp,
+        r_bp: u8,
+        line: u32,
+    ) -> Result<Expr, String> {
+        let negated = op == BinOp::NotMatch;
+        match self.peek().kind.clone() {
+            TokenKind::Regex(rt) => {
+                self.bump();
+                let followed_by_rparen = self.at(&TokenKind::RParen);
+                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
+                Ok(Expr {
+                    kind: ExprKind::Match {
+                        target: Some(Box::new(lhs)),
+                        regex: Box::new(lit),
+                        negated,
+                    },
+                    line,
+                })
+            }
+            TokenKind::Subst(st) => {
+                self.bump();
+                if !st.flags.contains('r')
+                    && !matches!(
+                        lhs.kind,
+                        ExprKind::Var { sigil: VarSigil::Scalar, .. }
+                            | ExprKind::Index { .. }
+                            | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
+                    )
+                {
+                    if let Some(err) = check_binding_lhs_modifiable(
+                        &lhs,
+                        "substitution (s///)",
+                        &self.current_file,
+                        line,
+                        self.in_eval,
+                        &self.lexical_arrays,
+                        &self.lexical_hashes,
+                    ) {
+                        return Err(err);
+                    }
+                }
+                let lit = self.make_subst_lit(
+                    st.pattern,
+                    st.pattern_interp,
+                    st.replace,
+                    st.replace_interp,
+                    st.flags,
+                    line,
+                )?;
+                Ok(Expr {
+                    kind: ExprKind::Subst {
+                        target: Some(Box::new(lhs)),
+                        subst: Box::new(lit),
+                        negated,
+                    },
+                    line,
+                })
+            }
+            TokenKind::Translit(tt) => {
+                self.bump();
+                let is_count_only = !tt.flags.contains('d')
+                    && !tt.flags.contains('s')
+                    && (tt.replace.is_empty()
+                        || (!tt.flags.contains('c') && tt.replace == tt.search));
+                if !tt.flags.contains('r')
+                    && !is_count_only
+                    && !matches!(
+                        lhs.kind,
+                        ExprKind::Var { sigil: VarSigil::Scalar, .. }
+                            | ExprKind::Index { .. }
+                            | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
+                    )
+                {
+                    if let Some(err) = check_binding_lhs_modifiable(
+                        &lhs,
+                        "transliteration (tr///)",
+                        &self.current_file,
+                        line,
+                        self.in_eval,
+                        &self.lexical_arrays,
+                        &self.lexical_hashes,
+                    ) {
+                        return Err(err);
+                    }
+                }
+                Ok(Expr {
+                    kind: ExprKind::Translit {
+                        target: Some(Box::new(lhs)),
+                        translit: Box::new(TranslitLit {
+                            search: tt.search,
+                            replace: tt.replace,
+                            flags: tt.flags,
+                        }),
+                        negated,
+                    },
+                    line,
+                })
+            }
+            _ => {
+                let rhs_raw = self.parse_expr(r_bp)?;
+                let rhs = if self.has_use_overload
+                    && !matches!(
+                        rhs_raw.kind,
+                        ExprKind::Str(_)
+                            | ExprKind::VStr(_)
+                            | ExprKind::Int(_)
+                            | ExprKind::Float(_)
+                            | ExprKind::Qr(_)
+                    )
+                {
+                    Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(
+                                    "overload::_resolve_qr".to_owned(),
+                                ),
+                                line,
+                            }),
+                            args: vec![rhs_raw],
+                            filehandle: None,
+                        },
+                        line,
+                    }
+                } else {
+                    rhs_raw
+                };
+                Ok(Expr {
+                    kind: ExprKind::Binary {
+                        op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    line,
+                })
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_arrow_postfix(&mut self, lhs: Expr, line: u32) -> Result<Expr, String> {
         // Autoquote bareword LHS before postfix derefs (e.g. `foo->@*`, `foo->@[0,1]`, `foo->@{foo}`)
         let is_postderef = matches!(
@@ -5242,57 +5266,8 @@ impl Parser {
         match self.peek().kind.clone() {
             TokenKind::Minus => {
                 self.bump();
-                if let TokenKind::Ident(s) = self.peek().kind.clone() {
-                    if s.len() == 1
-                        && s.as_bytes()[0].is_ascii_alphabetic()
-                        && !self.declared_subs.contains(&s)
-                        && !self.declared_subs.contains(&format!("{}::{}", self.current_package, s))
-                        && !matches!(
-                            self.peek_at(1).kind,
-                            TokenKind::LParen | TokenKind::Arrow | TokenKind::FatArrow
-                        )
-                        && matches!(
-                            self.peek_at(1).kind,
-                            TokenKind::Int(_)
-                                | TokenKind::Float(_)
-                                | TokenKind::Str(_)
-                                | TokenKind::VStr(_)
-                                | TokenKind::VarScalar(_)
-                                | TokenKind::VarArray(_)
-                                | TokenKind::VarHash(_)
-                        )
-                    {
-                        let next_tok = match &self.peek_at(1).kind {
-                            TokenKind::Int(n) => n.to_string(),
-                            TokenKind::Float(f) => f.to_string(),
-                            TokenKind::Str(st) | TokenKind::VStr(st) => format!("\"{}\"", st),
-                            TokenKind::VarScalar(v) => format!("${}", v),
-                            _ => String::new(),
-                        };
-                        return Err(self.err_at_near2("syntax error", line, &s, &next_tok));
-                    }
-                    if !self.declared_subs.contains(&s)
-                        && !is_zero_arg_builtin(&s)
-                        && !is_unparen_unary_op(&s)
-                        && !is_unparen_list_op(&s)
-                        && !matches!(
-                            s.as_str(),
-                            "not" | "and" | "or" | "xor" | "if" | "unless" | "while" | "until"
-                                | "for" | "foreach" | "eval" | "do" | "sub" | "my" | "our"
-                                | "local" | "state" | "undef" | "return" | "last" | "next"
-                                | "redo" | "goto" | "map" | "grep" | "sort" | "print" | "say"
-                                | "printf" | "require"
-                        )
-                        && !matches!(self.peek_at(1).kind, TokenKind::LParen | TokenKind::Arrow)
-                        && (matches!(self.peek_at(1).kind, TokenKind::FatArrow)
-                            || !s.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
-                    {
-                        self.bump();
-                        return Ok(Expr {
-                            kind: ExprKind::Str(format!("-{}", s)),
-                            line,
-                        });
-                    }
+                if matches!(self.peek().kind, TokenKind::Ident(_)) {
+                    return self.parse_prefix_minus_ident_cold(line);
                 }
                 let operand = self.parse_expr(56)?;
                 Ok(Expr {
@@ -6029,8 +6004,75 @@ impl Parser {
         }
     }
 
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_io,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn parse_prefix_minus_ident_cold(&mut self, line: u32) -> Result<Expr, String> {
+        if let TokenKind::Ident(s) = self.peek().kind.clone() {
+            if s.len() == 1
+                && s.as_bytes()[0].is_ascii_alphabetic()
+                && !self.declared_subs.contains(&s)
+                && !self.declared_subs.contains(&format!("{}::{}", self.current_package, s))
+                && !matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::LParen | TokenKind::Arrow | TokenKind::FatArrow
+                )
+                && matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::Int(_)
+                        | TokenKind::Float(_)
+                        | TokenKind::Str(_)
+                        | TokenKind::VStr(_)
+                        | TokenKind::VarScalar(_)
+                        | TokenKind::VarArray(_)
+                        | TokenKind::VarHash(_)
+                )
+            {
+                let next_tok = match &self.peek_at(1).kind {
+                    TokenKind::Int(n) => n.to_string(),
+                    TokenKind::Float(f) => f.to_string(),
+                    TokenKind::Str(st) | TokenKind::VStr(st) => format!("\"{}\"", st),
+                    TokenKind::VarScalar(v) => format!("${}", v),
+                    _ => String::new(),
+                };
+                return Err(self.err_at_near2("syntax error", line, &s, &next_tok));
+            }
+            if !self.declared_subs.contains(&s)
+                && !is_zero_arg_builtin(&s)
+                && !is_unparen_unary_op(&s)
+                && !is_unparen_list_op(&s)
+                && !matches!(
+                    s.as_str(),
+                    "not" | "and" | "or" | "xor" | "if" | "unless" | "while" | "until"
+                        | "for" | "foreach" | "eval" | "do" | "sub" | "my" | "our"
+                        | "local" | "state" | "undef" | "return" | "last" | "next"
+                        | "redo" | "goto" | "map" | "grep" | "sort" | "print" | "say"
+                        | "printf" | "require"
+                )
+                && !matches!(self.peek_at(1).kind, TokenKind::LParen | TokenKind::Arrow)
+                && (matches!(self.peek_at(1).kind, TokenKind::FatArrow)
+                    || !s.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+            {
+                self.bump();
+                return Ok(Expr {
+                    kind: ExprKind::Str(format!("-{}", s)),
+                    line,
+                });
+            }
+        }
+        let operand = self.parse_expr(56)?;
+        Ok(Expr {
+            kind: ExprKind::Unary {
+                op: UnOp::Neg,
+                operand: Box::new(operand),
+            },
+            line,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn parse_word_readline_io(&mut self, line: u32) -> Result<Expr, String> {
         if self.at(&TokenKind::LParen) {
             let args = self.parse_paren_args()?;
@@ -7830,63 +7872,18 @@ impl Parser {
                 })
             }
             _ => {
-                // Block-first syntax: `any { ... } @list`, `all { ... } @list`, `async { ... }`, or `(&@)`-prototyped subs
-                let is_block_proto = matches!(
+                // Block-first syntax (`any`, `all`, `none`, `first`, `reduce`, `async`, `(&@)`-proto),
+                // unparenthesized `system {$prog}` / `exec {$prog}`, or `new Class(@args)`
+                if matches!(
                     word.as_str(),
-                    "any" | "all" | "none" | "first" | "reduce" | "async"
-                ) || self
-                    .lookup_sub_proto(&word)
-                    .map(|p| p.trim_start_matches([' ', '\t', ';']).starts_with('&'))
-                    .unwrap_or(false);
-                if is_block_proto && self.at(&TokenKind::LBrace) {
-                    let block = self.parse_block()?;
-                    let mut args = vec![Expr {
-                        kind: ExprKind::AnonSub {
-                            proto: None,
-                            body: block,
-                        },
-                        line,
-                    }];
-                    if self.starts_list_arg() {
-                        args.extend(flatten_comma(self.parse_expr(11)?));
+                    "any" | "all" | "none" | "first" | "reduce" | "async" | "system" | "exec" | "new"
+                ) || (!self.sub_protos.is_empty() && self.lookup_sub_proto(&word).is_some())
+                {
+                    if let Some(res) = self.try_parse_word_special_call_cold(&word, line) {
+                        return res;
                     }
-                    return Ok(Expr {
-                        kind: ExprKind::Call {
-                            callee: Box::new(Expr {
-                                kind: ExprKind::Bareword(word),
-                                line,
-                            }),
-                            args,
-                            filehandle: None,
-                        },
-                        line,
-                    });
                 }
-                // Unparenthesized `system {$prog} @args` / `exec {$prog} @args`
-                if matches!(word.as_str(), "system" | "exec") && self.at(&TokenKind::LBrace) {
-                    self.bump(); // {
-                    let fh = self.parse_expr(0)?;
-                    self.expect(&TokenKind::RBrace, "'}'")?;
-                    let args = if self.at(&TokenKind::LParen) {
-                        self.parse_paren_args()?
-                    } else if self.starts_list_arg() {
-                        flatten_comma(self.parse_expr(11)?)
-                    } else {
-                        Vec::new()
-                    };
-                    return Ok(Expr {
-                        kind: ExprKind::Call {
-                            callee: Box::new(Expr {
-                                kind: ExprKind::Bareword(word),
-                                line,
-                            }),
-                            args,
-                            filehandle: Some(Box::new(fh)),
-                        },
-                        line,
-                    });
-                }
-                // Check `foo(args)` (and `system({ $prog } @args)` / `exec({ $prog } @args)`)
+                // Check `foo(args)`
                 if self.at(&TokenKind::LParen) {
                     if matches!(word.as_str(), "system" | "exec")
                         && matches!(self.peek_at(1).kind, TokenKind::LBrace)
@@ -8141,253 +8138,9 @@ impl Parser {
                         line,
                     });
                 }
-                // Generalized indirect object syntax: `method { block } args` (e.g. `new {}`, `SUPER::m{@a}`)
-                if (!word.contains("::") || word.starts_with("SUPER::"))
-                    && !matches!(
-                        word.as_str(),
-                        "if" | "unless" | "while" | "until" | "for" | "foreach" | "when"
-                            | "and" | "or" | "xor" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
-                            | "cmp" | "x" | "isa" | "else" | "elsif" | "continue" | "default"
-                            | "not"
-                    )
-                    && self.at(&TokenKind::LBrace)
-                {
-                    let block = self.parse_block()?;
-                    let trailing_args = if self.at(&TokenKind::LParen) {
-                        self.parse_paren_args()?
-                    } else if self.starts_list_arg() {
-                        flatten_comma(self.parse_expr(11)?)
-                    } else {
-                        Vec::new()
-                    };
-                    let (method_name, super_call) = if let Some(rest) = word.strip_prefix("SUPER::") {
-                        (rest.to_owned(), true)
-                    } else {
-                        (word, false)
-                    };
-                    if block.is_empty() && trailing_args.is_empty() {
-                        return Ok(Expr {
-                            kind: ExprKind::MethodCall {
-                                invocant: Box::new(Expr {
-                                    kind: ExprKind::Str(String::new()),
-                                    line,
-                                }),
-                                method: MethodName::Static(method_name),
-                                args: Vec::new(),
-                                super_call,
-                            },
-                            line,
-                        });
-                    }
-                    if trailing_args.is_empty()
-                        && matches!(
-                            block.last().map(|s| &s.kind),
-                            Some(StmtKind::Labeled { .. } | StmtKind::Empty)
-                        )
-                    {
-                        return Ok(Expr {
-                            kind: ExprKind::MethodCall {
-                                invocant: Box::new(Expr {
-                                    kind: ExprKind::DoBlock(block),
-                                    line,
-                                }),
-                                method: MethodName::Static(method_name),
-                                args: Vec::new(),
-                                super_call,
-                            },
-                            line,
-                        });
-                    }
-                    let id = self.tmp_counter;
-                    self.tmp_counter += 1;
-                    let inv_name = format!("__perlrs_ind_inv_{}", id);
-                    let args_name = format!("__perlrs_ind_args_{}", id);
-                    let mut rhs_items = Vec::with_capacity(1 + trailing_args.len());
-                    if block.is_empty() && !trailing_args.is_empty() {
-                        rhs_items.push(Expr {
-                            kind: ExprKind::List(Vec::new()),
-                            line,
-                        });
-                    } else {
-                        rhs_items.push(Expr {
-                            kind: ExprKind::DoBlock(block),
-                            line,
-                        });
-                    }
-                    rhs_items.extend(trailing_args);
-                    let assign_stmt = Stmt {
-                        kind: StmtKind::Expr(Expr {
-                            kind: ExprKind::Binary {
-                                op: BinOp::Assign,
-                                lhs: Box::new(Expr {
-                                    kind: ExprKind::Decl {
-                                        kind: DeclKind::My,
-                                        target: Box::new(Expr {
-                                            kind: ExprKind::Var {
-                                                sigil: VarSigil::Array,
-                                                name: args_name.clone(),
-                                            },
-                                            line,
-                                        }),
-                                    },
-                                    line,
-                                }),
-                                rhs: Box::new(Expr {
-                                    kind: ExprKind::List(rhs_items),
-                                    line,
-                                }),
-                            },
-                            line,
-                        }),
-                        line,
-                    };
-                    let inv_stmt = Stmt {
-                        kind: StmtKind::Expr(Expr {
-                            kind: ExprKind::Binary {
-                                op: BinOp::Assign,
-                                lhs: Box::new(Expr {
-                                    kind: ExprKind::Decl {
-                                        kind: DeclKind::My,
-                                        target: Box::new(Expr {
-                                            kind: ExprKind::Var {
-                                                sigil: VarSigil::Scalar,
-                                                name: inv_name.clone(),
-                                            },
-                                            line,
-                                        }),
-                                    },
-                                    line,
-                                }),
-                                rhs: Box::new(Expr {
-                                    kind: ExprKind::Ternary {
-                                        cond: Box::new(Expr {
-                                            kind: ExprKind::Var {
-                                                sigil: VarSigil::Array,
-                                                name: args_name.clone(),
-                                            },
-                                            line,
-                                        }),
-                                        then_expr: Box::new(Expr {
-                                            kind: ExprKind::Call {
-                                                callee: Box::new(Expr {
-                                                    kind: ExprKind::Bareword("shift".to_owned()),
-                                                    line,
-                                                }),
-                                                args: vec![Expr {
-                                                    kind: ExprKind::Var {
-                                                        sigil: VarSigil::Array,
-                                                        name: args_name.clone(),
-                                                    },
-                                                    line,
-                                                }],
-                                                filehandle: None,
-                                            },
-                                            line,
-                                        }),
-                                        else_expr: Box::new(Expr {
-                                            kind: ExprKind::Str(String::new()),
-                                            line,
-                                        }),
-                                    },
-                                    line,
-                                }),
-                            },
-                            line,
-                        }),
-                        line,
-                    };
-                    let call_stmt = Stmt {
-                        kind: StmtKind::Expr(Expr {
-                            kind: ExprKind::MethodCall {
-                                invocant: Box::new(Expr {
-                                    kind: ExprKind::Var {
-                                        sigil: VarSigil::Scalar,
-                                        name: inv_name,
-                                    },
-                                    line,
-                                }),
-                                method: MethodName::Static(method_name),
-                                args: vec![Expr {
-                                    kind: ExprKind::Var {
-                                        sigil: VarSigil::Array,
-                                        name: args_name,
-                                    },
-                                    line,
-                                }],
-                                super_call,
-                            },
-                            line,
-                        }),
-                        line,
-                    };
-                    return Ok(Expr {
-                        kind: ExprKind::DoBlock(vec![assign_stmt, inv_stmt, call_stmt]),
-                        line,
-                    });
-                }
-                // Generalized indirect object syntax: `method Class (args)` / `method $obj (args)`
-                if !word.contains("::")
-                    && !matches!(
-                        word.as_str(),
-                        "if" | "unless" | "while" | "until" | "for" | "foreach" | "when"
-                            | "and" | "or" | "xor" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
-                            | "cmp" | "x" | "isa" | "else" | "elsif" | "continue" | "default"
-                            | "not"
-                    )
-                {
-                    let indirect_inv = match self.peek().kind.clone() {
-                        TokenKind::Ident(cls)
-                            if !matches!(
-                                cls.as_str(),
-                                "if" | "unless" | "while" | "until" | "for" | "foreach" | "when"
-                                    | "and" | "or" | "xor" | "eq" | "ne" | "lt" | "le" | "gt"
-                                    | "ge" | "cmp" | "x" | "isa" | "else" | "elsif" | "continue"
-                                    | "default" | "not" | "ref"
-                            ) && !matches!(self.peek_at(1).kind, TokenKind::FatArrow) =>
-                        {
-                            self.bump();
-                            let cls_clean = if cls.len() > 2 {
-                                cls.strip_suffix("::").unwrap_or(&cls).to_owned()
-                            } else {
-                                cls
-                            };
-                            Some(Expr {
-                                kind: ExprKind::Bareword(cls_clean),
-                                line,
-                            })
-                        }
-                        TokenKind::VarScalar(vn)
-                            if !matches!(self.peek_at(1).kind, TokenKind::FatArrow) =>
-                        {
-                            self.bump();
-                            Some(Expr {
-                                kind: ExprKind::Var {
-                                    sigil: VarSigil::Scalar,
-                                    name: vn,
-                                },
-                                line,
-                            })
-                        }
-                        _ => None,
-                    };
-                    if let Some(invocant) = indirect_inv {
-                        let args = if self.at(&TokenKind::LParen) {
-                            self.parse_paren_args()?
-                        } else if self.starts_list_arg() {
-                            flatten_comma(self.parse_expr(11)?)
-                        } else {
-                            Vec::new()
-                        };
-                        return Ok(Expr {
-                            kind: ExprKind::MethodCall {
-                                invocant: Box::new(invocant),
-                                method: MethodName::Static(word),
-                                args,
-                                super_call: false,
-                            },
-                            line,
-                        });
-                    }
+                // Generalized indirect object syntax: `method { block } args` or `method Class (args)` / `method $obj (args)`
+                if let Some(res) = self.try_parse_indirect_obj_cold(&word, line) {
+                    return res;
                 }
                 if word.len() > 2 && word.ends_with("::") {
                     return Ok(Expr {
@@ -8403,24 +8156,351 @@ impl Parser {
         }
     }
 
-    /// Detect `print $fh "hello"` or `print STDERR "err"` (where there is NO comma/operator after the handle).
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
-    fn try_parse_print_fh(&mut self) -> Option<Expr> {
-        let line = self.line();
-        match self.peek().kind.clone() {
-            TokenKind::VarScalar(name) => {
-                // If followed by a term-starting token (not `,`, `.`, `+`, `;`, `)`, etc.), it's a filehandle!
-                if self.peek_at_starts_print_arg(1) {
-                    self.bump();
-                    return Some(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Scalar,
-                            name,
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_parse_word_special_call_cold(&mut self, word: &str, line: u32) -> Option<Result<Expr, String>> {
+        let is_block_proto = matches!(
+            word,
+            "any" | "all" | "none" | "first" | "reduce" | "async"
+        ) || self
+            .lookup_sub_proto(word)
+            .map(|p| p.trim_start_matches([' ', '\t', ';']).starts_with('&'))
+            .unwrap_or(false);
+        if is_block_proto && self.at(&TokenKind::LBrace) {
+            return Some((|| {
+                let block = self.parse_block()?;
+                let mut args = vec![Expr {
+                    kind: ExprKind::AnonSub {
+                        proto: None,
+                        body: block,
+                    },
+                    line,
+                }];
+                if self.starts_list_arg() {
+                    args.extend(flatten_comma(self.parse_expr(11)?));
+                }
+                Ok(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword(word.to_owned()),
+                            line,
+                        }),
+                        args,
+                        filehandle: None,
+                    },
+                    line,
+                })
+            })());
+        }
+        if matches!(word, "system" | "exec") && self.at(&TokenKind::LBrace) {
+            return Some((|| {
+                self.bump();
+                let fh = self.parse_expr(0)?;
+                self.expect(&TokenKind::RBrace, "'}'")?;
+                let args = if self.at(&TokenKind::LParen) {
+                    self.parse_paren_args()?
+                } else if self.starts_list_arg() {
+                    flatten_comma(self.parse_expr(11)?)
+                } else {
+                    Vec::new()
+                };
+                Ok(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword(word.to_owned()),
+                            line,
+                        }),
+                        args,
+                        filehandle: Some(Box::new(fh)),
+                    },
+                    line,
+                })
+            })());
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_parse_indirect_obj_cold(&mut self, word: &str, line: u32) -> Option<Result<Expr, String>> {
+        if matches!(
+            word,
+            "if" | "unless" | "while" | "until" | "for" | "foreach" | "when"
+                | "and" | "or" | "xor" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
+                | "cmp" | "x" | "isa" | "else" | "elsif" | "continue" | "default"
+                | "not"
+        ) {
+            return None;
+        }
+        // `method { block } args` (e.g. `new {}`, `SUPER::m{@a}`)
+        if (!word.contains("::") || word.starts_with("SUPER::")) && self.at(&TokenKind::LBrace) {
+            return Some((|| {
+                let block = self.parse_block()?;
+                let trailing_args = if self.at(&TokenKind::LParen) {
+                    self.parse_paren_args()?
+                } else if self.starts_list_arg() {
+                    flatten_comma(self.parse_expr(11)?)
+                } else {
+                    Vec::new()
+                };
+                let (method_name, super_call) = if let Some(rest) = word.strip_prefix("SUPER::") {
+                    (rest.to_owned(), true)
+                } else {
+                    (word.to_owned(), false)
+                };
+                if block.is_empty() && trailing_args.is_empty() {
+                    return Ok(Expr {
+                        kind: ExprKind::MethodCall {
+                            invocant: Box::new(Expr {
+                                kind: ExprKind::Str(String::new()),
+                                line,
+                            }),
+                            method: MethodName::Static(method_name),
+                            args: Vec::new(),
+                            super_call,
                         },
                         line,
                     });
                 }
+                if trailing_args.is_empty()
+                    && matches!(
+                        block.last().map(|s| &s.kind),
+                        Some(StmtKind::Labeled { .. } | StmtKind::Empty)
+                    )
+                {
+                    return Ok(Expr {
+                        kind: ExprKind::MethodCall {
+                            invocant: Box::new(Expr {
+                                kind: ExprKind::DoBlock(block),
+                                line,
+                            }),
+                            method: MethodName::Static(method_name),
+                            args: Vec::new(),
+                            super_call,
+                        },
+                        line,
+                    });
+                }
+                let id = self.tmp_counter;
+                self.tmp_counter += 1;
+                let inv_name = format!("__perlrs_ind_inv_{}", id);
+                let args_name = format!("__perlrs_ind_args_{}", id);
+                let mut rhs_items = Vec::with_capacity(1 + trailing_args.len());
+                if block.is_empty() && !trailing_args.is_empty() {
+                    rhs_items.push(Expr {
+                        kind: ExprKind::List(Vec::new()),
+                        line,
+                    });
+                } else {
+                    rhs_items.push(Expr {
+                        kind: ExprKind::DoBlock(block),
+                        line,
+                    });
+                }
+                rhs_items.extend(trailing_args);
+                let assign_stmt = Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Assign,
+                            lhs: Box::new(Expr {
+                                kind: ExprKind::Decl {
+                                    kind: DeclKind::My,
+                                    target: Box::new(Expr {
+                                        kind: ExprKind::Var {
+                                            sigil: VarSigil::Array,
+                                            name: args_name.clone(),
+                                        },
+                                        line,
+                                    }),
+                                },
+                                line,
+                            }),
+                            rhs: Box::new(Expr {
+                                kind: ExprKind::List(rhs_items),
+                                line,
+                            }),
+                        },
+                        line,
+                    }),
+                    line,
+                };
+                let inv_stmt = Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Assign,
+                            lhs: Box::new(Expr {
+                                kind: ExprKind::Decl {
+                                    kind: DeclKind::My,
+                                    target: Box::new(Expr {
+                                        kind: ExprKind::Var {
+                                            sigil: VarSigil::Scalar,
+                                            name: inv_name.clone(),
+                                        },
+                                        line,
+                                    }),
+                                },
+                                line,
+                            }),
+                            rhs: Box::new(Expr {
+                                kind: ExprKind::Ternary {
+                                    cond: Box::new(Expr {
+                                        kind: ExprKind::Var {
+                                            sigil: VarSigil::Array,
+                                            name: args_name.clone(),
+                                        },
+                                        line,
+                                    }),
+                                    then_expr: Box::new(Expr {
+                                        kind: ExprKind::Call {
+                                            callee: Box::new(Expr {
+                                                kind: ExprKind::Bareword("shift".to_owned()),
+                                                line,
+                                            }),
+                                            args: vec![Expr {
+                                                kind: ExprKind::Var {
+                                                    sigil: VarSigil::Array,
+                                                    name: args_name.clone(),
+                                                },
+                                                line,
+                                            }],
+                                            filehandle: None,
+                                        },
+                                        line,
+                                    }),
+                                    else_expr: Box::new(Expr {
+                                        kind: ExprKind::Str(String::new()),
+                                        line,
+                                    }),
+                                },
+                                line,
+                            }),
+                        },
+                        line,
+                    }),
+                    line,
+                };
+                let call_stmt = Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::MethodCall {
+                            invocant: Box::new(Expr {
+                                kind: ExprKind::Var {
+                                    sigil: VarSigil::Scalar,
+                                    name: inv_name,
+                                },
+                                line,
+                            }),
+                            method: MethodName::Static(method_name),
+                            args: vec![Expr {
+                                kind: ExprKind::Var {
+                                    sigil: VarSigil::Array,
+                                    name: args_name,
+                                },
+                                line,
+                            }],
+                            super_call,
+                        },
+                        line,
+                    }),
+                    line,
+                };
+                Ok(Expr {
+                    kind: ExprKind::DoBlock(vec![assign_stmt, inv_stmt, call_stmt]),
+                    line,
+                })
+            })());
+        }
+        // `method Class (args)` / `method $obj (args)`
+        if !word.contains("::") {
+            let indirect_inv = match self.peek().kind.clone() {
+                TokenKind::Ident(cls)
+                    if !matches!(
+                        cls.as_str(),
+                        "if" | "unless" | "while" | "until" | "for" | "foreach" | "when"
+                            | "and" | "or" | "xor" | "eq" | "ne" | "lt" | "le" | "gt"
+                            | "ge" | "cmp" | "x" | "isa" | "else" | "elsif" | "continue"
+                            | "default" | "not" | "ref"
+                    ) && !matches!(self.peek_at(1).kind, TokenKind::FatArrow) =>
+                {
+                    self.bump();
+                    let cls_clean = if cls.len() > 2 {
+                        cls.strip_suffix("::").unwrap_or(&cls).to_owned()
+                    } else {
+                        cls
+                    };
+                    Some(Expr {
+                        kind: ExprKind::Bareword(cls_clean),
+                        line,
+                    })
+                }
+                TokenKind::VarScalar(vn)
+                    if !matches!(self.peek_at(1).kind, TokenKind::FatArrow) =>
+                {
+                    self.bump();
+                    Some(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: vn,
+                        },
+                        line,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(invocant) = indirect_inv {
+                return Some((|| {
+                    let args = if self.at(&TokenKind::LParen) {
+                        self.parse_paren_args()?
+                    } else if self.starts_list_arg() {
+                        flatten_comma(self.parse_expr(11)?)
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(Expr {
+                        kind: ExprKind::MethodCall {
+                            invocant: Box::new(invocant),
+                            method: MethodName::Static(word.to_owned()),
+                            args,
+                            super_call: false,
+                        },
+                        line,
+                    })
+                })());
             }
+        }
+        None
+    }
+
+    /// Detect `print $fh "hello"` or `print STDERR "err"` (where there is NO comma/operator after the handle).
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    fn try_parse_print_fh(&mut self) -> Option<Expr> {
+        let line = self.line();
+        match &self.peek().kind {
+            TokenKind::VarScalar(_) => {
+                if self.peek_at_starts_print_arg(1) {
+                    if let TokenKind::VarScalar(name) = self.bump().kind {
+                        return Some(Expr {
+                            kind: ExprKind::Var {
+                                sigil: VarSigil::Scalar,
+                                name,
+                            },
+                            line,
+                        });
+                    }
+                }
+                None
+            }
+            TokenKind::Ident(_) | TokenKind::LBrace => self.try_parse_print_fh_cold(line),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
+    fn try_parse_print_fh_cold(&mut self, line: u32) -> Option<Expr> {
+        match self.peek().kind.clone() {
             TokenKind::Ident(name) => {
                 let is_std_fh = name == "STDOUT" || name == "STDERR" || name == "STDIN";
                 let at_end = matches!(
@@ -8442,7 +8522,6 @@ impl Parser {
                     || is_unparen_unary_op(&name)
                     || is_zero_arg_builtin(&name)
                     || is_bare_zero_arg_builtin(&name);
-                // Avoid treating `print create threads sub {}` as `print(fh=create, threads ...)`
                 let next_is_indirect_invocant = !is_std_fh
                     && matches!(&self.peek_at(1).kind, TokenKind::Ident(next_w)
                         if !matches!(
@@ -8479,7 +8558,6 @@ impl Parser {
                 }
             }
             TokenKind::LBrace => {
-                // Indirect filehandle block: `print { STDERR } "hi"` or `print { $_[0] } "hi"`.
                 let mut depth = 0usize;
                 let mut off = 0usize;
                 let mut has_fat_arrow_or_comma = false;
@@ -15088,7 +15166,9 @@ fn flatten_comma_exprs(expr: Expr) -> Vec<Expr> {
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn autoquote_fat_arrow_lhs(expr: &mut Expr) {
     match &mut expr.kind {
         ExprKind::Bareword(w) => {
@@ -15470,7 +15550,9 @@ fn find_balanced_delim(s: &str, open: u8, close: u8) -> Option<usize> {
     None
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn is_bare_ident_key(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
