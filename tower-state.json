@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:53:04.390Z",
-  "seq": 390,
-  "clearances": [
-    {
-      "id": "clr-91e2109605d1",
-      "flightId": "converge-gc-fix",
-      "flightName": "converge-gc-fix",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/gc.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T17:52:25.278Z",
-      "initialAcquiredAtMs": 1798393945278,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T17:57:25.278Z",
-      "expiresAtMs": 1798394245278,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T17:53:05.937Z",
+  "seq": 391,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
