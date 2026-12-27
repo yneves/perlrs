@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T13:38:28.901Z",
-  "seq": 175,
-  "clearances": [],
+  "updatedAt": "2026-12-27T13:38:36.492Z",
+  "seq": 176,
+  "clearances": [
+    {
+      "id": "clr-5d2b2ac48f00",
+      "flightId": "land-w3-split-opt",
+      "flightName": "land-w3-split-opt",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "macos.order",
+        "src/vm_hot.rs",
+        "web/pkg/perlrs.wasm"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T13:38:36.492Z",
+      "initialAcquiredAtMs": 1798378716492,
+      "renewCount": 0,
+      "ownerPid": 5424,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T13:43:36.492Z",
+      "expiresAtMs": 1798379016492,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
