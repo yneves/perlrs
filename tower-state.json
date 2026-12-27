@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:27:26.329Z",
-  "seq": 384,
-  "clearances": [],
+  "updatedAt": "2026-12-27T17:44:37.377Z",
+  "seq": 385,
+  "clearances": [
+    {
+      "id": "clr-0341babad986",
+      "flightId": "converge-remove-docs-security",
+      "flightName": "converge-remove-docs-security",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "docs/security/MASTER_PLAN.md",
+        "docs/security/tasks.jsonl",
+        "src/vm.rs",
+        "tests/security_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T17:44:37.377Z",
+      "initialAcquiredAtMs": 1798393477377,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T17:49:37.377Z",
+      "expiresAtMs": 1798393777377,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
