@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": "/Users/yneves/code/yns/perl",
-  "updatedAt": "2026-12-27T14:36:13.963Z",
-  "seq": 236,
+  "updatedAt": "2026-12-27T14:36:48.779Z",
+  "seq": 237,
   "clearances": [
-    {
-      "id": "clr-3a76777975de",
-      "flightId": "sec-06",
-      "flightName": "sec-06",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "f85ce8ed6c12adc0a683b78dc258bd1e48073e87",
-      "zones": [
-        "crates/perlrs-sys/Cargo.toml",
-        "crates/perlrs-sys/src/lib.rs",
-        "crates/perlrs-sys/src/sysops.rs",
-        "src/perlfunc_ext.rs",
-        "src/platform.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T14:24:24.147Z",
-      "initialAcquiredAtMs": 1798381464147,
-      "renewCount": 1,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T14:41:21.365Z",
-      "expiresAtMs": 1798382481365,
-      "missionId": null
-    },
     {
       "id": "clr-ed90183767e2",
       "flightId": "sec-07",
@@ -91,6 +68,29 @@
       "ownerHost": "Yuris-MacBook-Pro.local",
       "expiresAt": "2026-12-27T14:41:34.878Z",
       "expiresAtMs": 1798382494878,
+      "missionId": null
+    },
+    {
+      "id": "clr-5d52d3788318",
+      "flightId": "sec-06",
+      "flightName": "sec-06",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "f85ce8ed6c12adc0a683b78dc258bd1e48073e87",
+      "zones": [
+        "crates/perlrs-sys/Cargo.toml",
+        "crates/perlrs-sys/src/lib.rs",
+        "crates/perlrs-sys/src/sysops.rs",
+        "src/perlfunc_ext.rs",
+        "src/platform.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T14:36:48.779Z",
+      "initialAcquiredAtMs": 1798381464147,
+      "renewCount": 2,
+      "ownerHost": "Yuris-MacBook-Pro.local",
+      "expiresAt": "2026-12-27T14:41:48.779Z",
+      "expiresAtMs": 1798382508779,
       "missionId": null
     }
   ],
