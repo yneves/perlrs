@@ -3683,16 +3683,21 @@ fn gen_hash_random_salt() -> u64 {
 
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let c = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut os_entropy = 0u64;
     #[cfg(all(unix, not(target_arch = "wasm32")))]
-    {
+    let os_entropy = {
         let mut buf = [0u8; 8];
         if let Ok(mut f) = File::open("/dev/urandom") {
             if f.read_exact(&mut buf).is_ok() {
-                os_entropy = u64::from_le_bytes(buf);
+                u64::from_le_bytes(buf)
+            } else {
+                0u64
             }
+        } else {
+            0u64
         }
-    }
+    };
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    let os_entropy = 0u64;
     let rs1 = RandomState::new();
     let mut h1 = rs1.build_hasher();
     h1.write_u64(os_entropy);
