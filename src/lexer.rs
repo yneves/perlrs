@@ -361,8 +361,9 @@ impl Lexer {
         Ok((self.tokens, self.data_section, self.warnings))
     }
 
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn patch_collected_heredocs_cold(&mut self) {
         let raw_hd = &self.collected_heredoc_raw;
         let patch_str_placeholders = |s: &mut String, outer_line: u32, in_regex_pat: bool| {
@@ -3578,7 +3579,9 @@ impl Lexer {
                     self.record_overload_const_err_cold(kind, "within pattern", m_line);
                 }
                 let mut flags = self.read_regex_flags();
-                check_regex_pattern_syntax_cold(&pattern, &flags, m_line, open)?;
+                if pattern.as_bytes().iter().any(|&b| matches!(b, b'$' | b'@' | b'\\')) {
+                    check_regex_pattern_syntax_cold(&pattern, &flags, m_line, open)?;
+                }
                 if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'g' | b'c' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
                     return Err(format!("Unknown regexp modifier in '{}'", flags));
                 }
@@ -3602,7 +3605,9 @@ impl Lexer {
                     self.record_overload_const_err_cold(kind, "within pattern", qr_line);
                 }
                 let flags = self.read_regex_flags();
-                check_regex_pattern_syntax_cold(&pattern, &flags, qr_line, open)?;
+                if pattern.as_bytes().iter().any(|&b| matches!(b, b'$' | b'@' | b'\\')) {
+                    check_regex_pattern_syntax_cold(&pattern, &flags, qr_line, open)?;
+                }
                 if flags.bytes().any(|b| !matches!(b, b'i' | b'm' | b's' | b'x' | b'p' | b'o' | b'a' | b'd' | b'l' | b'u' | b'n')) {
                     return Err(format!("Unknown regexp modifier in '{}'", flags));
                 }
@@ -4135,8 +4140,9 @@ impl Lexer {
         }
     }
 
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn scan_bare_regex_from_chars(&self, start_pos: usize) -> Option<usize> {
         let mut i = start_pos;
         let mut in_class = false;
@@ -4177,8 +4183,9 @@ impl Lexer {
         None
     }
 
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn read_re_code_block_into(
         &mut self,
         out: &mut String,
@@ -4848,7 +4855,9 @@ impl Lexer {
             self.record_overload_const_err_cold("qq", "within pattern", rx_line);
         }
         let flags = self.read_regex_flags();
-        check_regex_pattern_syntax_cold(&pattern, &flags, rx_line, '/')?;
+        if pattern.as_bytes().iter().any(|&b| matches!(b, b'$' | b'@' | b'\\')) {
+            check_regex_pattern_syntax_cold(&pattern, &flags, rx_line, '/')?;
+        }
         Ok((pattern, flags))
     }
 
@@ -5311,8 +5320,9 @@ fn looks_like_regex_char_class(inner: &[char]) -> bool {
     true
 }
 
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn scan_interp_brace_end_char(raw: &str, chars: &[char], brace_char_idx: usize) -> Option<usize> {
     if chars.get(brace_char_idx) != Some(&'{') {
         return None;
@@ -5334,8 +5344,9 @@ fn scan_interp_brace_end_char(raw: &str, chars: &[char], brace_char_idx: usize) 
     None
 }
 
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn scan_interp_bracket_end_char(chars: &[char], open_char_idx: usize) -> Option<usize> {
     if chars.get(open_char_idx) != Some(&'[') {
         return None;
@@ -7315,8 +7326,9 @@ fn is_regex_quantifier_brace(body: &str) -> bool {
     }
 }
 
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn check_regex_pattern_syntax_cold(
     pattern: &str,
     flags: &str,
@@ -7628,8 +7640,9 @@ fn check_unterminated_uniprop_wildcard_cold(
     Ok(())
 }
 
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn has_empty_var_brace_subscript(pattern: &str) -> bool {
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0usize;
@@ -7654,8 +7667,9 @@ fn has_empty_var_brace_subscript(pattern: &str) -> bool {
     false
 }
 
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn has_malformed_utf8_multibyte_cold(raw_bytes: &[u8]) -> bool {
     if std::str::from_utf8(raw_bytes).is_ok() {
         return false;
@@ -7668,8 +7682,9 @@ fn has_malformed_utf8_multibyte_cold(raw_bytes: &[u8]) -> bool {
         .is_some_and(|&b| matches!(b, 0xC0 | 0xC1 | 0xF5..=0xFF))
 }
 
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn validate_interp_charname_cold(inner: &str, line: u32) -> Result<(), String> {
     let trimmed = inner.trim();
     if trimmed.is_empty() || trimmed.starts_with("U+") || trimmed.starts_with("u+") {
@@ -9232,8 +9247,9 @@ impl Lexer {
     }
 }
 
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn has_unclosed_var_bracket_subscript(pattern: &str) -> bool {
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0usize;
@@ -9299,7 +9315,8 @@ pub struct ReCodeBlockSpan {
     pub line_offset: u32,
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn re_code_paired_close(open: u8) -> Option<u8> {
     match open {
         b'(' => Some(b')'),
@@ -9310,7 +9327,8 @@ fn re_code_paired_close(open: u8) -> Option<u8> {
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn re_code_scan_delimited(bytes: &[u8], start: usize, open: u8) -> Option<usize> {
     let (close, paired) = match re_code_paired_close(open) {
         Some(c) => (c, true),
@@ -9337,7 +9355,8 @@ fn re_code_scan_delimited(bytes: &[u8], start: usize, open: u8) -> Option<usize>
     None
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn re_code_is_quotelike_kw(bytes: &[u8], i: usize, brace_pos: usize) -> Option<(usize, bool)> {
     if i > brace_pos {
         let prev = bytes[i - 1];
@@ -9380,7 +9399,8 @@ fn re_code_is_quotelike_kw(bytes: &[u8], i: usize, brace_pos: usize) -> Option<(
     Some((end, two_part))
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn re_code_match_quotelike(bytes: &[u8], kw_start: usize, brace_pos: usize) -> Option<usize> {
     let (kw_end, two_part) = re_code_is_quotelike_kw(bytes, kw_start, brace_pos)?;
     let mut p = kw_end;
@@ -9437,7 +9457,8 @@ fn re_code_match_quotelike(bytes: &[u8], kw_start: usize, brace_pos: usize) -> O
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn re_code_is_bare_regex_start(bytes: &[u8], i: usize, brace_pos: usize) -> bool {
     let mut k = i;
     while k > brace_pos + 1 && bytes[k - 1].is_ascii_whitespace() {
@@ -9480,7 +9501,8 @@ fn re_code_is_bare_regex_start(bytes: &[u8], i: usize, brace_pos: usize) -> bool
     }
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn re_code_scan_bare_regex(bytes: &[u8], slash_pos: usize) -> Option<usize> {
     let mut i = slash_pos + 1;
     let mut in_class = false;
@@ -9524,8 +9546,9 @@ fn re_code_scan_bare_regex(bytes: &[u8], slash_pos: usize) -> Option<usize> {
 /// Scans a balanced `{ ... }` Perl code block starting at `brace_pos`.
 /// Returns `Some(close_brace)` when a matching `}` is found, respecting
 /// comments, strings, bare regexes, and quote-like operators.
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn scan_re_balanced_brace(bytes: &[u8], brace_pos: usize) -> Option<usize> {
     let mut i = brace_pos + 1;
     let mut depth = 1usize;
@@ -9678,8 +9701,9 @@ pub fn check_unclosed_dollar_brace_cold(raw: &str, line: u32) -> Result<(), Stri
     Ok(())
 }
 
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn scan_re_code_block_brace(
     bytes: &[u8],
     brace_pos: usize,
@@ -9702,7 +9726,8 @@ pub fn scan_re_code_block_brace(
     ))
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn re_skip_char_class(bytes: &[u8], open_bracket: usize, line_offset: &mut u32) -> usize {
     let mut i = open_bracket + 1;
     let mut at_start = true;
@@ -9772,7 +9797,8 @@ fn re_skip_char_class(bytes: &[u8], open_bracket: usize, line_offset: &mut u32) 
     i
 }
 
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cold]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn re_parse_inline_x(bytes: &[u8], after_q: usize, cur_x: bool) -> Option<(bool, bool, usize)> {
     let mut i = after_q;
     let mut new_x = cur_x;
@@ -9810,8 +9836,9 @@ fn re_parse_inline_x(bytes: &[u8], after_q: usize, cur_x: bool) -> Option<(bool,
 /// `(?(??{...})...)` blocks inside `pattern`, respecting character classes `[...]`,
 /// comments `(?#...)`, `/x` whitespace/comments (including inline `(?x)` / `(?-x:...)`),
 /// `\Q...\E` (when `interpolate`), backslash escapes, and balanced Perl code blocks.
+#[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 pub fn find_re_code_blocks(
     pattern: &str,
     flags: &str,
@@ -9998,7 +10025,7 @@ pub fn find_re_code_blocks(
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
 fn scrub_re_code_blocks_for_syntax(pattern: &str) -> String {
     let Ok(spans) = find_re_code_blocks(pattern, "", false, 1) else {
         return pattern.to_owned();

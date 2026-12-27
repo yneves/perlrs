@@ -10832,7 +10832,7 @@ impl Parser {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn convert_raw_interp_regex_ctx(
         &self,
         raw_parts: Vec<RawInterpPart>,
@@ -10876,7 +10876,7 @@ impl Parser {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_warm,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn tokenize_and_convert_regex_interp(&self, pat: &str, base_line: u32) -> Result<Vec<InterpPart>, String> {
         // Literal `(?{...})` / `(??{...})` / `(?(?{...})...)` blocks have already been
         // replaced with inert `\x01REEVAL:<idx>\x01` / `\x01REPOST:<idx>\x01` /
@@ -10911,8 +10911,9 @@ impl Parser {
         None
     }
 
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn extract_and_parse_re_code_blocks(
         &self,
         pattern: &str,
@@ -11228,9 +11229,13 @@ impl Parser {
     fn format_re_debug_parse_trace_unmatched_cold(pat: &str) -> Option<String> {
         use std::fmt::Write;
         enum Node { Code(usize), NamedGroup { name: String, ref_lens: Vec<usize> } }
+        #[cold]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         fn is_name(s: &str) -> bool {
             !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         }
+        #[cold]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         fn parse_seq(s: &str, pos: &mut usize, code_count: &mut usize, out: &mut Vec<Node>) -> Option<bool> {
             let b = s.as_bytes();
             while *pos < b.len() {
@@ -11269,6 +11274,8 @@ impl Parser {
             }
             Some(false)
         }
+        #[cold]
+        #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
         fn push_ln(out: &mut String, slice: Option<&str>, node: Option<usize>, indent: usize, msg: &str) {
             let col = match slice {
                 Some(rest) if rest.len() > 14 => {
@@ -11339,8 +11346,9 @@ impl Parser {
         Some(out)
     }
 
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn is_n_quantifier_brace_content(inner: &[u8]) -> bool {
         let mut i = 0usize;
         while i < inner.len() && inner[i].is_ascii_whitespace() {
@@ -11375,8 +11383,9 @@ impl Parser {
         i == inner.len()
     }
 
+    #[cold]
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_cold,regular,pure_instructions")]
     fn pattern_forces_unicode_charset(pattern: &str, flags: &str, interpolate: bool) -> bool {
         if !pattern.contains("\\N{") && !pattern.contains("\\p") && !pattern.contains("\\P") {
             return false;
@@ -11516,7 +11525,7 @@ impl Parser {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn promote_unicode_charset_flag(
         &self,
         had_explicit_charset: bool,
@@ -11526,6 +11535,7 @@ impl Parser {
     ) -> String {
         if !had_explicit_charset
             && !flags.bytes().any(|b| matches!(b, b'a' | b'l' | b'u'))
+            && (pattern.contains("\\N{") || pattern.contains("\\p") || pattern.contains("\\P"))
             && Self::pattern_forces_unicode_charset(pattern, &flags, interpolate)
         {
             if let Some(pos) = flags.find('d') {
@@ -11537,7 +11547,7 @@ impl Parser {
     }
 
     #[inline(never)]
-    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_compile,regular,pure_instructions")]
+    #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_regex,regular,pure_instructions")]
     fn apply_locale_regex_flag(&self, mut flags: String) -> String {
         if !flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l')) {
             if let Some(cs) = self.re_default_charset {
@@ -11564,13 +11574,17 @@ impl Parser {
     ) -> Result<RegexLit, String> {
         let had_explicit_charset = flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l'));
         let flags = self.apply_locale_regex_flag(flags);
-        let (pattern, code_blocks) = self.extract_and_parse_re_code_blocks(
-            &pattern,
-            interpolate,
-            &flags,
-            base_line,
-            display_pattern,
-        )?;
+        let (pattern, code_blocks) = if pattern.contains("(?{") || pattern.contains("(??{") {
+            self.extract_and_parse_re_code_blocks(
+                &pattern,
+                interpolate,
+                &flags,
+                base_line,
+                display_pattern,
+            )?
+        } else {
+            (pattern, Vec::new())
+        };
         let flags =
             self.promote_unicode_charset_flag(had_explicit_charset, flags, &pattern, interpolate);
         let interp_parts = if interpolate && has_var_interp(&pattern) {
@@ -11627,8 +11641,17 @@ impl Parser {
     ) -> Result<SubstLit, String> {
         let had_explicit_charset = flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l'));
         let flags = self.apply_locale_regex_flag(flags);
-        let (pattern, code_blocks) =
-            self.extract_and_parse_re_code_blocks(&pattern, pattern_interp, &flags, base_line, None)?;
+        let (pattern, code_blocks) = if pattern.contains("(?{") || pattern.contains("(??{") {
+            self.extract_and_parse_re_code_blocks(
+                &pattern,
+                pattern_interp,
+                &flags,
+                base_line,
+                None,
+            )?
+        } else {
+            (pattern, Vec::new())
+        };
         let flags = self.promote_unicode_charset_flag(
             had_explicit_charset,
             flags,
