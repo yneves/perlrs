@@ -57,12 +57,12 @@ impl HeapModel {
         &&& self.free_list_no_dups()
         &&& forall|k: int|
             0 <= k < self.free_list.len() ==> {
-                let idx = self.free_list[k] as int;
+                let idx = (#[trigger] self.free_list[k]) as int;
                 &&& 0 <= idx < self.slots.len()
                 &&& self.slots[idx].is_none()
             }
         &&& forall|i: int|
-            0 <= i < self.slots.len() ==> match self.slots[i] {
+            0 <= i < self.slots.len() ==> match #[trigger] self.slots[i] {
                 Some(slot) => {
                     &&& slot.rc >= 1
                     &&& slot.gen == self.generations[i]
@@ -273,7 +273,7 @@ pub proof fn lemma_aba_weak_ref_stays_dead_after_realloc(
             &&& reused.wf()
             &&& reused.generations[id as int] == old_gen + 2
             &&& !reused.is_alive_gen(id, old_gen)
-            &&& reused.is_alive_gen(id, old_gen + 2)
+            &&& reused.is_alive_gen(id, (old_gen + 2) as u64)
         }),
 {
     lemma_free_preserves_wf_and_invalidates_weak_ref(heap, id, old_gen);
@@ -346,3 +346,5 @@ pub proof fn lemma_disjoint_hash_str_non_aliasing(
 }
 
 } // verus!
+
+fn main() {}
