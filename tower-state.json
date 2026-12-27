@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:53:12.545Z",
-  "seq": 391,
-  "clearances": [],
+  "updatedAt": "2026-12-27T17:53:18.633Z",
+  "seq": 392,
+  "clearances": [
+    {
+      "id": "clr-a7e0852410de",
+      "flightId": "sec-gc-snap",
+      "flightName": "sec-gc-snap",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/gc.rs",
+        "src/stdlib.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T17:53:18.633Z",
+      "initialAcquiredAtMs": 1798393998633,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T17:58:18.633Z",
+      "expiresAtMs": 1798394298633,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
