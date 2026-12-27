@@ -1,13 +1,13 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T16:41:02.468Z",
-  "seq": 359,
+  "updatedAt": "2026-12-27T16:48:21.359Z",
+  "seq": 360,
   "clearances": [
     {
-      "id": "clr-20e84b95f3c5",
-      "flightId": "r4-g9-g10-g11",
-      "flightName": "r4-g9-g10-g11",
+      "id": "clr-723eda2c2983",
+      "flightId": "land-r4-g9-g10-g11",
+      "flightName": "land-r4-g9-g10-g11",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
@@ -21,12 +21,13 @@
         "tests/security_parity.rs"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-27T16:36:11.336Z",
-      "initialAcquiredAtMs": 1798389371336,
+      "acquiredAt": "2026-12-27T16:48:21.359Z",
+      "initialAcquiredAtMs": 1798390101359,
       "renewCount": 0,
-      "ownerHost": "Yuris-MacBook-Pro.local",
-      "expiresAt": "2026-12-27T16:46:11.336Z",
-      "expiresAtMs": 1798389971336,
+      "ownerPid": 79657,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T16:53:21.359Z",
+      "expiresAtMs": 1798390401359,
       "missionId": null
     }
   ],
