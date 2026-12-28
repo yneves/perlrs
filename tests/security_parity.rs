@@ -8205,3 +8205,196 @@ print "V8_R5_ALL_OK\n";
     assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "V8_R5_ALL_OK", "stderr={}", res.stderr);
 }
+
+#[test]
+fn final_closure_v9_r1_g159_to_g162_threads_shared_warnall_json_threads_dbmopen_and_core_undef() {
+    let script = r#"
+use strict;
+use warnings;
+use threads;
+use threads::shared;
+use Hash::Util qw(lock_keys lock_hash);
+use JSON::PP;
+
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    $got = defined($got) ? "$got" : "<undef>";
+    $want = defined($want) ? "$want" : "<undef>";
+    if ($got ne $want) {
+        print STDERR "FAIL $name: got=[$got] want=[$want]\n";
+        $fail++;
+    }
+}
+sub ok_die {
+    my ($name, $code) = @_;
+    eval { $code->() };
+    if (!$@) {
+        print STDERR "FAIL $name: expected DIE, got OK\n";
+        $fail++;
+    }
+}
+
+# G159: threads::shared::share / _mark_shared / _Scalar::{FETCH,STORE} / _Hash::{FIRSTKEY,NEXTKEY}
+{
+    my $ro = "SECRET_SCALAR";
+    Internals::SvREADONLY($ro, 1);
+    ok_die("g159_share_ro_scalar", sub { threads::shared::share($ro) });
+    ok_eq("g159_ro_scalar_intact", $ro, "SECRET_SCALAR");
+    ok_die("g159_mark_shared_ro_scalar", sub { threads::shared::_mark_shared(\$ro) });
+    ok_eq("g159_ro_scalar_intact_2", $ro, "SECRET_SCALAR");
+    ok_die("g159_ro_still_ro", sub { $ro = "PWN" });
+
+    my @ra = ("A", "B");
+    Internals::SvREADONLY(@ra, 1);
+    ok_die("g159_share_ro_array", sub { threads::shared::share(\@ra) });
+    ok_eq("g159_ro_array_intact", join(",", @ra), "A,B");
+    ok_die("g159_mark_shared_ro_array", sub { threads::shared::_mark_shared(\@ra) });
+
+    my %lh = (a => 1);
+    lock_hash(%lh);
+    ok_die("g159_share_locked_hash", sub { threads::shared::share(\%lh) });
+    ok_eq("g159_locked_hash_intact", $lh{a}, 1);
+    ok_die("g159_locked_hash_still_locked", sub { $lh{b} = 2 });
+
+    my %lk = (x => 10);
+    lock_keys(%lk);
+    ok_die("g159_share_restricted_hash", sub { threads::shared::share(\%lk) });
+    ok_eq("g159_restricted_hash_intact", $lk{x}, 10);
+
+    "abc" =~ /(?<cap>b)/;
+    ok_die("g159_share_plus_arr", sub { threads::shared::share(\@+) });
+    ok_die("g159_share_plus_hash", sub { threads::shared::share(\%+) });
+
+    my $ru = \undef;
+    ok_die("g159_share_undef_singleton", sub { threads::shared::share($ru) });
+    ok_eq("g159_undef_intact", defined(${(\undef)}) ? ${(\undef)} : "U", "U");
+
+    # Post-share SvREADONLY scalar cannot be mutated via _Scalar::STORE
+    my $sh :shared = "INIT";
+    Internals::SvREADONLY($sh, 1);
+    my $tie_obj = tied($sh);
+    ok_die("g159_proxy_scalar_store_ro", sub { threads::shared::_Scalar::STORE($tie_obj, "PWN") });
+    ok_eq("g159_proxy_scalar_ro_intact", $sh, "INIT");
+
+    # _Hash::FIRSTKEY / NEXTKEY must reject readonly array / readonly elements / wrong class
+    my %shh :shared = (k1 => 1, k2 => 2);
+    my $h_tie = tied(%shh);
+    my @fake_ro = (1, 0, ["k1", "k2"]);
+    Internals::SvREADONLY(@fake_ro, 1);
+    ok_die("g159_proxy_hash_firstkey_ro", sub { threads::shared::_Hash::FIRSTKEY(\@fake_ro) });
+    ok_die("g159_proxy_hash_nextkey_ro", sub { threads::shared::_Hash::NEXTKEY(\@fake_ro) });
+    ok_eq("g159_fake_ro_intact", $fake_ro[1], 0);
+
+    my @fake_unblessed = (1, 0, ["k1", "k2"]);
+    threads::shared::_Hash::NEXTKEY(\@fake_unblessed);
+    ok_eq("g159_fake_unblessed_not_mutated", $fake_unblessed[1], 0);
+
+    Internals::SvREADONLY(@$h_tie, 1);
+    ok_die("g159_real_hash_tie_firstkey_ro", sub { threads::shared::_Hash::FIRSTKEY($h_tie) });
+    ok_die("g159_real_hash_tie_nextkey_ro", sub { threads::shared::_Hash::NEXTKEY($h_tie) });
+}
+
+# G160: threads::shared::bless must enforce is_bless_immutable
+{
+    my $r_lit = \42;
+    ok_die("g160_ts_bless_lit", sub { threads::shared::bless($r_lit, "Evil") });
+    ok_eq("g160_ts_bless_lit_ref", ref($r_lit), "SCALAR");
+
+    my $r_undef = \undef;
+    ok_die("g160_ts_bless_undef", sub { threads::shared::bless($r_undef, "Evil") });
+    ok_eq("g160_ts_bless_undef_ref", ref(\undef), "SCALAR");
+
+    my %lh = (a => 1);
+    lock_hash(%lh);
+    ok_die("g160_ts_bless_locked_hash", sub { threads::shared::bless(\%lh, "Evil") });
+    ok_eq("g160_ts_bless_locked_hash_ref", ref(\%lh), "HASH");
+
+    "abc" =~ /(b)/;
+    ok_die("g160_ts_bless_plus_arr", sub { threads::shared::bless(\@+, "Evil") });
+    ok_eq("g160_ts_bless_plus_arr_ref", ref(\@+), "ARRAY");
+}
+
+# G161: CORE::_WarnAll::STORE must reject non-CORE::_WarnAll and readonly targets
+{
+    my $ro = "WARN_RO";
+    Internals::SvREADONLY($ro, 1);
+    ok_die("g161_warnall_store_ro", sub { CORE::_WarnAll::STORE(\$ro, "PWN") });
+    ok_eq("g161_warnall_ro_intact", $ro, "WARN_RO");
+
+    my $ru = \undef;
+    ok_die("g161_warnall_store_undef", sub { CORE::_WarnAll::STORE($ru, "PWN") });
+    ok_eq("g161_warnall_undef_intact", defined(${(\undef)}) ? ${(\undef)} : "U", "U");
+
+    my $wa = "WA_RO";
+    my $wr = bless(\$wa, "CORE::_WarnAll");
+    Internals::SvREADONLY($wa, 1);
+    ok_die("g161_warnall_store_blessed_ro", sub { CORE::_WarnAll::STORE($wr, "PWN") });
+    ok_eq("g161_warnall_blessed_ro_intact", $wa, "WA_RO");
+}
+
+# G162: JSON::PP::{canonical,pretty}, threads::{join,detach}, dbmopen, CORE::undef, in-place reverse, utf8::encode
+{
+    my %jh = (a => 1);
+    lock_keys(%jh);
+    ok_die("g162_json_canonical_locked", sub { JSON::PP::canonical(\%jh, 1) });
+    ok_die("g162_json_pretty_locked", sub { JSON::PP::pretty(\%jh, 1) });
+    ok_eq("g162_json_locked_no_keys", join(",", sort keys %jh), "a");
+
+    my %jro = (canonical => 0, pretty => 0);
+    lock_hash(%jro);
+    ok_die("g162_json_canonical_ro_val", sub { JSON::PP::canonical(\%jro, 1) });
+    ok_die("g162_json_pretty_ro_val", sub { JSON::PP::pretty(\%jro, 1) });
+    ok_eq("g162_json_ro_val_intact", "$jro{canonical},$jro{pretty}", "0,0");
+
+    my $t1 = threads->create(sub { return 7 });
+    lock_hash(%$t1);
+    ok_die("g162_threads_detach_locked", sub { $t1->detach() });
+    ok_die("g162_threads_join_locked", sub { $t1->join() });
+
+    my %dbmh = (k => 1);
+    lock_hash(%dbmh);
+    ok_die("g162_dbmopen_locked", sub { dbmopen(%dbmh, "/tmp/perlrs_v9_r1_dbm_$$", 0600) });
+    ok_eq("g162_dbmopen_locked_untied", defined(tied(%dbmh)) ? 1 : 0, 0);
+
+    my @cu_a = (1, 2);
+    Internals::SvREADONLY(@cu_a, 1);
+    ok_die("g162_core_undef_ro_arr", sub { &CORE::undef(\@cu_a) });
+    ok_eq("g162_core_undef_ro_arr_intact", join(",", @cu_a), "1,2");
+
+    my %cu_h = (k => 9);
+    lock_keys(%cu_h);
+    ok_die("g162_core_undef_lk_hash", sub { &CORE::undef(\%cu_h) });
+    ok_eq("g162_core_undef_lk_hash_intact", $cu_h{k}, 9);
+
+    "abc" =~ /(?<k>b)/;
+    ok_die("g162_core_undef_plus_arr", sub { &CORE::undef(\@+) });
+    ok_die("g162_core_undef_plus_hash", sub { &CORE::undef(\%+) });
+
+    my @rev_ro = (1, 2, 3);
+    Internals::SvREADONLY(@rev_ro, 1);
+    ok_die("g162_inplace_reverse_ro_arr", sub { @rev_ro = reverse @rev_ro });
+    ok_eq("g162_inplace_reverse_ro_intact", join(",", @rev_ro), "1,2,3");
+
+    my @rev_el = (1, 2, 3);
+    Internals::SvREADONLY($rev_el[0], 1);
+    my $rev_r = \$rev_el[0];
+    @rev_el = reverse @rev_el;
+    ok_eq("g162_inplace_reverse_elem_ref_val", $$rev_r, 1);
+    ok_die("g162_inplace_reverse_elem_ref_ro", sub { $$rev_r = 99 });
+    ok_eq("g162_inplace_reverse_elem_arr", join(",", @rev_el), "3,2,1");
+
+    my @u8 = (undef);
+    Internals::SvREADONLY($u8[0], 1);
+    ok_die("g162_utf8_encode_ro_undef_elem", sub { utf8::encode($u8[0]) });
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "V9_R1_ALL_OK\n";
+"#;
+    let mut cfg = RunConfig::default().with_eval(script);
+    cfg.warnings_all = true;
+    let res = execute_captured_with_config(cfg, b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "V9_R1_ALL_OK", "stderr={}", res.stderr);
+}

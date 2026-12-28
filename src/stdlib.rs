@@ -4379,8 +4379,19 @@ fn json_chain_canonical(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
     let Some(&self_v) = args.first() else { return Ok(Value::UNDEF); };
     let flag = args.get(1).map(|v| v.is_truthy(&vm.heap)).unwrap_or(true);
     if let Some(id) = self_v.as_ref_target(&vm.heap) {
-        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(id) {
-            m.insert("canonical".to_owned(), Value::from_bool(flag));
+        if matches!(vm.heap.get(id), Some(HeapObj::Hash(_))) {
+            if vm.is_named_capture_hash(id) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
+            vm.check_hash_write_allowed(id, "canonical")?;
+            let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(id) {
+                m.insert("canonical".to_owned(), Value::from_bool(flag))
+            } else {
+                None
+            };
+            if let Some(ov) = old {
+                vm.heap.release(ov);
+            }
         }
     }
     vm.heap.retain(self_v);
@@ -4391,8 +4402,19 @@ fn json_chain_pretty(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
     let Some(&self_v) = args.first() else { return Ok(Value::UNDEF); };
     let flag = args.get(1).map(|v| v.is_truthy(&vm.heap)).unwrap_or(true);
     if let Some(id) = self_v.as_ref_target(&vm.heap) {
-        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(id) {
-            m.insert("pretty".to_owned(), Value::from_bool(flag));
+        if matches!(vm.heap.get(id), Some(HeapObj::Hash(_))) {
+            if vm.is_named_capture_hash(id) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
+            vm.check_hash_write_allowed(id, "pretty")?;
+            let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(id) {
+                m.insert("pretty".to_owned(), Value::from_bool(flag))
+            } else {
+                None
+            };
+            if let Some(ov) = old {
+                vm.heap.release(ov);
+            }
         }
     }
     vm.heap.retain(self_v);
@@ -5742,6 +5764,12 @@ fn utf8_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                 Some(HeapObj::Array(arr)) if arr.len() == args.len() && !arr.is_empty() && arr[0].is_undef()
             );
             if should_write {
+                if vm.is_readonly(arr_id)
+                    || vm.is_readonly_match_array(arr_id)
+                    || vm.is_readonly_array_elem(arr_id, 0)
+                {
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
                 let nv = vm.heap.alloc_str(String::new());
                 let old = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(arr_id) {
                     let prev = arr[0];
@@ -6789,6 +6817,9 @@ fn sym_delete_package(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
     let stash_name = format!("{}::", pkg_clean);
     let stash_sym = vm.interner.intern(&stash_name);
     if let Some(hid) = vm.get_global_hash_opt(SymId::MAIN, stash_sym) {
+        if vm.is_readonly(hid) || vm.is_hash_restricted(hid) || vm.is_named_capture_hash(hid) {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
         let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
             Some(std::mem::replace(m.as_mut(), PerlHash::new()))
         } else {
@@ -10901,6 +10932,14 @@ fn warn_all_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 fn warn_all_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if let (Some(&self_val), Some(&new_val)) = (args.first(), args.get(1)) {
         if let Some(tid) = self_val.as_ref_target(&vm.heap) {
+            let is_warn_all = vm
+                .heap
+                .blessed(tid)
+                .map(|pkg| vm.interner.resolve(pkg) == "CORE::_WarnAll")
+                .unwrap_or(false);
+            if !is_warn_all || vm.is_readonly(tid) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             vm.heap.cell_set(tid, new_val);
         }
     }
@@ -12665,7 +12704,7 @@ fn extract_shared_scalar_target_from_tie_obj(vm: &Vm, tie_obj: Value) -> Option<
 #[cold]
 #[inline(never)]
 fn sync_shared_scalar_cell(vm: &mut Vm, tid: GcId) {
-    if !matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_))) {
+    if vm.is_readonly(tid) || !matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_))) {
         return;
     }
     let Some(sid) = shared_id_of_gc_id(vm, tid) else {
@@ -12758,9 +12797,19 @@ fn bind_gc_id_to_shared_slot(vm: &mut Vm, tid: GcId, sid: SharedId) {
 
 #[cold]
 #[inline(never)]
-fn share_gc_id(vm: &mut Vm, tid: GcId, clear_existing: bool) -> Option<SharedId> {
+fn share_gc_id(vm: &mut Vm, tid: GcId, clear_existing: bool) -> VmResult<Option<SharedId>> {
+    if vm.is_readonly(tid)
+        || vm.is_hash_restricted(tid)
+        || vm.is_named_capture_hash(tid)
+        || vm.is_readonly_match_array(tid)
+    {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
+    if matches!(vm.heap.get(tid), Some(HeapObj::Hash(_))) {
+        vm.check_hash_clear_allowed(tid)?;
+    }
     if let Some(existing) = shared_id_of_gc_id(vm, tid) {
-        return Some(existing);
+        return Ok(Some(existing));
     }
     let data = match vm.heap.get(tid) {
         Some(HeapObj::ScalarCell(inner)) => {
@@ -12792,7 +12841,7 @@ fn share_gc_id(vm: &mut Vm, tid: GcId, clear_existing: bool) -> Option<SharedId>
             }
             SharedSlotData::Hash(init)
         }
-        _ => return None,
+        _ => return Ok(None),
     };
     let slot = vm_shared_store(vm).alloc_slot(data);
     if let Some(bpkg) = vm.heap.blessed(tid) {
@@ -12806,6 +12855,13 @@ fn share_gc_id(vm: &mut Vm, tid: GcId, clear_existing: bool) -> Option<SharedId>
             }
             Some(HeapObj::Array(arr)) => {
                 let old = std::mem::take(arr);
+                if !vm.elem_ref_cells.is_empty() {
+                    vm.splice_array_elem_refs(tid, 0, &old, 0);
+                }
+                if !vm.readonly_array_elems.is_empty() {
+                    vm.clear_readonly_array_elems_for_array(tid);
+                }
+                vm.deleted_array_slots.remove(&tid);
                 for v in old {
                     vm.heap.release(v);
                 }
@@ -12820,7 +12876,7 @@ fn share_gc_id(vm: &mut Vm, tid: GcId, clear_existing: bool) -> Option<SharedId>
         }
     }
     bind_gc_id_to_shared_slot(vm, tid, slot.id);
-    Some(slot.id)
+    Ok(Some(slot.id))
 }
 
 #[cold]
@@ -13006,6 +13062,7 @@ fn ts_proxy_scalar_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
     if let Some(&self_val) = args.first() {
         if let Some((sid, tid)) = extract_shared_scalar_target_from_tie_obj(vm, self_val) {
             if shared_id_of_gc_id(vm, tid) == Some(sid)
+                && !vm.is_readonly(tid)
                 && matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_)))
                 && out.as_ref_target(&vm.heap) != Some(tid)
             {
@@ -13019,6 +13076,13 @@ fn ts_proxy_scalar_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
 #[cold]
 #[inline(never)]
 fn ts_proxy_scalar_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if let Some(&self_val) = args.first() {
+        if let Some((sid, tid)) = extract_shared_scalar_target_from_tie_obj(vm, self_val) {
+            if shared_id_of_gc_id(vm, tid) == Some(sid) && vm.is_readonly(tid) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
+        }
+    }
     let Some(slot) = proxy_slot(vm, &args) else {
         return Ok(Value::UNDEF);
     };
@@ -13033,6 +13097,7 @@ fn ts_proxy_scalar_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
     if let Some(&self_val) = args.first() {
         if let Some((sid, tid)) = extract_shared_scalar_target_from_tie_obj(vm, self_val) {
             if shared_id_of_gc_id(vm, tid) == Some(sid)
+                && !vm.is_readonly(tid)
                 && matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_)))
                 && val.as_ref_target(&vm.heap) != Some(tid)
             {
@@ -13450,6 +13515,21 @@ fn ts_proxy_hash_firstkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
     let Some(proxy_id) = self_val.as_ref_target(&vm.heap) else {
         return Ok(Value::UNDEF);
     };
+    if vm.is_readonly(proxy_id)
+        || vm.is_readonly_match_array(proxy_id)
+        || vm.is_readonly_array_elem(proxy_id, 1)
+        || vm.is_readonly_array_elem(proxy_id, 2)
+    {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
+    let is_hash_proxy = vm
+        .heap
+        .blessed(proxy_id)
+        .map(|pkg| vm.interner.resolve(pkg) == "threads::shared::_Hash")
+        .unwrap_or(false);
+    if !is_hash_proxy {
+        return Ok(Value::UNDEF);
+    }
     let Some(slot) = proxy_slot(vm, &args) else {
         return Ok(Value::UNDEF);
     };
@@ -13489,6 +13569,20 @@ fn ts_proxy_hash_nextkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
     let Some(proxy_id) = self_val.as_ref_target(&vm.heap) else {
         return Ok(Value::UNDEF);
     };
+    if vm.is_readonly(proxy_id)
+        || vm.is_readonly_match_array(proxy_id)
+        || vm.is_readonly_array_elem(proxy_id, 1)
+    {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
+    let is_hash_proxy = vm
+        .heap
+        .blessed(proxy_id)
+        .map(|pkg| vm.interner.resolve(pkg) == "threads::shared::_Hash")
+        .unwrap_or(false);
+    if !is_hash_proxy {
+        return Ok(Value::UNDEF);
+    }
     let (idx, keys_ref) = match vm.heap.get(proxy_id) {
         Some(HeapObj::Array(elems)) if elems.len() >= 3 => {
             (elems[1].to_i64(&vm.heap).max(0) as usize, elems[2])
@@ -13615,7 +13709,7 @@ fn ts_share(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         return Ok(Value::UNDEF);
     };
     if let Some(tid) = resolve_share_target(vm, v) {
-        let _ = share_gc_id(vm, tid, true);
+        let _ = share_gc_id(vm, tid, true)?;
         if v.as_ref_target(&vm.heap).is_some() {
             vm.heap.retain(v);
             return Ok(v);
@@ -13656,6 +13750,9 @@ fn ts_bless_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
         .unwrap_or_else(|| vm.interner.resolve(vm.current_package()).to_owned());
     let pkg_sym = vm.interner.intern(&pkg_name);
     if let Some(tid) = ref_val.as_ref_target(&vm.heap) {
+        if vm.is_bless_immutable(tid) {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
         vm.heap.set_blessed(tid, Some(pkg_sym));
         if let Some(sid) = shared_id_of_gc_id(vm, tid) {
             if let Some(slot) = vm_shared_store(vm).get_slot(sid) {
@@ -13672,7 +13769,7 @@ fn ts_bless_native(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
 fn ts_mark_shared(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if let Some(&v) = args.first() {
         if let Some(tid) = resolve_share_target(vm, v) {
-            let _ = share_gc_id(vm, tid, false);
+            let _ = share_gc_id(vm, tid, false)?;
         }
     }
     Ok(Value::ONE)
@@ -16092,21 +16189,28 @@ fn threads_join_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<
             .remove(&tid);
 
         if let Some(hid) = self_val.as_ref_target(&vm.heap) {
-            let jv = vm.heap.alloc_str_val("joined");
-            let (old1, old2) = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
-                (
-                    m.insert("joined".to_owned(), Value::ONE),
-                    m.insert("state".to_owned(), jv),
-                )
-            } else {
-                vm.heap.release(jv);
-                (None, None)
-            };
-            if let Some(old) = old1 {
-                vm.heap.release(old);
-            }
-            if let Some(old) = old2 {
-                vm.heap.release(old);
+            if matches!(vm.heap.get(hid), Some(HeapObj::Hash(_))) {
+                if vm.is_named_capture_hash(hid) {
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
+                vm.check_hash_write_allowed(hid, "joined")?;
+                vm.check_hash_write_allowed(hid, "state")?;
+                let jv = vm.heap.alloc_str_val("joined");
+                let (old1, old2) = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                    (
+                        m.insert("joined".to_owned(), Value::ONE),
+                        m.insert("state".to_owned(), jv),
+                    )
+                } else {
+                    vm.heap.release(jv);
+                    (None, None)
+                };
+                if let Some(old) = old1 {
+                    vm.heap.release(old);
+                }
+                if let Some(old) = old2 {
+                    vm.heap.release(old);
+                }
             }
         }
         let thr_pkg = vm.interner.intern("threads");
@@ -16185,6 +16289,15 @@ fn threads_detach_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
             return Ok(Value::UNDEF);
         };
         if let Some(tid) = extract_thread_tid_from_obj(vm, self_val) {
+            if let Some(hid) = self_val.as_ref_target(&vm.heap) {
+                if matches!(vm.heap.get(hid), Some(HeapObj::Hash(_))) {
+                    if vm.is_named_capture_hash(hid) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
+                    vm.check_hash_write_allowed(hid, "detached")?;
+                    vm.check_hash_write_allowed(hid, "state")?;
+                }
+            }
             let group = vm_thread_group(vm);
             let state = {
                 let map = group.threads.read().unwrap_or_else(|e| e.into_inner());
@@ -16196,21 +16309,23 @@ fn threads_detach_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
                 let _ = st.join_handle.lock().unwrap_or_else(|e| e.into_inner()).take();
             }
             if let Some(hid) = self_val.as_ref_target(&vm.heap) {
-                let dv = vm.heap.alloc_str_val("detached");
-                let (old1, old2) = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
-                    (
-                        m.insert("detached".to_owned(), Value::ONE),
-                        m.insert("state".to_owned(), dv),
-                    )
-                } else {
-                    vm.heap.release(dv);
-                    (None, None)
-                };
-                if let Some(old) = old1 {
-                    vm.heap.release(old);
-                }
-                if let Some(old) = old2 {
-                    vm.heap.release(old);
+                if matches!(vm.heap.get(hid), Some(HeapObj::Hash(_))) {
+                    let dv = vm.heap.alloc_str_val("detached");
+                    let (old1, old2) = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                        (
+                            m.insert("detached".to_owned(), Value::ONE),
+                            m.insert("state".to_owned(), dv),
+                        )
+                    } else {
+                        vm.heap.release(dv);
+                        (None, None)
+                    };
+                    if let Some(old) = old1 {
+                        vm.heap.release(old);
+                    }
+                    if let Some(old) = old2 {
+                        vm.heap.release(old);
+                    }
                 }
             }
             let thr_pkg = vm.interner.intern("threads");
@@ -17953,7 +18068,7 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                             }
                             if vm.has_inc("threads/shared.pm") {
                                 ensure_shared_proxy_packages(vm);
-                                let _ = share_gc_id(vm, tid, false);
+                                let _ = share_gc_id(vm, tid, false)?;
                             }
                             let entry = vm.attr_registry.entry((tid.0, gen)).or_default();
                             if !entry.iter().any(|x| x == "shared") {

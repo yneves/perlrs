@@ -3409,6 +3409,19 @@ fn call_builtin_rest(
                         }
                         return Ok(Value::from_i48_unchecked(len as i64));
                     }
+                    if vm.is_readonly(aid) || vm.is_readonly_match_array(aid) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
+                    if !vm.elem_ref_cells.is_empty() {
+                        let old_elems: Vec<Value> = match vm.heap.get(aid) {
+                            Some(HeapObj::Array(a)) => a.clone(),
+                            _ => Vec::new(),
+                        };
+                        vm.splice_array_elem_refs(aid, 0, &old_elems, 0);
+                    }
+                    if !vm.readonly_array_elems.is_empty() {
+                        vm.clear_readonly_array_elems_for_array(aid);
+                    }
                     let len = if let Some(HeapObj::Array(a)) = vm.heap.get_mut(aid) {
                         a.reverse();
                         a.len()
@@ -20167,6 +20180,9 @@ fn builtin_dbmopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 22);
         return Ok(Value::FALSE);
     };
+    if vm.is_readonly(hid) || vm.is_hash_restricted(hid) || vm.is_named_capture_hash(hid) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
     let (dbname, name_t) = arg_to_pathname_tainted(vm, args[1])?;
     let (mode, mode_t) = match args.get(2) {
         Some(&v) if !v.is_undef() => {
@@ -21727,6 +21743,9 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     vm.write_cell_maybe_tied(tid, Value::UNDEF)?;
                 }
                 Some(HeapObj::Array(_)) => {
+                    if vm.is_readonly(tid) || vm.is_readonly_match_array(tid) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
                     if let Some(tie_obj) = vm.tied_arrays.get_live(tid, &vm.heap) {
                         if let Some(res) =
                             call_tied_method_opt(vm, tie_obj, SymId::CLEAR_METHOD, &[], Context::Void)
@@ -21736,12 +21755,23 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         }
                     } else if let Some(HeapObj::Array(a)) = vm.heap.get_mut(tid) {
                         let old = std::mem::take(a);
+                        if !vm.elem_ref_cells.is_empty() {
+                            vm.splice_array_elem_refs(tid, 0, &old, 0);
+                        }
+                        if !vm.readonly_array_elems.is_empty() {
+                            vm.clear_readonly_array_elems_for_array(tid);
+                        }
+                        vm.deleted_array_slots.remove(&tid);
                         for v in old {
                             vm.heap.release(v);
                         }
                     }
                 }
                 Some(HeapObj::Hash(_)) => {
+                    if vm.is_named_capture_hash(tid) || vm.is_hash_restricted(tid) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
+                    vm.check_hash_clear_allowed(tid)?;
                     if !vm.each_iters.is_empty() {
                         vm.each_iters.remove(&tid.0);
                         vm.ext_state_mut::<HashMap<u32, HashSet<String>>>(EXT_EACH_HASH_KEYS)
