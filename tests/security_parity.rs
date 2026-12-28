@@ -9949,3 +9949,206 @@ print "V10_R4_CORE_OK\n";
     assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "V10_R4_CORE_OK", "stderr={}", res.stderr);
 }
+
+#[test]
+fn final_closure_v10_r5_g29_to_g33_inc_ro_glob_base_parent_vars_experimental_evalbytes_hooks() {
+    let script = r#"
+use Hash::Util qw(lock_hash unlock_hash);
+
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    my $g = defined($got) ? "$got" : "<undef>";
+    my $w = defined($want) ? "$want" : "<undef>";
+    if ($g ne $w) {
+        warn "FAIL $name: got=[$g] want=[$w]\n";
+        $fail++;
+    }
+}
+
+# G29: %INC enforces lock_hash, tied STORE, and read-only %+ alias
+{
+    package V10R5TiedInc;
+    sub TIEHASH { bless {}, shift }
+    sub EXISTS { 0 }
+    sub FETCH { undef }
+    sub STORE { die "TIED_INC_STORE_DIE\n" }
+    sub DELETE { die "TIED_INC_DEL_DIE\n" }
+    package main;
+
+    # Locked %INC blocks loading new modules
+    {
+        local %INC = %INC;
+        delete $INC{"feature.pm"};
+        lock_hash(%INC);
+        my $e1 = eval q{ require POSIX; 1 } ? "O" : "D";
+        my $e2 = eval q{ require JSON::PP; 1 } ? "O" : "D";
+        my $e3 = eval q{ use overload; 1 } ? "O" : "D";
+        my $e4 = eval q{ use bytes; 1 } ? "O" : "D";
+        my $e5 = eval q{ use feature "say"; 1 } ? "O" : "D";
+        unlock_hash(%INC);
+        ok_eq("g29_locked_inc", "$e1$e2$e3$e4$e5", "DDDDD");
+        ok_eq("g29_locked_inc_no_leak", exists($INC{"POSIX.pm"}) || exists($INC{"JSON/PP.pm"}) ? 1 : 0, 0);
+    }
+
+    # Tied %INC with dying STORE blocks require/use
+    {
+        local %INC;
+        tie %INC, "V10R5TiedInc";
+        my $t1 = eval q{ use strict; 1 } ? "O" : "D";
+        my $t2 = eval q{ use overload; 1 } ? "O" : "D";
+        my $t3 = eval q{ require Scalar::Util; 1 } ? "O" : "D";
+        untie %INC;
+        ok_eq("g29_tied_inc", "$t1$t2$t3", "DDD");
+    }
+
+    # *INC = \%+ (read-only named capture hash) blocks require
+    {
+        local *INC = \%+;
+        my $r1 = eval q{ require POSIX; 1 } ? "O" : "D";
+        ok_eq("g29_alias_plus_inc", $r1, "D");
+    }
+}
+
+# G30: Internals::SvREADONLY($Pkg::{slot}, 1) blocks glob/stash replacement, undef, constant, Config, Exporter
+{
+    package V10R5Victim;
+    our $foo = "SAFE_S";
+    sub foo { "SAFE_C" }
+    our %Config = (x => 1);
+    sub blessed { "SAFE_BL" }
+    package main;
+
+    Internals::SvREADONLY($V10R5Victim::{foo}, 1);
+    my $e1 = eval q{ *V10R5Victim::foo = sub { "PWN1" }; 1 } ? "O" : "D";
+    my $e2 = eval q{ *V10R5Victim::foo = \"PWN2"; 1 } ? "O" : "D";
+    my $e3 = eval q{ $V10R5Victim::{foo} = sub { "PWN3" }; 1 } ? "O" : "D";
+    my $e4 = eval q{ undef *V10R5Victim::foo; 1 } ? "O" : "D";
+    my $e5 = eval q{ package V10R5Victim; use constant foo => "PWN4"; 1 } ? "O" : "D";
+    my $e6 = eval q{ delete $V10R5Victim::{foo}; 1 } ? "O" : "D";
+    my $e7 = eval q{ %V10R5Victim:: = (); 1 } ? "O" : "D";
+    ok_eq("g30_ro_glob_blocks", "$e1$e2$e3$e4$e5$e6$e7", "DDDDDDD");
+    ok_eq("g30_ro_glob_scalar_intact", $V10R5Victim::foo, "SAFE_S");
+    ok_eq("g30_ro_glob_code_intact", V10R5Victim::foo(), "SAFE_C");
+    # Direct scalar slot write still allowed when glob itself is readonly (matches Perl 5.34.1)
+    my $w_sc = eval q{ $V10R5Victim::foo = "UPDATED_S"; 1 } ? "O" : "D";
+    ok_eq("g30_ro_glob_scalar_write_ok", $w_sc, "O");
+    ok_eq("g30_ro_glob_scalar_updated", $V10R5Victim::foo, "UPDATED_S");
+    Internals::SvREADONLY($V10R5Victim::{foo}, 0);
+
+    Internals::SvREADONLY($V10R5Victim::{Config}, 1);
+    Internals::SvREADONLY($V10R5Victim::{blessed}, 1);
+    my $c1 = eval q{ package V10R5Victim; use Config; 1 } ? "O" : "D";
+    my $c2 = eval q{ package V10R5Victim; use Scalar::Util qw(blessed); 1 } ? "O" : "D";
+    ok_eq("g30_ro_glob_imports", "$c1$c2", "DD");
+    ok_eq("g30_ro_config_intact", $V10R5Victim::Config{x}, 1);
+    ok_eq("g30_ro_blessed_intact", V10R5Victim::blessed(), "SAFE_BL");
+    Internals::SvREADONLY($V10R5Victim::{Config}, 0);
+    Internals::SvREADONLY($V10R5Victim::{blessed}, 0);
+}
+
+# G31: use parent / use base propagate @INC hook die() and missing module errors without mutating @ISA
+{
+    package V10R5InMem;
+    sub hi { 42 }
+    package V10R5Child;
+    {
+        require parent;
+        require base;
+        local @INC = (sub { die "INC_HOOK_BLOCKED\n" }, @INC);
+        my $p1 = eval q{ package V10R5Child; use parent "SomeBlockedMod"; 1 } ? "O" : "D";
+        my $b1 = eval q{ package V10R5Child; use base "SomeBlockedMod2"; 1 } ? "O" : "D";
+        main::ok_eq("g31_hook_blocked", "$p1$b1", "DD");
+        main::ok_eq("g31_isa_empty_after_block", scalar(@V10R5Child::ISA), 0);
+    }
+    my $p2 = eval q{ package V10R5Child; use parent "V10R5InMem"; 1 } ? "O" : "D";
+    my $p3 = eval q{ package V10R5Child; use parent -norequire, "V10R5InMem"; 1 } ? "O" : "D";
+    my $b2 = eval q{ package V10R5Child; use base "V10R5InMem"; 1 } ? "O" : "D";
+    my $b3 = eval q{ package V10R5Child; use base "NoSuchMissingMod999"; 1 } ? "O" : "D";
+    main::ok_eq("g31_base_parent_inmem", "$p2$p3$b2$b3", "DOOD");
+}
+
+# G32: vars checks locked stash; experimental delegates to feature & warnings
+{
+    package V10R5LockedVars;
+    our $existing = 1;
+    package main;
+    lock_hash(%V10R5LockedVars::);
+    require vars;
+    my $v1 = eval q{ package V10R5LockedVars; use vars qw($PWN1); 1 } ? "O" : "D";
+    my $v2 = eval q{ package V10R5LockedVars; vars->import('$PWN2'); 1 } ? "O" : "D";
+    unlock_hash(%V10R5LockedVars::);
+    ok_eq("g32_vars_locked_stash", "$v1$v2", "DD");
+
+    require experimental;
+    package V10R5RoH;
+    sub TIESCALAR { my $v = $_[1]; bless \$v, $_[0] }
+    sub FETCH { ${$_[0]} }
+    sub STORE { die "RO_H\n" }
+    package V10R5RoMap;
+    sub TIEHASH { bless {}, shift }
+    sub FETCH { undef }
+    sub STORE { die "RO_MAP\n" }
+    sub DELETE { die "RO_MAP\n" }
+    sub EXISTS { 0 }
+    sub FIRSTKEY { undef }
+    sub NEXTKEY { undef }
+    package main;
+
+    my $ex1 = do { local $^H = $^H; Internals::SvREADONLY($^H, 1); my $r = eval { experimental->import("signatures"); 1 } ? "O" : "D"; Internals::SvREADONLY($^H, 0); $r };
+    my $ex2 = do { local $^H = $^H; Internals::SvREADONLY($^H, 1); my $r = eval q{ use experimental "signatures"; 1 } ? "O" : "D"; Internals::SvREADONLY($^H, 0); $r };
+    my $ex3 = do { local $^H; tie $^H, "V10R5RoH", 0; my $r = eval { experimental->import("signatures"); 1 } ? "O" : "D"; untie $^H; $r };
+    my $ex4 = do { local %^H = %^H; lock_hash(%^H); my $r = eval { experimental->import("signatures"); 1 } ? "O" : "D"; unlock_hash(%^H); $r };
+    my $ex5 = do { local %^H; tie %^H, "V10R5RoMap"; my $r = eval { experimental->import("signatures"); 1 } ? "O" : "D"; untie %^H; $r };
+    my $ex6 = do { local ${^WARNING_BITS} = ${^WARNING_BITS}; Internals::SvREADONLY(${^WARNING_BITS}, 1); my $r = eval { experimental->import("signatures"); 1 } ? "O" : "D"; Internals::SvREADONLY(${^WARNING_BITS}, 0); $r };
+    ok_eq("g32_experimental_guards", "$ex1$ex2$ex3$ex4$ex5$ex6", "DDDDDD");
+}
+
+# G33: CORE::evalbytes does not mutate locked %L aliased to %^H, and user *<pragma>::import/unimport hooks fire
+{
+    use feature "evalbytes";
+    my %L = (safe => 1);
+    lock_hash(%L);
+    our @g33_seen;
+    BEGIN { $^H{pwn} = 1; }
+    {
+        no strict 'refs';
+        local *{"main::\x08"} = \%L;
+        my $ok = evalbytes q{ BEGIN { @main::g33_seen = sort keys %L; } 1; } ? 1 : 0;
+        ok_eq("g33_evalbytes_ok", $ok, 1);
+    }
+    ok_eq("g33_evalbytes_seen_during", join(",", @g33_seen), "safe");
+    ok_eq("g33_evalbytes_after", join(",", sort keys %L), "safe");
+
+    # User-installed *<pragma>::import / unimport hooks must fire on use/no
+    my $hook_log = "";
+    for my $p (qw(strict warnings utf8 integer feature overload)) {
+        eval "require $p; 1" or die $@;
+        no strict 'refs';
+        no warnings 'redefine';
+        my $orig_imp = *{"${p}::import"}{CODE};
+        my $orig_un  = *{"${p}::unimport"}{CODE};
+        my ($got_i, $got_u) = ("B", "B");
+        local *{"${p}::import"}   = sub { $got_i = "C"; 1 };
+        local *{"${p}::unimport"} = sub { $got_u = "C"; 1 };
+        if ($p eq "overload") {
+            eval q{ use overload q{""} => sub { "x" }; no overload q{""}; 1 } or die $@;
+        } else {
+            eval "use $p; no $p; 1" or die $@;
+        }
+        $hook_log .= "$p=$got_i/$got_u;";
+    }
+    ok_eq(
+        "g33_pragma_hooks",
+        $hook_log,
+        "strict=C/C;warnings=C/C;utf8=C/C;integer=C/C;feature=C/C;overload=C/C;"
+    );
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "V10_R5_CORE_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "V10_R5_CORE_OK", "stderr={}", res.stderr);
+}

@@ -334,37 +334,55 @@ fn load_module_inner(
         && inc_is_default
         && matches!(mod_name, "strict" | "warnings" | "utf8" | "integer" | "feature")
     {
-        ensure_core_pragma_registered(vm, mod_name);
+        ensure_core_pragma_registered(vm, mod_name)?;
         if do_import {
-            let raw_args = args.as_deref().unwrap_or(&[]);
-            apply_core_pragma_op(vm, mod_name, true, raw_args)?;
+            let mod_pkg = vm.interner.intern(mod_name);
+            let unimp_sym = vm.interner.intern("unimport");
+            if let Some(cv) = vm.find_sub_in_pkg(mod_pkg, unimp_sym) {
+                if is_default_core_pragma_fn(vm, mod_name, true, cv) {
+                    let raw_args = args.as_deref().unwrap_or(&[]);
+                    apply_core_pragma_op(vm, mod_name, true, raw_args)?;
+                } else {
+                    call_module_hook_method(vm, mod_name, cv, args)?;
+                }
+            }
         }
         return Ok(());
     }
     if !negated && inc_is_default && mod_name == "overload" {
-        if !vm.has_inc("overload.pm") {
-            let pkg = vm.interner.intern("overload");
-            register_native(vm, pkg, "import", overload_import, false);
-            register_native(vm, pkg, "unimport", overload_unimport, false);
-            register_native(vm, pkg, "constant", overload_constant, false);
-            register_native(vm, pkg, "remove_constant", overload_remove_constant, false);
-            register_native(vm, pkg, "Overloaded", overload_overloaded, false);
-            register_native(vm, pkg, "StrVal", overload_strval, false);
-            register_native(vm, pkg, "AddrRef", overload_addrref, false);
-            register_native(vm, pkg, "Method", overload_method, false);
-            register_native(vm, pkg, "_resolve_qr", overload_resolve_qr, false);
+        if !vm.has_inc_checked("overload.pm")? {
             let val = vm.heap.alloc_str("<pragma:overload>".to_owned());
-            vm.set_inc("overload.pm", val);
+            let set_res = vm.set_inc_checked("overload.pm", val);
             vm.heap.release(val);
+            set_res?;
+            let pkg = vm.interner.intern("overload");
+            register_native_if_absent(vm, pkg, "import", overload_import, false);
+            register_native_if_absent(vm, pkg, "unimport", overload_unimport, false);
+            register_native_if_absent(vm, pkg, "constant", overload_constant, false);
+            register_native_if_absent(vm, pkg, "remove_constant", overload_remove_constant, false);
+            register_native_if_absent(vm, pkg, "Overloaded", overload_overloaded, false);
+            register_native_if_absent(vm, pkg, "StrVal", overload_strval, false);
+            register_native_if_absent(vm, pkg, "AddrRef", overload_addrref, false);
+            register_native_if_absent(vm, pkg, "Method", overload_method, false);
+            register_native_if_absent(vm, pkg, "_resolve_qr", overload_resolve_qr, false);
         }
         if do_import {
-            if let Some(import_args) = args {
-                let mut i = 0;
-                while i + 1 < import_args.len() {
-                    let op = import_args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    let handler = import_args[i + 1];
-                    vm.set_overload_checked(caller_pkg, op, handler)?;
-                    i += 2;
+            let pkg = vm.interner.intern("overload");
+            if let Some(cv) = vm.find_sub_in_pkg(pkg, SymId::IMPORT) {
+                if is_native_sub_fn(vm, cv, overload_import) {
+                    if let Some(import_args) = args {
+                        let mut i = 0;
+                        while i + 1 < import_args.len() {
+                            let op = import_args[i]
+                                .to_perl_string(&vm.heap, &vm.interner)
+                                .into_owned();
+                            let handler = import_args[i + 1];
+                            vm.set_overload_checked(caller_pkg, op, handler)?;
+                            i += 2;
+                        }
+                    }
+                } else {
+                    call_module_hook_method(vm, mod_name, cv, args)?;
                 }
             }
         }
@@ -374,10 +392,17 @@ fn load_module_inner(
         && inc_is_default
         && matches!(mod_name, "strict" | "warnings" | "utf8" | "integer" | "feature")
     {
-        ensure_core_pragma_registered(vm, mod_name);
+        ensure_core_pragma_registered(vm, mod_name)?;
         if do_import {
-            let raw_args = args.as_deref().unwrap_or(&[]);
-            apply_core_pragma_op(vm, mod_name, false, raw_args)?;
+            let mod_pkg = vm.interner.intern(mod_name);
+            if let Some(cv) = vm.find_sub_in_pkg(mod_pkg, SymId::IMPORT) {
+                if is_default_core_pragma_fn(vm, mod_name, false, cv) {
+                    let raw_args = args.as_deref().unwrap_or(&[]);
+                    apply_core_pragma_op(vm, mod_name, false, raw_args)?;
+                } else {
+                    call_module_hook_method(vm, mod_name, cv, args)?;
+                }
+            }
         }
         return Ok(());
     }
@@ -387,7 +412,7 @@ fn load_module_inner(
         && caller_pkg == SymId::MAIN
         && mod_name == "re"
         && vm.re_loaded
-        && !vm.has_inc("re.pm")
+        && !vm.has_inc_checked("re.pm")?
     {
         let re_pkg = vm.interner.intern("re");
         let pat_sym = vm.interner.intern("regexp_pattern");
@@ -421,13 +446,14 @@ fn load_module_slow(
             vm.bump_isa_epoch();
         }
         let inc_key = format!("{}.pm", mod_name.replace("::", "/"));
-        if !vm.has_inc(&inc_key) {
+        if !vm.has_inc_checked(&inc_key)? {
             if register_native_module(vm, mod_name) {
                 let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
-                vm.set_inc(&inc_key, val);
+                let set_res = vm.set_inc_checked(&inc_key, val);
                 vm.heap.release(val);
+                set_res?;
             } else {
-                let _ = register_builtin_pragma_module(vm, mod_name, &inc_key);
+                let _ = register_builtin_pragma_module(vm, mod_name, &inc_key)?;
             }
         }
         if do_import {
@@ -457,7 +483,7 @@ fn load_module_slow(
         return Ok(());
     }
     let inc_key = format!("{}.pm", mod_name.replace("::", "/"));
-    let already_loaded = vm.has_inc(&inc_key);
+    let already_loaded = vm.has_inc_checked(&inc_key)?;
 
     if !already_loaded {
         // Walk `@INC` in exact array order per Perl 5 `require` semantics:
@@ -527,10 +553,16 @@ fn load_module_slow(
                             return Err(e);
                         }
                     };
-                    if !vm.has_inc(&inc_key) {
+                    if !vm.has_inc_checked(&inc_key)? {
                         vm.heap.retain(entry);
-                        vm.set_inc(&inc_key, entry);
+                        let set_res = vm.set_inc_checked(&inc_key, entry);
                         vm.heap.release(entry);
+                        if let Err(e) = set_res {
+                            for &v in &inc_entries {
+                                vm.heap.release(v);
+                            }
+                            return Err(e);
+                        }
                     }
                     let saved_hints = vm.save_and_clear_live_hints();
                     let run_res = vm.run_source_in_file(&src, &inc_key, SymId::MAIN);
@@ -542,7 +574,7 @@ fn load_module_slow(
                     let truthy = mod_ret.is_truthy(&vm.heap);
                     vm.heap.release(mod_ret);
                     if !truthy {
-                        vm.remove_inc(&inc_key);
+                        let _ = vm.remove_inc_checked(&inc_key);
                         return Err(vm.err_at_cur_parts("", &inc_key, " did not return a true value"));
                     }
                     loaded = true;
@@ -563,16 +595,46 @@ fn load_module_slow(
             }
             if !tried_native {
                 tried_native = true;
+                let inc_write_check = if let Some(hid) = vm.get_global_hash_opt(SymId::MAIN, SymId::INC) {
+                    if vm.is_named_capture_hash(hid) {
+                        Err(vm.err_at("Modification of a read-only value attempted"))
+                    } else {
+                        vm.check_hash_write_allowed(hid, &inc_key)
+                    }
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = inc_write_check {
+                    for &v in &inc_entries {
+                        vm.heap.release(v);
+                    }
+                    return Err(e);
+                }
                 if register_native_module(vm, mod_name) {
                     let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
-                    vm.set_inc(&inc_key, val);
+                    let set_res = vm.set_inc_checked(&inc_key, val);
                     vm.heap.release(val);
+                    if let Err(e) = set_res {
+                        for &v in &inc_entries {
+                            vm.heap.release(v);
+                        }
+                        return Err(e);
+                    }
                     loaded = true;
                     break;
                 }
-                if register_builtin_pragma_module(vm, mod_name, &inc_key) {
-                    loaded = true;
-                    break;
+                match register_builtin_pragma_module(vm, mod_name, &inc_key) {
+                    Ok(true) => {
+                        loaded = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        for &v in &inc_entries {
+                            vm.heap.release(v);
+                        }
+                        return Err(e);
+                    }
                 }
             }
             if is_non_searchable || !entry.is_defined(&vm.heap) {
@@ -612,8 +674,14 @@ fn load_module_slow(
                         }
                     };
                     let pv = vm.heap.alloc_str(path.clone());
-                    vm.set_inc(&inc_key, pv);
+                    let set_res = vm.set_inc_checked(&inc_key, pv);
                     vm.heap.release(pv);
+                    if let Err(e) = set_res {
+                        for &v in &inc_entries {
+                            vm.heap.release(v);
+                        }
+                        return Err(e);
+                    }
                     // Perl 5 clears compile-time `$^H` / `%^H` across `require` file boundaries
                     let saved_hints = vm.save_and_clear_live_hints();
                     let run_res = vm.run_source_in_file(&code, &path, SymId::MAIN);
@@ -625,7 +693,7 @@ fn load_module_slow(
                     let truthy = rv.is_truthy(&vm.heap);
                     vm.heap.release(rv);
                     if !truthy {
-                        vm.remove_inc(&inc_key);
+                        let _ = vm.remove_inc_checked(&inc_key);
                         return Err(vm.err_at_cur_parts("", &inc_key, " did not return a true value"));
                     }
                     loaded = true;
@@ -640,18 +708,20 @@ fn load_module_slow(
             if !tried_native && inc_entries.is_empty() {
                 if register_native_module(vm, mod_name) {
                     let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
-                    vm.set_inc(&inc_key, val);
+                    let set_res = vm.set_inc_checked(&inc_key, val);
                     vm.heap.release(val);
+                    set_res?;
                     loaded = true;
                 }
             }
-            if !loaded && !is_non_searchable && register_builtin_pragma_module(vm, mod_name, &inc_key) {
+            if !loaded && !is_non_searchable && register_builtin_pragma_module(vm, mod_name, &inc_key)? {
                 loaded = true;
             }
             if !loaded && mod_name == "AnyDBM_File" && !is_non_searchable {
                 let val = vm.heap.alloc_str("<native:AnyDBM_File>".to_owned());
-                vm.set_inc(&inc_key, val);
+                let set_res = vm.set_inc_checked(&inc_key, val);
                 vm.heap.release(val);
+                set_res?;
                 let _ = vm.run_source_in_file(
                     "package AnyDBM_File; our @ISA = ('PerlRS::DBM'); 1;",
                     "<AnyDBM_File.pm>",
@@ -671,6 +741,19 @@ fn load_module_slow(
 
     // Special compile-time pragmas that take args
     if let Some(import_args) = args {
+        if matches!(mod_name, "lib" | "if" | "constant" | "subs" | "fields" | "mro") {
+            let mod_sym = vm.interner.intern(mod_name);
+            if let Some(cv) = vm.find_sub_in_pkg(mod_sym, SymId::IMPORT) {
+                let is_builtin_native = match mod_name {
+                    "constant" => is_native_sub_fn(vm, cv, constant_import),
+                    _ => false,
+                };
+                if !is_builtin_native {
+                    call_module_hook_method(vm, mod_name, cv, Some(import_args))?;
+                    return Ok(());
+                }
+            }
+        }
         match mod_name {
             "lib" => {
                 let inc_id = vm.get_global_array(SymId::MAIN, SymId::INC);
@@ -711,39 +794,13 @@ fn load_module_slow(
                 if vm.find_sub_in_pkg(mod_sym, SymId::IMPORT).is_none() {
                     register_native(vm, mod_sym, "import", base_or_parent_import, false);
                 }
-                vm.check_stash_new_glob_allowed(caller_pkg, SymId::ISA)?;
-                let isa_id = vm.get_global_array(caller_pkg, SymId::ISA);
-                for a in import_args {
-                    let s = vm.require_untainted_str(a, "dependency in require")?;
-                    if s == "-norequire" {
-                        continue;
-                    }
-                    if let Err(e) = load_module(vm, &s, false, None, caller_pkg) {
-                        if e.starts_with("Insecure ") {
-                            return Err(e);
-                        }
-                    }
-                    if let Some(tie_obj) = vm.tied_arrays.get_live(isa_id, &vm.heap) {
-                        let sv = vm.heap.alloc_str(s);
-                        let res = call_tied_inc_method(vm, tie_obj, "PUSH", &[sv]);
-                        vm.heap.release(sv);
-                        if let Some(rv) = res? {
-                            vm.heap.release(rv);
-                        }
-                        continue;
-                    }
-                    if vm.is_readonly(isa_id)
-                        || vm.is_readonly_match_array(isa_id)
-                        || shared_is_readonly(vm, isa_id)
-                    {
-                        return Err(vm.err_at("Modification of a read-only value attempted"));
-                    }
-                    let sv = vm.heap.alloc_str(s);
-                    if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(isa_id) {
-                        arr.push(sv);
+                if let Some(cv) = vm.find_sub_in_pkg(mod_sym, SymId::IMPORT) {
+                    if !is_native_sub_fn(vm, cv, base_or_parent_import) {
+                        call_module_hook_method(vm, mod_name, cv, Some(import_args))?;
+                        return Ok(());
                     }
                 }
-                vm.bump_isa_epoch();
+                apply_base_or_parent(vm, mod_name == "base", caller_pkg, &import_args)?;
                 return Ok(());
             }
             "if" => {
@@ -767,16 +824,6 @@ fn load_module_slow(
                 export_symbols(vm, mod_sym, caller_pkg, &[])?;
                 if !import_args.is_empty() {
                     let _ = tm_plan(vm, import_args, Context::Void);
-                }
-                return Ok(());
-            }
-            "overload" => {
-                let mut i = 0;
-                while i + 1 < import_args.len() {
-                    let op = import_args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    let handler = import_args[i + 1];
-                    vm.set_overload_checked(caller_pkg, op, handler)?;
-                    i += 2;
                 }
                 return Ok(());
             }
@@ -860,7 +907,7 @@ fn load_module_slow(
                 }
                 return Ok(());
             }
-            "vars" | "PerlIO::scalar" | "sigtrap" | "encoding" | "PerlIO" | "bignum" => {
+            "PerlIO::scalar" | "sigtrap" | "encoding" | "PerlIO" | "bignum" => {
                 return Ok(());
             }
             _ => {
@@ -1100,8 +1147,78 @@ fn register_export_tag(vm: &mut Vm, pkg: SymId, tag: &str, names: &[&str]) {
     }
 }
 
+fn register_native_if_absent(vm: &mut Vm, pkg: SymId, name: &str, f: NativeFn, default_export: bool) {
+    let sym = vm.interner.intern(name);
+    if vm.find_sub_in_pkg(pkg, sym).is_none() {
+        register_native(vm, pkg, name, f, default_export);
+    }
+}
+
+fn is_native_sub_fn(vm: &Vm, cv: Value, expected: NativeFn) -> bool {
+    let Some(id) = cv.as_heap() else {
+        return false;
+    };
+    let Some(HeapObj::Closure { func_id, .. }) = vm.heap.get(id) else {
+        return false;
+    };
+    if (*func_id & 0x8000_0000) == 0 {
+        return false;
+    }
+    let nidx = (*func_id & 0x7FFF_FFFF) as usize;
+    matches!(
+        vm.native_entries.get(nidx),
+        Some(crate::vm::SubEntry::Native(f)) if (*f as *const () as usize) == (expected as *const () as usize)
+    )
+}
+
+fn is_default_core_pragma_fn(vm: &Vm, mod_name: &str, negated: bool, cv: Value) -> bool {
+    let expected: NativeFn = match (mod_name, negated) {
+        ("strict", false) => strict_import,
+        ("strict", true) => strict_unimport,
+        ("warnings", false) => warnings_import,
+        ("warnings", true) => warnings_unimport,
+        ("utf8", false) => utf8_import,
+        ("utf8", true) => utf8_unimport,
+        ("integer", false) => integer_import,
+        ("integer", true) => integer_unimport,
+        ("feature", false) => feature_import,
+        ("feature", true) => feature_unimport,
+        _ => return false,
+    };
+    is_native_sub_fn(vm, cv, expected)
+}
+
+#[cold]
 #[inline(never)]
-fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) -> bool {
+fn call_module_hook_method(
+    vm: &mut Vm,
+    mod_name: &str,
+    cv: Value,
+    args: Option<Vec<Value>>,
+) -> VmResult<()> {
+    let mut call_args = Vec::new();
+    call_args.push(vm.heap.alloc_str(mod_name.to_owned()));
+    if let Some(extra) = args {
+        for a in extra {
+            vm.heap.retain(a);
+            call_args.push(a);
+        }
+    }
+    let saved_list = std::mem::take(&mut vm.list_buf);
+    let saved_lw = vm.list_written;
+    let res = vm.call_value(cv, call_args, Context::Void);
+    for v in vm.list_buf.drain(..) {
+        vm.heap.release(v);
+    }
+    vm.list_buf = saved_list;
+    vm.list_written = saved_lw;
+    let r = res?;
+    vm.heap.release(r);
+    Ok(())
+}
+
+#[inline(never)]
+fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) -> VmResult<bool> {
     if !matches!(
         mod_name,
         "strict" | "warnings" | "utf8" | "vars" | "feature" | "integer" | "bytes"
@@ -1117,83 +1234,88 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             | "version" | "PerlIO" | "Errno" | "NEXT" | "vmsish" | "experimental"
             | "Perl::OSType" | "Math::BigInt" | "bignum" | "threads" | "threads::shared"
     ) {
-        return false;
+        return Ok(false);
     }
     let val = vm.heap.alloc_str(format!("<pragma:{}>", mod_name));
-    vm.set_inc(inc_key, val);
+    let set_res = vm.set_inc_checked(inc_key, val);
     vm.heap.release(val);
+    set_res?;
     match mod_name {
         "strict" => {
             let pkg = vm.interner.intern("strict");
-            register_native(vm, pkg, "import", strict_import, false);
-            register_native(vm, pkg, "unimport", strict_unimport, false);
+            register_native_if_absent(vm, pkg, "import", strict_import, false);
+            register_native_if_absent(vm, pkg, "unimport", strict_unimport, false);
         }
         "warnings" => {
             let pkg = SymId::WARNINGS;
-            register_native(vm, pkg, "import", warnings_import, false);
-            register_native(vm, pkg, "unimport", warnings_unimport, false);
-            register_native(vm, pkg, "enabled", warnings_enabled, false);
-            register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
-            register_native(vm, pkg, "warn", warnings_warn, false);
-            register_native(vm, pkg, "warnif", warnings_warnif, false);
+            register_native_if_absent(vm, pkg, "import", warnings_import, false);
+            register_native_if_absent(vm, pkg, "unimport", warnings_unimport, false);
+            register_native_if_absent(vm, pkg, "enabled", warnings_enabled, false);
+            register_native_if_absent(vm, pkg, "_enabled_at", warnings_enabled_at, false);
+            register_native_if_absent(vm, pkg, "warn", warnings_warn, false);
+            register_native_if_absent(vm, pkg, "warnif", warnings_warnif, false);
+        }
+        "vars" => {
+            let pkg = vm.interner.intern("vars");
+            register_native_if_absent(vm, pkg, "import", vars_import, false);
         }
         "integer" => {
             let pkg = vm.interner.intern("integer");
-            register_native(vm, pkg, "import", integer_import, false);
-            register_native(vm, pkg, "unimport", integer_unimport, false);
+            register_native_if_absent(vm, pkg, "import", integer_import, false);
+            register_native_if_absent(vm, pkg, "unimport", integer_unimport, false);
         }
         "feature" => {
             let pkg = vm.interner.intern("feature");
-            register_native(vm, pkg, "import", feature_import, false);
-            register_native(vm, pkg, "unimport", feature_unimport, false);
+            register_native_if_absent(vm, pkg, "import", feature_import, false);
+            register_native_if_absent(vm, pkg, "unimport", feature_unimport, false);
         }
         "locale" => {
             let pkg = vm.interner.intern("locale");
-            register_native(vm, pkg, "import", locale_import, false);
-            register_native(vm, pkg, "unimport", locale_unimport, false);
+            register_native_if_absent(vm, pkg, "import", locale_import, false);
+            register_native_if_absent(vm, pkg, "unimport", locale_unimport, false);
         }
         "filetest" => {
             let pkg = vm.interner.intern("filetest");
-            register_native(vm, pkg, "import", filetest_import, false);
-            register_native(vm, pkg, "unimport", filetest_unimport, false);
+            register_native_if_absent(vm, pkg, "import", filetest_import, false);
+            register_native_if_absent(vm, pkg, "unimport", filetest_unimport, false);
         }
         "less" => {
             let pkg = vm.interner.intern("less");
-            register_native(vm, pkg, "import", less_import, false);
-            register_native(vm, pkg, "unimport", less_unimport, false);
+            register_native_if_absent(vm, pkg, "import", less_import, false);
+            register_native_if_absent(vm, pkg, "unimport", less_unimport, false);
         }
         "sort" => {
             let pkg = vm.interner.intern("sort");
-            register_native(vm, pkg, "import", sort_import, false);
-            register_native(vm, pkg, "unimport", sort_unimport, false);
+            register_native_if_absent(vm, pkg, "import", sort_import, false);
+            register_native_if_absent(vm, pkg, "unimport", sort_unimport, false);
         }
         "base" | "parent" => {
             let pkg = vm.interner.intern(mod_name);
-            register_native(vm, pkg, "import", base_or_parent_import, false);
+            register_native_if_absent(vm, pkg, "import", base_or_parent_import, false);
         }
         "constant" => {
             let pkg = vm.interner.intern("constant");
-            register_native(vm, pkg, "import", constant_import, false);
+            register_native_if_absent(vm, pkg, "import", constant_import, false);
         }
         "charnames" => {
             let pkg = vm.interner.intern("charnames");
-            register_native(vm, pkg, "import", charnames_import, false);
-            register_native(vm, pkg, "unimport", charnames_unimport, false);
-            register_native(vm, pkg, "viacode", charnames_viacode, false);
-            register_native(vm, pkg, "vianame", charnames_vianame, false);
-            register_native(vm, pkg, "string_vianame", charnames_string_vianame, false);
+            register_native_if_absent(vm, pkg, "import", charnames_import, false);
+            register_native_if_absent(vm, pkg, "unimport", charnames_unimport, false);
+            register_native_if_absent(vm, pkg, "viacode", charnames_viacode, false);
+            register_native_if_absent(vm, pkg, "vianame", charnames_vianame, false);
+            register_native_if_absent(vm, pkg, "string_vianame", charnames_string_vianame, false);
         }
         "overload" => {
             let pkg = vm.interner.intern("overload");
-            register_native(vm, pkg, "import", overload_import, false);
-            register_native(vm, pkg, "unimport", overload_unimport, false);
-            register_native(vm, pkg, "constant", overload_constant, false);
-            register_native(vm, pkg, "remove_constant", overload_remove_constant, false);
-            register_native(vm, pkg, "Overloaded", overload_overloaded, false);
-            register_native(vm, pkg, "StrVal", overload_strval, false);
-            register_native(vm, pkg, "AddrRef", overload_addrref, false);
-            register_native(vm, pkg, "Method", overload_method, false);
-            register_native(vm, pkg, "_resolve_qr", overload_resolve_qr, false);
+            register_native_if_absent(vm, pkg, "import", overload_import, false);
+            register_native_if_absent(vm, pkg, "unimport", overload_unimport, false);
+            register_native_if_absent(vm, pkg, "constant", overload_constant, false);
+            register_native_if_absent(vm, pkg, "remove_constant", overload_remove_constant, false);
+            register_native_if_absent(vm, pkg, "Overloaded", overload_overloaded, false);
+            register_native_if_absent(vm, pkg, "StrVal", overload_strval, false);
+            register_native_if_absent(vm, pkg, "AddrRef", overload_addrref, false);
+            register_native_if_absent(vm, pkg, "Method", overload_method, false);
+            register_native_if_absent(vm, pkg, "_resolve_qr", overload_resolve_qr, false);
         }
         "attributes" => {
             let pkg = vm.interner.intern("attributes");
@@ -2213,11 +2335,9 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native(vm, pkg, "import", exporter_import, false);
         }
         "experimental" => {
-            let _ = vm.run_source_in_file(
-                "package experimental; sub import { 1 } sub unimport { 1 } 1;",
-                "<experimental.pm>",
-                SymId::MAIN,
-            );
+            let pkg = vm.interner.intern("experimental");
+            register_native_if_absent(vm, pkg, "import", experimental_import, false);
+            register_native_if_absent(vm, pkg, "unimport", experimental_unimport, false);
         }
         "vmsish" => {
             let _ = vm.run_source_in_file(
@@ -2231,7 +2351,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
         }
         _ => {}
     }
-    true
+    Ok(true)
 }
 
 #[cold]
@@ -2910,7 +3030,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             for m in ["IO/Handle.pm", "IO/File.pm", "FileHandle.pm"] {
                 if !vm.has_inc(m) {
                     let v = vm.heap.alloc_str(format!("<native:{}>", m));
-                    vm.set_inc(m, v);
+                    let _ = vm.set_inc_checked(m, v);
                     vm.heap.release(v);
                 }
             }
@@ -6374,61 +6494,63 @@ fn apply_warnings_reserved_hint(vm: &mut Vm, negated: bool, cats: Option<&[Value
 
 #[cold]
 #[inline(never)]
-fn ensure_core_pragma_registered(vm: &mut Vm, mod_name: &str) {
+fn ensure_core_pragma_registered(vm: &mut Vm, mod_name: &str) -> VmResult<()> {
     let (inc_key, tag) = match mod_name {
         "strict" => ("strict.pm", "<pragma:strict>"),
         "warnings" => ("warnings.pm", "<native:warnings>"),
         "utf8" => ("utf8.pm", "<native:utf8>"),
         "integer" => ("integer.pm", "<pragma:integer>"),
         "feature" => ("feature.pm", "<pragma:feature>"),
-        _ => return,
+        _ => return Ok(()),
     };
-    if vm.has_inc(inc_key) {
-        return;
+    if vm.has_inc_checked(inc_key)? {
+        return Ok(());
     }
+    let val = vm.heap.alloc_str(tag.to_owned());
+    let set_res = vm.set_inc_checked(inc_key, val);
+    vm.heap.release(val);
+    set_res?;
     match mod_name {
         "strict" => {
             let pkg = vm.interner.intern("strict");
-            register_native(vm, pkg, "import", strict_import, false);
-            register_native(vm, pkg, "unimport", strict_unimport, false);
+            register_native_if_absent(vm, pkg, "import", strict_import, false);
+            register_native_if_absent(vm, pkg, "unimport", strict_unimport, false);
         }
         "warnings" => {
             let pkg = SymId::WARNINGS;
-            register_native(vm, pkg, "import", warnings_import, false);
-            register_native(vm, pkg, "unimport", warnings_unimport, false);
-            register_native(vm, pkg, "enabled", warnings_enabled, false);
-            register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
-            register_native(vm, pkg, "warn", warnings_warn, false);
-            register_native(vm, pkg, "warnif", warnings_warnif, false);
+            register_native_if_absent(vm, pkg, "import", warnings_import, false);
+            register_native_if_absent(vm, pkg, "unimport", warnings_unimport, false);
+            register_native_if_absent(vm, pkg, "enabled", warnings_enabled, false);
+            register_native_if_absent(vm, pkg, "_enabled_at", warnings_enabled_at, false);
+            register_native_if_absent(vm, pkg, "warn", warnings_warn, false);
+            register_native_if_absent(vm, pkg, "warnif", warnings_warnif, false);
         }
         "utf8" => {
             let pkg = SymId::UTF8;
-            register_native(vm, pkg, "import", utf8_import, false);
-            register_native(vm, pkg, "unimport", utf8_unimport, false);
-            register_native(vm, pkg, "native_to_unicode", utf8_identity, false);
-            register_native(vm, pkg, "unicode_to_native", utf8_identity, false);
-            register_native(vm, pkg, "is_utf8", utf8_true, false);
-            register_native(vm, pkg, "upgrade", utf8_upgrade, false);
-            register_native(vm, pkg, "downgrade", utf8_downgrade, false);
-            register_native(vm, pkg, "encode", utf8_encode, false);
-            register_native(vm, pkg, "decode", utf8_decode, false);
-            register_native(vm, pkg, "valid", utf8_valid, false);
+            register_native_if_absent(vm, pkg, "import", utf8_import, false);
+            register_native_if_absent(vm, pkg, "unimport", utf8_unimport, false);
+            register_native_if_absent(vm, pkg, "native_to_unicode", utf8_identity, false);
+            register_native_if_absent(vm, pkg, "unicode_to_native", utf8_identity, false);
+            register_native_if_absent(vm, pkg, "is_utf8", utf8_true, false);
+            register_native_if_absent(vm, pkg, "upgrade", utf8_upgrade, false);
+            register_native_if_absent(vm, pkg, "downgrade", utf8_downgrade, false);
+            register_native_if_absent(vm, pkg, "encode", utf8_encode, false);
+            register_native_if_absent(vm, pkg, "decode", utf8_decode, false);
+            register_native_if_absent(vm, pkg, "valid", utf8_valid, false);
         }
         "integer" => {
             let pkg = vm.interner.intern("integer");
-            register_native(vm, pkg, "import", integer_import, false);
-            register_native(vm, pkg, "unimport", integer_unimport, false);
+            register_native_if_absent(vm, pkg, "import", integer_import, false);
+            register_native_if_absent(vm, pkg, "unimport", integer_unimport, false);
         }
         "feature" => {
             let pkg = vm.interner.intern("feature");
-            register_native(vm, pkg, "import", feature_import, false);
-            register_native(vm, pkg, "unimport", feature_unimport, false);
+            register_native_if_absent(vm, pkg, "import", feature_import, false);
+            register_native_if_absent(vm, pkg, "unimport", feature_unimport, false);
         }
         _ => {}
     }
-    let val = vm.heap.alloc_str(tag.to_owned());
-    vm.set_inc(inc_key, val);
-    vm.heap.release(val);
+    Ok(())
 }
 
 #[cold]
@@ -6799,6 +6921,103 @@ fn sort_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 #[inline(never)]
 fn sort_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     apply_core_pragma_op(vm, "sort", true, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn vars_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let vars_pkg = vm.interner.intern("vars");
+    let cur_pkg = vm.current_package();
+    let caller_pkg = if cur_pkg == vars_pkg {
+        vm.caller_package()
+    } else {
+        cur_pkg
+    };
+    for &arg in args.iter().skip(1) {
+        let raw = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if raw.is_empty() {
+            continue;
+        }
+        let (sigil, rest) = match raw.as_bytes()[0] {
+            b'$' | b'@' | b'%' | b'&' | b'*' => (raw.as_bytes()[0], &raw[1..]),
+            _ => {
+                return Err(vm.err_at(&format!("'{}' is not a valid variable name", raw)));
+            }
+        };
+        if rest.is_empty() {
+            return Err(vm.err_at(&format!("'{}' is not a valid variable name", raw)));
+        }
+        let (pkg, short) = vm.split_symref_name(rest, caller_pkg)?;
+        let short_s = vm.interner.resolve(short).to_owned();
+        vm.check_stash_write_allowed(pkg, &short_s)?;
+        match sigil {
+            b'$' => {
+                let _ = vm.ensure_global_scalar_cell(pkg, short);
+            }
+            b'@' => {
+                let _ = vm.get_global_array(pkg, short);
+            }
+            b'%' => {
+                let _ = vm.get_global_hash(pkg, short);
+            }
+            _ => {
+                let _ = vm.get_or_create_glob(pkg, short);
+            }
+        }
+    }
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn experimental_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let raw_args = args.get(1..).unwrap_or(&[]);
+    if raw_args.is_empty() {
+        return Ok(Value::ONE);
+    }
+    let wb_sym = vm.interner.intern("^WARNING_BITS");
+    let wb_cid = vm.ensure_global_scalar_cell(SymId::MAIN, wb_sym);
+    if vm.is_readonly(wb_cid) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
+    apply_core_pragma_op(vm, "feature", false, raw_args)?;
+    let mut warn_cats: Vec<Value> = Vec::with_capacity(raw_args.len());
+    for &a in raw_args {
+        let name = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        warn_cats.push(vm.heap.alloc_str(format!("experimental::{}", name)));
+    }
+    let wres = pragma_update_warning_bits(vm, true, Some(warn_cats.as_slice()));
+    for v in warn_cats {
+        vm.heap.release(v);
+    }
+    wres?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn experimental_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let raw_args = args.get(1..).unwrap_or(&[]);
+    if raw_args.is_empty() {
+        return Ok(Value::ONE);
+    }
+    let wb_sym = vm.interner.intern("^WARNING_BITS");
+    let wb_cid = vm.ensure_global_scalar_cell(SymId::MAIN, wb_sym);
+    if vm.is_readonly(wb_cid) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
+    apply_core_pragma_op(vm, "feature", true, raw_args)?;
+    let mut warn_cats: Vec<Value> = Vec::with_capacity(raw_args.len());
+    for &a in raw_args {
+        let name = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        warn_cats.push(vm.heap.alloc_str(format!("experimental::{}", name)));
+    }
+    let wres = pragma_update_warning_bits(vm, false, Some(warn_cats.as_slice()));
+    for v in warn_cats {
+        vm.heap.release(v);
+    }
+    wres?;
     Ok(Value::ONE)
 }
 
@@ -9789,25 +10008,43 @@ fn format_cant_locate_error_mut(vm: &mut Vm, inc_key: &str) -> String {
 
 #[cold]
 #[inline(never)]
-fn base_or_parent_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let base_pkg = vm.interner.intern("base");
-    let parent_pkg = vm.interner.intern("parent");
-    let cur_pkg = vm.current_package();
-    let caller_pkg = if cur_pkg == base_pkg || cur_pkg == parent_pkg {
-        vm.caller_package()
-    } else {
-        cur_pkg
+fn pkg_has_in_memory_symbols(vm: &Vm, pkg_name: &str) -> bool {
+    let norm = pkg_name.trim_start_matches("::");
+    let Some(psym) = vm.interner.get(norm) else {
+        return false;
     };
+    vm.stashes
+        .keys()
+        .any(|&(p, n)| p == psym && n != SymId::EMPTY)
+}
+
+#[cold]
+#[inline(never)]
+fn apply_base_or_parent(
+    vm: &mut Vm,
+    is_base: bool,
+    caller_pkg: SymId,
+    class_args: &[Value],
+) -> VmResult<()> {
     vm.check_stash_new_glob_allowed(caller_pkg, SymId::ISA)?;
     let isa_id = vm.get_global_array(caller_pkg, SymId::ISA);
-    for a in args.into_iter().skip(1) {
+    let mut norequire = false;
+    for &a in class_args {
         let s = vm.require_untainted_str(a, "dependency in require")?;
-        if s == "-norequire" || s.is_empty() {
+        if s == "-norequire" {
+            norequire = true;
             continue;
         }
-        if let Err(e) = load_module(vm, &s, false, None, caller_pkg) {
-            if e.starts_with("Insecure ") {
-                return Err(e);
+        if s.is_empty() {
+            continue;
+        }
+        if !norequire {
+            if let Err(e) = load_module(vm, &s, false, None, caller_pkg) {
+                let allow_in_memory =
+                    is_base && e.starts_with("Can't locate ") && pkg_has_in_memory_symbols(vm, &s);
+                if !allow_in_memory {
+                    return Err(e);
+                }
             }
         }
         if let Some(tie_obj) = vm.tied_arrays.get_live(isa_id, &vm.heap) {
@@ -9831,6 +10068,25 @@ fn base_or_parent_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
         }
     }
     vm.bump_isa_epoch();
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn base_or_parent_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let base_pkg = vm.interner.intern("base");
+    let parent_pkg = vm.interner.intern("parent");
+    let cur_pkg = vm.current_package();
+    let caller_pkg = if cur_pkg == base_pkg || cur_pkg == parent_pkg {
+        vm.caller_package()
+    } else {
+        cur_pkg
+    };
+    let is_base = args
+        .first()
+        .map(|&v| v.to_perl_string(&vm.heap, &vm.interner) == "base")
+        .unwrap_or(false);
+    apply_base_or_parent(vm, is_base, caller_pkg, args.get(1..).unwrap_or(&[]))?;
     Ok(Value::ONE)
 }
 

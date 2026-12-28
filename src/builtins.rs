@@ -21509,7 +21509,6 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
     });
     let caller_strict_refs = (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::STRICT_REFS) != 0;
     let mut prefix = String::new();
-    let mut saved_hints: Option<((GcId, Value, bool), crate::gc::PerlHash)> = None;
     let snap_bits = caller_hint_snap.as_ref().map(|(b, _)| *b).unwrap_or(0);
     {
         let mut strict_parts: Vec<&'static str> = Vec::new();
@@ -21531,27 +21530,33 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
             ));
         }
     }
+    let mut saved_hints: Option<((GcId, Value, bool), Option<GcId>)> = None;
     if let Some((bits, h_entries)) = caller_hint_snap {
         let h_sym = vm.interner.intern("^H");
         let saved_h_scalar = vm.save_global_scalar_for_scope(SymId::MAIN, h_sym);
-        let hh_id = vm.get_global_hash(SymId::MAIN, h_sym);
-        let old_hh_map = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hh_id) {
-            std::mem::take(m.as_mut())
-        } else {
-            crate::gc::PerlHash::new()
-        };
+        let h_gid = vm.get_or_create_glob(SymId::MAIN, h_sym);
+        let new_hh_id = vm.heap.alloc_hash_box();
         for &(_, v) in &h_entries {
             vm.heap.retain(v);
         }
-        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hh_id) {
+        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(new_hh_id) {
             for (k, v) in h_entries {
                 m.insert(k, v);
             }
         }
+        let old_hh_id = if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(h_gid) {
+            g.hash.replace(new_hh_id)
+        } else {
+            vm.heap.release_id(new_hh_id);
+            None
+        };
+        for e in &mut vm.container_ic4 {
+            e.1 = SymId::EMPTY;
+        }
         let bits_v = Value::from_i64(bits, &mut vm.heap);
         vm.set_global_scalar(SymId::MAIN, h_sym, bits_v);
         vm.heap.release(bits_v);
-        saved_hints = Some((saved_h_scalar, old_hh_map));
+        saved_hints = Some((saved_h_scalar, old_hh_id));
     }
     let eff_code = if prefix.is_empty() {
         code
@@ -21559,18 +21564,23 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
         format!("{}{}", prefix, code)
     };
     let val = vm.eval_str_standalone(&eff_code, ctx);
-    if let Some((saved_h_scalar, old_hh_map)) = saved_hints {
+    if let Some((saved_h_scalar, old_hh_id)) = saved_hints {
         let h_sym = vm.interner.intern("^H");
         vm.restore_global_scalar_for_scope(SymId::MAIN, h_sym, saved_h_scalar);
-        let hh_id = vm.get_global_hash(SymId::MAIN, h_sym);
-        let cur_vals: Vec<Value> = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hh_id) {
-            let cur_map = std::mem::replace(m.as_mut(), old_hh_map);
-            cur_map.into_values_vec()
+        let h_gid = vm.get_or_create_glob(SymId::MAIN, h_sym);
+        let prev_temp = if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(h_gid) {
+            std::mem::replace(&mut g.hash, old_hh_id)
         } else {
-            old_hh_map.into_values_vec()
+            if let Some(oid) = old_hh_id {
+                vm.heap.release_id(oid);
+            }
+            None
         };
-        for v in cur_vals {
-            vm.heap.release(v);
+        if let Some(tid) = prev_temp {
+            vm.heap.release_id(tid);
+        }
+        for e in &mut vm.container_ic4 {
+            e.1 = SymId::EMPTY;
         }
     }
     Ok(val)

@@ -2424,6 +2424,17 @@ impl Vm {
         if self.is_readonly(hid) {
             return Err(self.err_at("Modification of a read-only value attempted"));
         }
+        if !self.readonly_ids.is_empty() {
+            if let Some(spkg) = self.stash_hash_pkg(hid) {
+                if let Some(sym) = self.interner.get(key) {
+                    if let Some(&gid) = self.stashes.get(&(spkg, sym)) {
+                        if self.is_readonly(gid) {
+                            return Err(self.err_at("Modification of a read-only value attempted"));
+                        }
+                    }
+                }
+            }
+        }
         if !self.restricted_hashes.is_empty() {
             if let Some(allowed) = self.restricted_hashes.get(&(hid, self.heap.gen_of(hid))) {
                 if !allowed.contains(key) {
@@ -2451,6 +2462,17 @@ impl Vm {
     pub fn check_hash_delete_allowed(&self, hid: GcId, key: &str) -> VmResult<()> {
         if self.is_readonly(hid) {
             return Err(self.err_at("Modification of a read-only value attempted"));
+        }
+        if !self.readonly_ids.is_empty() {
+            if let Some(spkg) = self.stash_hash_pkg(hid) {
+                if let Some(sym) = self.interner.get(key) {
+                    if let Some(&gid) = self.stashes.get(&(spkg, sym)) {
+                        if self.is_readonly(gid) {
+                            return Err(self.err_at("Modification of a read-only value attempted"));
+                        }
+                    }
+                }
+            }
         }
         if !self.restricted_hashes.is_empty() {
             let gen = self.heap.gen_of(hid);
@@ -2482,6 +2504,15 @@ impl Vm {
         if self.is_readonly(hid) {
             return Err(self.err_at("Modification of a read-only value attempted"));
         }
+        if !self.readonly_ids.is_empty() {
+            if let Some(spkg) = self.stash_hash_pkg(hid) {
+                for (&(p, _), &gid) in &self.stashes {
+                    if p == spkg && self.is_readonly(gid) {
+                        return Err(self.err_at("Modification of a read-only value attempted"));
+                    }
+                }
+            }
+        }
         if !self.restricted_hashes.is_empty() && !self.readonly_hash_keys.is_empty() {
             let gen = self.heap.gen_of(hid);
             if self.restricted_hashes.contains_key(&(hid, gen)) {
@@ -2506,10 +2537,30 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn check_stash_write_direct(&self, pkg: SymId, key: &str) -> VmResult<()> {
+        let norm_pkg = normalize_symref_pkg(self.interner.resolve(pkg));
+        if !self.readonly_ids.is_empty() {
+            if let Some(sym) = self.interner.get(key) {
+                if let Some(&gid) = self.stashes.get(&(pkg, sym)) {
+                    if self.is_readonly(gid) {
+                        return Err(self.err_at("Modification of a read-only value attempted"));
+                    }
+                }
+                if let Some(norm_sym) = self.interner.get(norm_pkg) {
+                    if norm_sym != pkg {
+                        if let Some(&gid) = self.stashes.get(&(norm_sym, sym)) {
+                            if self.is_readonly(gid) {
+                                return Err(
+                                    self.err_at("Modification of a read-only value attempted"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(hid) = self.get_global_hash_opt(pkg, SymId::EMPTY) {
             self.check_hash_write_allowed(hid, key)?;
         }
-        let norm_pkg = normalize_symref_pkg(self.interner.resolve(pkg));
         if let Some(norm_sym) = self.interner.get(norm_pkg) {
             if norm_sym != pkg {
                 if let Some(hid) = self.get_global_hash_opt(norm_sym, SymId::EMPTY) {
@@ -4124,7 +4175,7 @@ impl Vm {
             _ => None,
         };
         if let Some(k) = matching_key {
-            self.set_inc(&k, Value::UNDEF);
+            let _ = self.set_inc_checked(&k, Value::UNDEF);
         }
     }
 
@@ -9371,23 +9422,135 @@ impl Vm {
     }
 
     #[inline(never)]
-    pub fn set_inc(&mut self, key: &str, val: Value) {
-        self.heap.retain(val);
-        self.inc_loaded.insert(key.to_owned(), val);
-        let hid = self.get_global_hash(SymId::MAIN, SymId::INC);
-        self.heap.retain(val);
-        if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
-            m.insert(key.to_owned(), val);
+    pub fn has_inc_checked(&mut self, key: &str) -> VmResult<bool> {
+        if let Some(hid) = self.get_global_hash_opt(SymId::MAIN, SymId::INC) {
+            if self.is_named_capture_hash(hid) {
+                return Ok(self.exists_named_capture_key(self.is_all_named_capture_hash(hid), key));
+            }
+            if let Some(tie_obj) = self.tied_hashes.get_live(hid, &self.heap) {
+                let kv = self.heap.alloc_str(key.to_owned());
+                let exists_res = self.call_tied_container_method(
+                    tie_obj,
+                    SymId::EXISTS_METHOD,
+                    &[kv],
+                    Context::Scalar,
+                );
+                let exists_opt = match exists_res {
+                    Some(Ok(v)) => {
+                        let t = v.is_truthy(&self.heap);
+                        self.heap.release(v);
+                        Some(t)
+                    }
+                    Some(Err(e)) => {
+                        self.heap.release(kv);
+                        return Err(e);
+                    }
+                    None => None,
+                };
+                if exists_opt == Some(false) {
+                    self.heap.release(kv);
+                    return Ok(false);
+                }
+                let fetch_res = match self.tied_hashes.get_live(hid, &self.heap) {
+                    Some(to2) => self.call_tied_container_method(
+                        to2,
+                        SymId::FETCH,
+                        &[kv],
+                        Context::Scalar,
+                    ),
+                    None => None,
+                };
+                self.heap.release(kv);
+                return match fetch_res {
+                    Some(Ok(v)) => {
+                        let def = v.is_defined(&self.heap);
+                        self.heap.release(v);
+                        Ok(def)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Ok(false),
+                };
+            }
+            if let Some(HeapObj::Hash(m)) = self.heap.get(hid) {
+                return Ok(m.get_str(key).is_some_and(|v| v.is_defined(&self.heap)));
+            }
         }
+        Ok(self.inc_loaded.contains_key(key))
+    }
+
+    #[inline(never)]
+    pub fn set_inc_checked(&mut self, key: &str, val: Value) -> VmResult<()> {
+        let hid = self.get_global_hash(SymId::MAIN, SymId::INC);
+        if self.is_named_capture_hash(hid) {
+            return Err(self.err_at("Modification of a read-only value attempted"));
+        }
+        self.check_hash_write_allowed(hid, key)?;
+        if let Some(tie_obj) = self.tied_hashes.get_live(hid, &self.heap) {
+            let kv = self.heap.alloc_str(key.to_owned());
+            let res = match self.call_tied_container_method(
+                tie_obj,
+                SymId::STORE,
+                &[kv, val],
+                Context::Void,
+            ) {
+                Some(r) => r.map(|out| {
+                    self.heap.release(out);
+                }),
+                None => Ok(()),
+            };
+            self.heap.release(kv);
+            res?;
+            self.heap.retain(val);
+            if let Some(old) = self.inc_loaded.insert(key.to_owned(), val) {
+                self.heap.release(old);
+            }
+            return Ok(());
+        }
+        self.heap.retain(val);
+        if let Some(old) = self.inc_loaded.insert(key.to_owned(), val) {
+            self.heap.release(old);
+        }
+        self.heap.retain(val);
+        let old = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
+            m.insert(key.to_owned(), val)
+        } else {
+            self.heap.release(val);
+            None
+        };
+        if let Some(ov) = old {
+            self.heap.release(ov);
+        }
+        Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    pub fn remove_inc(&mut self, key: &str) {
-        if let Some(old) = self.inc_loaded.remove(key) {
-            self.heap.release(old);
-        }
+    pub fn remove_inc_checked(&mut self, key: &str) -> VmResult<()> {
         if let Some(hid) = self.get_global_hash_opt(SymId::MAIN, SymId::INC) {
+            if self.is_named_capture_hash(hid) {
+                return Err(self.err_at("Modification of a read-only value attempted"));
+            }
+            self.check_hash_delete_allowed(hid, key)?;
+            if let Some(tie_obj) = self.tied_hashes.get_live(hid, &self.heap) {
+                let kv = self.heap.alloc_str(key.to_owned());
+                let res = match self.call_tied_container_method(
+                    tie_obj,
+                    SymId::DELETE_METHOD,
+                    &[kv],
+                    Context::Void,
+                ) {
+                    Some(r) => r.map(|out| {
+                        self.heap.release(out);
+                    }),
+                    None => Ok(()),
+                };
+                self.heap.release(kv);
+                res?;
+                if let Some(old) = self.inc_loaded.remove(key) {
+                    self.heap.release(old);
+                }
+                return Ok(());
+            }
             let old = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
                 m.remove(key)
             } else {
@@ -9397,6 +9560,10 @@ impl Vm {
                 self.heap.release(v);
             }
         }
+        if let Some(old) = self.inc_loaded.remove(key) {
+            self.heap.release(old);
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -9789,6 +9956,13 @@ impl Vm {
         let h_sym = self.interner.intern("^H");
         self.set_global_scalar(SymId::MAIN, h_sym, Value::ZERO);
         if let Some(hid) = self.get_global_hash_opt(SymId::MAIN, h_sym) {
+            if self.is_hash_restricted(hid)
+                || self.is_readonly(hid)
+                || self.is_named_capture_hash(hid)
+                || self.tied_hashes.contains_live(hid, &self.heap)
+            {
+                return;
+            }
             let old = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
                 let drained = m.entries_vec();
                 **m = PerlHash::new();
@@ -9822,6 +9996,16 @@ impl Vm {
         self.set_global_scalar(SymId::MAIN, h_sym, bv);
         self.heap.release(bv);
         let hid = self.get_global_hash(SymId::MAIN, h_sym);
+        if self.is_hash_restricted(hid)
+            || self.is_readonly(hid)
+            || self.is_named_capture_hash(hid)
+            || self.tied_hashes.contains_live(hid, &self.heap)
+        {
+            for (_, v) in entries {
+                self.heap.release(v);
+            }
+            return;
+        }
         let old = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
             let drained = m.entries_vec();
             **m = PerlHash::new();
@@ -28629,6 +28813,9 @@ impl Vm {
                         self.set_reg_owned(base, tr, Value::UNDEF);
                     }
                 }
+                if self.is_readonly(id) {
+                    return Err(self.err_at("Modification of a read-only value attempted"));
+                }
                 let gks = self.interner.resolve(gname).to_owned();
                 self.check_stash_write_allowed(gpkg, &gks)?;
                 self.assign_glob_value(gpkg, gname, vv);
@@ -28648,6 +28835,9 @@ impl Vm {
                 }
                 return Ok(());
             }
+        }
+        if self.is_readonly(id) {
+            return Err(self.err_at("Modification of a read-only value attempted"));
         }
         if let Some(HeapObj::Glob(g)) = self.heap.get(id) {
             let (gpkg, gname) = (g.package, g.name);
@@ -40413,10 +40603,13 @@ impl Vm {
         match found {
             Ok((src, file_name, hook_entry)) => {
                 if let Some(entry) = hook_entry {
-                    if !self.has_inc(&p) {
-                        self.set_inc(&p, entry);
+                    if !self.has_inc_checked(&p)? {
+                        let set_res = self.set_inc_checked(&p, entry);
+                        self.heap.release(entry);
+                        set_res?;
+                    } else {
+                        self.heap.release(entry);
                     }
-                    self.heap.release(entry);
                 }
                 let saved_list = if promoted_list {
                     Some(std::mem::take(&mut self.list_buf))
@@ -40576,7 +40769,7 @@ impl Vm {
         }
         let is_explicit = !is_bareword && (spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../"));
         if is_explicit {
-            if self.has_inc(&spec) {
+            if self.has_inc_checked(&spec)? {
                 self.set_reg_owned(base, dst, Value::ONE);
                 return Ok(());
             }
@@ -40597,34 +40790,39 @@ impl Vm {
                     }
                 };
                 let src = self.decode_require_source_bytes(&bytes);
+                let pv = self.heap.alloc_str(spec.clone());
+                let set_res = self.set_inc_checked(&spec, pv);
+                self.heap.release(pv);
+                set_res?;
                 let saved_hints = self.save_and_clear_live_hints();
                 let res = self.run_source_in_file(&src, &spec, self.frame_at(fidx).package);
                 self.restore_and_release_live_hints(saved_hints);
                 let v = res?;
-                let pv = self.heap.alloc_str(spec.clone());
-                self.set_inc(&spec, pv);
-                self.heap.release(pv);
                 self.set_reg_owned(base, dst, v);
                 return Ok(());
             }
             match self.search_inc_for_file(raw_val, &spec, false, true, "dependency in require")? {
                 Ok((src, file_name, hook_entry)) => {
                     if let Some(entry) = hook_entry {
-                        if !self.has_inc(&spec) {
-                            self.set_inc(&spec, entry);
+                        if !self.has_inc_checked(&spec)? {
+                            let set_res = self.set_inc_checked(&spec, entry);
+                            self.heap.release(entry);
+                            set_res?;
+                        } else {
+                            self.heap.release(entry);
                         }
-                        self.heap.release(entry);
                     } else {
                         let pv = self.heap.alloc_str(file_name.clone());
-                        self.set_inc(&spec, pv);
+                        let set_res = self.set_inc_checked(&spec, pv);
                         self.heap.release(pv);
+                        set_res?;
                     }
                     let saved_hints = self.save_and_clear_live_hints();
                     let res = self.run_source_in_file(&src, &file_name, self.frame_at(fidx).package);
                     self.restore_and_release_live_hints(saved_hints);
                     let v = res?;
                     if !v.is_truthy(&self.heap) {
-                        self.remove_inc(&spec);
+                        let _ = self.remove_inc_checked(&spec);
                         self.heap.release(v);
                         return Err(format!(
                             "{} did not return a true value at {} line {}.\n",
@@ -40656,30 +40854,35 @@ impl Vm {
             } else if spec == "Config_heavy.pl" {
                 stdlib::require_module(self, "Config")?;
                 let pv = self.heap.alloc_str("<native:Config_heavy.pl>".to_owned());
-                self.set_inc(&spec, pv);
+                let set_res = self.set_inc_checked(&spec, pv);
                 self.heap.release(pv);
+                set_res?;
                 self.set_reg_owned(base, dst, Value::ONE);
-            } else if self.has_inc(&spec) {
+            } else if self.has_inc_checked(&spec)? {
                 self.set_reg_owned(base, dst, Value::ONE);
             } else {
                 match self.search_inc_for_file(raw_val, &spec, true, true, "dependency in require")? {
                     Ok((src, file_name, hook_entry)) => {
                         if let Some(entry) = hook_entry {
-                            if !self.has_inc(&spec) {
-                                self.set_inc(&spec, entry);
+                            if !self.has_inc_checked(&spec)? {
+                                let set_res = self.set_inc_checked(&spec, entry);
+                                self.heap.release(entry);
+                                set_res?;
+                            } else {
+                                self.heap.release(entry);
                             }
-                            self.heap.release(entry);
                         } else {
                             let pv = self.heap.alloc_str(file_name.clone());
-                            self.set_inc(&spec, pv);
+                            let set_res = self.set_inc_checked(&spec, pv);
                             self.heap.release(pv);
+                            set_res?;
                         }
                         let saved_hints = self.save_and_clear_live_hints();
                         let res = self.run_source_in_file(&src, &file_name, self.frame_at(fidx).package);
                         self.restore_and_release_live_hints(saved_hints);
                         let v = res?;
                         if !v.is_truthy(&self.heap) {
-                            self.remove_inc(&spec);
+                            let _ = self.remove_inc_checked(&spec);
                             self.heap.release(v);
                             return Err(format!(
                                 "{} did not return a true value at {} line {}.\n",
@@ -40708,8 +40911,9 @@ impl Vm {
                             };
                             let src = self.decode_require_source_bytes(&bytes);
                             let pv = self.heap.alloc_str(path.clone());
-                            self.set_inc(&spec, pv);
+                            let set_res = self.set_inc_checked(&spec, pv);
                             self.heap.release(pv);
+                            set_res?;
                             let saved_hints = self.save_and_clear_live_hints();
                             let res = self.run_source_in_file(&src, &path, self.frame_at(fidx).package);
                             self.restore_and_release_live_hints(saved_hints);
@@ -40734,7 +40938,7 @@ impl Vm {
                     ));
                 }
                 if !e.starts_with("Can't locate ") && !e.contains("did not return a true value") {
-                    self.set_inc(&failed_key, Value::UNDEF);
+                    let _ = self.set_inc_checked(&failed_key, Value::UNDEF);
                 }
                 return Err(e);
             }
@@ -42556,7 +42760,7 @@ impl Vm {
             }
             if !self.readonly_hash_keys.is_empty()
                 || !self.restricted_hashes.is_empty()
-                || self.is_readonly(id)
+                || !self.readonly_ids.is_empty()
                 || !self.tied_hashes.is_empty()
             {
                 let ks = self.sub_at(fid).const_strs[key_idx as usize].clone();
@@ -42758,7 +42962,7 @@ impl Vm {
             self.heap.release(new_v);
             return Ok(());
         }
-        if !self.readonly_hash_keys.is_empty() || !self.restricted_hashes.is_empty() || self.is_readonly(id) {
+        if !self.readonly_hash_keys.is_empty() || !self.restricted_hashes.is_empty() || !self.readonly_ids.is_empty() {
             let ks = kv.to_perl_string(&self.heap, &self.interner).into_owned();
             self.check_hash_write_allowed(id, &ks)?;
         }
