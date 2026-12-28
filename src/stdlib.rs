@@ -4014,54 +4014,117 @@ fn lu_sum0(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 fn lu_first(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.is_empty() { return Ok(Value::UNDEF); }
     let cb = args[0];
+    let saved_u = vm.save_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE);
+    let mut out = Ok(Value::UNDEF);
     for &item in &args[1..] {
         vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, item);
-        let r = vm.call_value(cb, Vec::new(), Context::Scalar)?;
-        if r.is_truthy(&vm.heap) {
-            vm.heap.retain(item);
-            return Ok(item);
+        match vm.call_value(cb, Vec::new(), Context::Scalar) {
+            Ok(r) => {
+                let truthy = r.is_truthy(&vm.heap);
+                if r.is_heap() { vm.heap.release(r); }
+                if truthy {
+                    vm.heap.retain(item);
+                    out = Ok(item);
+                    break;
+                }
+            }
+            Err(e) => {
+                out = Err(e);
+                break;
+            }
         }
     }
-    Ok(Value::UNDEF)
+    vm.restore_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, saved_u);
+    out
 }
 
 fn lu_any(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.is_empty() { return Ok(Value::ZERO); }
     let cb = args[0];
+    let saved_u = vm.save_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE);
+    let mut out: VmResult<Option<Value>> = Ok(None);
     for &item in &args[1..] {
         vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, item);
-        let r = vm.call_value(cb, Vec::new(), Context::Scalar)?;
-        if r.is_truthy(&vm.heap) {
-            return Ok(Value::ONE);
+        match vm.call_value(cb, Vec::new(), Context::Scalar) {
+            Ok(r) => {
+                let truthy = r.is_truthy(&vm.heap);
+                if r.is_heap() { vm.heap.release(r); }
+                if truthy {
+                    out = Ok(Some(Value::ONE));
+                    break;
+                }
+            }
+            Err(e) => {
+                out = Err(e);
+                break;
+            }
         }
     }
-    Ok(vm.heap.alloc_str(String::new()))
+    vm.restore_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, saved_u);
+    match out? {
+        Some(v) => Ok(v),
+        None => Ok(vm.heap.alloc_str(String::new())),
+    }
 }
 
 fn lu_all(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.is_empty() { return Ok(Value::ONE); }
     let cb = args[0];
+    let saved_u = vm.save_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE);
+    let mut out: VmResult<bool> = Ok(true);
     for &item in &args[1..] {
         vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, item);
-        let r = vm.call_value(cb, Vec::new(), Context::Scalar)?;
-        if !r.is_truthy(&vm.heap) {
-            return Ok(vm.heap.alloc_str(String::new()));
+        match vm.call_value(cb, Vec::new(), Context::Scalar) {
+            Ok(r) => {
+                let truthy = r.is_truthy(&vm.heap);
+                if r.is_heap() { vm.heap.release(r); }
+                if !truthy {
+                    out = Ok(false);
+                    break;
+                }
+            }
+            Err(e) => {
+                out = Err(e);
+                break;
+            }
         }
     }
-    Ok(Value::ONE)
+    vm.restore_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, saved_u);
+    if out? {
+        Ok(Value::ONE)
+    } else {
+        Ok(vm.heap.alloc_str(String::new()))
+    }
 }
 
 fn lu_none(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.is_empty() { return Ok(Value::ONE); }
     let cb = args[0];
+    let saved_u = vm.save_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE);
+    let mut out: VmResult<bool> = Ok(true);
     for &item in &args[1..] {
         vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, item);
-        let r = vm.call_value(cb, Vec::new(), Context::Scalar)?;
-        if r.is_truthy(&vm.heap) {
-            return Ok(vm.heap.alloc_str(String::new()));
+        match vm.call_value(cb, Vec::new(), Context::Scalar) {
+            Ok(r) => {
+                let truthy = r.is_truthy(&vm.heap);
+                if r.is_heap() { vm.heap.release(r); }
+                if truthy {
+                    out = Ok(false);
+                    break;
+                }
+            }
+            Err(e) => {
+                out = Err(e);
+                break;
+            }
         }
     }
-    Ok(Value::ONE)
+    vm.restore_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, saved_u);
+    if out? {
+        Ok(Value::ONE)
+    } else {
+        Ok(vm.heap.alloc_str(String::new()))
+    }
 }
 
 fn lu_uniq(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
@@ -4124,11 +4187,30 @@ fn lu_reduce(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         return Ok(Value::UNDEF);
     }
     let cb = args[0];
+    let saved_a = vm.save_global_scalar_for_scope(SymId::MAIN, SymId::A);
+    let saved_b = vm.save_global_scalar_for_scope(SymId::MAIN, SymId::B);
     let mut acc = args[1];
+    vm.heap.retain(acc);
+    let mut err_out: Option<String> = None;
     for &item in &args[2..] {
         vm.set_global_scalar(SymId::MAIN, SymId::A, acc);
         vm.set_global_scalar(SymId::MAIN, SymId::B, item);
-        acc = vm.call_value(cb, Vec::new(), Context::Scalar)?;
+        match vm.call_value(cb, Vec::new(), Context::Scalar) {
+            Ok(nv) => {
+                vm.heap.release(acc);
+                acc = nv;
+            }
+            Err(e) => {
+                err_out = Some(e);
+                break;
+            }
+        }
+    }
+    vm.restore_global_scalar_for_scope(SymId::MAIN, SymId::A, saved_a);
+    vm.restore_global_scalar_for_scope(SymId::MAIN, SymId::B, saved_b);
+    if let Some(e) = err_out {
+        vm.heap.release(acc);
+        return Err(e);
     }
     Ok(acc)
 }
@@ -8124,13 +8206,32 @@ fn hash_util_require_hash_id(vm: &Vm, v: Value) -> VmResult<GcId> {
 fn hash_util_lock_keys_impl(vm: &mut Vm, args: Vec<Value>, plus: bool) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     let hid = hash_util_require_hash_id(vm, v)?;
+    if vm.is_readonly(hid) || vm.is_named_capture_hash(hid) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
     let existing = match vm.heap.get(hid) {
         Some(HeapObj::Hash(hm)) => hm.keys_vec(),
         _ => Vec::new(),
     };
+    let existing_set: HashSet<&str> = existing.iter().map(|s| s.as_str()).collect();
     let gen = vm.heap.gen_of(hid);
+    let cur_restricted = vm.restricted_hashes.get(&(hid, gen)).cloned();
     let mut allowed: HashSet<String> = HashSet::default();
     if args.len() > 1 {
+        if let Some(ref cur_allowed) = cur_restricted {
+            for &kv in &args[1..] {
+                let ks = kv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                if !existing_set.contains(ks.as_str()) {
+                    if !cur_allowed.contains(&ks) {
+                        return Err(vm.err_at(&format!(
+                            "Attempt to access disallowed key '{}' in a restricted hash",
+                            ks
+                        )));
+                    }
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
+            }
+        }
         if plus {
             for k in existing {
                 allowed.insert(k);
@@ -8277,8 +8378,28 @@ fn hash_util_lock_value_impl(vm: &mut Vm, args: Vec<Value>, lock: bool) -> VmRes
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     let kv = args.get(1).copied().unwrap_or(Value::UNDEF);
     let hid = hash_util_require_hash_id(vm, v)?;
+    if vm.is_readonly(hid) || vm.is_named_capture_hash(hid) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
     let k = kv.to_perl_string(&vm.heap, &vm.interner).into_owned();
     let gen = vm.heap.gen_of(hid);
+    let key_exists = match vm.heap.get(hid) {
+        Some(HeapObj::Hash(hm)) => hm.contains_key(&k),
+        _ => false,
+    };
+    if let Some(allowed) = vm.restricted_hashes.get(&(hid, gen)) {
+        if !allowed.contains(&k) {
+            return Err(vm.err_at(&format!(
+                "Attempt to access disallowed key '{}' in a restricted hash",
+                k
+            )));
+        }
+    }
+    if lock && !key_exists {
+        if let Some(HeapObj::Hash(hm)) = vm.heap.get_mut(hid) {
+            hm.insert(k.clone(), Value::UNDEF);
+        }
+    }
     if lock {
         vm.insert_readonly_hash_key(hid, gen, k)?;
     } else {
@@ -14048,6 +14169,7 @@ struct ThreadClonePacket {
     isa_array_mask: u64,
     deleted_array_slots: HashMap<GcId, HashSet<usize>>,
     readonly_ids: HashMap<GcId, u32>,
+    protected_const_ids: HashSet<(GcId, u32)>,
     readonly_hash_keys: HashSet<(GcId, u32, String)>,
     restricted_hashes: HashMap<(GcId, u32), HashSet<String>>,
     readonly_array_elems: HashSet<(GcId, u32, usize)>,
@@ -14056,6 +14178,7 @@ struct ThreadClonePacket {
     sv_no_cell: Option<GcId>,
     sv_undef_cell: Option<GcId>,
     has_arg_lvalue_writer: bool,
+    has_svreadonly: bool,
     anonymized_stashes: HashSet<SymId>,
     materialized_gvs: HashSet<(SymId, SymId)>,
     initial_current_sub: bool,
@@ -14459,6 +14582,7 @@ fn snapshot_vm_for_thread(
             .map(|(&k, v)| (k, v.iter().copied().collect()))
             .collect(),
         readonly_ids: vm.readonly_ids.iter().map(|(&k, &v)| (k, v)).collect(),
+        protected_const_ids: vm.protected_const_ids.iter().copied().collect(),
         readonly_hash_keys: vm.readonly_hash_keys.iter().cloned().collect(),
         restricted_hashes: vm
             .restricted_hashes
@@ -14471,6 +14595,7 @@ fn snapshot_vm_for_thread(
         sv_no_cell: vm.sv_no_cell,
         sv_undef_cell: vm.sv_undef_cell,
         has_arg_lvalue_writer: vm.has_arg_lvalue_writer,
+        has_svreadonly: vm.has_svreadonly,
         anonymized_stashes: vm.anonymized_stashes.iter().copied().collect(),
         materialized_gvs: vm.materialized_gvs.iter().copied().collect(),
         initial_current_sub: vm.initial_current_sub,
@@ -14584,6 +14709,7 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect();
     vm.readonly_ids = pkt.readonly_ids.into_iter().collect();
+    vm.protected_const_ids = pkt.protected_const_ids.into_iter().collect();
     vm.readonly_hash_keys = pkt.readonly_hash_keys.into_iter().collect();
     vm.restricted_hashes = pkt
         .restricted_hashes
@@ -14599,6 +14725,7 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
     vm.sv_no_cell = pkt.sv_no_cell;
     vm.sv_undef_cell = pkt.sv_undef_cell;
     vm.has_arg_lvalue_writer = pkt.has_arg_lvalue_writer;
+    vm.has_svreadonly = pkt.has_svreadonly;
     vm.anonymized_stashes = pkt.anonymized_stashes.into_iter().collect();
     vm.materialized_gvs = pkt.materialized_gvs.into_iter().collect();
     vm.initial_current_sub = pkt.initial_current_sub;

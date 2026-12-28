@@ -1345,8 +1345,11 @@ pub struct Vm {
     pub undo_match_rc_counts: HashMap<usize, (usize, usize)>,
     pub undo_match_rc_bytes: usize,
     pub plus_arr_id: GcId,
+    pub plus_arr_gen: u32,
     pub minus_arr_id: GcId,
+    pub minus_arr_gen: u32,
     pub capture_arr_id: GcId,
+    pub capture_arr_gen: u32,
     pub caret_n_sym: SymId,
     pub caret_n_cell: GcId,
     pub last_paren_cell: GcId,
@@ -1456,6 +1459,7 @@ pub struct Vm {
     pub isa_array_mask: u64,
     pub deleted_array_slots: HashMap<GcId, HashSet<usize>>,
     pub readonly_ids: HashMap<GcId, u32>,
+    pub protected_const_ids: HashSet<(GcId, u32)>,
     pub readonly_hash_keys: HashSet<(GcId, u32, String)>,
     pub readonly_hash_keys_bytes: usize,
     pub readonly_hash_keys_next_prune: usize,
@@ -1616,8 +1620,11 @@ impl Vm {
             undo_match_rc_counts: HashMap::default(),
             undo_match_rc_bytes: 0,
             plus_arr_id: GcId(u32::MAX),
+            plus_arr_gen: 0,
             minus_arr_id: GcId(u32::MAX),
+            minus_arr_gen: 0,
             capture_arr_id: GcId(u32::MAX),
+            capture_arr_gen: 0,
             caret_n_sym: SymId::EMPTY,
             caret_n_cell: GcId(u32::MAX),
             last_paren_cell: GcId(u32::MAX),
@@ -1727,6 +1734,7 @@ impl Vm {
             isa_array_mask: 0,
             deleted_array_slots: HashMap::default(),
             readonly_ids: HashMap::default(),
+            protected_const_ids: HashSet::default(),
             readonly_hash_keys: HashSet::default(),
             readonly_hash_keys_bytes: 0,
             readonly_hash_keys_next_prune: 64 * 1024,
@@ -3346,12 +3354,12 @@ impl Vm {
         self.eval_seq += 1;
         let fname = self.format_eval_filename_cold(self.eval_seq);
         let empty = Value::from_small_str("").unwrap();
-        self.heap.cell_set(self.eval_err_cell, empty);
+        self.set_eval_err_val(empty);
         match self.run_source_in_file(code, &fname, cur_pkg) {
             Ok(val) => val,
             Err(err) => {
                 let ev = self.heap.alloc_str(err);
-                self.heap.cell_set(self.eval_err_cell, ev);
+                self.set_eval_err_val(ev);
                 self.heap.release(ev);
                 Value::UNDEF
             }
@@ -3886,7 +3894,7 @@ impl Vm {
         let eff_file = override_name.as_deref().unwrap_or(file_name);
         if !file_name.starts_with('<') && !file_name.starts_with("(eval") && self.has_inc(file_name) {
             let empty = Value::from_small_str("").unwrap();
-            self.heap.cell_set(self.eval_err_cell, empty);
+            self.set_eval_err_val(empty);
         }
         let debug_flags = self
             .interner
@@ -5500,6 +5508,134 @@ impl Vm {
         2
     }
 
+    #[cold]
+    #[inline(never)]
+    fn sync_cached_global_scalar_cell_cold(&mut self, pkg: SymId, name: SymId, new_cell: GcId) {
+        for e in &mut self.scalar_ic4 {
+            if e.0 == pkg && e.1 == name {
+                e.2 = new_cell;
+            }
+        }
+        if pkg == SymId::MAIN {
+            if name == SymId::UNDERSCORE {
+                self.underscore_cell = new_cell;
+            } else if name == SymId::EVAL_ERR {
+                self.eval_err_cell = new_cell;
+            } else if name == SymId::IRS {
+                self.irs_cell = new_cell;
+            } else if name == SymId::INPUT_LINE_NO {
+                self.lineno_cell = new_cell;
+            } else if name == SymId::LAST_PAREN {
+                self.last_paren_cell = new_cell;
+            } else if name == SymId::A {
+                self.a_cell = new_cell;
+            } else if name == SymId::B {
+                self.b_cell = new_cell;
+            } else if self.interner.resolve(name) == "^N" {
+                self.caret_n_cell = new_cell;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_eval_err_val(&mut self, val: Value) {
+        if self.is_readonly(self.eval_err_cell) {
+            self.set_global_scalar(SymId::MAIN, SymId::EVAL_ERR, val);
+        } else {
+            self.heap.cell_set(self.eval_err_cell, val);
+        }
+    }
+
+    #[inline]
+    pub fn set_lineno_val(&mut self, val: Value) {
+        if self.is_readonly(self.lineno_cell) {
+            self.set_global_scalar(SymId::MAIN, SymId::INPUT_LINE_NO, val);
+        } else {
+            self.heap.cell_set(self.lineno_cell, val);
+        }
+    }
+
+    #[inline]
+    pub fn set_last_paren_val(&mut self, lp: Value) {
+        if self.last_paren_cell != GcId(u32::MAX)
+            && matches!(self.heap.get(self.last_paren_cell), Some(HeapObj::ScalarCell(_)))
+            && !self.is_readonly(self.last_paren_cell)
+        {
+            self.heap.cell_set(self.last_paren_cell, lp);
+        } else {
+            self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, lp);
+            let gid = self.get_or_create_glob(SymId::MAIN, SymId::LAST_PAREN);
+            if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                if let Some(cid) = g.scalar {
+                    self.last_paren_cell = cid;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_caret_n_val(&mut self, n_val: Value) {
+        if self.caret_n_cell != GcId(u32::MAX)
+            && matches!(self.heap.get(self.caret_n_cell), Some(HeapObj::ScalarCell(_)))
+            && !self.is_readonly(self.caret_n_cell)
+        {
+            self.heap.cell_set(self.caret_n_cell, n_val);
+        } else {
+            let caret_n_sym = self.get_caret_n_sym();
+            self.set_global_scalar(SymId::MAIN, caret_n_sym, n_val);
+            let gid = self.get_or_create_glob(SymId::MAIN, caret_n_sym);
+            if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                if let Some(cid) = g.scalar {
+                    self.caret_n_cell = cid;
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn save_global_scalar_for_scope(&mut self, pkg: SymId, name: SymId) -> (GcId, Value, bool) {
+        let cid = self.ensure_global_scalar_cell(pkg, name);
+        let was_ro = self.is_readonly(cid);
+        let saved_val = self.heap.cell_get(cid);
+        self.heap.retain_id(cid);
+        self.heap.retain(saved_val);
+        (cid, saved_val, was_ro)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn restore_global_scalar_for_scope(
+        &mut self,
+        pkg: SymId,
+        name: SymId,
+        saved: (GcId, Value, bool),
+    ) {
+        let (orig_cid, saved_val, was_ro) = saved;
+        let gid = self.get_or_create_glob(pkg, name);
+        let cur_opt = match self.heap.get(gid) {
+            Some(HeapObj::Glob(g)) => g.scalar,
+            _ => None,
+        };
+        if cur_opt != Some(orig_cid) {
+            self.heap.retain_id(orig_cid);
+            let old = if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
+                g.scalar.replace(orig_cid)
+            } else {
+                None
+            };
+            if let Some(oc) = old {
+                self.heap.release_id(oc);
+            }
+            self.sync_cached_global_scalar_cell_cold(pkg, name, orig_cid);
+        }
+        if !was_ro && !self.is_readonly(orig_cid) {
+            self.heap.cell_set(orig_cid, saved_val);
+        }
+        self.heap.release(saved_val);
+        self.heap.release_id(orig_cid);
+    }
+
     pub fn set_global_scalar(&mut self, pkg: SymId, name: SymId, val: Value) {
         let mut override_owned: Option<Value> = None;
         let val = if pkg == SymId::MAIN && name == SymId::EVAL_ERR && self.rare_state.as_deref().is_some_and(|r| r.pending_local_err.is_some()) {
@@ -5516,7 +5652,18 @@ impl Vm {
             _ => None,
         };
         if let Some(cell_id) = cell_opt {
-            self.heap.cell_set(cell_id, val);
+            if self.is_readonly(cell_id) {
+                if !(pkg == SymId::MAIN && name == SymId::OS_ERR) {
+                    let new_cell = self.heap.alloc_cell(val);
+                    if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
+                        g.scalar = Some(new_cell);
+                    }
+                    self.heap.release_id(cell_id);
+                    self.sync_cached_global_scalar_cell_cold(pkg, name, new_cell);
+                }
+            } else {
+                self.heap.cell_set(cell_id, val);
+            }
         } else {
             let cell_id = self.heap.alloc_cell(val);
             if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
@@ -5534,7 +5681,16 @@ impl Vm {
                 _ => None,
             };
             if let Some(cid) = ncell {
-                self.heap.cell_set(cid, val);
+                if self.is_readonly(cid) {
+                    let new_cid = self.heap.alloc_cell(val);
+                    if let Some(HeapObj::Glob(g)) = self.heap.get_mut(ngid) {
+                        g.scalar = Some(new_cid);
+                    }
+                    self.heap.release_id(cid);
+                    self.sync_cached_global_scalar_cell_cold(SymId::MAIN, native_sym, new_cid);
+                } else {
+                    self.heap.cell_set(cid, val);
+                }
             } else {
                 let cid = self.heap.alloc_cell(val);
                 if let Some(HeapObj::Glob(g)) = self.heap.get_mut(ngid) {
@@ -5572,13 +5728,18 @@ impl Vm {
             a
         };
         if is_main_match_arr {
+            let agen = self.heap.gen_of(aid);
             if name == SymId::PLUS {
                 self.plus_arr_id = aid;
+                self.plus_arr_gen = agen;
             } else if name == SymId::MINUS {
                 self.minus_arr_id = aid;
+                self.minus_arr_gen = agen;
             } else {
                 self.capture_arr_id = aid;
+                self.capture_arr_gen = agen;
             }
+            self.set_readonly(aid, true);
         }
         if name == SymId::ISA {
             self.isa_array_ids.insert(aid);
@@ -7240,7 +7401,28 @@ impl Vm {
 
     #[inline(never)]
     pub fn is_readonly_match_array(&self, id: GcId) -> bool {
-        id == self.plus_arr_id || id == self.minus_arr_id || id == self.capture_arr_id
+        if id == GcId(u32::MAX) {
+            return false;
+        }
+        (id == self.plus_arr_id && self.heap.is_alive_gen(id, self.plus_arr_gen))
+            || (id == self.minus_arr_id && self.heap.is_alive_gen(id, self.minus_arr_gen))
+            || (id == self.capture_arr_id && self.heap.is_alive_gen(id, self.capture_arr_gen))
+    }
+
+    #[inline(never)]
+    pub fn is_readonly_match_scalar_name(&self, pkg: SymId, name: SymId) -> bool {
+        if pkg != SymId::MAIN {
+            return false;
+        }
+        if matches!(
+            name,
+            SymId::AMP | SymId::PREMATCH | SymId::POSTMATCH | SymId::LAST_PAREN
+        ) {
+            return true;
+        }
+        let s = self.interner.resolve(name);
+        matches!(s, "^TAINT" | "^N" | "^MATCH" | "^PREMATCH" | "^POSTMATCH")
+            || (!s.is_empty() && s != "0" && s.bytes().all(|b| b.is_ascii_digit()))
     }
 
     #[inline(never)]
@@ -7248,8 +7430,14 @@ impl Vm {
         Some(id) == self.sv_undef_cell
             || Some(id) == self.sv_yes_cell
             || Some(id) == self.sv_no_cell
+            || self.is_readonly_match_array(id)
             || (!self.readonly_ids.is_empty()
                 && self.readonly_ids.get(&id).copied() == Some(self.heap.gen_of(id)))
+    }
+
+    #[inline(never)]
+    pub fn is_bless_immutable(&self, id: GcId) -> bool {
+        self.is_readonly(id) || self.is_hash_restricted(id)
     }
 
     #[inline(never)]
@@ -7377,6 +7565,9 @@ impl Vm {
                 let id = self.heap.alloc(HeapObj::ScalarCell(Value::ONE));
                 self.heap.retain_id(id);
                 self.sv_yes_cell = Some(id);
+                self.set_readonly(id, true);
+                let g = self.heap.gen_of(id);
+                self.protected_const_ids.insert((id, g));
                 id
             }
             2 => {
@@ -7386,6 +7577,9 @@ impl Vm {
                 let id = self.heap.alloc(HeapObj::ScalarCell(Value::FALSE));
                 self.heap.retain_id(id);
                 self.sv_no_cell = Some(id);
+                self.set_readonly(id, true);
+                let g = self.heap.gen_of(id);
+                self.protected_const_ids.insert((id, g));
                 id
             }
             _ => {
@@ -7395,6 +7589,9 @@ impl Vm {
                 let id = self.heap.alloc(HeapObj::ScalarCell(Value::UNDEF));
                 self.heap.retain_id(id);
                 self.sv_undef_cell = Some(id);
+                self.set_readonly(id, true);
+                let g = self.heap.gen_of(id);
+                self.protected_const_ids.insert((id, g));
                 id
             }
         }
@@ -8890,8 +9087,12 @@ impl Vm {
     #[inline(never)]
     pub fn bless_fast_eligible(&self) -> bool {
         self.readonly_ids.is_empty()
+            && self.restricted_hashes.is_empty()
             && self.overloads.is_empty()
             && self.anonymized_stashes.is_empty()
+            && self.plus_arr_id == GcId(u32::MAX)
+            && self.minus_arr_id == GcId(u32::MAX)
+            && self.capture_arr_id == GcId(u32::MAX)
     }
 
     #[inline]
@@ -10370,7 +10571,18 @@ impl Vm {
             if let Some((c, key, true)) = lv_elem {
                 let g = vm.heap.gen_of(c);
                 let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                if let Some(allowed) = vm.restricted_hashes.get(&(c, g)) {
+                    if !allowed.contains(&ks) {
+                        return Err(vm.err_at(&format!(
+                            "Attempt to access disallowed key '{}' in a restricted hash",
+                            ks
+                        )));
+                    }
+                }
                 if let Some(&flag) = args.get(1) {
+                    if vm.is_named_capture_hash(c) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
                     if flag.is_truthy(&vm.heap) {
                         vm.insert_readonly_hash_key(c, g, ks.clone())?;
                     } else {
@@ -10385,11 +10597,13 @@ impl Vm {
             }
             if let Some((c, key, false)) = lv_elem {
                 if matches!(vm.heap.get(c), Some(HeapObj::Array(_))) {
+                    let arr_len = match vm.heap.get(c) {
+                        Some(HeapObj::Array(arr)) => arr.len(),
+                        _ => 0,
+                    };
                     let mut idx = key.to_i64(&vm.heap);
                     if idx < 0 {
-                        if let Some(HeapObj::Array(arr)) = vm.heap.get(c) {
-                            idx += arr.len() as i64;
-                        }
+                        idx += arr_len as i64;
                     }
                     if idx < 0 {
                         return Err(vm.err_at(&format!(
@@ -10399,6 +10613,10 @@ impl Vm {
                     }
                     let u = idx as usize;
                     let g = vm.heap.gen_of(c);
+                    let arr_ro = vm.is_readonly(c) || vm.is_readonly_match_array(c);
+                    if u >= arr_len && arr_ro {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
                     let existing_cell = match vm.heap.get(c) {
                         Some(HeapObj::Array(arr)) => arr
                             .get(u)
@@ -10408,7 +10626,11 @@ impl Vm {
                     };
                     if let Some(cid) = existing_cell {
                         if let Some(&flag) = args.get(1) {
-                            vm.set_readonly(cid, flag.is_truthy(&vm.heap));
+                            let want_ro = flag.is_truthy(&vm.heap);
+                            let cg = vm.heap.gen_of(cid);
+                            if !vm.protected_const_ids.contains(&(cid, cg)) || want_ro {
+                                vm.set_readonly(cid, want_ro);
+                            }
                         }
                         return Ok(if vm.is_readonly(cid) || vm.is_readonly(c) || vm.is_readonly_array_elem(c, u) {
                             Value::ONE
@@ -10417,6 +10639,9 @@ impl Vm {
                         });
                     }
                     if let Some(&flag) = args.get(1) {
+                        if vm.is_readonly_match_array(c) {
+                            return Ok(Value::ONE);
+                        }
                         if flag.is_truthy(&vm.heap) {
                             let gap = vm.resize_array_checked(c, u + 1, true)?;
                             if let Some((old_len, _)) = gap {
@@ -10450,10 +10675,13 @@ impl Vm {
             }
             if let Some(&flag) = args.get(1) {
                 let want_ro = flag.is_truthy(&vm.heap);
-                let is_const_singleton = Some(id) == vm.sv_undef_cell
+                let ig = vm.heap.gen_of(id);
+                let is_const_protected = Some(id) == vm.sv_undef_cell
                     || Some(id) == vm.sv_yes_cell
-                    || Some(id) == vm.sv_no_cell;
-                if !is_const_singleton || want_ro {
+                    || Some(id) == vm.sv_no_cell
+                    || vm.protected_const_ids.contains(&(id, ig))
+                    || vm.is_readonly_match_array(id);
+                if !is_const_protected || want_ro {
                     vm.set_readonly(id, want_ro);
                 }
             }
@@ -10721,6 +10949,7 @@ impl Vm {
                         } else {
                             (cur_pkg, self.interner.intern(&normalized))
                         };
+                        self.ensure_builtin_pkg_loaded(gpkg);
                         if let Some(code_val) = self.find_sub_in_pkg(gpkg, gsym) {
                             if self.db_sub_active && self.should_intercept_db_sub_cold(Some((gpkg, gsym)), code_val) {
                                 return self.invoke_db_sub_cold(code_val, Some((gpkg, gsym)), args, ctx);
@@ -11247,6 +11476,9 @@ impl Vm {
 
     #[inline(never)]
     fn record_scalar_ic4(&mut self, pkg: SymId, name: SymId, cid: GcId) {
+        if self.is_readonly_match_scalar_name(pkg, name) {
+            return;
+        }
         for e in &mut self.scalar_ic4 {
             if e.0 == pkg && e.1 == name {
                 e.2 = cid;
@@ -11441,14 +11673,7 @@ impl Vm {
                     }
                     self.match_saved_depth = saved_mark_depth;
                     self.last_successful_regex = last_successful_regex;
-                    if self.caret_n_cell != GcId(u32::MAX)
-                        && matches!(self.heap.get(self.caret_n_cell), Some(HeapObj::ScalarCell(_)))
-                    {
-                        self.heap.cell_set(self.caret_n_cell, caret_n);
-                    } else {
-                        let caret_n_sym = self.get_caret_n_sym();
-                        self.set_global_scalar(SymId::MAIN, caret_n_sym, caret_n);
-                    }
+                    self.set_caret_n_val(caret_n);
                     if caret_n.is_heap() {
                         self.heap.release(caret_n);
                     }
@@ -11487,13 +11712,7 @@ impl Vm {
                             );
                         }
                         let lp = self.last_captures.last_valid_val(&mut self.heap).unwrap_or(Value::UNDEF);
-                        if self.last_paren_cell != GcId(u32::MAX)
-                            && matches!(self.heap.get(self.last_paren_cell), Some(HeapObj::ScalarCell(_)))
-                        {
-                            self.heap.cell_set(self.last_paren_cell, lp);
-                        } else {
-                            self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, lp);
-                        }
+                        self.set_last_paren_val(lp);
                         if lp.is_heap() { self.heap.release(lp); }
                         self.set_match_offset_arrays(&starts, &ends);
                         self.sync_caret_capture_array();
@@ -14221,7 +14440,11 @@ impl Vm {
                                 return Ok(());
                             }
                         }
-                        self.ensure_global_scalar_cell(pkg, name)
+                        let cid = self.ensure_global_scalar_cell(pkg, name);
+                        if self.is_readonly_match_scalar_name(pkg, name) {
+                            self.set_readonly(cid, true);
+                        }
+                        cid
                     }
                     GlobalSigil::Array => {
                         if pkg == SymId::MAIN
@@ -17690,10 +17913,14 @@ impl Vm {
                 self.set_reg_owned(base, dst, Value::from_heap(id));
             }
             Op::MakeConstRef { dst, kind } => {
-                let cid = if kind == 3 {
+                let cid = if kind == 3 || kind == 4 {
                     let val = self.reg_at(base + dst as usize);
                     let c = self.heap.alloc_cell(val);
                     self.set_readonly(c, true);
+                    if kind == 3 {
+                        let g = self.heap.gen_of(c);
+                        self.protected_const_ids.insert((c, g));
+                    }
                     c
                 } else {
                     let c = self.get_sv_const_cell(kind);
@@ -18590,7 +18817,7 @@ impl Vm {
                 self.anonymized_stashes.remove(&pkg);
                 let ov = self.reg_at(base + obj as usize);
                 if let Some(tid) = ov.as_blessable_or_target(&self.heap) {
-                    if self.is_readonly(tid) {
+                    if self.is_bless_immutable(tid) {
                         return Err(self.err_at("Modification of a read-only value attempted"));
                     }
                     self.heap.set_blessed(tid, Some(pkg));
@@ -18768,8 +18995,7 @@ impl Vm {
                 if bid == BuiltinId::Bless
                     && fh_reg == u16::MAX
                     && (1..=2).contains(&self.list_buf.len())
-                    && self.overloads.is_empty()
-                    && self.anonymized_stashes.is_empty()
+                    && self.bless_fast_eligible()
                     && self
                         .list_buf
                         .get(1)
@@ -19267,7 +19493,7 @@ impl Vm {
                 }
                 self.try_stack.pop();
                 let empty = Value::from_small_str("").unwrap();
-                self.heap.cell_set(self.eval_err_cell, empty);
+                self.set_eval_err_val(empty);
             }
             Op::EvalString { dst, src, ctx, env_idx, is_bytes } => {
                 self.exec_eval_string_op(fidx, fid, ip, base, dst, src, ctx, env_idx, is_bytes)?;
@@ -21628,6 +21854,7 @@ impl Vm {
         ends: &[Option<i64>],
     ) {
         let minus_id = if self.minus_arr_id != GcId(u32::MAX)
+            && self.heap.is_alive_gen(self.minus_arr_id, self.minus_arr_gen)
             && matches!(self.heap.get(self.minus_arr_id), Some(HeapObj::Array(_)))
         {
             self.minus_arr_id
@@ -21635,9 +21862,11 @@ impl Vm {
             let minus_sym = self.interner.intern("-");
             let id = self.get_global_array(SymId::MAIN, minus_sym);
             self.minus_arr_id = id;
+            self.minus_arr_gen = self.heap.gen_of(id);
             id
         };
         let plus_id = if self.plus_arr_id != GcId(u32::MAX)
+            && self.heap.is_alive_gen(self.plus_arr_id, self.plus_arr_gen)
             && matches!(self.heap.get(self.plus_arr_id), Some(HeapObj::Array(_)))
         {
             self.plus_arr_id
@@ -21645,6 +21874,7 @@ impl Vm {
             let plus_sym = self.interner.intern("+");
             let id = self.get_global_array(SymId::MAIN, plus_sym);
             self.plus_arr_id = id;
+            self.plus_arr_gen = self.heap.gen_of(id);
             id
         };
         let mut s_len = starts.len();
@@ -21744,6 +21974,7 @@ impl Vm {
         }
         // Resolve @^CAPTURE directly without flushing pending_match_vars:
         let cap_id = if self.capture_arr_id != GcId(u32::MAX)
+            && self.heap.is_alive_gen(self.capture_arr_id, self.capture_arr_gen)
             && matches!(self.heap.get(self.capture_arr_id), Some(HeapObj::Array(_)))
         {
             self.capture_arr_id
@@ -21768,6 +21999,8 @@ impl Vm {
                 a
             };
             self.capture_arr_id = id;
+            self.capture_arr_gen = self.heap.gen_of(id);
+            self.set_readonly(id, true);
             id
         };
         let mut new_len = self.last_captures.len;
@@ -21953,25 +22186,31 @@ impl Vm {
                     _ => Vec::new(),
                 }
             };
-            let s = if self.minus_arr_id != GcId(u32::MAX) {
+            let s = if self.minus_arr_id != GcId(u32::MAX)
+                && self.heap.is_alive_gen(self.minus_arr_id, self.minus_arr_gen)
+            {
                 read_off_arr_by_id(self, self.minus_arr_id)
             } else {
                 let minus_sym = self.interner.intern("-");
                 match self.get_global_array_opt(SymId::MAIN, minus_sym) {
                     Some(aid) => {
                         self.minus_arr_id = aid;
+                        self.minus_arr_gen = self.heap.gen_of(aid);
                         read_off_arr_by_id(self, aid)
                     }
                     None => Vec::new(),
                 }
             };
-            let e = if self.plus_arr_id != GcId(u32::MAX) {
+            let e = if self.plus_arr_id != GcId(u32::MAX)
+                && self.heap.is_alive_gen(self.plus_arr_id, self.plus_arr_gen)
+            {
                 read_off_arr_by_id(self, self.plus_arr_id)
             } else {
                 let plus_sym = self.interner.intern("+");
                 match self.get_global_array_opt(SymId::MAIN, plus_sym) {
                     Some(aid) => {
                         self.plus_arr_id = aid;
+                        self.plus_arr_gen = self.heap.gen_of(aid);
                         read_off_arr_by_id(self, aid)
                     }
                     None => Vec::new(),
@@ -22173,27 +22412,7 @@ impl Vm {
                 .last_captures
                 .last_valid_val(&mut self.heap)
                 .unwrap_or(Value::UNDEF);
-            if self.last_paren_cell != GcId(u32::MAX)
-                && matches!(self.heap.get(self.last_paren_cell), Some(HeapObj::ScalarCell(_)))
-            {
-                self.heap.cell_set(self.last_paren_cell, lp);
-            } else {
-                let gid = self.get_or_create_glob(SymId::MAIN, SymId::LAST_PAREN);
-                let cell_id = match self.heap.get(gid) {
-                    Some(HeapObj::Glob(g)) => g.scalar,
-                    _ => None,
-                };
-                if let Some(cid) = cell_id {
-                    self.last_paren_cell = cid;
-                    self.heap.cell_set(cid, lp);
-                } else {
-                    let cid = self.heap.alloc_cell(lp);
-                    if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
-                        g.scalar = Some(cid);
-                    }
-                    self.last_paren_cell = cid;
-                }
-            }
+            self.set_last_paren_val(lp);
             if lp.is_heap() {
                 self.heap.release(lp);
             }
@@ -22291,28 +22510,7 @@ impl Vm {
             }
             n_val = tv;
         }
-        if self.caret_n_cell != GcId(u32::MAX)
-            && matches!(self.heap.get(self.caret_n_cell), Some(HeapObj::ScalarCell(_)))
-        {
-            self.heap.cell_set(self.caret_n_cell, n_val);
-        } else {
-            let caret_n_sym = self.get_caret_n_sym();
-            let gid = self.get_or_create_glob(SymId::MAIN, caret_n_sym);
-            let cell_id = match self.heap.get(gid) {
-                Some(HeapObj::Glob(g)) => g.scalar,
-                _ => None,
-            };
-            if let Some(cid) = cell_id {
-                self.caret_n_cell = cid;
-                self.heap.cell_set(cid, n_val);
-            } else {
-                let cid = self.heap.alloc_cell(n_val);
-                if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
-                    g.scalar = Some(cid);
-                }
-                self.caret_n_cell = cid;
-            }
-        }
+        self.set_caret_n_val(n_val);
         if n_val.is_heap() {
             self.heap.release(n_val);
         }
@@ -23325,7 +23523,7 @@ impl Vm {
                 let clamped = if nz { Value::ONE } else { Value::ZERO };
                 v = clamped;
                 self.set_reg_owned(base, src, clamped);
-            } else if pkg == SymId::MAIN && matches!(self.interner.resolve(name), "^TAINT" | "^N") {
+            } else if self.is_readonly_match_scalar_name(pkg, name) {
                 return Err(self.err_at("Modification of a read-only value attempted"));
             } else if pkg == SymId::MAIN && self.interner.resolve(name) == "^O" && self.taint_mode != 0 && self.is_value_tainted(v) {
                 self.check_taint_op("dependency in assignment to $^O")?;
@@ -26299,6 +26497,12 @@ impl Vm {
             }
             return Err("Can't bless non-reference value".to_owned());
         };
+        if self.is_bless_immutable(target) {
+            for v in self.list_buf.drain(..) {
+                self.heap.release(v);
+            }
+            return Err(self.err_at("Modification of a read-only value attempted"));
+        }
         let pkg_sym = if let Some(p) = p_opt {
             if p.as_blessable_or_target(&self.heap).is_some() {
                 for v in self.list_buf.drain(..) {
@@ -29280,7 +29484,7 @@ impl Vm {
                     return Ok(());
                 } else {
                     if self.heap.cell_get(self.lineno_cell).is_undef() {
-                        self.heap.cell_set(self.lineno_cell, Value::ZERO);
+                        self.set_lineno_val(Value::ZERO);
                     }
                     self.set_reg_owned(base, dst, Value::UNDEF);
                     return Ok(());
@@ -29295,7 +29499,7 @@ impl Vm {
                 }
             } else {
                 if self.heap.cell_get(self.lineno_cell).is_undef() {
-                    self.heap.cell_set(self.lineno_cell, Value::ZERO);
+                    self.set_lineno_val(Value::ZERO);
                 }
                 Value::UNDEF
             };
@@ -30840,6 +31044,9 @@ impl Vm {
                     return Ok(());
                 }
                 if matches!(self.heap.get(id), Some(HeapObj::Regex(_))) {
+                    if self.is_readonly(id) {
+                        return Err(self.err_at("Modification of a read-only value attempted"));
+                    }
                     self.heap.retain(vv);
                     if self.heap.blessed(id).is_none() {
                         let re_sym = self.interner.intern("Regexp");
@@ -33280,9 +33487,17 @@ impl Vm {
                     Vec::new()
                 } else {
                     let live_a = self.ensure_global_scalar_cell(caller_pkg, SymId::A);
+                    if self.is_readonly(live_a) {
+                        self.set_global_scalar(caller_pkg, SymId::A, a);
+                    } else {
+                        self.heap.cell_set(live_a, a);
+                    }
                     let live_b = self.ensure_global_scalar_cell(caller_pkg, SymId::B);
-                    self.heap.cell_set(live_a, a);
-                    self.heap.cell_set(live_b, b);
+                    if self.is_readonly(live_b) {
+                        self.set_global_scalar(caller_pkg, SymId::B, b);
+                    } else {
+                        self.heap.cell_set(live_b, b);
+                    }
                     Vec::new()
                 };
                 let saved_match = if pass_args_proto {
@@ -33373,8 +33588,14 @@ impl Vm {
                 self.a_cell = orig_a_cell;
                 self.b_cell = orig_b_cell;
             }
-            self.heap.cell_set(orig_a_cell, saved_a);
-            self.heap.cell_set(orig_b_cell, saved_b);
+            self.sync_cached_global_scalar_cell_cold(caller_pkg, SymId::A, orig_a_cell);
+            self.sync_cached_global_scalar_cell_cold(caller_pkg, SymId::B, orig_b_cell);
+            if !self.is_readonly(orig_a_cell) {
+                self.heap.cell_set(orig_a_cell, saved_a);
+            }
+            if !self.is_readonly(orig_b_cell) {
+                self.heap.cell_set(orig_b_cell, saved_b);
+            }
             self.heap.release(saved_a);
             self.heap.release(saved_b);
             self.heap.release_id(orig_a_cell);
@@ -34744,7 +34965,7 @@ impl Vm {
                             self.downgrade_eval_const_gvs_cold(eval_fid, subs_before, &eval_upgraded_gvs);
                         }
                         let empty = Value::from_small_str("").unwrap();
-                        self.heap.cell_set(self.eval_err_cell, empty);
+                        self.set_eval_err_val(empty);
                     }
                     Err(e) => {
                         if !eval_upgraded_gvs.is_empty() {
@@ -34752,7 +34973,7 @@ impl Vm {
                         }
                         if e.starts_with("\x00LOOPCTL:") {
                             let empty = Value::from_small_str("").unwrap();
-                            self.heap.cell_set(self.eval_err_cell, empty);
+                            self.set_eval_err_val(empty);
                             return Err(e);
                         }
                         if e.starts_with("\x00EXIT:") || Self::is_fatal_budget_err(&e) {
@@ -36875,18 +37096,14 @@ impl Vm {
         }
         let mut err_out: Option<String> = None;
         if let Some(cb) = cb_opt {
-            let a_cell = self.ensure_global_scalar_cell(caller_pkg, SymId::A);
-            let b_cell = self.ensure_global_scalar_cell(caller_pkg, SymId::B);
-            let saved_a = self.heap.cell_get(a_cell);
-            let saved_b = self.heap.cell_get(b_cell);
-            self.heap.retain(saved_a);
-            self.heap.retain(saved_b);
+            let saved_a = self.save_global_scalar_for_scope(caller_pkg, SymId::A);
+            let saved_b = self.save_global_scalar_for_scope(caller_pkg, SymId::B);
             tagged.sort_by(|&(_, a), &(_, b)| {
                 if err_out.is_some() {
                     return std::cmp::Ordering::Equal;
                 }
-                self.heap.cell_set(a_cell, a);
-                self.heap.cell_set(b_cell, b);
+                self.set_global_scalar(caller_pkg, SymId::A, a);
+                self.set_global_scalar(caller_pkg, SymId::B, b);
                 match self.call_value(cb, Vec::new(), Context::Scalar) {
                     Ok(v) => {
                         let ord = if let Some(i) = v.as_inline_int() {
@@ -36907,10 +37124,8 @@ impl Vm {
                 }
             });
             self.heap.release(cb);
-            self.heap.cell_set(a_cell, saved_a);
-            self.heap.cell_set(b_cell, saved_b);
-            self.heap.release(saved_a);
-            self.heap.release(saved_b);
+            self.restore_global_scalar_for_scope(caller_pkg, SymId::A, saved_a);
+            self.restore_global_scalar_for_scope(caller_pkg, SymId::B, saved_b);
         } else {
             tagged.sort_by(|&(_, a), &(_, b)| {
                 let sa = a.to_perl_string(&self.heap, &self.interner);
@@ -39683,7 +39898,7 @@ impl Vm {
                 self.check_str_budget(dst.len())?;
                 self.check_heap_budget_add(dst.capacity())?;
                 self.sync_argv_io_cache(Some(io_id));
-                self.heap.cell_set(self.lineno_cell, Value::from_i48_unchecked(res.1 as i64));
+                self.set_lineno_val(Value::from_i48_unchecked(res.1 as i64));
                 return Ok(true);
             }
             carry_lineno = res.1;
@@ -40920,7 +41135,7 @@ impl Vm {
     #[inline(never)]
     fn exec_push_try_op(&mut self, fidx: usize, fid: usize, ip: usize, catch_target: u32, dst: Reg) {
         let empty = Value::from_small_str("").unwrap();
-        self.heap.cell_set(self.eval_err_cell, empty);
+        self.set_eval_err_val(empty);
         if let Some(obj) = self.pending_die_obj.take() {
             self.heap.release(obj);
         }
@@ -42149,6 +42364,7 @@ fn universal_can(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     };
     let mro = vm.linear_isa(pkg);
     for cls in mro {
+        vm.ensure_builtin_pkg_loaded(cls);
         if let Some(code) = vm.find_sub_in_pkg(cls, msym) {
             vm.heap.retain(code);
             return Ok(code);

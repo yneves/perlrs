@@ -1652,7 +1652,7 @@ fn builtin_bless_slow(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(target) = r.as_blessable_or_target(&vm.heap) else {
         return Err("Can't bless non-reference value".to_owned());
     };
-    if vm.is_readonly(target) {
+    if vm.is_bless_immutable(target) {
         return Err(vm.err_at("Modification of a read-only value attempted"));
     }
     let pkg_sym = if let Some(&p) = args.get(1) {
@@ -21396,7 +21396,7 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
     if s.chars().any(|c| (c as u32) > 0xFF) {
         let err = vm.err_at("Wide character in evalbytes");
         let ev = vm.heap.alloc_str(err);
-        vm.heap.cell_set(vm.eval_err_cell, ev);
+        vm.set_eval_err_val(ev);
         vm.heap.release(ev);
         if ctx == Context::List {
             for old in vm.list_buf.drain(..) {
@@ -21834,14 +21834,7 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
     }
     if is_core_sub_ref_context(vm) {
-        let undef_id = if let Some(id) = vm.sv_undef_cell {
-            id
-        } else {
-            let id = vm.heap.alloc(HeapObj::ScalarCell(Value::UNDEF));
-            vm.heap.retain_id(id);
-            vm.sv_undef_cell = Some(id);
-            id
-        };
+        let undef_id = vm.get_sv_const_cell(0);
         vm.heap.retain_id(undef_id);
         return Ok(Value::from_heap(undef_id));
     }

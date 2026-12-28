@@ -102,6 +102,7 @@ const HOT_SLOW_READLINE: u8 = 1 << 2;
 const HOT_SLOW_COMMON_BUILTIN: u8 = 1 << 3;
 const HOT_SLOW_MAP_HASHREF: u8 = 1 << 4;
 const HOT_SLOW_RANGE_LIST: u8 = 1 << 5;
+const HOT_SLOW_BLESS: u8 = 1 << 6;
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -120,13 +121,16 @@ fn compute_hot_slow_mask(
     has_str_limit: bool,
     has_isa_array: bool,
     has_taint: bool,
+    has_restricted_hashes: bool,
+    has_match_arrays: bool,
 ) -> u8 {
     let mut m = 0u8;
     let arr_mut = has_tied_containers
         || has_overloads
         || has_readonly
         || has_readonly_array_elems
-        || has_elem_ref_cells;
+        || has_elem_ref_cells
+        || has_match_arrays;
     if arr_mut || has_lvalue_substr || has_deleted_array_slots {
         m |= HOT_SLOW_ARR_ASSIGN;
     }
@@ -139,9 +143,11 @@ fn compute_hot_slow_mask(
     if has_overloads
         || has_tied_scalars
         || has_tied_containers
+        || has_readonly
         || has_readonly_array_elems
         || has_elem_ref_cells
         || has_isa_array
+        || has_match_arrays
     {
         m |= HOT_SLOW_COMMON_BUILTIN;
     }
@@ -150,6 +156,9 @@ fn compute_hot_slow_mask(
     }
     if has_taint || has_heap_limit || has_arr_limit {
         m |= HOT_SLOW_RANGE_LIST;
+    }
+    if has_readonly || has_restricted_hashes || has_match_arrays {
+        m |= HOT_SLOW_BLESS;
     }
     m
 }
@@ -369,6 +378,10 @@ impl VmHotExt for Vm {
                     max_str_bytes < 128 * 1024 * 1024,
                     isa_array_mask != 0,
                     self.taint_mode != 0,
+                    !self.restricted_hashes.is_empty(),
+                    self.plus_arr_id != GcId(u32::MAX)
+                        || self.minus_arr_id != GcId(u32::MAX)
+                        || self.capture_arr_id != GcId(u32::MAX),
                 );
                 let mut ops_len = ops.len();
                 loop {
@@ -581,7 +594,11 @@ impl VmHotExt for Vm {
                                     if !heap.is_alive_gen(*tid, *gen) {
                                         val = Value::UNDEF;
                                         if let Some(cid) = cv.as_heap() {
-                                            heap.cell_set(cid, Value::UNDEF);
+                                            if readonly_ids.is_empty()
+                                                || readonly_ids.get(&cid).copied() != Some(heap.slot_gen(cid))
+                                            {
+                                                heap.cell_set(cid, Value::UNDEF);
+                                            }
                                         }
                                     }
                                 }
@@ -2253,6 +2270,7 @@ impl VmHotExt for Vm {
                                     self.caret_n_cell,
                                     self.capture_arr_id,
                                     bytes_capture_locs,
+                                    has_readonly,
                                 ) {
                                     if max_heap_bytes != 0 {
                                         let new_cap_bytes = last_captures.estimated_bytes();
@@ -3386,7 +3404,9 @@ impl VmHotExt for Vm {
                             continue;
                         }
                         Op::BlessConst { dst, obj, pkg } => {
-                            if fast_bless_const(heap, regs, dst, obj, pkg, readonly_ids) {
+                            if (hot_slow_mask & HOT_SLOW_BLESS) == 0
+                                && fast_bless_const(heap, regs, dst, obj, pkg, readonly_ids)
+                            {
                                 continue;
                             }
                             break Some(cur_op);
@@ -7086,12 +7106,14 @@ fn taint_subst_target_loc_cold(vm: &mut Vm, loc: SubstTargetLoc) {
     match loc {
         SubstTargetLoc::None => {}
         SubstTargetLoc::Cell(cid) => {
-            let cur = vm.heap.cell_get(cid);
-            if !cur.is_undef() && !vm.is_value_tainted(cur) {
-                let tv = vm.taint_value(cur);
-                vm.heap.cell_set(cid, tv);
-                if tv.is_heap() {
-                    vm.heap.release(tv);
+            if !vm.is_readonly(cid) {
+                let cur = vm.heap.cell_get(cid);
+                if !cur.is_undef() && !vm.is_value_tainted(cur) {
+                    let tv = vm.taint_value(cur);
+                    vm.heap.cell_set(cid, tv);
+                    if tv.is_heap() {
+                        vm.heap.release(tv);
+                    }
                 }
             }
         }
@@ -12540,7 +12562,11 @@ fn try_fast_match_regex_with_vars(
     caret_n_cell: GcId,
     capture_arr_id: GcId,
     bytes_capture_locs: &mut Option<(usize, regex::bytes::CaptureLocations)>,
+    has_readonly: bool,
 ) -> Option<Value> {
+    if has_readonly {
+        return None;
+    }
     let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) else {
         return None;
     };
@@ -15071,9 +15097,7 @@ fn fast_bless_hot(vm: &mut Vm, fidx: usize, base: usize, dst: Reg, ctx: Context)
     let Some(target) = r.as_blessable_or_target(&vm.heap) else {
         return false;
     };
-    if !vm.readonly_ids.is_empty()
-        && vm.readonly_ids.get(&target).copied() == Some(vm.heap.slot_gen(target))
-    {
+    if vm.is_bless_immutable(target) {
         return false;
     }
     if !matches!(

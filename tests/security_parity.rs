@@ -7123,6 +7123,8 @@ sub ok_dies {
     ok_dies("v3_lock_keys_new", sub { $lk{c} = 3 }, qr/Attempt to access disallowed key 'c'/);
     ok_dies("v3_lock_keys_read", sub { my $v = $lk{c} }, qr/Attempt to access disallowed key 'c'/);
     ok_eq("v3_lock_keys_exists", exists($lk{c}) ? 1 : 0, 0);
+    ok_dies("v3_lock_keys_plus_while_locked", sub { lock_keys_plus(%lk, "c") }, qr/Attempt to access disallowed key 'c'/);
+    unlock_keys(%lk);
     lock_keys_plus(%lk, "c");
     $lk{c} = 3;
     ok_eq("v3_lock_keys_plus", $lk{c}, 3);
@@ -7918,4 +7920,288 @@ if (@fail) {
         r_na_u.stderr
     );
     let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn final_closure_v8_r5_g154_to_g158_singletons_bless_hash_util_match_vars_and_dynamic_svreadonly() {
+    let script = r#"
+use strict;
+use warnings;
+use Hash::Util qw(lock_keys lock_keys_plus lock_hash lock_value unlock_value);
+use List::Util qw(first any reduce);
+use feature 'refaliasing';
+no warnings 'experimental::refaliasing';
+
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    $got = defined($got) ? "$got" : "<undef>";
+    $want = defined($want) ? "$want" : "<undef>";
+    if ($got ne $want) {
+        print STDERR "FAIL $name: got=[$got] want=[$want]\n";
+        $fail++;
+    }
+}
+sub ok_die {
+    my ($name, $code) = @_;
+    eval { $code->() };
+    if (!$@) {
+        print STDERR "FAIL $name: expected DIE, got OK\n";
+        $fail++;
+    }
+}
+
+# G154: sv_undef_cell singleton & SvREADONLY global scalar writes
+{
+    our $G;
+    local *G = \undef;
+    my $t = $G;
+    ok_die("g154_hot_storeglobal_undef", sub { $G = "PWN_HOT_UNDEF" });
+    ok_eq("g154_undef_intact_1", defined(${(\undef)}) ? ${(\undef)} : "U", "U");
+
+    our $GU;
+    local *GU = \undef;
+    my $t2 = $GU;
+    ok_die("g154_inc_undef", sub { $GU++ });
+    ok_die("g154_add_undef", sub { $GU += 1 });
+    ok_die("g154_cat_undef", sub { $GU .= "X" });
+    ok_die("g154_dor_undef", sub { $GU //= "X" });
+    ok_eq("g154_undef_intact_2", defined(${(\undef)}) ? ${(\undef)} : "U", "U");
+
+    my $lex;
+    \$lex = \undef;
+    my $cl = sub { $lex = "PWN_UPVAL_U" };
+    ok_die("g154_hot_storeupval_undef", sub { $cl->() });
+    ok_eq("g154_undef_intact_3", defined(${(\undef)}) ? ${(\undef)} : "U", "U");
+
+    {
+        local *_ = \undef;
+        first { 1 } ("PWN_LIST_UTIL");
+        ok_eq("g154_first_undef", defined(${(\undef)}) ? ${(\undef)} : "U", "U");
+    }
+    {
+        local *! = \undef;
+        open(my $fh, "<", "/definitely_nonexistent_path_xyz_12345");
+        ok_eq("g154_errno_undef", defined(${(\undef)}) ? ${(\undef)} : "U", "U");
+    }
+    {
+        local *@ = \undef;
+        eval { die "PWN_DIE" };
+        ok_eq("g154_evalerr_undef", defined(${(\undef)}) ? ${(\undef)} : "U", "U");
+    }
+
+    my $ro = "RO_SECRET";
+    Internals::SvREADONLY($ro, 1);
+    {
+        local *_ = \$ro;
+        first { 1 } ("PWN1");
+        any { 0 } ("PWN2");
+        ok_eq("g154_first_ro", $ro, "RO_SECRET");
+    }
+    {
+        local *a = \$ro;
+        my @s = sort { $a cmp $b } ("b", "a");
+        ok_eq("g154_sort_ro_val", $ro, "RO_SECRET");
+        ok_eq("g154_sort_ro_res", join(",", @s), "a,b");
+    }
+    {
+        local *a = \$ro;
+        my $r = reduce { $a . $b } ("x", "y");
+        ok_eq("g154_reduce_ro_val", $ro, "RO_SECRET");
+        ok_eq("g154_reduce_ro_res", $r, "xy");
+    }
+    {
+        local *! = \$ro;
+        open(my $fh, "<", "/definitely_nonexistent_path_xyz_12345");
+        ok_eq("g154_errno_ro", $ro, "RO_SECRET");
+    }
+    {
+        local *@ = \$ro;
+        eval { die "PWN4" };
+        ok_eq("g154_evalerr_ro", $ro, "RO_SECRET");
+    }
+    {
+        local *+ = \$ro;
+        "abc" =~ /(b)/;
+        ok_eq("g154_lastparen_ro", $ro, "RO_SECRET");
+    }
+    {
+        local *. = \$ro;
+        open my $fh, "<", \"hello\n";
+        my $l = <$fh>;
+        ok_eq("g154_lineno_ro", $ro, "RO_SECRET");
+    }
+}
+
+# G155: Universal bless immutability across all 6 paths
+{
+    my $ru1 = \undef;
+    my $cls = "EvilCls";
+    ok_die("g155_bless_undef_const", sub { bless $ru1, "EvilCls" });
+    ok_die("g155_bless_undef_dyn", sub { bless $ru1, $cls });
+    ok_die("g155_bless_undef_list", sub { my @x = bless $ru1, $cls });
+    my $ru2 = \undef;
+    ok_eq("g155_undef_still_scalar", ref($ru2), "SCALAR");
+
+    my $obj = bless { role => "user" }, "SafeCls";
+    lock_hash(%$obj);
+    ok_die("g155_bless_locked_obj_const", sub { bless $obj, "EvilCls" });
+    ok_die("g155_bless_locked_obj_dyn", sub { bless $obj, $cls });
+    ok_die("g155_bless_locked_obj_list", sub { my @x = bless $obj, $cls });
+    ok_eq("g155_obj_still_safe", ref($obj), "SafeCls");
+
+    my %rk = (k => 1);
+    lock_keys(%rk);
+    ok_die("g155_bless_lock_keys", sub { bless \%rk, "EvilCls" });
+    ok_die("g155_bless_lock_keys_list", sub { my @x = bless \%rk, $cls });
+
+    "abc" =~ /(b)/;
+    ok_die("g155_bless_match_arr", sub { bless \@+, "EvilCls" });
+    ok_die("g155_bless_match_arr_list", sub { my @x = bless \@+, $cls });
+
+    my $ro = "S"; Internals::SvREADONLY($ro, 1);
+    my @ra = (1); Internals::SvREADONLY(@ra, 1);
+    my %rh = (a => 1); Internals::SvREADONLY(%rh, 1);
+    my $c1 = \1;
+    ok_die("g155_list_ro_sc", sub { my @x = bless \$ro, $cls });
+    ok_die("g155_list_ro_ar", sub { my @x = bless \@ra, $cls });
+    ok_die("g155_list_ro_hs", sub { my @x = bless \%rh, $cls });
+    ok_die("g155_list_c1", sub { my @x = bless $c1, $cls });
+}
+
+# G156: Hash::Util lock_keys/lock_keys_plus/lock_value/unlock_value & SvREADONLY array growth
+{
+    my %h = (a => "SEC");
+    lock_hash(%h);
+    ok_die("g156_lk_widen", sub { lock_keys(%h, "a", "evil") });
+    ok_die("g156_lkp_widen", sub { lock_keys_plus(%h, "evil") });
+    ok_die("g156_evil_write", sub { $h{evil} = "PWN" });
+    ok_die("g156_lv_disallowed", sub { lock_value(%h, "evil") });
+    ok_die("g156_uv_disallowed", sub { unlock_value(%h, "evil") });
+    ok_die("g156_svro_disallowed", sub { Internals::SvREADONLY($h{evil}, 1) });
+
+    my %h2 = (a => 1);
+    lock_keys(%h2, "a", "b");
+    eval { lock_value(%h2, "b") };
+    ok_eq("g156_lv_allowed_placeholder", ($@ ? "DIE" : "OK"), "OK");
+    ok_die("g156_write_locked_placeholder", sub { $h2{b} = "PWN" });
+    eval { unlock_value(%h2, "b") };
+    ok_eq("g156_uv_allowed_placeholder", ($@ ? "DIE" : "OK"), "OK");
+    $h2{b} = "OK_NOW";
+    ok_eq("g156_write_unlocked_placeholder", $h2{b}, "OK_NOW");
+
+    my @a = ("A");
+    Internals::SvREADONLY(@a, 1);
+    ok_die("g156_svro_grow_ro_arr", sub { Internals::SvREADONLY($a[5], 1) });
+    ok_eq("g156_ro_arr_len", scalar(@a), 1);
+
+    "abc" =~ /(b)/;
+    eval { Internals::SvREADONLY($+[5], 1) };
+    ok_eq("g156_plus_len", scalar(@+), 2);
+}
+
+# G157: Readonly regex match containers/scalars & SvREADONLY($$re, 1)
+{
+    "abcdef" =~ /(?<cap>bc)/;
+    my $idx = 0;
+    ok_die("g157_plus_imm", sub { $+[0] = 99 });
+    ok_die("g157_plus_dyn", sub { $+[$idx] = 99 });
+    ok_die("g157_plus_push", sub { push @+, 99 });
+    ok_die("g157_plus_pop", sub { pop @+ });
+    ok_die("g157_plus_shift", sub { shift @+ });
+    ok_die("g157_plus_unshift", sub { unshift @+, 99 });
+    ok_die("g157_plus_splice", sub { splice @+, 0, 1 });
+    ok_die("g157_plus_assign", sub { @+ = (1, 2) });
+    ok_die("g157_plus_lastidx", sub { $#+ = 5 });
+    ok_eq("g157_plus_intact", join(",", @+), "3,3");
+
+    ok_die("g157_cap_set", sub { ${^CAPTURE}[0] = "PWN" });
+    ok_die("g157_cap_push", sub { push @{^CAPTURE}, "PWN" });
+    ok_die("g157_amp", sub { $& = "PWN" });
+    ok_die("g157_pre", sub { $` = "PWN" });
+    ok_die("g157_post", sub { $' = "PWN" });
+    ok_die("g157_lastparen", sub { $+ = "PWN_PLUS" });
+    ok_eq("g157_lastparen_intact", $+, "bc");
+
+    my $re = qr/foo/;
+    Internals::SvREADONLY($$re, 1);
+    ok_die("g157_re_deref_ro", sub { $$re = "PWN_RE" });
+}
+
+# G158: Dynamic/cross-eval SvREADONLY wrappers, grep/%h/reverse lvalues, const scalar refs
+{
+    sub caller_dyn3_r5 {
+        my $lex = "LSEC3";
+        no strict 'refs';
+        lock_dyn3_r5($lex);
+        eval { $lex = "PWN3" };
+        return ($@ ? "DIE" : "OK") . "|$lex";
+    }
+    my $p = "Sv" . "READ";
+    eval "sub lock_dyn3_r5 { Internals::${p}ONLY(\$_[0], 1) }";
+    ok_eq("g158_dyn_eval_wrapper", caller_dyn3_r5(), "DIE|LSEC3");
+
+    {
+        no strict 'refs';
+        my $x = "S1";
+        &{"Internals::Sv" . "READ" . "ONLY"}(\$x, 1);
+        ok_die("g158_sym_svro", sub { $x = "PWN" });
+        ok_eq("g158_sym_svro_val", $x, "S1");
+    }
+    {
+        my $y = "S2";
+        my $c = Internals->can("Sv" . "READ" . "ONLY");
+        ok_eq("g158_can_code", ref($c), "CODE");
+        $c->(\$y, 1);
+        ok_die("g158_can_svro", sub { $y = "PWN" });
+        ok_eq("g158_can_svro_val", $y, "S2");
+    }
+
+    my %gh = (k => "HV");
+    for (grep { 1 } values %gh) { Internals::SvREADONLY($_, 1) }
+    ok_die("g158_grep_values", sub { $gh{k} = "PWN_GH" });
+    ok_eq("g158_grep_values_val", $gh{k}, "HV");
+
+    my %gh2 = (k => "HV2");
+    for (%gh2) { Internals::SvREADONLY($_, 1) }
+    ok_die("g158_for_hash", sub { $gh2{k} = "PWN_GH2" });
+    ok_eq("g158_for_hash_val", $gh2{k}, "HV2");
+
+    my @ga = ("A0", "A1");
+    for (grep { 1 } @ga) { Internals::SvREADONLY($_, 1) }
+    ok_die("g158_grep_arr", sub { $ga[0] = "PWN_GA" });
+    ok_eq("g158_grep_arr_val", $ga[0], "A0");
+
+    my @ga2 = ("B0", "B1");
+    for (reverse @ga2) { Internals::SvREADONLY($_, 1) }
+    ok_die("g158_reverse_arr", sub { $ga2[0] = "PWN_GA2" });
+    ok_eq("g158_reverse_arr_val", $ga2[0], "B0");
+
+    {
+        package K158R5;
+        use constant C => 42;
+    }
+    my $ry = \(1 == 1);
+    my $rn = \(1 == 0);
+    my $rc = \(1);
+    my $rs = \("abc");
+    my $rk = \K158R5::C;
+    ok_die("g158_ref_yes", sub { $$ry = "PWN_Y" });
+    ok_die("g158_ref_no", sub { $$rn = "PWN_N" });
+    ok_die("g158_ref_int", sub { $$rc = "PWN_I" });
+    ok_die("g158_ref_str", sub { $$rs = "PWN_S" });
+    ok_die("g158_ref_const_sub", sub { $$rk = "PWN_K" });
+
+    my $r1 = \1;
+    eval { Internals::SvREADONLY($$r1, 0) };
+    ok_die("g158_const1_no_unlock", sub { $$r1 = "UNLOCKED_1" });
+    ok_eq("g158_const1_val", $$r1, 1);
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "V8_R5_ALL_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "V8_R5_ALL_OK", "stderr={}", res.stderr);
 }
