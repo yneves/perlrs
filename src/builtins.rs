@@ -1407,6 +1407,9 @@ pub fn call_builtin(
     if vm.taint_mode != 0 {
         ensure_taint_exec_name(vm);
     }
+    if vm.named_hashes_dirty || vm.caret_capture_dirty {
+        vm.sync_underscore_lazy_capture()?;
+    }
     match id {
         BuiltinId::Print | BuiltinId::Say => {
             let add_nl = id == BuiltinId::Say;

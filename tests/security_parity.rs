@@ -4186,3 +4186,191 @@ print scalar(@a), "\n";
         );
     }
 }
+
+#[test]
+fn final_closure_v4_r5_complete_lazy_capture_lvalue_taint_pos_db_const_g80() {
+    // 1. Fresh match across for($+{k}), for(${^CAPTURE}[0]), for($-{k}), for my $x,
+    //    ${\substr(...)}, ${\vec(...)}, pos($_[0]), eval '$_[0]', local *G = \$+{k}.
+    {
+        let code = r#"
+"hello" =~ /(?<k>hello)/;
+my $cr = \@{^CAPTURE};
+my $hr = \%+;
+
+my ($a1, $a2, $a3, $a4, $a5) = ("", "", "", "", "");
+for ($+{k}) { $a1 = defined($_) ? $_ : "UNDEF"; }
+for (${^CAPTURE}[0]) { $a2 = defined($_) ? $_ : "UNDEF"; }
+for ($-{k}) { $a3 = defined($_) ? $_->[0] : "UNDEF"; }
+for my $x ($+{k}) { $a4 = defined($x) ? $x : "UNDEF"; }
+for my $x (${^CAPTURE}[0]) { $a5 = defined($x) ? $x : "UNDEF"; }
+
+my $s1 = ${ \substr($+{k}, 0, 3) };
+my $s2 = ${ \substr(${^CAPTURE}[0], 0, 3) };
+my $s3 = ${ \vec($+{k}, 0, 8) };
+my $s4 = sub { ${ \substr($_[0], 0, 3) } }->($cr->[0]);
+my $s5 = sub { ${ \substr($_[0], 0, 3) } }->($hr->{k});
+
+my $p1 = sub { ($_[0] =~ /ell/g) ? (pos($_[0]) // "U") : -1 }->($hr->{k});
+"hello" =~ /(?<k>hello)/;
+my $p2 = sub { ($_[0] =~ /ell/g) ? (pos($_[0]) // "U") : -1 }->($cr->[0]);
+"hello" =~ /(?<k>hello)/;
+
+my $e1 = sub { eval '$_[0]' }->($cr->[0]);
+my $e2 = sub { eval '$_[0]' }->($hr->{k});
+
+my ($g1, $g2);
+{
+    local *G = \$+{k};
+    $g1 = defined($G) ? $G : "UNDEF";
+    local *H = \${^CAPTURE}[0];
+    $g2 = defined($H) ? $H : "UNDEF";
+}
+
+print join("|", $a1, $a2, $a3, $a4, $a5, $s1, $s2, $s3, $s4, $s5, $p1, $p2, $e1, $e2, $g1, $g2), "\n";
+"#;
+        let run = execute_captured_with_config(
+            RunConfig::default().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G80 fresh-match failed: stderr={}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            "hello|hello|hello|hello|hello|hel|hel|104|hel|hel|4|4|hello|hello|hello|hello\n"
+        );
+    }
+
+    // 2. Cross-match OLD -> NEW staleness across for, implicit $_ builtins (uc/m//),
+    //    for my $x, ${\substr}, local *G, @DB::args, and constant->import(\%+).
+    {
+        let code = r#"
+use constant ();
+"OLD" =~ /(?<k>OLD)/;
+my @flush = (%+, @{^CAPTURE});
+"NEW" =~ /(?<k>NEW)/;
+
+my ($o1, $o2, $o3, $o4) = ("", "", "", "");
+for ($+{k}) { $o1 = "[$_] uc=" . uc . " m=" . (/NEW/ ? 1 : 0); }
+"NEW" =~ /(?<k>NEW)/;
+for (${^CAPTURE}[0]) { $o2 = "[$_] uc=" . uc . " m=" . (/NEW/ ? 1 : 0); }
+"NEW" =~ /(?<k>NEW)/;
+for my $x ($+{k}) { $o3 = $x; }
+for my $x (${^CAPTURE}[0]) { $o4 = $x; }
+my $o5 = ${ \substr($+{k}, 0, 3) };
+my $o6;
+{
+    local *G = \$+{k};
+    $o6 = $G;
+}
+sub db_probe {
+    package DB;
+    my @c = caller(1);
+    return $DB::args[0];
+}
+sub db_wrap { return db_probe(); }
+my $o7 = db_wrap($+{k});
+my $o8 = db_wrap(${^CAPTURE}[0]);
+constant->import(\%+);
+my $o9 = k();
+
+print join("|", $o1, $o2, $o3, $o4, $o5, $o6, $o7, $o8, $o9), "\n";
+"#;
+        let run = execute_captured_with_config(
+            RunConfig::default().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G80 OLD->NEW staleness failed: stderr={}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            "[NEW] uc=NEW m=1|[NEW] uc=NEW m=1|NEW|NEW|NEW|NEW|NEW|NEW|NEW\n"
+        );
+    }
+
+    // 3. Security/taint parity under -T + `use re 'taint'`: dirty capture LvalueElem,
+    //    for($+{k}), ${\substr($+{k}, 0, 5)}, and eval sink inside sub f($hr->{k}).
+    {
+        let code = r#"
+use re 'taint';
+use Scalar::Util qw(tainted);
+"clean" =~ /(?<k>clean)/;
+my @flush = (%+, @{^CAPTURE});
+$ENV{PATH} =~ /(?<k>.+)/;
+
+my ($t1, $t2) = (0, 0);
+for ($+{k}) { $t1 = tainted($_) ? 1 : 0; }
+for (${^CAPTURE}[0]) { $t2 = tainted($_) ? 1 : 0; }
+my $sub_s = ${ \substr($+{k}, 0, 5) };
+my $t3 = tainted($sub_s) ? 1 : 0;
+print "T=$t1:$t2:$t3\n";
+"#;
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_eq!(run.exit_code, 0, "G80 taint check failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "T=1:1:1\n");
+
+        let bypass_code = r#"
+use re 'taint';
+"clean" =~ /(?<k>clean)/;
+my @flush = (%+, @{^CAPTURE});
+$ENV{PATH} =~ /(?<k>.+)/;
+my $hr = \%+;
+sub f {
+    $_[0] = $_[0] if 0;
+    for ($_[0]) {
+        eval "1" . substr($_, 0, 0);
+    }
+}
+f($hr->{k});
+print "BYPASSED\n";
+"#;
+        let mut cfg2 = RunConfig::default().with_eval(bypass_code);
+        cfg2.taint_mode = 1;
+        let run2 = execute_captured_with_config(cfg2, b"", Some(65536));
+        assert_ne!(
+            run2.exit_code, 0,
+            "G80 -T taint bypass succeeded: stdout={} stderr={}",
+            run2.stdout, run2.stderr
+        );
+        assert!(
+            run2.stderr.contains("Insecure dependency"),
+            "G80 -T unexpected stderr={}",
+            run2.stderr
+        );
+    }
+
+    // 4. O(1) lazy single-element `for ($+{k1}) { length }` on 200x250 KiB under 32 MiB cap.
+    {
+        let code = r#"
+my $s = "a" x 250000;
+my $p = "";
+for my $i (1..200) { $p .= "(?<k$i>"; }
+$p .= "a+";
+$p .= ")" x 200;
+$s =~ /$p/;
+my $len = 0;
+for ($+{k1}) { $len = length; }
+print "LEN=$len\n";
+"#;
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.max_heap_bytes = 32 * 1024 * 1024;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_eq!(run.exit_code, 0, "G80 O(1) lazy for($+{{k1}}) OOMed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "LEN=250000\n");
+    }
+
+    // 5. >6B heap strings across implicit-$_ native stdlib calls (bytes::length / bytes::ord)
+    {
+        let code = r#"
+use bytes;
+"OLD_LONG_VALUE" =~ /(?<k>OLD_LONG_VALUE)/;
+my @f = (%+, @{^CAPTURE});
+"hello_long_string" =~ /(?<k>hello_long_string)/;
+for ($+{k}) { print "blen=", bytes::length(), " bord=", bytes::ord(), "\n"; }
+"#;
+        let run = execute_captured_with_config(RunConfig::default().with_eval(code), b"", Some(65536));
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "blen=17 bord=104\n");
+    }
+}

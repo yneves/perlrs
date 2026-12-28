@@ -702,7 +702,7 @@ fn load_module_slow(
                 return Ok(());
             }
             "constant" => {
-                register_constants_from_args(vm, caller_pkg, &import_args);
+                register_constants_from_args(vm, caller_pkg, &import_args)?;
                 return Ok(());
             }
             "Test::More" => {
@@ -3828,9 +3828,15 @@ fn su_tainted(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::ZERO);
     };
-    let cur = vm.deref_lvalue_elem(v);
+    if vm.is_tainted(v) {
+        return Ok(Value::ONE);
+    }
+    let cur = vm.deref_lvalue_owned(v)?;
     let slot_v = su_read_slot(vm, cur);
-    let is_t = vm.is_tainted(v) || vm.is_tainted(cur) || vm.is_tainted(slot_v);
+    let is_t = vm.is_tainted(cur) || vm.is_tainted(slot_v);
+    if cur.is_heap() {
+        vm.heap.release(cur);
+    }
     Ok(if is_t { Value::ONE } else { Value::ZERO })
 }
 
@@ -16083,23 +16089,43 @@ fn clone_as_readonly_const_cold(vm: &mut Vm, v: Value) -> (Value, bool) {
 }
 
 #[inline(never)]
-fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[Value]) {
+fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[Value]) -> VmResult<()> {
     if import_args.len() == 1 {
-        let a0 = vm.deref_lvalue_elem(import_args[0]);
-        let hash_entries: Option<Vec<(String, Value)>> = a0
-            .as_ref_target(&vm.heap)
-            .and_then(|hid| match vm.heap.get(hid) {
-                Some(HeapObj::Hash(m)) => Some(m.entries_vec()),
-                _ => None,
-            });
+        let a0 = vm.deref_lvalue_owned(import_args[0])?;
+        let hid_opt = a0.as_ref_target(&vm.heap);
+        if let Some(hid) = hid_opt {
+            if vm.is_named_capture_hash(hid) && vm.named_hashes_dirty {
+                if let Err(e) = vm.flush_named_capture_hashes() {
+                    if a0.is_heap() {
+                        vm.heap.release(a0);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let hash_entries: Option<Vec<(String, Value)>> = hid_opt.and_then(|hid| match vm.heap.get(hid) {
+            Some(HeapObj::Hash(m)) => Some(m.entries_vec()),
+            _ => None,
+        });
         if let Some(entries) = hash_entries {
             for (k, v) in entries {
                 let sym = vm.interner.intern(&k);
-                let dv = vm.deref_lvalue_elem(v);
+                let dv = match vm.deref_lvalue_owned(v) {
+                    Ok(dv) => dv,
+                    Err(e) => {
+                        if a0.is_heap() {
+                            vm.heap.release(a0);
+                        }
+                        return Err(e);
+                    }
+                };
                 let (cv, owned) = clone_as_readonly_const_cold(vm, dv);
                 vm.register_constant_sub(caller_pkg, sym, cv);
                 if owned {
                     vm.heap.release(cv);
+                }
+                if dv.is_heap() {
+                    vm.heap.release(dv);
                 }
             }
         } else {
@@ -16109,36 +16135,55 @@ fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[V
             vm.const_subs.insert((caller_pkg, sym));
             vm.sub_proto_cache.insert((caller_pkg, sym), String::new());
         }
+        if a0.is_heap() {
+            vm.heap.release(a0);
+        }
     } else if import_args.len() == 2 {
-        let name = vm
-            .deref_lvalue_elem(import_args[0])
-            .to_perl_string(&vm.heap, &vm.interner)
-            .into_owned();
-        let val = vm.deref_lvalue_elem(import_args[1]);
+        let n_val = vm.deref_lvalue_owned(import_args[0])?;
+        let name = n_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if n_val.is_heap() {
+            vm.heap.release(n_val);
+        }
+        let val = vm.deref_lvalue_owned(import_args[1])?;
         let sym = vm.interner.intern(&name);
         let (cv, owned) = clone_as_readonly_const_cold(vm, val);
         vm.register_constant_sub(caller_pkg, sym, cv);
         if owned {
             vm.heap.release(cv);
         }
+        if val.is_heap() {
+            vm.heap.release(val);
+        }
     } else if import_args.len() > 2 {
-        let name = vm
-            .deref_lvalue_elem(import_args[0])
-            .to_perl_string(&vm.heap, &vm.interner)
-            .into_owned();
+        let n_val = vm.deref_lvalue_owned(import_args[0])?;
+        let name = n_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if n_val.is_heap() {
+            vm.heap.release(n_val);
+        }
         let sym = vm.interner.intern(&name);
         let mut owned_vals: Vec<Value> = Vec::new();
-        let vals: Vec<Value> = import_args[1..]
-            .iter()
-            .map(|&v| {
-                let dv = vm.deref_lvalue_elem(v);
-                let (cv, owned) = clone_as_readonly_const_cold(vm, dv);
-                if owned {
-                    owned_vals.push(cv);
+        let mut vals: Vec<Value> = Vec::with_capacity(import_args.len() - 1);
+        for &v in &import_args[1..] {
+            let dv = match vm.deref_lvalue_owned(v) {
+                Ok(dv) => dv,
+                Err(e) => {
+                    for ov in owned_vals {
+                        vm.heap.release(ov);
+                    }
+                    return Err(e);
                 }
-                cv
-            })
-            .collect();
+            };
+            let (cv, owned) = clone_as_readonly_const_cold(vm, dv);
+            if owned {
+                owned_vals.push(cv);
+                if dv.is_heap() {
+                    vm.heap.release(dv);
+                }
+            } else if dv.is_heap() {
+                owned_vals.push(dv);
+            }
+            vals.push(cv);
+        }
         vm.register_constant_list_sub(caller_pkg, sym, vals);
         vm.const_subs.insert((caller_pkg, sym));
         vm.sub_proto_cache.insert((caller_pkg, sym), String::new());
@@ -16146,6 +16191,7 @@ fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[V
             vm.heap.release(ov);
         }
     }
+    Ok(())
 }
 
 #[cold]
@@ -16159,7 +16205,7 @@ fn constant_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
         cur_pkg
     };
     if args.len() > 1 {
-        register_constants_from_args(vm, caller_pkg, &args[1..]);
+        register_constants_from_args(vm, caller_pkg, &args[1..])?;
     }
     Ok(Value::ONE)
 }
@@ -16381,9 +16427,7 @@ fn overload_resolve_qr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult
     }) {
         (vm.read_cell_maybe_tied(cid)?, true)
     } else {
-        let dv = vm.deref_lvalue_elem(raw);
-        vm.heap.retain(dv);
-        (dv, true)
+        (vm.deref_lvalue_owned(raw)?, true)
     };
     if !vm.overloads.is_empty() && vm.is_overloaded(v) {
         if let Some(res) = vm.call_unary_overload(v, "qr") {

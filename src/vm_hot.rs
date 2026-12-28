@@ -1599,7 +1599,11 @@ impl VmHotExt for Vm {
                             continue;
                         }
                         Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name } => {
-                            if has_tied_scalars || has_lvalue_substr {
+                            if has_tied_scalars
+                                || has_lvalue_substr
+                                || has_dirty_capture_arr
+                                || has_dirty_named_hashes
+                            {
                                 break Some(cur_op);
                             }
                             if pkg == SymId::MAIN && name == SymId::UNDERSCORE {
