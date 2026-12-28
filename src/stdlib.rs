@@ -56,6 +56,8 @@ pub fn ensure_hooks() {
         require_module,
         load_module,
         native_wants_lvalue,
+        native_skips_taint_propagation,
+        native_reads_implicit_underscore,
         ensure_perlio_layer_nowarnings,
         find_file_in_inc,
         format_cant_locate_error,
@@ -688,7 +690,14 @@ fn load_module_slow(
                     if s == "-norequire" {
                         continue;
                     }
-                    let _ = load_module(vm, &s, false, None, caller_pkg);
+                    if vm.taint_mode != 0 {
+                        vm.require_untainted(a, "dependency in require")?;
+                    }
+                    if let Err(e) = load_module(vm, &s, false, None, caller_pkg) {
+                        if e.starts_with("Insecure ") {
+                            return Err(e);
+                        }
+                    }
                     let sv = vm.heap.alloc_str(s);
                     if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(isa_id) {
                         arr.push(sv);
@@ -3705,6 +3714,31 @@ pub fn native_wants_lvalue(f: NativeFn) -> bool {
         || p == (devel_peek_dump as NativeFn) as usize
 }
 
+pub fn native_skips_taint_propagation(f: NativeFn) -> bool {
+    let p = f as usize;
+    p == (su_tainted as NativeFn) as usize
+        || p == (su_isweak as NativeFn) as usize
+        || p == (su_readonly as NativeFn) as usize
+        || p == (su_isdual as NativeFn) as usize
+        || p == (su_looks_like_number as NativeFn) as usize
+        || p == (su_blessed as NativeFn) as usize
+        || p == (su_reftype as NativeFn) as usize
+        || p == (su_refaddr as NativeFn) as usize
+        || p == (su_isvstring as NativeFn) as usize
+        || p == (su_openhandle as NativeFn) as usize
+        || p == (utf8_true as NativeFn) as usize
+        || p == (utf8_valid as NativeFn) as usize
+        || p == (re_is_regexp as NativeFn) as usize
+        || p == (ts_is_shared as NativeFn) as usize
+}
+
+pub fn native_reads_implicit_underscore(f: NativeFn) -> bool {
+    let p = f as usize;
+    p == (bytes_length as NativeFn) as usize
+        || p == (bytes_ord as NativeFn) as usize
+        || p == (bytes_chr as NativeFn) as usize
+}
+
 #[inline(never)]
 fn su_weaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
@@ -5063,8 +5097,10 @@ fn fs_rel2abs(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if path.starts_with('/') {
         return Ok(vm.heap.alloc_str(path));
     }
+    let mut used_cwd = false;
     let base = if let Some(b) = args.get(idx + 1) {
         if b.is_undef() {
+            used_cwd = true;
             vm.sysops
                 .current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -5073,6 +5109,7 @@ fn fs_rel2abs(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
             b.to_perl_string(&vm.heap, &vm.interner).into_owned()
         }
     } else {
+        used_cwd = true;
         vm.sysops
             .current_dir()
             .map(|p| p.to_string_lossy().into_owned())
@@ -5085,7 +5122,11 @@ fn fs_rel2abs(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     } else {
         format!("{}/{}", base, path)
     };
-    Ok(vm.heap.alloc_str(joined))
+    if used_cwd && vm.taint_mode != 0 {
+        Ok(vm.alloc_tainted_str_always(joined))
+    } else {
+        Ok(vm.heap.alloc_str(joined))
+    }
 }
 
 fn fs_abs2rel(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
@@ -5101,8 +5142,10 @@ fn fs_abs2rel(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         .get(idx)
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_default();
+    let mut used_cwd = false;
     let base = if let Some(b) = args.get(idx + 1) {
         if b.is_undef() {
+            used_cwd = true;
             vm.sysops
                 .current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -5111,6 +5154,7 @@ fn fs_abs2rel(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
             b.to_perl_string(&vm.heap, &vm.interner).into_owned()
         }
     } else {
+        used_cwd = true;
         vm.sysops
             .current_dir()
             .map(|p| p.to_string_lossy().into_owned())
@@ -5125,7 +5169,11 @@ fn fs_abs2rel(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     } else {
         path
     };
-    Ok(vm.heap.alloc_str(out))
+    if used_cwd && vm.taint_mode != 0 {
+        Ok(vm.alloc_tainted_str_always(out))
+    } else {
+        Ok(vm.heap.alloc_str(out))
+    }
 }
 
 fn config_non_bincompat(vm: &mut Vm, _args: Vec<Value>, ctx: Context) -> VmResult<Value> {
@@ -8420,7 +8468,14 @@ fn base_or_parent_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
         if s == "-norequire" || s.is_empty() {
             continue;
         }
-        let _ = load_module(vm, &s, false, None, caller_pkg);
+        if vm.taint_mode != 0 {
+            vm.require_untainted(a, "dependency in require")?;
+        }
+        if let Err(e) = load_module(vm, &s, false, None, caller_pkg) {
+            if e.starts_with("Insecure ") {
+                return Err(e);
+            }
+        }
         let sv = vm.heap.alloc_str(s);
         if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(isa_id) {
             arr.push(sv);

@@ -12,6 +12,8 @@ pub struct StdlibHooks {
     pub require_module: fn(&mut Vm, &str) -> VmResult<()>,
     pub load_module: fn(&mut Vm, &str, bool, Option<Vec<Value>>, SymId) -> VmResult<()>,
     pub native_wants_lvalue: fn(NativeFn) -> bool,
+    pub native_skips_taint_propagation: fn(NativeFn) -> bool,
+    pub native_reads_implicit_underscore: fn(NativeFn) -> bool,
     pub ensure_perlio_layer_nowarnings: fn(&mut Vm),
     pub find_file_in_inc: fn(&Vm, &str) -> Option<String>,
     pub format_cant_locate_error: fn(&Vm, &str) -> String,
@@ -74,6 +76,22 @@ pub fn load_module(
 pub fn native_wants_lvalue(f: NativeFn) -> bool {
     match HOOKS.get() {
         Some(h) => (h.native_wants_lvalue)(f),
+        None => false,
+    }
+}
+
+#[inline]
+pub fn native_skips_taint_propagation(f: NativeFn) -> bool {
+    match HOOKS.get() {
+        Some(h) => (h.native_skips_taint_propagation)(f),
+        None => false,
+    }
+}
+
+#[inline]
+pub fn native_reads_implicit_underscore(f: NativeFn) -> bool {
+    match HOOKS.get() {
+        Some(h) => (h.native_reads_implicit_underscore)(f),
         None => false,
     }
 }

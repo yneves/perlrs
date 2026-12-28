@@ -7560,47 +7560,248 @@ impl Vm {
             }
             return Ok(res);
         }
+        let propagate_taint = self.taint_mode != 0
+            && !crate::stdlib::native_skips_taint_propagation(f);
         let has_lv = args.iter().any(|v| {
             v.as_heap()
                 .and_then(|id| self.heap.get(id))
                 .is_some_and(|o| matches!(o, HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. }))
         });
-        if !has_lv {
-            return f(self, args.to_vec(), ctx);
-        }
-        let mut resolved = Vec::with_capacity(args.len());
-        let mut temp_owned = Vec::new();
-        for &v in args {
-            if let Some(id) = v.as_heap() {
-                if let Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) = self.heap.get(id) {
-                    let (t, o, l, iv) = (*target, *offset, crate::gc::decode_lvalue_len(*len), *is_vec);
-                    let sv = self.read_lvalue_substr(t, o, l, iv)?;
-                    resolved.push(sv);
-                    temp_owned.push(sv);
-                    continue;
-                }
-                if matches!(self.heap.get(id), Some(HeapObj::LvalueElem { .. })) {
-                    let sv = match self.deref_lvalue_elem_maybe_tied(v, id) {
-                        Ok(sv) => sv,
-                        Err(e) => {
-                            for tv in temp_owned {
-                                self.heap.release(tv);
+        let (call_args, temp_owned) = if !has_lv {
+            (args.to_vec(), Vec::new())
+        } else {
+            let mut resolved = Vec::with_capacity(args.len());
+            let mut temp_owned = Vec::new();
+            for &v in args {
+                if let Some(id) = v.as_heap() {
+                    if let Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) = self.heap.get(id) {
+                        let (t, o, l, iv) = (*target, *offset, crate::gc::decode_lvalue_len(*len), *is_vec);
+                        let sv = self.read_lvalue_substr(t, o, l, iv)?;
+                        resolved.push(sv);
+                        temp_owned.push(sv);
+                        continue;
+                    }
+                    if matches!(self.heap.get(id), Some(HeapObj::LvalueElem { .. })) {
+                        let sv = match self.deref_lvalue_elem_maybe_tied(v, id) {
+                            Ok(sv) => sv,
+                            Err(e) => {
+                                for tv in temp_owned {
+                                    self.heap.release(tv);
+                                }
+                                return Err(e);
                             }
-                            return Err(e);
-                        }
-                    };
-                    resolved.push(sv);
-                    temp_owned.push(sv);
-                    continue;
+                        };
+                        resolved.push(sv);
+                        temp_owned.push(sv);
+                        continue;
+                    }
                 }
+                resolved.push(self.deref_lvalue_elem(v));
             }
-            resolved.push(self.deref_lvalue_elem(v));
-        }
-        let res = f(self, resolved, ctx);
+            (resolved, temp_owned)
+        };
+        let args_tainted = if propagate_taint {
+            let mut seen = HashSet::default();
+            let direct = call_args
+                .iter()
+                .any(|&v| self.value_or_nested_tainted(v, 0, &mut seen));
+            if direct {
+                true
+            } else if call_args.is_empty() && crate::stdlib::native_reads_implicit_underscore(f) {
+                let u = self.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+                self.is_tainted(u)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let res = f(self, call_args, ctx);
         for tv in temp_owned {
             self.heap.release(tv);
         }
-        res
+        let mut rv = res?;
+        if args_tainted {
+            let mut seen = HashSet::default();
+            if ctx == Context::List && self.list_written {
+                for i in 0..self.list_buf.len() {
+                    let item = self.list_buf[i];
+                    if item.is_defined(&self.heap) {
+                        let tv = self.taint_value_recursive(item, 0, &mut seen);
+                        if tv != item {
+                            if item.is_heap() {
+                                self.heap.release(item);
+                            }
+                            self.list_buf[i] = tv;
+                        }
+                    }
+                }
+            }
+            if rv.is_defined(&self.heap) {
+                let tv = self.taint_value_recursive(rv, 0, &mut seen);
+                if tv != rv {
+                    if rv.is_heap() {
+                        self.heap.release(rv);
+                    }
+                    rv = tv;
+                }
+            }
+        }
+        Ok(rv)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn value_or_nested_tainted(&self, v: Value, depth: u8, seen: &mut HashSet<GcId>) -> bool {
+        if self.is_tainted(v) {
+            return true;
+        }
+        if depth >= 32 {
+            return false;
+        }
+        let Some(id) = v.as_heap() else {
+            return false;
+        };
+        if !seen.insert(id) {
+            return false;
+        }
+        match self.heap.get(id) {
+            Some(HeapObj::Ref(tid)) => self.value_or_nested_tainted(Value::from_heap(*tid), depth + 1, seen),
+            Some(HeapObj::WeakRef(tid, gen)) if self.heap.is_alive_gen(*tid, *gen) => {
+                self.value_or_nested_tainted(Value::from_heap(*tid), depth + 1, seen)
+            }
+            Some(HeapObj::ScalarCell(inner)) => self.value_or_nested_tainted(*inner, depth + 1, seen),
+            Some(HeapObj::Array(arr)) => arr
+                .iter()
+                .any(|&el| self.value_or_nested_tainted(el, depth + 1, seen)),
+            Some(HeapObj::Hash(m)) => m
+                .entries_vec()
+                .into_iter()
+                .any(|(_, val)| self.value_or_nested_tainted(val, depth + 1, seen)),
+            _ => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn taint_value_recursive(&mut self, v: Value, depth: u8, seen: &mut HashSet<GcId>) -> Value {
+        if !v.is_defined(&self.heap) {
+            return v;
+        }
+        if let Some(id) = v.as_heap() {
+            match self.heap.get(id) {
+                Some(HeapObj::Ref(tid)) => {
+                    let tid = *tid;
+                    if depth < 32 && seen.insert(tid) {
+                        self.taint_container_in_place(tid, depth + 1, seen);
+                    }
+                    return v;
+                }
+                Some(HeapObj::Array(_)) | Some(HeapObj::Hash(_)) => {
+                    if depth < 32 && seen.insert(id) {
+                        self.taint_container_in_place(id, depth + 1, seen);
+                    }
+                    return v;
+                }
+                Some(HeapObj::Closure { .. })
+                | Some(HeapObj::Io(_))
+                | Some(HeapObj::Glob(_))
+                | Some(HeapObj::Regex(_))
+                | Some(HeapObj::WeakRef(_, _)) => {
+                    return v;
+                }
+                Some(HeapObj::ScalarCell(inner)) => {
+                    let inner_v = *inner;
+                    if inner_v.is_defined(&self.heap) && !self.is_value_tainted(inner_v) {
+                        let tv = self.taint_value_recursive(inner_v, depth + 1, seen);
+                        if tv != inner_v {
+                            self.heap.cell_set(id, tv);
+                            if tv.is_heap() {
+                                self.heap.release(tv);
+                            }
+                        }
+                    }
+                    return v;
+                }
+                _ => {}
+            }
+        }
+        if self.is_value_tainted(v) {
+            return v;
+        }
+        self.taint_value(v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn taint_container_in_place(&mut self, id: GcId, depth: u8, seen: &mut HashSet<GcId>) {
+        if depth >= 32 {
+            return;
+        }
+        match self.heap.get(id) {
+            Some(HeapObj::Array(arr)) => {
+                let len = arr.len();
+                for i in 0..len {
+                    let el = match self.heap.get(id) {
+                        Some(HeapObj::Array(a)) => match a.get(i).copied() {
+                            Some(x) => x,
+                            None => break,
+                        },
+                        _ => break,
+                    };
+                    if el.is_defined(&self.heap) {
+                        let tv = self.taint_value_recursive(el, depth + 1, seen);
+                        if tv != el {
+                            if let Some(HeapObj::Array(a)) = self.heap.get_mut(id) {
+                                if let Some(slot) = a.get_mut(i) {
+                                    let old = *slot;
+                                    *slot = tv;
+                                    if old.is_heap() {
+                                        self.heap.release(old);
+                                    }
+                                } else if tv.is_heap() {
+                                    self.heap.release(tv);
+                                }
+                            } else if tv.is_heap() {
+                                self.heap.release(tv);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(HeapObj::Hash(m)) => {
+                let entries = m.entries_vec();
+                for (k, val) in entries {
+                    if val.is_defined(&self.heap) {
+                        let tv = self.taint_value_recursive(val, depth + 1, seen);
+                        if tv != val {
+                            if let Some(HeapObj::Hash(hm)) = self.heap.get_mut(id) {
+                                if let Some(old) = hm.insert(k, tv) {
+                                    if old.is_heap() {
+                                        self.heap.release(old);
+                                    }
+                                }
+                            } else if tv.is_heap() {
+                                self.heap.release(tv);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(HeapObj::ScalarCell(inner)) => {
+                let inner_v = *inner;
+                if inner_v.is_defined(&self.heap) {
+                    let tv = self.taint_value_recursive(inner_v, depth + 1, seen);
+                    if tv != inner_v {
+                        self.heap.cell_set(id, tv);
+                        if tv.is_heap() {
+                            self.heap.release(tv);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     #[inline(never)]
@@ -14855,7 +15056,15 @@ impl Vm {
                     _ => 0,
                 };
                 let mut new_hbytes = old_hbytes;
-                let new_v = self.num_to_value(old_v.to_f64(&self.heap) + rv.to_f64(&self.heap));
+                let res_tainted = self.taint_mode != 0 && (self.is_tainted(old_v) || self.is_tainted(rv));
+                let mut new_v = self.num_to_value(old_v.to_f64(&self.heap) + rv.to_f64(&self.heap));
+                if res_tainted && !self.is_value_tainted(new_v) {
+                    let tv = self.taint_value(new_v);
+                    if new_v.is_heap() {
+                        self.heap.release(new_v);
+                    }
+                    new_v = tv;
+                }
                 self.heap.retain(new_v);
                 let prev = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(id) {
                     let p = m.insert(key_s, new_v);
@@ -16288,15 +16497,28 @@ impl Vm {
                 self.set_reg_owned(base, dst, out);
             }
             Op::ConcatBytes { dst, a, b } => {
-                let sa = self.reg_at(base + a as usize).to_perl_string(&self.heap, &self.interner);
-                let sb = self.reg_at(base + b as usize).to_perl_string(&self.heap, &self.interner);
+                let va = self.reg_at(base + a as usize);
+                let vb = self.reg_at(base + b as usize);
+                let res_tainted = self.taint_mode != 0 && (self.is_tainted(va) || self.is_tainted(vb));
+                let sa = va.to_perl_string(&self.heap, &self.interner);
+                let sb = vb.to_perl_string(&self.heap, &self.interner);
                 let ba = perl_raw_bytes(&sa);
                 let bb = perl_raw_bytes(&sb);
-                let mut out = String::with_capacity(ba.len() + bb.len());
+                let total_bytes = ba.len().saturating_add(bb.len());
+                self.check_str_budget(total_bytes)?;
+                self.check_heap_budget_add(total_bytes.saturating_mul(2))?;
+                let mut out = String::new();
+                out.try_reserve(total_bytes)
+                    .map_err(|_| "Out of memory during string extend\n".to_owned())?;
                 for byte in ba.into_iter().chain(bb.into_iter()) {
                     out.push(byte as char);
                 }
-                let nv = self.heap.alloc_str(out);
+                self.check_str_budget(out.len())?;
+                let nv = if res_tainted {
+                    self.alloc_tainted_str_always(out)
+                } else {
+                    self.heap.alloc_str(out)
+                };
                 self.set_reg_owned(base, dst, nv);
             }
             Op::StrEqBytes { dst, a, b } => {
@@ -29329,7 +29551,8 @@ impl Vm {
             Some(HeapObj::Hash(m)) => m.get_str(&k_owned).unwrap_or(Value::UNDEF),
             _ => Value::UNDEF,
         };
-        let new_v = if magic_str && delta > 0 {
+        let was_tainted = self.taint_mode != 0 && self.is_tainted(old_v);
+        let mut new_v = if magic_str && delta > 0 {
             let is_str = old_v.is_small_str()
                 || matches!(old_v.as_heap().and_then(|hid| self.heap.get(hid)), Some(HeapObj::Str(_)));
             if is_str {
@@ -29345,6 +29568,13 @@ impl Vm {
         } else {
             self.num_to_value(old_v.to_f64(&self.heap) + delta as f64)
         };
+        if was_tainted && !self.is_value_tainted(new_v) {
+            let tv = self.taint_value(new_v);
+            if new_v.is_heap() {
+                self.heap.release(new_v);
+            }
+            new_v = tv;
+        }
         let old_hbytes2 = match self.heap.get(id) {
             Some(HeapObj::Hash(m)) => m.estimated_bytes(),
             _ => 0,
@@ -39022,7 +39252,8 @@ impl Vm {
                 Some(res) => res?,
                 None => Value::UNDEF,
             };
-            let new_v = if magic_str && delta > 0 {
+            let was_tainted = self.taint_mode != 0 && self.is_tainted(old_v);
+            let mut new_v = if magic_str && delta > 0 {
                 let is_str = old_v.is_small_str()
                     || matches!(old_v.as_heap().and_then(|hid| self.heap.get(hid)), Some(HeapObj::Str(_)));
                 if is_str {
@@ -39038,6 +39269,13 @@ impl Vm {
             } else {
                 self.num_to_value(old_v.to_f64(&self.heap) + delta as f64)
             };
+            if was_tainted && !self.is_value_tainted(new_v) {
+                let tv = self.taint_value(new_v);
+                if new_v.is_heap() {
+                    self.heap.release(new_v);
+                }
+                new_v = tv;
+            }
             if let Some(res) = self.call_tied_container_method(tie_obj, SymId::STORE, &[kv, new_v], Context::Void) {
                 let r = res?;
                 self.heap.release(r);
@@ -39132,7 +39370,8 @@ impl Vm {
             Some(HeapObj::Hash(m)) => m.get_str(&k_owned).unwrap_or(Value::UNDEF),
             _ => Value::UNDEF,
         };
-        let new_v = if magic_str && delta > 0 {
+        let was_tainted = self.taint_mode != 0 && self.is_tainted(old_v);
+        let mut new_v = if magic_str && delta > 0 {
             let is_str = old_v.is_small_str()
                 || matches!(old_v.as_heap().and_then(|hid| self.heap.get(hid)), Some(HeapObj::Str(_)));
             if is_str {
@@ -39148,6 +39387,13 @@ impl Vm {
         } else {
             self.num_to_value(old_v.to_f64(&self.heap) + delta as f64)
         };
+        if was_tainted && !self.is_value_tainted(new_v) {
+            let tv = self.taint_value(new_v);
+            if new_v.is_heap() {
+                self.heap.release(new_v);
+            }
+            new_v = tv;
+        }
         let old_hbytes2 = match self.heap.get(id) {
             Some(HeapObj::Hash(m)) => m.estimated_bytes(),
             _ => 0,
@@ -39337,7 +39583,8 @@ impl Vm {
             Some(HeapObj::Hash(m)) => m.get_str(&k_owned).unwrap_or(Value::UNDEF),
             _ => Value::UNDEF,
         };
-        let new_v = if magic_str && delta > 0 {
+        let was_tainted = self.taint_mode != 0 && self.is_tainted(old_v);
+        let mut new_v = if magic_str && delta > 0 {
             let is_str = old_v.is_small_str()
                 || matches!(old_v.as_heap().and_then(|hid| self.heap.get(hid)), Some(HeapObj::Str(_)));
             if is_str {
@@ -39353,6 +39600,13 @@ impl Vm {
         } else {
             self.num_to_value(old_v.to_f64(&self.heap) + delta as f64)
         };
+        if was_tainted && !self.is_value_tainted(new_v) {
+            let tv = self.taint_value(new_v);
+            if new_v.is_heap() {
+                self.heap.release(new_v);
+            }
+            new_v = tv;
+        }
         let old_hbytes = match self.heap.get(id) {
             Some(HeapObj::Hash(m)) => m.estimated_bytes(),
             _ => 0,

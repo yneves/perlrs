@@ -4664,3 +4664,187 @@ print "CWD=", join(":", map { tainted($_)?1:0 } (getcwd(), cwd(), fastgetcwd(), 
         assert_eq!(run.stdout, "CWD=1:1:1:1:1\n");
     }
 }
+
+/// Final closure (v5 R3, G92-G98): systemic native stdlib taint propagation,
+/// Socket pack/unpack, use bytes concat/funcs, hash compound ops, use integer ops,
+/// base/parent require taint, and container chomp/chop taint:
+#[test]
+fn final_closure_v5_r3_taint_stdlib_socket_bytes_hashinc_integer_base_chomp_g92_to_g98() {
+    let run_t = |code: &str| {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = 1;
+        execute_captured_with_config(cfg, b"", Some(65536))
+    };
+
+    // G92: File::Basename, File::Spec (incl. rel2abs cwd), Encode, JSON::PP, Data::Dumper,
+    // Scalar::Util::dualvar, Symbol::qualify, re::regexp_pattern
+    {
+        let code = r#"
+use Scalar::Util qw(tainted dualvar);
+use File::Basename qw(basename dirname);
+use File::Spec;
+use Encode qw(encode decode);
+use JSON::PP qw(encode_json decode_json);
+use Data::Dumper;
+use Symbol qw(qualify);
+use re qw(regexp_pattern);
+my $T = substr($ENV{PATH}, 0, 0);
+my $p = "/bin/echo" . $T;
+my $dec = decode_json('{"cmd":"/bin/echo"}' . $T);
+my $enc = encode_json([$p]);
+my $dmp = Dumper("PWNED" . $T);
+my $dv = dualvar(1, $p);
+my ($pat) = regexp_pattern(qr/abc$T/);
+my @vs = (
+    basename($p),
+    dirname($p),
+    File::Spec->catfile("/bin", "echo" . $T),
+    File::Spec->rel2abs("foo"),
+    decode("UTF-8", $p),
+    encode("UTF-8", $p),
+    $dec->{cmd},
+    $enc,
+    $dmp,
+    $dv,
+    qualify("foo" . $T, "main"),
+    $pat,
+);
+print "G92=", join(":", map { tainted($_)?1:0 } @vs), "\n";
+"#;
+        let run = run_t(code);
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "G92=1:1:1:1:1:1:1:1:1:1:1:1\n");
+    }
+    // G92 eval Dumper($tainted) blocked
+    {
+        let code = r#"use Data::Dumper; my $T = substr($ENV{PATH},0,0); eval Dumper("PWNED".$T); print "BYPASSED";"#;
+        let run = run_t(code);
+        assert_ne!(run.exit_code, 0);
+        assert!(run.stderr.contains("Insecure dependency in eval"), "stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G93: Socket pack_sockaddr_un / connect / bind taint
+    #[cfg(unix)]
+    {
+        for code in [
+            r#"use Socket; my $T = substr($ENV{PATH},0,0); socket(my $s, AF_UNIX, SOCK_STREAM, 0); connect($s, pack_sockaddr_un("/tmp/no_such_sock_g93".$T)); print "BYPASSED";"#,
+            r#"use Socket; my $T = substr($ENV{PATH},0,0); socket(my $s, AF_UNIX, SOCK_STREAM, 0); bind($s, pack_sockaddr_un("/tmp/no_such_sock_g93_dir/s".$T)); print "BYPASSED";"#,
+        ] {
+            let run = run_t(code);
+            assert_ne!(run.exit_code, 0, "G93 bypassed: stderr={}", run.stderr);
+            assert!(run.stderr.contains("Insecure dependency in "), "stderr={}", run.stderr);
+            assert!(!run.stdout.contains("BYPASSED"));
+        }
+    }
+
+    // G94: use bytes Op::ConcatBytes + bytes::substr/length/ord/index/rindex
+    {
+        let code = r#"
+use bytes;
+use Scalar::Util qw(tainted);
+my $T = substr($ENV{PATH}, 0, 0);
+my $a = "/bin/" . $T;
+my $c1 = $a . "echo";
+my $b = "echo" . $T;
+my $c2 = "/bin/$b";
+my $bs = bytes::substr("/bin/echo" . $T, 0, 9);
+my $bl = bytes::length($b);
+my $bo = bytes::ord($b);
+my $bi = bytes::index($b, "c");
+print "G94=", join(":", map { tainted($_)?1:0 } ($c1, $c2, $bs, $bl, $bo, $bi)), "\n";
+"#;
+        let run = run_t(code);
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "G94=1:1:1:1:1:1\n");
+    }
+
+    // G95: Op::HashInc, Op::HashAddVal, Op::HashIncConcatConst, Op::HashIncConcat2
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+my $T = substr($ENV{PATH}, 0, 0);
+my %h = (k => "echn" . $T, p_x => "echn" . $T, "a:b" => "echn" . $T, n => 0);
+$h{k}++;
+my $kx = "x";
+$h{"p_" . $kx}++;
+my ($ka, $kb) = ("a", "b");
+$h{"$ka:$kb"}++;
+$h{n} += ("0" . $T);
+print "G95=", join(":", map { tainted($_)?1:0 } ($h{k}, $h{p_x}, $h{"a:b"}, $h{n})), "\n";
+"#;
+        let run = run_t(code);
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "G95=1:1:1:1\n");
+    }
+
+    // G96: use integer AddInt/SubInt/MulInt/DivInt/ModInt/NegInt
+    {
+        let code = r#"
+use integer;
+use Scalar::Util qw(tainted);
+my $T = substr($ENV{PATH}, 0, 0);
+my $x = "4" . $T;
+my @vs = ($x + 1, $x - 1, $x * 2, $x / 2, $x % 3, -$x);
+print "G96=", join(":", map { tainted($_)?1:0 } @vs), "\n";
+"#;
+        let run = run_t(code);
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "G96=1:1:1:1:1:1\n");
+    }
+    // Op::ForIntStep taint preservation on counted for-loop index
+    {
+        let code = r#"
+my $T = substr($ENV{PATH}, 0, 0);
+for (my $i = "0" . $T; $i < 2; $i++) {
+    kill(0, $i) if $i == 1;
+}
+print "BYPASSED";
+"#;
+        let run = run_t(code);
+        assert_ne!(run.exit_code, 0, "ForIntStep bypassed -T: stderr={}", run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in kill"), "stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G97: base->import and parent->import tainted module rejection
+    for code in [
+        r#"require base; my $T = substr($ENV{PATH},0,0); base->import("NonExistentG97".$T); print "BYPASSED";"#,
+        r#"require parent; my $T = substr($ENV{PATH},0,0); parent->import("NonExistentG97".$T); print "BYPASSED";"#,
+    ] {
+        let run = run_t(code);
+        assert_ne!(run.exit_code, 0, "G97 bypassed: stderr={}", run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in require"), "stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G98: chomp(@a)/chomp(%h)/chop(@a) + List::Util::sum / POSIX::floor / Fcntl / Time::HiRes
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+use List::Util qw(sum sum0);
+use POSIX qw(floor ceil);
+use Fcntl qw(S_IMODE);
+use Time::HiRes qw(tv_interval);
+my $T = substr($ENV{PATH}, 0, 0);
+my @a1 = ("x\n" . $T);
+my %h1 = (k => "x\n" . $T);
+my @a2 = ("X" . $T, "Y");
+my @vs = (
+    chomp(@a1),
+    chomp(%h1),
+    chop(@a2),
+    sum(0, "0" . $T),
+    sum0("1" . $T),
+    floor("0.5" . $T),
+    ceil("0.5" . $T),
+    S_IMODE("420" . $T),
+    tv_interval(["1" . $T, 0], [2, 0]),
+);
+print "G98=", join(":", map { tainted($_)?1:0 } @vs), "\n";
+"#;
+        let run = run_t(code);
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "G98=1:1:1:1:1:1:1:1:1\n");
+    }
+}

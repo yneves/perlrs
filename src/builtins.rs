@@ -2489,10 +2489,13 @@ fn call_builtin_rest(
                 vm.heap.release(irs_val);
                 return Ok(Value::ZERO);
             }
+            let irs_tainted = vm.taint_mode != 0 && vm.is_tainted(irs_val);
             let irs = irs_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
             vm.heap.release(irs_val);
-            let total = builtin_chomp_impl(vm, &args, &irs)?;
-            Ok(Value::from_i48_unchecked(total))
+            let mut any_tainted = irs_tainted;
+            let total = builtin_chomp_impl(vm, &args, &irs, &mut any_tainted)?;
+            let rv = Value::from_i48_unchecked(total);
+            Ok(if any_tainted { taint_fresh_str(vm, rv) } else { rv })
         }
         BuiltinId::Chop => {
             let last_ch = builtin_chop_impl(vm, &args)?;
@@ -10143,9 +10146,10 @@ fn pop_perl_char_cold(s: &mut String) -> Option<String> {
 }
 
 #[inline(never)]
-fn chomp_one_slot_cold(vm: &mut Vm, slot: Value, irs: &str) -> VmResult<i64> {
+fn chomp_one_slot_cold(vm: &mut Vm, slot: Value, irs: &str, any_tainted: &mut bool) -> VmResult<i64> {
     let (inner, owned) = read_lvalue_arg_maybe_tied(vm, slot)?;
     let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(inner);
+    *any_tainted |= was_tainted;
     let mut was_utf8 = crate::stdlib::is_utf8_flagged(vm, inner);
     let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(inner) {
         if let Some(res) = vm.call_unary_overload(inner, "\"\"") {
@@ -10195,7 +10199,7 @@ fn chomp_one_slot_cold(vm: &mut Vm, slot: Value, irs: &str) -> VmResult<i64> {
 
 #[cold]
 #[inline(never)]
-fn chomp_array_cold(vm: &mut Vm, id: GcId, irs: &str) -> VmResult<i64> {
+fn chomp_array_cold(vm: &mut Vm, id: GcId, irs: &str, any_tainted: &mut bool) -> VmResult<i64> {
     let mut total = 0i64;
     if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
         let len = call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar)
@@ -10218,6 +10222,7 @@ fn chomp_array_cold(vm: &mut Vm, id: GcId, irs: &str) -> VmResult<i64> {
             };
             let was_utf8 = crate::stdlib::is_utf8_flagged(vm, el);
             let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(el);
+            *any_tainted |= was_tainted;
             vm.heap.release(el);
             let r = chomp_string_in_place(&mut s, irs);
             if r > 0 {
@@ -10248,7 +10253,7 @@ fn chomp_array_cold(vm: &mut Vm, id: GcId, irs: &str) -> VmResult<i64> {
     for el in elems {
         if let Some(eid) = el.as_heap() {
             if matches!(vm.heap.get(eid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. })) {
-                total += chomp_one_slot_cold(vm, el, irs)?;
+                total += chomp_one_slot_cold(vm, el, irs, any_tainted)?;
                 vm.heap.retain(el);
                 new_elems.push(el);
                 continue;
@@ -10256,6 +10261,7 @@ fn chomp_array_cold(vm: &mut Vm, id: GcId, irs: &str) -> VmResult<i64> {
         }
         let was_utf8 = crate::stdlib::is_utf8_flagged(vm, el);
         let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(el);
+        *any_tainted |= was_tainted;
         let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(el) {
             vm.overload_to_perl_string(el)?
         } else {
@@ -10302,7 +10308,7 @@ fn chomp_array_cold(vm: &mut Vm, id: GcId, irs: &str) -> VmResult<i64> {
 
 #[cold]
 #[inline(never)]
-fn chomp_hash_cold(vm: &mut Vm, id: GcId, irs: &str) -> VmResult<i64> {
+fn chomp_hash_cold(vm: &mut Vm, id: GcId, irs: &str, any_tainted: &mut bool) -> VmResult<i64> {
     let mut total = 0i64;
     if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
         let mut key = match call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
@@ -10315,6 +10321,7 @@ fn chomp_hash_cold(vm: &mut Vm, id: GcId, irs: &str) -> VmResult<i64> {
                 .unwrap_or(Value::UNDEF);
             let was_utf8 = crate::stdlib::is_utf8_flagged(vm, val);
             let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(val);
+            *any_tainted |= was_tainted;
             let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(val) {
                 vm.overload_to_perl_string(val)?
             } else {
@@ -10355,12 +10362,13 @@ fn chomp_hash_cold(vm: &mut Vm, id: GcId, irs: &str) -> VmResult<i64> {
     for (k, v) in pairs {
         if let Some(vid) = v.as_heap() {
             if matches!(vm.heap.get(vid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. })) {
-                total += chomp_one_slot_cold(vm, v, irs)?;
+                total += chomp_one_slot_cold(vm, v, irs, any_tainted)?;
                 continue;
             }
         }
         let was_utf8 = crate::stdlib::is_utf8_flagged(vm, v);
         let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(v);
+        *any_tainted |= was_tainted;
         let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
             vm.overload_to_perl_string(v)?
         } else {
@@ -10397,7 +10405,7 @@ fn chomp_hash_cold(vm: &mut Vm, id: GcId, irs: &str) -> VmResult<i64> {
 }
 
 #[inline(never)]
-fn builtin_chomp_impl(vm: &mut Vm, args: &[Value], irs: &str) -> VmResult<i64> {
+fn builtin_chomp_impl(vm: &mut Vm, args: &[Value], irs: &str, any_tainted: &mut bool) -> VmResult<i64> {
     let mut total = 0i64;
     if args.is_empty() {
         let us_cell = vm
@@ -10408,9 +10416,10 @@ fn builtin_chomp_impl(vm: &mut Vm, args: &[Value], irs: &str) -> VmResult<i64> {
                 _ => None,
             });
         if let Some(cid) = us_cell {
-            return chomp_one_slot_cold(vm, Value::from_heap(cid), irs);
+            return chomp_one_slot_cold(vm, Value::from_heap(cid), irs, any_tainted);
         }
         let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+        *any_tainted |= vm.taint_mode != 0 && vm.is_value_tainted(u);
         let mut s = u.to_perl_string(&vm.heap, &vm.interner).into_owned();
         let r = chomp_string_in_place(&mut s, irs);
         if r > 0 {
@@ -10425,23 +10434,24 @@ fn builtin_chomp_impl(vm: &mut Vm, args: &[Value], irs: &str) -> VmResult<i64> {
         if let Some(id) = a.as_heap() {
             match vm.heap.get(id) {
                 Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. }) => {
-                    total += chomp_one_slot_cold(vm, a, irs)?;
+                    total += chomp_one_slot_cold(vm, a, irs, any_tainted)?;
                 }
                 Some(HeapObj::Array(_)) => {
-                    total += chomp_array_cold(vm, id, irs)?;
+                    total += chomp_array_cold(vm, id, irs, any_tainted)?;
                 }
                 Some(HeapObj::Hash(_)) => {
-                    total += chomp_hash_cold(vm, id, irs)?;
+                    total += chomp_hash_cold(vm, id, irs, any_tainted)?;
                 }
                 Some(HeapObj::Ref(tid) | HeapObj::WeakRef(tid, _)) => {
                     let tid = *tid;
                     match vm.heap.get(tid) {
-                        Some(HeapObj::Array(_)) => total += chomp_array_cold(vm, tid, irs)?,
-                        Some(HeapObj::Hash(_)) => total += chomp_hash_cold(vm, tid, irs)?,
+                        Some(HeapObj::Array(_)) => total += chomp_array_cold(vm, tid, irs, any_tainted)?,
+                        Some(HeapObj::Hash(_)) => total += chomp_hash_cold(vm, tid, irs, any_tainted)?,
                         _ => {}
                     }
                 }
                 Some(HeapObj::Str(_)) => {
+                    *any_tainted |= vm.taint_mode != 0 && vm.is_value_tainted(a);
                     if vm.heap.rc_of(id) == 1 {
                         let mut r = 0;
                         let caps = if let Some(HeapObj::Str(ref mut s)) = vm.heap.get_mut(id) {
@@ -10508,7 +10518,7 @@ fn chop_one_slot_cold(vm: &mut Vm, slot: Value, last_ch: &mut String, last_taint
     }
     if let Some(c) = pop_perl_char_cold(&mut s) {
         *last_ch = c;
-        *last_tainted = was_tainted;
+        *last_tainted |= was_tainted;
         let mut nv = if was_utf8 {
             let sid = vm.heap.alloc(HeapObj::Str(s));
             let v = Value::from_heap(sid);
@@ -10527,7 +10537,7 @@ fn chop_one_slot_cold(vm: &mut Vm, slot: Value, last_ch: &mut String, last_taint
         wres?;
     } else {
         last_ch.clear();
-        *last_tainted = was_tainted;
+        *last_tainted |= was_tainted;
         if is_tied {
             let nv = vm.heap.alloc_str(String::new());
             let wres = vm.write_lvalue_target(slot, nv);
@@ -10568,7 +10578,7 @@ fn chop_array_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &m
             } else {
                 last_ch.clear();
             }
-            *last_tainted = was_tainted;
+            *last_tainted |= was_tainted;
             let mut nv = vm.heap.alloc_str(s);
             if was_utf8 {
                 crate::stdlib::mark_utf8_str_val(vm, nv);
@@ -10609,7 +10619,7 @@ fn chop_array_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &m
         };
         if let Some(c) = pop_perl_char_cold(&mut s) {
             *last_ch = c;
-            *last_tainted = was_tainted;
+            *last_tainted |= was_tainted;
             let mut nv = if was_utf8 {
                 let sid = vm.heap.alloc(HeapObj::Str(s));
                 let v = Value::from_heap(sid);
@@ -10626,7 +10636,7 @@ fn chop_array_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &m
             new_elems.push(nv);
         } else {
             last_ch.clear();
-            *last_tainted = was_tainted;
+            *last_tainted |= was_tainted;
             vm.heap.retain(el);
             new_elems.push(el);
         }
@@ -10673,7 +10683,7 @@ fn chop_hash_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &mu
             } else {
                 last_ch.clear();
             }
-            *last_tainted = was_tainted;
+            *last_tainted |= was_tainted;
             let mut nv = vm.heap.alloc_str(s);
             if was_utf8 {
                 crate::stdlib::mark_utf8_str_val(vm, nv);
@@ -10717,7 +10727,7 @@ fn chop_hash_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &mu
         };
         if let Some(c) = pop_perl_char_cold(&mut s) {
             *last_ch = c;
-            *last_tainted = was_tainted;
+            *last_tainted |= was_tainted;
             let mut nv = if was_utf8 {
                 let sid = vm.heap.alloc(HeapObj::Str(s));
                 let val = Value::from_heap(sid);
@@ -10742,7 +10752,7 @@ fn chop_hash_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &mu
             }
         } else {
             last_ch.clear();
-            *last_tainted = was_tainted;
+            *last_tainted |= was_tainted;
         }
     }
     Ok(())
@@ -10803,7 +10813,7 @@ fn builtin_chop_impl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         }
                     }
                     Some(HeapObj::Str(_)) => {
-                        last_tainted = vm.taint_mode != 0 && vm.is_value_tainted(a);
+                        last_tainted |= vm.taint_mode != 0 && vm.is_value_tainted(a);
                         if let Some(HeapObj::Str(ref mut existing)) = vm.heap.get_mut(id) {
                             if let Some(c) = pop_perl_char_cold(existing) {
                                 last_ch = c;

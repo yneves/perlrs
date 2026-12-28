@@ -7686,6 +7686,12 @@ fn taint_op_dst_if_inputs_tainted_cold(vm: &Vm, base: usize, op: Op) -> Option<R
         | Op::Mul { dst, a, b }
         | Op::Div { dst, a, b }
         | Op::Mod { dst, a, b }
+        | Op::AddInt { dst, a, b }
+        | Op::SubInt { dst, a, b }
+        | Op::MulInt { dst, a, b }
+        | Op::DivInt { dst, a, b }
+        | Op::ModInt { dst, a, b }
+        | Op::ConcatBytes { dst, a, b }
         | Op::Pow { dst, a, b }
         | Op::Shl { dst, a, b }
         | Op::Shr { dst, a, b }
@@ -7712,6 +7718,8 @@ fn taint_op_dst_if_inputs_tainted_cold(vm: &Vm, base: usize, op: Op) -> Option<R
         Op::AddImm { dst, src, .. }
         | Op::ModImm { dst, src, .. }
         | Op::Neg { dst, src }
+        | Op::NegInt { dst, src }
+        | Op::Pos { dst, src }
         | Op::BitNot { dst, src }
         | Op::BitNotInt { dst, src }
         | Op::BitNotNum { dst, src }
@@ -7745,7 +7753,7 @@ fn taint_op_dst_if_inputs_tainted_cold(vm: &Vm, base: usize, op: Op) -> Option<R
                 });
             if is_external_io { Some(dst) } else { None }
         }
-        Op::Inc { reg } | Op::Dec { reg } => {
+        Op::Inc { reg } | Op::Dec { reg } | Op::ForIntStep { idx: reg, .. } => {
             if vm.is_value_tainted(vm.reg_at(base + reg as usize)) {
                 Some(reg)
             } else {
