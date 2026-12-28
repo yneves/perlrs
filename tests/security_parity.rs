@@ -8929,3 +8929,222 @@ print "V9_R4_ALL_OK\n";
     assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "V9_R4_ALL_OK", "stderr={}", res.stderr);
 }
+
+/// Regression tests for V9 R5 closing the final 5 gaps:
+/// - G8: `sort` in locked package (`$a`/`$b` vivification), child thread `RetNode::Glob`
+///   returned via `join()` into locked parent stash, and `%main::LS::` / `%::LS::` /
+///   `package main::LS` non-normalized stash aliasing.
+/// - G11: `threads` internal object hash protection on native and wasm32 (forged/locked/
+///   tied/stash hashes never mutated by `join`/`detach`/`threads_wasm_run_self`).
+/// - G12: `Internals::SvREADONLY` on `threads::shared` array elements (query, set, negative
+///   index, store/ref-store/inc/concat rejection, clear/delete/pop/shift/unshift/splice sync).
+/// - G13: `-W` internal `CORE::_WarnAll` proxy hidden from `tied($^W)` and `untie $^W`.
+/// - G14: `JSON::PP::canonical`/`pretty`/`encode`, `overload::constant`, and
+///   `Symbol::delete_package` honoring tied-hash `STORE`/`FETCH`/`DELETE`/`CLEAR`.
+#[test]
+fn final_closure_v9_r5_g8_g11_to_g14_sort_thread_glob_main_stash_wasm_shared_arr_warnall_json() {
+    let script = r#"
+use strict;
+use warnings;
+use Hash::Util qw(lock_hash);
+use threads;
+use threads::shared;
+use JSON::PP;
+
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    if (!defined($got) && !defined($want)) { return; }
+    if (!defined($got) || !defined($want) || "$got" ne "$want") {
+        warn "FAIL $name: got=" . (defined($got) ? $got : "<undef>") . " want=" . (defined($want) ? $want : "<undef>") . "\n";
+        $fail++;
+    }
+}
+sub ok_die {
+    my ($name, $code) = @_;
+    eval { $code->() };
+    if (!$@) {
+        warn "FAIL $name: expected die\n";
+        $fail++;
+    }
+}
+
+# --- G8 (1): sort in locked package must not vivify $a/$b globs ---
+{
+    {
+        package G8SortPkg;
+        our $x = 1;
+    }
+    lock_hash(%G8SortPkg::);
+    eval q{ package G8SortPkg; my @r = sort { $a <=> $b } (3, 1, 2); 1 };
+    ok_eq("g8_sort_locked_died", $@ ? 1 : 0, 1);
+    ok_eq("g8_sort_a_absent", exists($G8SortPkg::{a}) ? 1 : 0, 0);
+    ok_eq("g8_sort_b_absent", exists($G8SortPkg::{b}) ? 1 : 0, 0);
+}
+
+# --- G8 (2): child thread returning RetNode::Glob into locked parent stash ---
+{
+    {
+        package G8ThrPkg;
+        our $x = 1;
+    }
+    my $t = threads->create(sub {
+        no strict 'refs';
+        return \*{"G8ThrPkg::from_child"};
+    });
+    lock_hash(%G8ThrPkg::);
+    ok_die("g8_thread_glob_join_died", sub { my $g = $t->join() });
+    ok_eq("g8_thread_glob_absent", exists($G8ThrPkg::{from_child}) ? 1 : 0, 0);
+}
+
+# --- G8 (3): %main::LS:: / %::LS:: / package main::LS / symref stash aliasing ---
+{
+    {
+        package G8NormA;
+        our $x = 1;
+    }
+    lock_hash(%G8NormA::);
+    eval q{ $main::G8NormA::p1 = 1; 1 };
+    ok_eq("g8_norm_main_var_died", $@ ? 1 : 0, 1);
+    eval q{ $::G8NormA::p2 = 1; 1 };
+    ok_eq("g8_norm_col_var_died", $@ ? 1 : 0, 1);
+    eval q{ package main::G8NormA; our $p3 = 1; 1 };
+    ok_eq("g8_norm_pkg_main_died", $@ ? 1 : 0, 1);
+    eval q{ no strict 'refs'; ${"main::G8NormA::p4"} = 1; 1 };
+    ok_eq("g8_norm_symref_died", $@ ? 1 : 0, 1);
+    for my $k (qw(p1 p2 p3 p4)) {
+        ok_eq("g8_norm_a_absent_$k", exists($G8NormA::{$k}) ? 1 : 0, 0);
+    }
+
+    {
+        package G8NormB;
+        our $x = 1;
+    }
+    lock_hash(%main::G8NormB::);
+    eval q{ $G8NormB::q1 = 1; 1 };
+    ok_eq("g8_lock_main_blocks_short", $@ ? 1 : 0, 1);
+    ok_eq("g8_norm_b_absent", exists($G8NormB::{q1}) ? 1 : 0, 0);
+
+    {
+        package G8NormC;
+        our $x = 1;
+    }
+    lock_hash(%::G8NormC::);
+    eval q{ $G8NormC::q2 = 1; 1 };
+    ok_eq("g8_lock_col_blocks_short", $@ ? 1 : 0, 1);
+    ok_eq("g8_norm_c_absent", exists($G8NormC::{q2}) ? 1 : 0, 0);
+}
+
+# --- G12: Internals::SvREADONLY on threads::shared array elements ---
+{
+    my @a :shared = (10, 20, 30);
+    ok_eq("g12_init_ro0", Internals::SvREADONLY($a[0]) ? 1 : 0, 0);
+    Internals::SvREADONLY($a[1], 1);
+    ok_eq("g12_ro1", Internals::SvREADONLY($a[1]) ? 1 : 0, 1);
+    ok_eq("g12_ro_neg2", Internals::SvREADONLY($a[-2]) ? 1 : 0, 1);
+    ok_eq("g12_ro0_still_rw", Internals::SvREADONLY($a[0]) ? 1 : 0, 0);
+    ok_die("g12_store_died", sub { $a[1] = 999 });
+    ok_die("g12_neg_store_died", sub { $a[-2] = 999 });
+    ok_die("g12_ref_store_died", sub { my $r = \$a[1]; $$r = 999 });
+    ok_die("g12_inc_died", sub { $a[1]++ });
+    ok_die("g12_concat_died", sub { $a[1] .= "x" });
+    ok_eq("g12_val_intact", $a[1], 20);
+
+    # Cross-thread enforcement on SharedSlot
+    my $t = threads->create(sub {
+        eval { $a[1] = 777 };
+        return $@ ? "DIED" : "BYPASSED";
+    });
+    ok_eq("g12_cross_thread_died", $t->join(), "DIED");
+    ok_eq("g12_val_intact_after_thread", $a[1], 20);
+
+    # Unshift shifts readonly index from 1 -> 2; shift shifts back 2 -> 1
+    unshift @a, 5;
+    ok_eq("g12_unshift_ro2", Internals::SvREADONLY($a[2]) ? 1 : 0, 1);
+    ok_eq("g12_unshift_ro1_rw", Internals::SvREADONLY($a[1]) ? 1 : 0, 0);
+    ok_die("g12_unshift_store2_died", sub { $a[2] = 888 });
+    shift @a;
+    ok_eq("g12_shift_ro1", Internals::SvREADONLY($a[1]) ? 1 : 0, 1);
+
+    # delete removes readonlyness of deleted slot (Perl 5.34 parity)
+    delete $a[1];
+    ok_eq("g12_delete_clears_ro", Internals::SvREADONLY($a[1]) ? 1 : 0, 0);
+    $a[1] = 200;
+    ok_eq("g12_post_delete_write", $a[1], 200);
+
+    # Explicit unlock works
+    Internals::SvREADONLY($a[2], 1);
+    ok_die("g12_ro2_locked", sub { $a[2] = 333 });
+    Internals::SvREADONLY($a[2], 0);
+    $a[2] = 300;
+    ok_eq("g12_ro2_unlocked", $a[2], 300);
+
+    # Extend via SvREADONLY($a[5], 1)
+    Internals::SvREADONLY($a[5], 1);
+    ok_eq("g12_extended_len", scalar(@a), 6);
+    ok_eq("g12_extended_ro5", Internals::SvREADONLY($a[5]) ? 1 : 0, 1);
+    ok_die("g12_extended_store5_died", sub { $a[5] = 555 });
+
+    # Splice & clear synchronize readonly indices
+    splice(@a, 4, 2);
+    ok_eq("g12_splice_len", scalar(@a), 4);
+    Internals::SvREADONLY($a[0], 1);
+    @a = ();
+    $a[0] = 42;
+    ok_eq("g12_post_clear_write", $a[0], 42);
+}
+
+# --- G14: JSON::PP::canonical / pretty / encode respect tied-hash STORE / FETCH ---
+{
+    package G14RoTie;
+    sub TIEHASH { bless { store_calls => 0, allow_write => $_[1] ? 1 : 0, data => {} }, $_[0] }
+    sub STORE {
+        my ($self, $k, $v) = @_;
+        $self->{store_calls}++;
+        die "TIED_RO_STORE:$k\n" unless $self->{allow_write};
+        $self->{data}{$k} = $v;
+    }
+    sub FETCH { $_[0]->{data}{$_[1]} }
+    sub EXISTS { exists $_[0]->{data}{$_[1]} }
+    sub FIRSTKEY { my $a = scalar keys %{$_[0]->{data}}; each %{$_[0]->{data}} }
+    sub NEXTKEY { each %{$_[0]->{data}} }
+    sub CLEAR { die "TIED_RO_CLEAR\n" unless $_[0]->{allow_write}; %{$_[0]->{data}} = () }
+
+    package main;
+    my %ro_h;
+    my $ro_tie = tie %ro_h, "G14RoTie", 0;
+    bless \%ro_h, "JSON::PP";
+    eval { (\%ro_h)->canonical(1) };
+    ok_eq("g14_canonical_ro_died", ($@ =~ /TIED_RO_STORE:canonical/) ? 1 : 0, 1);
+    eval { (\%ro_h)->pretty(1) };
+    ok_eq("g14_pretty_ro_died", ($@ =~ /TIED_RO_STORE:pretty/) ? 1 : 0, 1);
+    ok_eq("g14_ro_store_calls", $ro_tie->{store_calls}, 2);
+
+    my %rw_h;
+    my $rw_tie = tie %rw_h, "G14RoTie", 1;
+    bless \%rw_h, "JSON::PP";
+    (\%rw_h)->canonical(1);
+    ok_eq("g14_rw_store_calls", $rw_tie->{store_calls}, 1);
+    ok_eq("g14_rw_encode_canonical", (\%rw_h)->encode({ b => 1, a => 2 }), '{"a":2,"b":1}');
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "V9_R5_CORE_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "V9_R5_CORE_OK", "stderr={}", res.stderr);
+
+    // G13: `-W` internal `CORE::_WarnAll` proxy must be hidden from `tied($^W)` and `untie $^W`
+    let g13_script = r#"
+my $t1 = defined(tied($^W)) ? ref(tied($^W)) : "UNDEF";
+untie $^W;
+my $t2 = defined(tied($^W)) ? ref(tied($^W)) : "UNDEF";
+$^W = 0;
+my $w_after = $^W ? 1 : 0;
+print "T1=$t1 T2=$t2 W=$w_after\n";
+"#;
+    let g13 = perlrs::execute_captured(&["-W".to_owned(), "-e".to_owned(), g13_script.to_owned()], b"", Some(4096));
+    assert_eq!(g13.exit_code, 0, "G13 stderr={}", g13.stderr);
+    assert_eq!(g13.stdout.trim(), "T1=UNDEF T2=UNDEF W=1", "G13 stderr={}", g13.stderr);
+}

@@ -78,6 +78,9 @@ pub fn ensure_hooks() {
         shared_check_hash_write_allowed,
         shared_check_hash_delete_allowed,
         shared_check_hash_clear_allowed,
+        shared_array_len,
+        shared_sync_array_readonly_elem,
+        shared_is_array_elem_readonly,
     });
 }
 
@@ -93,6 +96,8 @@ const EXT_KEY_CHARNAMES_CACHE: &str = "stdlib.charnames_cache";
 const EXT_KEY_THREAD_SNAPS: &str = "stdlib.thread_snaps";
 const EXT_KEY_THREAD_LOCK_STACK: &str = "stdlib.thread_lock_stack";
 const EXT_KEY_THREAD_TID_STACK: &str = "stdlib.thread_tid_stack";
+#[cfg(target_arch = "wasm32")]
+const EXT_KEY_WASM_THREAD_HIDS: &str = "stdlib.wasm_thread_hids";
 const EXT_KEY_THREADS_INTERNAL_GLOBS: &str = "stdlib.threads_internal_globs";
 const EXT_KEY_FILTER_UTIL_STREAMS: &str = "stdlib.filter_util_streams";
 const EXT_KEY_THREAD_RUNTIME: &str = "stdlib.thread_runtime";
@@ -4368,13 +4373,22 @@ fn json_chain_canonical(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
                 return Err(vm.err_at("Modification of a read-only value attempted"));
             }
             vm.check_hash_write_allowed(id, "canonical")?;
-            let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(id) {
-                m.insert("canonical".to_owned(), Value::from_bool(flag))
+            if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
+                let kv = vm.heap.alloc_str_val("canonical");
+                let res = call_tied_inc_method(vm, tie_obj, "STORE", &[kv, Value::from_bool(flag)]);
+                vm.heap.release(kv);
+                if let Some(rv) = res? {
+                    vm.heap.release(rv);
+                }
             } else {
-                None
-            };
-            if let Some(ov) = old {
-                vm.heap.release(ov);
+                let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(id) {
+                    m.insert("canonical".to_owned(), Value::from_bool(flag))
+                } else {
+                    None
+                };
+                if let Some(ov) = old {
+                    vm.heap.release(ov);
+                }
             }
         }
     }
@@ -4391,13 +4405,22 @@ fn json_chain_pretty(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
                 return Err(vm.err_at("Modification of a read-only value attempted"));
             }
             vm.check_hash_write_allowed(id, "pretty")?;
-            let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(id) {
-                m.insert("pretty".to_owned(), Value::from_bool(flag))
+            if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
+                let kv = vm.heap.alloc_str_val("pretty");
+                let res = call_tied_inc_method(vm, tie_obj, "STORE", &[kv, Value::from_bool(flag)]);
+                vm.heap.release(kv);
+                if let Some(rv) = res? {
+                    vm.heap.release(rv);
+                }
             } else {
-                None
-            };
-            if let Some(ov) = old {
-                vm.heap.release(ov);
+                let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(id) {
+                    m.insert("pretty".to_owned(), Value::from_bool(flag))
+                } else {
+                    None
+                };
+                if let Some(ov) = old {
+                    vm.heap.release(ov);
+                }
             }
         }
     }
@@ -4417,11 +4440,39 @@ fn json_obj_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
     let self_v = args.first().copied().unwrap_or(Value::UNDEF);
     let val = args.get(1).copied().unwrap_or(Value::UNDEF);
     let (canonical, pretty) = if let Some(id) = self_v.as_ref_target(&vm.heap) {
-        if let Some(HeapObj::Hash(m)) = vm.heap.get(id) {
-            (
-                m.get("canonical").map(|v| v.is_truthy(&vm.heap)).unwrap_or(false),
-                m.get("pretty").map(|v| v.is_truthy(&vm.heap)).unwrap_or(false),
-            )
+        if matches!(vm.heap.get(id), Some(HeapObj::Hash(_))) {
+            if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
+                let ck = vm.heap.alloc_str_val("canonical");
+                let cres = call_tied_inc_method(vm, tie_obj, "FETCH", &[ck]);
+                vm.heap.release(ck);
+                let c_flag = match cres? {
+                    Some(v) => {
+                        let b = v.is_truthy(&vm.heap);
+                        vm.heap.release(v);
+                        b
+                    }
+                    None => false,
+                };
+                let pk = vm.heap.alloc_str_val("pretty");
+                let pres = call_tied_inc_method(vm, tie_obj, "FETCH", &[pk]);
+                vm.heap.release(pk);
+                let p_flag = match pres? {
+                    Some(v) => {
+                        let b = v.is_truthy(&vm.heap);
+                        vm.heap.release(v);
+                        b
+                    }
+                    None => false,
+                };
+                (c_flag, p_flag)
+            } else if let Some(HeapObj::Hash(m)) = vm.heap.get(id) {
+                (
+                    m.get("canonical").map(|v| v.is_truthy(&vm.heap)).unwrap_or(false),
+                    m.get("pretty").map(|v| v.is_truthy(&vm.heap)).unwrap_or(false),
+                )
+            } else {
+                (false, false)
+            }
         } else {
             (false, false)
         }
@@ -6886,6 +6937,12 @@ fn sym_delete_package(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
         }
     }
     for hid in target_hids {
+        if let Some(tie_obj) = vm.tied_hashes.get_live(hid, &vm.heap) {
+            if let Some(rv) = call_tied_inc_method(vm, tie_obj, "CLEAR", &[])? {
+                vm.heap.release(rv);
+            }
+            continue;
+        }
         let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
             Some(std::mem::replace(m.as_mut(), PerlHash::new()))
         } else {
@@ -11098,21 +11155,14 @@ fn charnames_string_vianame(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
 
 #[cold]
 #[inline(never)]
-fn warn_all_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    if let Some(&self_val) = args.first() {
-        if let Some(tid) = self_val.as_ref_target(&vm.heap) {
-            let v = vm.heap.cell_get(tid);
-            vm.heap.retain(v);
-            return Ok(v);
-        }
-    }
+fn warn_all_fetch(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     Ok(Value::ONE)
 }
 
 #[cold]
 #[inline(never)]
 fn warn_all_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    if let (Some(&self_val), Some(&new_val)) = (args.first(), args.get(1)) {
+    if let (Some(&self_val), Some(&_new_val)) = (args.first(), args.get(1)) {
         if let Some(tid) = self_val.as_ref_target(&vm.heap) {
             let is_warn_all = vm
                 .heap
@@ -11122,7 +11172,7 @@ fn warn_all_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
             if !is_warn_all || vm.is_readonly(tid) {
                 return Err(vm.err_at("Modification of a read-only value attempted"));
             }
-            vm.heap.cell_set(tid, new_val);
+            vm.heap.cell_set(tid, Value::ONE);
         }
     }
     // Keep underlying `$^W` raw ScalarCell truthy so VM/builtin runtime warning checks
@@ -11150,6 +11200,9 @@ pub(crate) fn install_warnings_all_guard(vm: &mut Vm) {
     };
     let proxy_cell = vm.heap.alloc_cell(Value::ONE);
     vm.heap.set_blessed(proxy_cell, Some(pkg));
+    let proxy_gen = vm.heap.gen_of(proxy_cell);
+    *vm.ext_state_mut::<Option<(GcId, u32)>>(perlrs_vm::stdlib::EXT_KEY_WARN_ALL_PROXY) =
+        Some((proxy_cell, proxy_gen));
     let proxy_ref = vm.heap.alloc_ref(proxy_cell);
     vm.heap.release_id(proxy_cell);
     if let Some(old) = vm.tied_scalars.insert_live(cid, proxy_ref, &vm.heap) {
@@ -12511,6 +12564,7 @@ struct SharedSlot {
     readonly: std::sync::atomic::AtomicBool,
     hash_restricted: Mutex<Option<HashSet<String>>>,
     hash_readonly_keys: Mutex<HashSet<String>>,
+    array_readonly_elems: Mutex<HashSet<usize>>,
     lock_mu: Mutex<SharedLockState>,
     #[cfg(not(target_arch = "wasm32"))]
     lock_cv: Condvar,
@@ -12530,6 +12584,7 @@ impl SharedSlot {
             readonly: std::sync::atomic::AtomicBool::new(false),
             hash_restricted: Mutex::new(None),
             hash_readonly_keys: Mutex::new(HashSet::default()),
+            array_readonly_elems: Mutex::new(HashSet::default()),
             lock_mu: Mutex::new(SharedLockState {
                 owner_tid: None,
                 depth: 0,
@@ -13090,6 +13145,73 @@ pub(crate) fn shared_is_hash_key_readonly(vm: &Vm, hid: GcId, key: &str) -> bool
 
 #[cold]
 #[inline(never)]
+pub(crate) fn shared_array_len(vm: &Vm, aid: GcId) -> Option<usize> {
+    let slot = shared_slot_of_gc_id(vm, aid)?;
+    let d = slot.data.lock().unwrap_or_else(|e| e.into_inner());
+    match &*d {
+        SharedSlotData::Array(v) => Some(v.len()),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn shared_sync_array_readonly_elem(
+    vm: &mut Vm,
+    aid: GcId,
+    idx: usize,
+    want_ro: bool,
+) -> VmResult<()> {
+    let Some(slot) = shared_slot_of_gc_id(vm, aid) else {
+        return Ok(());
+    };
+    if want_ro {
+        {
+            let mut d = slot.data.lock().unwrap_or_else(|e| e.into_inner());
+            if let SharedSlotData::Array(ref mut v) = *d {
+                if idx >= v.len() {
+                    if slot.readonly.load(Ordering::Acquire) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
+                    let new_len = idx
+                        .checked_add(1)
+                        .ok_or_else(|| "Out of memory during shared array extend\n".to_owned())?;
+                    vm.check_arr_budget(new_len)?;
+                    let add = new_len - v.len();
+                    v.try_reserve(add)
+                        .map_err(|_| "Out of memory during shared array extend\n".to_owned())?;
+                    v.resize(new_len, SharedVal::Undef);
+                }
+            }
+        }
+        slot.array_readonly_elems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(idx);
+    } else {
+        slot.array_readonly_elems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&idx);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn shared_is_array_elem_readonly(vm: &Vm, aid: GcId, idx: usize) -> bool {
+    shared_slot_of_gc_id(vm, aid).is_some_and(|slot| {
+        slot.readonly.load(Ordering::Acquire)
+            || slot
+                .array_readonly_elems
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&idx)
+    })
+}
+
+#[cold]
+#[inline(never)]
 fn shared_slot_check_hash_read(vm: &Vm, slot: &SharedSlot, key: &str) -> VmResult<()> {
     if slot.readonly.load(Ordering::Acquire) {
         let exists = {
@@ -13641,6 +13763,14 @@ fn ts_proxy_array_store(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
                 return Err(vm.err_at_cur("Modification of non-creatable array value attempted"));
             }
             let u = resolved as usize;
+            if slot
+                .array_readonly_elems
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&u)
+            {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             if u >= v.len() {
                 let new_len = u
                     .checked_add(1)
@@ -13694,6 +13824,10 @@ fn ts_proxy_array_storesize(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
                     .map_err(|_| "Out of memory during shared array resize\n".to_owned())?;
             }
             v.resize(sz, SharedVal::Undef);
+            slot.array_readonly_elems
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|&i| i < sz);
         }
     }
     Ok(Value::from_i48_unchecked(sz as i64))
@@ -13743,6 +13877,10 @@ fn ts_proxy_array_delete(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
                 if resolved >= 0 && (resolved as usize) < v.len() {
                     let u = resolved as usize;
                     let prev = std::mem::replace(&mut v[u], SharedVal::Undef);
+                    slot.array_readonly_elems
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&u);
                     if u + 1 == v.len() {
                         v.pop();
                     }
@@ -13767,6 +13905,10 @@ fn ts_proxy_array_clear(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
         let mut d = slot.data.lock().unwrap_or_else(|e| e.into_inner());
         if let SharedSlotData::Array(ref mut v) = *d {
             v.clear();
+            slot.array_readonly_elems
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
     }
     Ok(Value::UNDEF)
@@ -13809,7 +13951,15 @@ fn ts_proxy_array_pop(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
     let popped = {
         let mut d = slot.data.lock().unwrap_or_else(|e| e.into_inner());
         if let SharedSlotData::Array(ref mut v) = *d {
-            v.pop().unwrap_or(SharedVal::Undef)
+            let p = v.pop();
+            if p.is_some() {
+                let new_len = v.len();
+                slot.array_readonly_elems
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&new_len);
+            }
+            p.unwrap_or(SharedVal::Undef)
         } else {
             SharedVal::Undef
         }
@@ -13832,6 +13982,15 @@ fn ts_proxy_array_shift(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
             if v.is_empty() {
                 SharedVal::Undef
             } else {
+                let mut ro = slot
+                    .array_readonly_elems
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !ro.is_empty() {
+                    let shifted_ro: HashSet<usize> =
+                        ro.iter().filter_map(|&i| i.checked_sub(1)).collect();
+                    *ro = shifted_ro;
+                }
                 v.remove(0)
             }
         } else {
@@ -13857,7 +14016,19 @@ fn ts_proxy_array_unshift(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
     let len = {
         let mut d = slot.data.lock().unwrap_or_else(|e| e.into_inner());
         if let SharedSlotData::Array(ref mut v) = *d {
+            let delta = vals.len();
             v.splice(0..0, vals);
+            if delta > 0 {
+                let mut ro = slot
+                    .array_readonly_elems
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !ro.is_empty() {
+                    let shifted_ro: HashSet<usize> =
+                        ro.iter().map(|&i| i.saturating_add(delta)).collect();
+                    *ro = shifted_ro;
+                }
+            }
             v.len() as i64
         } else {
             0
@@ -13903,7 +14074,27 @@ fn ts_proxy_array_splice(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
             } else {
                 v.len()
             };
-            v.splice(start..end, repl).collect()
+            let repl_len = repl.len();
+            let removed_len = end.saturating_sub(start);
+            let out: Vec<SharedVal> = v.splice(start..end, repl).collect();
+            {
+                let mut ro = slot
+                    .array_readonly_elems
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !ro.is_empty() {
+                    let mut next_ro = HashSet::with_capacity(ro.len());
+                    for &i in ro.iter() {
+                        if i < start {
+                            next_ro.insert(i);
+                        } else if i >= end {
+                            next_ro.insert(i - removed_len + repl_len);
+                        }
+                    }
+                    *ro = next_ro;
+                }
+            }
+            out
         } else {
             Vec::new()
         }
@@ -15737,12 +15928,47 @@ fn remap_sym_in_sub(
 #[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
-fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
+fn normalize_thread_pkg_name(name: &str) -> &str {
+    let mut s = name;
+    loop {
+        if let Some(rest) = s.strip_prefix("main::") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("::") {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some(rest) = s.strip_suffix("::") {
+        s = rest;
+    }
+    if s.is_empty() {
+        "main"
+    } else {
+        s
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> VmResult<Vec<Value>> {
     if let Some(ref mut out) = vm.capture_stdout {
         out.extend_from_slice(&pkt.captured_stdout);
     }
     if let Some(ref mut err) = vm.capture_stderr {
         err.extend_from_slice(&pkt.captured_stderr);
+    }
+
+    // Pre-validate every returned glob against parent locked/restricted stashes
+    // before mutating parent heap or sub tables.
+    for node in &pkt.nodes {
+        if let RetNode::Glob { pkg_name, name } = node {
+            let norm_pkg = normalize_thread_pkg_name(pkg_name);
+            let psym = vm.intern_checked(norm_pkg)?;
+            let nsym = vm.intern_checked(name)?;
+            vm.check_stash_new_glob_allowed(psym, nsym)?;
+        }
     }
 
     // Build SymId remap table for any strings newly interned in child.
@@ -15926,7 +16152,8 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                 id
             }
             RetNode::Glob { pkg_name, name } => {
-                let psym = vm.interner.intern(pkg_name);
+                let norm_pkg = normalize_thread_pkg_name(pkg_name);
+                let psym = vm.interner.intern(norm_pkg);
                 let nsym = vm.interner.intern(name);
                 let gid = vm.get_or_create_glob(psym, nsym);
                 vm.heap.retain_id(gid);
@@ -16082,7 +16309,7 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
     for id in node_ids {
         vm.heap.release_id(id);
     }
-    roots
+    Ok(roots)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -16406,6 +16633,33 @@ fn threads_os_list_tids_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> V
 }
 
 #[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
+fn wasm_thread_hash_check_write(vm: &Vm, hid: GcId, key: &str) -> VmResult<()> {
+    if vm.is_readonly(hid)
+        || vm.is_named_capture_hash(hid)
+        || vm.stash_hashes.contains_key(&hid)
+        || vm.tied_hashes.get_live(hid, &vm.heap).is_some()
+    {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
+    vm.check_hash_write_allowed(hid, key)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
+fn wasm_thread_hash_check_delete(vm: &Vm, hid: GcId, key: &str) -> VmResult<()> {
+    if vm.is_readonly(hid)
+        || vm.is_named_capture_hash(hid)
+        || vm.stash_hashes.contains_key(&hid)
+        || vm.tied_hashes.get_live(hid, &vm.heap).is_some()
+    {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
+    vm.check_hash_delete_allowed(hid, key)
+}
+
 #[cfg(target_arch = "wasm32")]
 #[cold]
 #[inline(never)]
@@ -16413,12 +16667,34 @@ fn threads_wasm_run_self(vm: &mut Vm, self_val: Value, resumed: bool) -> VmResul
     let Some(hid) = self_val.as_ref_target(&vm.heap) else {
         return Ok(());
     };
-    let pending = match vm.heap.get(hid) {
-        Some(HeapObj::Hash(m)) => m.get_str("pending").is_some_and(|v| v.is_truthy(&vm.heap)),
-        _ => false,
+    let hgen = vm.heap.gen_of(hid);
+    let is_genuine_thread = vm
+        .ext_state::<HashSet<(GcId, u32)>>(EXT_KEY_WASM_THREAD_HIDS)
+        .is_some_and(|s| s.contains(&(hid, hgen)));
+    if !is_genuine_thread {
+        return Ok(());
+    }
+    let (pending, has_code, has_args, has_saved_curr) = match vm.heap.get(hid) {
+        Some(HeapObj::Hash(m)) => (
+            m.get_str("pending").is_some_and(|v| v.is_truthy(&vm.heap)),
+            m.contains_key("code"),
+            m.contains_key("args"),
+            m.contains_key("saved_curr"),
+        ),
+        _ => (false, false, false, false),
     };
     if !pending {
         return Ok(());
+    }
+    wasm_thread_hash_check_write(vm, hid, "pending")?;
+    if has_code {
+        wasm_thread_hash_check_delete(vm, hid, "code")?;
+    }
+    if has_args {
+        wasm_thread_hash_check_delete(vm, hid, "args")?;
+    }
+    if has_saved_curr {
+        wasm_thread_hash_check_delete(vm, hid, "saved_curr")?;
     }
     let (tid, ctx_str) = match vm.heap.get(hid) {
         Some(HeapObj::Hash(m)) => {
@@ -16518,6 +16794,13 @@ fn threads_wasm_run_self(vm: &mut Vm, self_val: Value, resumed: bool) -> VmResul
     }
 
     let res_ref = vm.heap.alloc_array_ref(res_vals);
+    if let Err(e) = wasm_thread_hash_check_write(vm, hid, "res") {
+        vm.heap.release(res_ref);
+        vm.heap.release(code_val);
+        vm.heap.release(args_ref);
+        vm.heap.release(saved_curr);
+        return Err(e);
+    }
     let old_res = match vm.heap.get_mut(hid) {
         Some(HeapObj::Hash(m)) => m.insert("res".to_owned(), res_ref),
         _ => Some(res_ref),
@@ -16528,6 +16811,14 @@ fn threads_wasm_run_self(vm: &mut Vm, self_val: Value, resumed: bool) -> VmResul
 
     if let Some(err) = err_opt {
         if err.starts_with("__THREADS_DEFER__") {
+            for k in ["code", "args", "saved_curr", "pending", "state"] {
+                if let Err(e) = wasm_thread_hash_check_write(vm, hid, k) {
+                    vm.heap.release(code_val);
+                    vm.heap.release(args_ref);
+                    vm.heap.release(saved_curr);
+                    return Err(e);
+                }
+            }
             let st_v = vm.heap.alloc_str_val("running");
             let mut to_release: Vec<Value> = Vec::new();
             if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
@@ -16565,6 +16856,12 @@ fn threads_wasm_run_self(vm: &mut Vm, self_val: Value, resumed: bool) -> VmResul
             }
             return Ok(());
         } else if err.starts_with("__THREADS_EXIT__") {
+            if let Err(e) = wasm_thread_hash_check_write(vm, hid, "err") {
+                vm.heap.release(code_val);
+                vm.heap.release(args_ref);
+                vm.heap.release(saved_curr);
+                return Err(e);
+            }
             let old_err = match vm.heap.get_mut(hid) {
                 Some(HeapObj::Hash(m)) => m.insert("err".to_owned(), Value::UNDEF),
                 _ => None,
@@ -16573,6 +16870,12 @@ fn threads_wasm_run_self(vm: &mut Vm, self_val: Value, resumed: bool) -> VmResul
                 vm.heap.release(old);
             }
         } else {
+            if let Err(e) = wasm_thread_hash_check_write(vm, hid, "err") {
+                vm.heap.release(code_val);
+                vm.heap.release(args_ref);
+                vm.heap.release(saved_curr);
+                return Err(e);
+            }
             let ev = vm.heap.alloc_str(err.clone());
             let old_err = match vm.heap.get_mut(hid) {
                 Some(HeapObj::Hash(m)) => m.insert("err".to_owned(), ev),
@@ -16587,6 +16890,7 @@ fn threads_wasm_run_self(vm: &mut Vm, self_val: Value, resumed: bool) -> VmResul
     vm.heap.release(code_val);
     vm.heap.release(args_ref);
     vm.heap.release(saved_curr);
+    wasm_thread_hash_check_write(vm, hid, "state")?;
     let jv = vm.heap.alloc_str_val("joinable");
     let old_st = match vm.heap.get_mut(hid) {
         Some(HeapObj::Hash(m)) => m.insert("state".to_owned(), jv),
@@ -16660,6 +16964,11 @@ fn threads_call_impl_wasm(
     vm.heap.release(callee);
     if impl_name == "_create_impl" {
         if let Ok(self_val) = res {
+            if let Some(hid) = self_val.as_ref_target(&vm.heap) {
+                let hgen = vm.heap.gen_of(hid);
+                vm.ext_state_mut::<HashSet<(GcId, u32)>>(EXT_KEY_WASM_THREAD_HIDS)
+                    .insert((hid, hgen));
+            }
             if let Err(e) = threads_wasm_run_self(vm, self_val, false) {
                 vm.heap.release(self_val);
                 return Err(e);
@@ -16990,7 +17299,10 @@ fn threads_join_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<
 
         if let Some(hid) = self_val.as_ref_target(&vm.heap) {
             if matches!(vm.heap.get(hid), Some(HeapObj::Hash(_))) {
-                if vm.is_named_capture_hash(hid) {
+                if vm.is_named_capture_hash(hid)
+                    || vm.stash_hashes.contains_key(&hid)
+                    || vm.tied_hashes.get_live(hid, &vm.heap).is_some()
+                {
                     return Err(vm.err_at("Modification of a read-only value attempted"));
                 }
                 vm.check_hash_write_allowed(hid, "joined")?;
@@ -17023,7 +17335,7 @@ fn threads_join_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<
         }
 
         let grafted = match outcome {
-            ThreadOutcome::Returned(ret_pkt) => graft_return_packet(vm, ret_pkt),
+            ThreadOutcome::Returned(ret_pkt) => graft_return_packet(vm, ret_pkt)?,
             ThreadOutcome::ExitedCleanly {
                 captured_stdout,
                 captured_stderr,
@@ -17091,7 +17403,10 @@ fn threads_detach_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
         if let Some(tid) = extract_thread_tid_from_obj(vm, self_val) {
             if let Some(hid) = self_val.as_ref_target(&vm.heap) {
                 if matches!(vm.heap.get(hid), Some(HeapObj::Hash(_))) {
-                    if vm.is_named_capture_hash(hid) {
+                    if vm.is_named_capture_hash(hid)
+                        || vm.stash_hashes.contains_key(&hid)
+                        || vm.tied_hashes.get_live(hid, &vm.heap).is_some()
+                    {
                         return Err(vm.err_at("Modification of a read-only value attempted"));
                     }
                     vm.check_hash_write_allowed(hid, "detached")?;
@@ -18026,15 +18341,24 @@ fn overload_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
                 }
                 vm.check_hash_write_allowed(hid, &cat)?;
                 h_bits |= bit | 0x0002_0000;
-                vm.heap.retain(handler);
-                let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
-                    m.insert(cat, handler)
+                if let Some(tie_obj) = vm.tied_hashes.get_live(hid, &vm.heap) {
+                    let kv = vm.heap.alloc_str(cat);
+                    let res = call_tied_inc_method(vm, tie_obj, "STORE", &[kv, handler]);
+                    vm.heap.release(kv);
+                    if let Some(rv) = res? {
+                        vm.heap.release(rv);
+                    }
                 } else {
-                    vm.heap.release(handler);
-                    None
-                };
-                if let Some(ov) = old {
-                    vm.heap.release(ov);
+                    vm.heap.retain(handler);
+                    let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                        m.insert(cat, handler)
+                    } else {
+                        vm.heap.release(handler);
+                        None
+                    };
+                    if let Some(ov) = old {
+                        vm.heap.release(ov);
+                    }
                 }
             }
         }
@@ -18076,13 +18400,22 @@ fn overload_remove_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
             }
             vm.check_hash_delete_allowed(hid, &cat)?;
             h_bits &= !bit;
-            let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
-                m.remove(&cat)
+            if let Some(tie_obj) = vm.tied_hashes.get_live(hid, &vm.heap) {
+                let kv = vm.heap.alloc_str(cat);
+                let res = call_tied_inc_method(vm, tie_obj, "DELETE", &[kv]);
+                vm.heap.release(kv);
+                if let Some(rv) = res? {
+                    vm.heap.release(rv);
+                }
             } else {
-                None
-            };
-            if let Some(ov) = old {
-                vm.heap.release(ov);
+                let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                    m.remove(&cat)
+                } else {
+                    None
+                };
+                if let Some(ov) = old {
+                    vm.heap.release(ov);
+                }
             }
         }
     }

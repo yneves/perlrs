@@ -35,6 +35,9 @@ pub struct StdlibHooks {
     pub shared_check_hash_write_allowed: fn(&Vm, GcId, &str) -> VmResult<()>,
     pub shared_check_hash_delete_allowed: fn(&Vm, GcId, &str) -> VmResult<()>,
     pub shared_check_hash_clear_allowed: fn(&Vm, GcId) -> VmResult<()>,
+    pub shared_array_len: fn(&Vm, GcId) -> Option<usize>,
+    pub shared_sync_array_readonly_elem: fn(&mut Vm, GcId, usize, bool) -> VmResult<()>,
+    pub shared_is_array_elem_readonly: fn(&Vm, GcId, usize) -> bool,
 }
 
 static HOOKS: OnceLock<StdlibHooks> = OnceLock::new();
@@ -190,8 +193,13 @@ pub const EXT_KEY_SHARED_PROXY_CAPS: &str = "ts_proxy_caps";
 pub type SharedProxyCapMap =
     std::collections::HashMap<(crate::gc::GcId, u32), (u64, u8, crate::gc::GcId)>;
 
+/// Extension-state key storing the internal `-W` (`CORE::_WarnAll`) proxy cell so it
+/// stays hidden from Perl's `tied()` / `untie()` builtins.
+pub const EXT_KEY_WARN_ALL_PROXY: &str = "core_warn_all_proxy";
+
 /// Returns true if `tie_obj` is a genuine internal `threads::shared` proxy
-/// (`_Scalar`/`_Array`/`_Hash`) that must be hidden from Perl's `tied()` / `untie()` builtins.
+/// (`_Scalar`/`_Array`/`_Hash`) or the `-W` `CORE::_WarnAll` guard proxy
+/// that must be hidden from Perl's `tied()` / `untie()` builtins.
 #[cold]
 #[inline(never)]
 pub fn is_internal_shared_proxy(vm: &Vm, tie_obj: Value) -> bool {
@@ -199,6 +207,13 @@ pub fn is_internal_shared_proxy(vm: &Vm, tie_obj: Value) -> bool {
         return false;
     };
     let pgen = vm.heap.gen_of(pid);
+    if vm
+        .ext_state::<Option<(crate::gc::GcId, u32)>>(EXT_KEY_WARN_ALL_PROXY)
+        .and_then(|opt| *opt)
+        .is_some_and(|(wid, wgen)| wid == pid && wgen == pgen)
+    {
+        return true;
+    }
     vm.ext_state::<SharedProxyCapMap>(EXT_KEY_SHARED_PROXY_CAPS)
         .is_some_and(|m| m.contains_key(&(pid, pgen)))
 }
@@ -243,6 +258,38 @@ pub fn shared_hash_contains_key(vm: &Vm, hid: GcId, key: &str) -> Option<bool> {
 pub fn shared_sync_hash_readonly_key(vm: &Vm, hid: GcId, key: &str, want_ro: bool) {
     if let Some(h) = HOOKS.get() {
         (h.shared_sync_hash_readonly_key)(vm, hid, key, want_ro);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_array_len(vm: &Vm, aid: GcId) -> Option<usize> {
+    match HOOKS.get() {
+        Some(h) => (h.shared_array_len)(vm, aid),
+        None => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_sync_array_readonly_elem(
+    vm: &mut Vm,
+    aid: GcId,
+    idx: usize,
+    want_ro: bool,
+) -> VmResult<()> {
+    match HOOKS.get() {
+        Some(h) => (h.shared_sync_array_readonly_elem)(vm, aid, idx, want_ro),
+        None => Ok(()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_is_array_elem_readonly(vm: &Vm, aid: GcId, idx: usize) -> bool {
+    match HOOKS.get() {
+        Some(h) => (h.shared_is_array_elem_readonly)(vm, aid, idx),
+        None => false,
     }
 }
 

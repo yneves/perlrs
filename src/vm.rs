@@ -2503,8 +2503,18 @@ impl Vm {
         if let Some(hid) = self.get_global_hash_opt(pkg, SymId::EMPTY) {
             self.check_hash_write_allowed(hid, key)?;
         }
+        let norm_pkg = normalize_symref_pkg(self.interner.resolve(pkg));
+        if let Some(norm_sym) = self.interner.get(norm_pkg) {
+            if norm_sym != pkg {
+                if let Some(hid) = self.get_global_hash_opt(norm_sym, SymId::EMPTY) {
+                    self.check_hash_write_allowed(hid, key)?;
+                }
+            }
+        }
         for (&hid, &(spkg, gen)) in &self.stash_hashes {
-            if spkg == pkg && self.heap.is_alive_gen(hid, gen) {
+            if (spkg == pkg || normalize_symref_pkg(self.interner.resolve(spkg)) == norm_pkg)
+                && self.heap.is_alive_gen(hid, gen)
+            {
                 self.check_hash_write_allowed(hid, key)?;
             }
         }
@@ -2521,10 +2531,10 @@ impl Vm {
         {
             return Ok(());
         }
-        if pkg == SymId::MAIN {
+        let full = normalize_symref_pkg(self.interner.resolve(pkg)).to_owned();
+        if full == "main" {
             return Ok(());
         }
-        let full = self.interner.resolve(pkg).to_owned();
         let mut cur: &str = &full;
         while let Some(pos) = cur.rfind("::") {
             let parent_str = if pos == 0 { "main" } else { &cur[..pos] };
@@ -2595,6 +2605,12 @@ impl Vm {
         if name == SymId::EMPTY || self.stashes.contains_key(&(pkg, name)) {
             return Ok(());
         }
+        let norm_pkg = normalize_symref_pkg(self.interner.resolve(pkg));
+        if let Some(norm_sym) = self.interner.get(norm_pkg) {
+            if self.stashes.contains_key(&(norm_sym, name)) {
+                return Ok(());
+            }
+        }
         let ks = self.interner.resolve(name).to_owned();
         self.check_stash_write_direct(pkg, &ks)
     }
@@ -2647,10 +2663,11 @@ impl Vm {
 
     #[inline]
     pub fn is_readonly_array_elem(&self, aid: GcId, idx: usize) -> bool {
-        !self.readonly_array_elems.is_empty()
+        (!self.readonly_array_elems.is_empty()
             && self
                 .readonly_array_elems
-                .contains(&(aid, self.heap.gen_of(aid), idx))
+                .contains(&(aid, self.heap.gen_of(aid), idx)))
+            || crate::stdlib::shared_is_array_elem_readonly(self, aid, idx)
     }
 
     #[cold]
@@ -2813,9 +2830,13 @@ impl Vm {
                 ) {
                     self.is_lvalue_slot_readonly(Value::from_heap(container))
                 } else if let Some(HeapObj::Array(arr)) = self.heap.get(container) {
+                    if crate::stdlib::shared_is_readonly(self, container) {
+                        return true;
+                    }
+                    let arr_len = crate::stdlib::shared_array_len(self, container).unwrap_or(arr.len());
                     let mut idx = key.to_i64(&self.heap);
                     if idx < 0 {
-                        idx += arr.len() as i64;
+                        idx += arr_len as i64;
                     }
                     if idx >= 0 {
                         let u = idx as usize;
@@ -10923,6 +10944,39 @@ impl Vm {
             }
             if let Some((c, key, false)) = lv_elem {
                 if matches!(vm.heap.get(c), Some(HeapObj::Array(_))) {
+                    if let Some(shared_len) = crate::stdlib::shared_array_len(vm, c) {
+                        let mut idx = key.to_i64(&vm.heap);
+                        if idx < 0 {
+                            idx += shared_len as i64;
+                        }
+                        if idx < 0 {
+                            return Err(vm.err_at(&format!(
+                                "Modification of non-creatable array value attempted, subscript {}",
+                                idx
+                            )));
+                        }
+                        let u = idx as usize;
+                        let arr_ro = vm.is_readonly(c) || crate::stdlib::shared_is_readonly(vm, c);
+                        if u >= shared_len && arr_ro {
+                            return Err(vm.err_at("Modification of a read-only value attempted"));
+                        }
+                        if let Some(&flag) = args.get(1) {
+                            let want_ro = flag.is_truthy(&vm.heap);
+                            crate::stdlib::shared_sync_array_readonly_elem(vm, c, u, want_ro)?;
+                            return Ok(if want_ro || arr_ro {
+                                Value::ONE
+                            } else {
+                                Value::FALSE
+                            });
+                        }
+                        return Ok(
+                            if arr_ro || crate::stdlib::shared_is_array_elem_readonly(vm, c, u) {
+                                Value::ONE
+                            } else {
+                                Value::FALSE
+                            },
+                        );
+                    }
                     let arr_len = match vm.heap.get(c) {
                         Some(HeapObj::Array(arr)) => arr.len(),
                         _ => 0,
@@ -25530,9 +25584,9 @@ impl Vm {
             let normalized = if ns.contains('\'') { ns.replace('\'', "::") } else { ns };
             let cur_pkg = self.frame_at(fidx).package;
             let (gpkg, gsym) = if let Some(pos) = normalized.rfind("::") {
-                let p = &normalized[..pos];
+                let p = normalize_symref_pkg(&normalized[..pos]);
                 let s = &normalized[pos + 2..];
-                (if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) }, self.interner.intern(s))
+                (if p == "main" { SymId::MAIN } else { self.interner.intern(p) }, self.interner.intern(s))
             } else {
                 (cur_pkg, self.interner.intern(&normalized))
             };
@@ -25967,9 +26021,9 @@ impl Vm {
             return Err(self.err_at_cur_parts("Can't use string (\"", &ns, "\") as an ARRAY ref while \"strict refs\" in use"));
         }
         let (gpkg, gsym) = if let Some(pos) = ns.rfind("::") {
-            let p = &ns[..pos];
+            let p = normalize_symref_pkg(&ns[..pos]);
             let s = &ns[pos + 2..];
-            (if p.is_empty() { SymId::MAIN } else { self.intern_checked(p)? }, self.intern_checked(s)?)
+            (if p == "main" { SymId::MAIN } else { self.intern_checked(p)? }, self.intern_checked(s)?)
         } else {
             let cur_pkg = self.frames.last().map(|f| f.package).unwrap_or(SymId::MAIN);
             (cur_pkg, self.intern_checked(&ns)?)
@@ -26352,10 +26406,10 @@ impl Vm {
             return Err(self.err_strict_ref(&ns, "HASH"));
         }
         let (gpkg, gsym) = if let Some(pos) = ns.rfind("::") {
-            let p = &ns[..pos];
+            let p = normalize_symref_pkg(&ns[..pos]);
             let s = &ns[pos + 2..];
             (
-                if p.is_empty() { SymId::MAIN } else { self.intern_checked(p)? },
+                if p == "main" { SymId::MAIN } else { self.intern_checked(p)? },
                 self.intern_checked(s)?,
             )
         } else {
@@ -28182,10 +28236,10 @@ impl Vm {
         let normalized = if ns.contains('\'') { ns.replace('\'', "::") } else { ns.to_owned() };
         let cur_pkg = self.current_package();
         let (gpkg, gsym) = if let Some(pos) = normalized.rfind("::") {
-            let p = &normalized[..pos];
+            let p = normalize_symref_pkg(&normalized[..pos]);
             let s = &normalized[pos + 2..];
             (
-                if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) },
+                if p == "main" { SymId::MAIN } else { self.interner.intern(p) },
                 self.interner.intern(s),
             )
         } else {
@@ -30893,10 +30947,10 @@ impl Vm {
                 let normalized = if ns.contains('\'') { ns.replace('\'', "::") } else { ns };
                 let cur_pkg = self.current_package();
                 let (gpkg, gsym) = if let Some(pos) = normalized.rfind("::") {
-                    let p = &normalized[..pos];
+                    let p = normalize_symref_pkg(&normalized[..pos]);
                     let s = &normalized[pos + 2..];
                     (
-                        if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) },
+                        if p == "main" { SymId::MAIN } else { self.interner.intern(p) },
                         self.interner.intern(s),
                     )
                 } else {
@@ -33969,6 +34023,15 @@ impl Vm {
                 }
             });
         } else {
+            if let Err(e) = self
+                .check_stash_new_glob_allowed(caller_pkg, SymId::A)
+                .and_then(|()| self.check_stash_new_glob_allowed(caller_pkg, SymId::B))
+            {
+                for v in items {
+                    self.heap.release(v);
+                }
+                return Err(e);
+            }
             let a_gid = self.get_or_create_glob(caller_pkg, SymId::A);
             let b_gid = self.get_or_create_glob(caller_pkg, SymId::B);
             let orig_a_cell = self.ensure_global_scalar_cell(caller_pkg, SymId::A);
@@ -42796,6 +42859,16 @@ fn normalize_pkg_name(name: &str) -> &str {
         "main"
     } else {
         s
+    }
+}
+
+#[inline]
+fn normalize_symref_pkg(name: &str) -> &str {
+    let norm = normalize_pkg_name(name);
+    if norm.is_empty() {
+        "main"
+    } else {
+        norm
     }
 }
 

@@ -2074,13 +2074,36 @@ impl<'a> Compiler<'a> {
 
     fn split_qualified(&mut self, name: &str) -> (SymId, SymId) {
         if let Some(rest) = name.strip_prefix("::") {
-            let short = self.interner.intern(rest);
-            return (SymId::MAIN, short);
+            if !rest.contains("::") {
+                let short = self.interner.intern(rest);
+                return (SymId::MAIN, short);
+            }
         }
-        if let Some(pos) = name.rfind("::") {
-            let pkg_str = &name[..pos];
+        let split_pos = if name.ends_with(":::") {
+            Some(name.len() - 3)
+        } else {
+            name.rfind("::")
+        };
+        if let Some(pos) = split_pos {
+            let mut pkg_str = &name[..pos];
             let short_str = &name[pos + 2..];
-            let pkg = self.interner.intern(pkg_str);
+            loop {
+                if let Some(rest) = pkg_str.strip_prefix("main::") {
+                    pkg_str = rest;
+                } else if let Some(rest) = pkg_str.strip_prefix("::") {
+                    pkg_str = rest;
+                } else {
+                    break;
+                }
+            }
+            while let Some(rest) = pkg_str.strip_suffix("::") {
+                pkg_str = rest;
+            }
+            let pkg = if pkg_str.is_empty() || pkg_str == "main" {
+                SymId::MAIN
+            } else {
+                self.interner.intern(pkg_str)
+            };
             let short = self.interner.intern(short_str);
             (pkg, short)
         } else {
