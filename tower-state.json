@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T12:31:34.612Z",
-  "seq": 766,
-  "clearances": [],
+  "updatedAt": "2026-12-28T12:32:29.282Z",
+  "seq": 767,
+  "clearances": [
+    {
+      "id": "clr-048d7e95ed79",
+      "flightId": "g134-foreach-ro-fix",
+      "flightName": "g134-foreach-ro-fix",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-28T12:32:29.282Z",
+      "initialAcquiredAtMs": 1798461149282,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-28T12:37:29.282Z",
+      "expiresAtMs": 1798461449282,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
