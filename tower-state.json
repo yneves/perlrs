@@ -1,9 +1,33 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T08:56:02.790Z",
-  "seq": 710,
-  "clearances": [],
+  "updatedAt": "2026-12-28T08:58:01.910Z",
+  "seq": 711,
+  "clearances": [
+    {
+      "id": "clr-4f02dc3bb324",
+      "flightId": "land-final-v6-r3-g114-g116",
+      "flightName": "land-final-v6-r3-g114-g116",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/builtins.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/security_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-28T08:58:01.910Z",
+      "initialAcquiredAtMs": 1798448281910,
+      "renewCount": 0,
+      "ownerPid": 86426,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-28T09:03:01.910Z",
+      "expiresAtMs": 1798448581910,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
