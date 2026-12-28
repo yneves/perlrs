@@ -203,7 +203,7 @@ impl Utf8Fallback {
                     for i in 1..caps.len() {
                         let span = caps.get(i).map(|m| (shift + m.start(), shift + m.end()));
                         if let Some(Some(name)) = capture_names.get(i - 1) {
-                            named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
+                            named.push((name.clone(), i - 1));
                         }
                         captures.push(span);
                     }
@@ -228,7 +228,7 @@ impl Utf8Fallback {
                     for i in 1..caps.len() {
                         let span = caps.get(i).map(|m| (m.start(), m.end()));
                         if let Some(Some(name)) = capture_names.get(i - 1) {
-                            named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
+                            named.push((name.clone(), i - 1));
                         }
                         captures.push(span);
                     }
@@ -14556,7 +14556,8 @@ pub struct MatchResult {
     pub full_span: (usize, usize),
     /// 1-indexed capture group spans (`captures[0]` is `$1`).
     pub captures: Vec<Option<(usize, usize)>>,
-    pub named: Vec<(String, Option<String>)>,
+    /// `(name, capture_slot_idx)` where `capture_slot_idx` is a 0-indexed slot in `captures`.
+    pub named: Vec<(String, usize)>,
 }
 
 pub use crate::regex_vm::{
@@ -18791,7 +18792,7 @@ impl CompiledRegex {
                     for i in 1..ncaps {
                         let span = loc.get(i).map(|(cs, ce)| (start_byte + cs, start_byte + ce));
                         if let Some(Some(name)) = self.capture_names.get(i - 1) {
-                            named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
+                            named.push((name.clone(), i - 1));
                         }
                         captures.push(span);
                     }
@@ -18827,7 +18828,7 @@ impl CompiledRegex {
                     for i in 1..caps.len() {
                         let span = caps.get(i).map(|m| (m.start(), m.end()));
                         if let Some(Some(name)) = self.capture_names.get(i - 1) {
-                            named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
+                            named.push((name.clone(), i - 1));
                         }
                         captures.push(span);
                     }
@@ -19029,7 +19030,7 @@ impl CompiledRegex {
                 for i in 1..caps.len() {
                     let span = caps.get(i).map(|m| (m.start(), m.end()));
                     if let Some(Some(name)) = self.capture_names.get(i - 1) {
-                        named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
+                        named.push((name.clone(), i - 1));
                     }
                     captures.push(span);
                 }
@@ -19078,7 +19079,7 @@ impl CompiledRegex {
                 for i in 1..caps.len() {
                     let span = caps.get(i).map(|m| (m.start(), m.end()));
                     if let Some(Some(name)) = self.capture_names.get(i - 1) {
-                        named.push((name.clone(), span.map(|sp| text[sp.0..sp.1].to_owned())));
+                        named.push((name.clone(), i - 1));
                     }
                     captures.push(span);
                 }
@@ -19178,10 +19179,7 @@ impl CompiledRegex {
                             for i in 1..caps.len() {
                                 let span = caps.get(i).map(|m| (m.start(), m.end()));
                                 if let Some(Some(name)) = self.capture_names.get(i - 1) {
-                                    named.push((
-                                        name.clone(),
-                                        span.map(|sp| hay[sp.0..sp.1].to_owned()),
-                                    ));
+                                    named.push((name.clone(), i - 1));
                                 }
                                 captures.push(span);
                             }
@@ -19208,10 +19206,7 @@ impl CompiledRegex {
                             for i in 1..caps.len() {
                                 let span = caps.get(i).map(|m| (m.start(), m.end()));
                                 if let Some(Some(name)) = self.capture_names.get(i - 1) {
-                                    named.push((
-                                        name.clone(),
-                                        span.map(|sp| hay[sp.0..sp.1].to_owned()),
-                                    ));
+                                    named.push((name.clone(), i - 1));
                                 }
                                 captures.push(span);
                             }
@@ -19309,10 +19304,7 @@ impl CompiledRegex {
                             for i in 1..caps.len() {
                                 let span = caps.get(i).map(|m| (m.start(), m.end()));
                                 if let Some(Some(name)) = self.capture_names.get(i - 1) {
-                                    named.push((
-                                        name.clone(),
-                                        span.map(|sp| hay[sp.0..sp.1].to_owned()),
-                                    ));
+                                    named.push((name.clone(), i - 1));
                                 }
                                 captures.push(span);
                             }
@@ -19523,7 +19515,7 @@ impl CompiledRegex {
                     }
                 }
                 let mut seen_name_slot: Vec<(&str, usize)> = Vec::new();
-                let mut logical_named: Vec<(String, Option<String>)> = Vec::new();
+                let mut logical_named: Vec<(String, usize)> = Vec::new();
                 for (raw_idx, &log_idx) in prog.remap.iter().enumerate() {
                     if let Some(Some(name)) = prog.inner.capture_names.get(raw_idx) {
                         if log_idx < logical.len()
@@ -19532,8 +19524,7 @@ impl CompiledRegex {
                                 .any(|&(n, li)| n == name.as_str() && li == log_idx)
                         {
                             seen_name_slot.push((name.as_str(), log_idx));
-                            let val = logical[log_idx].map(|sp| text[sp.0..sp.1].to_owned());
-                            logical_named.push((name.clone(), val));
+                            logical_named.push((name.clone(), log_idx));
                         }
                     }
                 }
@@ -19586,10 +19577,21 @@ impl CompiledRegex {
                                 }
                             }
                         }
+                        let remapped_named: Vec<(String, usize)> = raw
+                            .named
+                            .into_iter()
+                            .filter_map(|(name, ri)| {
+                                prog.user_cap_map
+                                    .get(ri)
+                                    .copied()
+                                    .flatten()
+                                    .map(|ui| (name, ui))
+                            })
+                            .collect();
                         return Some(MatchResult {
                             full_span: raw.full_span,
                             captures: user_caps,
-                            named: raw.named,
+                            named: remapped_named,
                         });
                     }
                     if prog.anchored_start || raw.full_span.0 >= text.len() {

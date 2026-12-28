@@ -119,9 +119,9 @@ pub enum LocalUndo {
     ArrayElem { id: GcId, idx: usize, old: Option<Value>, orig_len: usize },
     MatchState {
         captures: CaptureBuf,
-        prematch: String,
-        match_str: String,
-        postmatch: String,
+        prematch: Option<Rc<str>>,
+        match_str: Option<Rc<str>>,
+        postmatch: Option<Rc<str>>,
         preserve_match: bool,
         starts: Vec<Option<i64>>,
         ends: Vec<Option<i64>>,
@@ -438,12 +438,23 @@ impl Default for CaptureSlot {
     }
 }
 
+#[inline]
+fn opt_rc_str(s: &str) -> Option<Rc<str>> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(Rc::from(s))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct CaptureBuf {
     pub subject: Option<Rc<str>>,
     pub slots: Vec<CaptureSlot>,
     pub len: usize,
     pub tainted: bool,
+    /// Named capture group bindings `(name, 0-indexed slot in slots)` for lazy `%+`/`%-`.
+    pub named: Option<Rc<[(String, usize)]>>,
 }
 
 impl CaptureBuf {
@@ -452,6 +463,7 @@ impl CaptureBuf {
         self.len = 0;
         self.subject = None;
         self.tainted = false;
+        self.named = None;
         for slot in &mut self.slots {
             if slot.buf.capacity() > 64 {
                 slot.buf = String::new();
@@ -466,21 +478,64 @@ impl CaptureBuf {
             self.slots.resize_with(nc, CaptureSlot::default);
         }
         self.subject = None;
+        self.named = None;
         self.len = nc;
         self.tainted = false;
     }
 
     #[inline]
-    pub fn estimated_bytes(&self) -> usize {
-        let mut total = self.subject.as_ref().map_or(0, |s| s.len()).saturating_add(
-            self.slots
-                .capacity()
-                .saturating_mul(std::mem::size_of::<CaptureSlot>()),
-        );
+    pub fn set_named(&mut self, named: Vec<(String, usize)>) {
+        self.named = if named.is_empty() {
+            None
+        } else {
+            Some(Rc::from(named))
+        };
+    }
+
+    #[inline]
+    pub fn slot_str_len(&self, idx: usize) -> usize {
+        if idx >= self.len {
+            return 0;
+        }
+        let slot = &self.slots[idx];
+        if !slot.valid || !slot.small.is_undef() {
+            return 0;
+        }
+        if slot.use_span {
+            slot.span.1.saturating_sub(slot.span.0)
+        } else {
+            slot.buf.len()
+        }
+    }
+
+    #[inline]
+    pub fn estimated_bytes_excluding_subject(&self) -> usize {
+        let mut total = self
+            .slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<CaptureSlot>());
         for slot in &self.slots {
             total = total.saturating_add(slot.buf.capacity());
         }
+        if let Some(ref named) = self.named {
+            total = total.saturating_add(
+                named
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(String, usize)>()),
+            );
+            for (name, _) in named.iter() {
+                total = total.saturating_add(name.capacity());
+            }
+        }
         total
+    }
+
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        self.subject
+            .as_ref()
+            .map_or(0, |s| s.len())
+            .saturating_add(self.estimated_bytes_excluding_subject())
     }
 
     #[inline(always)]
@@ -1210,9 +1265,9 @@ pub struct VmRareState {
     pub case_buf: Vec<(Option<CaseMode>, String)>,
     pub case_buf_bytes: usize,
     pub match_once_fired: HashSet<(SymId, usize, usize)>,
-    pub last_prematch: String,
-    pub last_postmatch: String,
-    pub last_match: String,
+    pub last_prematch: Option<Rc<str>>,
+    pub last_postmatch: Option<Rc<str>>,
+    pub last_match: Option<Rc<str>>,
     pub last_read_fh_name: Option<String>,
     pub deleted_call_bindings: HashMap<(u32, usize), GcId>,
     pub foreach_ro_restore: HashMap<GcId, (u32, u32)>,
@@ -1237,6 +1292,9 @@ pub struct Vm {
     pub sig_hash_id: GcId,
     pub plus_hash_id: GcId,
     pub minus_hash_id: GcId,
+    pub named_hashes_dirty: bool,
+    pub named_hashes_populated: bool,
+    pub caret_capture_dirty: bool,
     pub plus_arr_id: GcId,
     pub minus_arr_id: GcId,
     pub capture_arr_id: GcId,
@@ -1491,6 +1549,9 @@ impl Vm {
             sig_hash_id: GcId(u32::MAX),
             plus_hash_id: GcId(u32::MAX),
             minus_hash_id: GcId(u32::MAX),
+            named_hashes_dirty: false,
+            named_hashes_populated: false,
+            caret_capture_dirty: false,
             plus_arr_id: GcId(u32::MAX),
             minus_arr_id: GcId(u32::MAX),
             capture_arr_id: GcId(u32::MAX),
@@ -1959,8 +2020,80 @@ impl Vm {
             .capacity()
             .saturating_mul(std::mem::size_of::<LocalUndo>());
         for u in &self.local_undo {
-            if let LocalUndo::HashElem { key, .. } = u {
-                total = total.saturating_add(key.capacity());
+            match u {
+                LocalUndo::HashElem { key, .. } => {
+                    total = total.saturating_add(key.capacity());
+                }
+                LocalUndo::MatchState {
+                    captures,
+                    starts,
+                    ends,
+                    ..
+                } => {
+                    total = total
+                        .saturating_add(captures.estimated_bytes_excluding_subject())
+                        .saturating_add(
+                            starts
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<Option<i64>>()),
+                        )
+                        .saturating_add(
+                            ends.capacity()
+                                .saturating_mul(std::mem::size_of::<Option<i64>>()),
+                        );
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
+    /// Account all unique `Rc<str>` buffers held across live match state (`last_captures`,
+    /// `rare_state`) and saved `LocalUndo::MatchState` frames without double-counting shared `Rc`s.
+    #[inline]
+    pub fn match_state_rc_bytes(&self) -> usize {
+        let has_undo_match = self
+            .local_undo
+            .iter()
+            .any(|u| matches!(u, LocalUndo::MatchState { .. }));
+        let has_rare_match = self.rare_state.as_deref().is_some_and(|r| {
+            r.last_prematch.is_some() || r.last_match.is_some() || r.last_postmatch.is_some()
+        });
+        if !has_undo_match && !has_rare_match {
+            return self.last_captures.subject.as_ref().map_or(0, |s| s.len());
+        }
+        let mut seen: Vec<usize> = Vec::new();
+        let mut total = 0usize;
+        let mut add_rc = |opt: &Option<Rc<str>>| {
+            if let Some(rc) = opt {
+                let ptr = rc.as_ptr() as usize;
+                if !seen.contains(&ptr) {
+                    seen.push(ptr);
+                    total = total.saturating_add(rc.len());
+                }
+            }
+        };
+        add_rc(&self.last_captures.subject);
+        if let Some(r) = self.rare_state.as_deref() {
+            add_rc(&r.last_prematch);
+            add_rc(&r.last_match);
+            add_rc(&r.last_postmatch);
+        }
+        if has_undo_match {
+            for u in &self.local_undo {
+                if let LocalUndo::MatchState {
+                    captures,
+                    prematch,
+                    match_str,
+                    postmatch,
+                    ..
+                } = u
+                {
+                    add_rc(&captures.subject);
+                    add_rc(prematch);
+                    add_rc(match_str);
+                    add_rc(postmatch);
+                }
             }
         }
         total
@@ -1982,7 +2115,8 @@ impl Vm {
             .saturating_add(self.hint_snapshots_bytes)
             .saturating_add(self.once_regex_cache_bytes)
             .saturating_add(self.sub_pinned_regexes_bytes)
-            .saturating_add(self.last_captures.estimated_bytes())
+            .saturating_add(self.last_captures.estimated_bytes_excluding_subject())
+            .saturating_add(self.match_state_rc_bytes())
     }
 
     #[cold]
@@ -10005,6 +10139,13 @@ impl Vm {
                 } => {
                     self.clear_pending_match_vars();
                     self.last_captures = captures;
+                    if self.named_hashes_populated || self.last_captures.named.is_some() {
+                        self.named_hashes_dirty = true;
+                    }
+                    if prematch.is_some()
+                        || match_str.is_some()
+                        || postmatch.is_some()
+                        || self.rare_state.is_some()
                     {
                         let r = self.rare_mut();
                         r.last_prematch = prematch;
@@ -10026,11 +10167,14 @@ impl Vm {
                     }
                     if self.uses_match_vars {
                         let (amp, pre, post) = {
-                            let r = self.rare_state.as_deref().unwrap();
+                            let r = self.rare_state.as_deref();
+                            let ms = r.and_then(|x| x.last_match.as_deref()).unwrap_or("");
+                            let ps = r.and_then(|x| x.last_prematch.as_deref()).unwrap_or("");
+                            let qs = r.and_then(|x| x.last_postmatch.as_deref()).unwrap_or("");
                             (
-                                self.heap.alloc_str_slice(&r.last_match),
-                                self.heap.alloc_str_slice(&r.last_prematch),
-                                self.heap.alloc_str_slice(&r.last_postmatch),
+                                self.heap.alloc_str_slice(ms),
+                                self.heap.alloc_str_slice(ps),
+                                self.heap.alloc_str_slice(qs),
                             )
                         };
                         self.set_global_scalar(SymId::MAIN, SymId::AMP, amp);
@@ -10041,10 +10185,19 @@ impl Vm {
                         if post.is_heap() { self.heap.release(post); }
                         if preserve_match || self.last_preserve_match {
                             let (pre_s, m_s, post_s) = {
-                                let r = self.rare_state.as_deref().unwrap();
-                                (r.last_prematch.clone(), r.last_match.clone(), r.last_postmatch.clone())
+                                let r = self.rare_state.as_deref();
+                                (
+                                    r.and_then(|x| x.last_prematch.clone()),
+                                    r.and_then(|x| x.last_match.clone()),
+                                    r.and_then(|x| x.last_postmatch.clone()),
+                                )
                             };
-                            self.set_caret_match_vars(preserve_match, &pre_s, &m_s, &post_s);
+                            self.set_caret_match_vars(
+                                preserve_match,
+                                pre_s.as_deref().unwrap_or(""),
+                                m_s.as_deref().unwrap_or(""),
+                                post_s.as_deref().unwrap_or(""),
+                            );
                         }
                         let lp = self.last_captures.last_valid_val(&mut self.heap).unwrap_or(Value::UNDEF);
                         if self.last_paren_cell != GcId(u32::MAX)
@@ -12600,7 +12753,13 @@ impl Vm {
                     }
                 } else {
                     let v = match sigil {
-                        GlobalSigil::Array => Value::from_heap(self.get_global_array(pkg, name)),
+                        GlobalSigil::Array => {
+                            let aid = self.get_global_array(pkg, name);
+                            if aid == self.capture_arr_id && self.caret_capture_dirty {
+                                self.sync_caret_capture_array_checked()?;
+                            }
+                            Value::from_heap(aid)
+                        }
                         GlobalSigil::Hash => Value::from_heap(self.get_global_hash(pkg, name)),
                         GlobalSigil::Code => {
                             if let Some(bad_ty) = self.get_stash_bad_ref_cold(pkg, name) {
@@ -12686,6 +12845,9 @@ impl Vm {
                             return Ok(());
                         }
                         let aid = self.get_global_array(pkg, name);
+                        if aid == self.capture_arr_id && self.caret_capture_dirty {
+                            self.sync_caret_capture_array_checked()?;
+                        }
                         if !(pkg == SymId::MAIN
                             && (matches!(name, SymId::MINUS | SymId::PLUS)
                                 || self.interner.resolve(name) == "^CAPTURE"))
@@ -13781,6 +13943,9 @@ impl Vm {
                             self.sync_stash_hash(pkg, id);
                         }
                         self.refresh_errno_hash_if_needed(id);
+                        if self.is_named_capture_hash(id) && self.named_hashes_dirty {
+                            self.flush_named_capture_hashes()?;
+                        }
                         let cur_line = self.current_line();
                         let ordered_keys = self
                             .last_hash_assign_order
@@ -14218,6 +14383,21 @@ impl Vm {
                         if id == self.os_err_hash_id {
                             let k = kv.to_perl_string(&self.heap, &self.interner);
                             let v = self.read_errno_hash_entry(&k);
+                            self.set_reg_owned(base, dst, v);
+                            if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
+                            if let Some(ov) = ov_opt { self.heap.release(ov); }
+                            return Ok(());
+                        }
+                        if self.is_named_capture_hash(id) && self.named_hashes_dirty {
+                            let k = kv.to_perl_string(&self.heap, &self.interner).into_owned();
+                            let v = match self.read_named_capture_key(id == self.minus_hash_id, &k) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
+                                    if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                    return Err(e);
+                                }
+                            };
                             self.set_reg_owned(base, dst, v);
                             if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
                             if let Some(ov) = ov_opt { self.heap.release(ov); }
@@ -16805,7 +16985,7 @@ impl Vm {
             Op::MatchRegex { dst, target, rx_idx, negated, ctx } => {
                 let ctx = self.effective_match_ctx(fidx, fid, ip, dst, ctx);
                 if self.frames.len() > 1 || !self.local_marks.is_empty() {
-                    self.save_match_state_for_scope();
+                    self.save_match_state_for_scope()?;
                 }
                 let rx_raw = self.get_or_compile_sub_regex(fid, rx_idx)?;
                 let reused_empty_rx = rx_raw.pattern.is_empty();
@@ -16956,7 +17136,15 @@ impl Vm {
                         self.drain_pos_table_regex_steps()?;
                     }
                     if let Some(info) = info_opt {
-                        self.apply_match_info_val(Some(tv), info);
+                        self.apply_match_info_val(Some(tv), info)?;
+                    } else if matched {
+                        if self.named_hashes_populated {
+                            self.last_captures.named = None;
+                            self.named_hashes_dirty = true;
+                        }
+                        if self.heap.max_heap_bytes != 0 {
+                            self.check_heap_budget_add(0)?;
+                        }
                     }
                     if matched {
                         self.last_successful_regex = Some(Rc::clone(&rx));
@@ -18352,7 +18540,7 @@ impl Vm {
                 }
                 if let Some(ref last) = last_match {
                     self.last_successful_regex = Some(Rc::clone(rx));
-                    self.record_match(text, last, rx.flags.preserve_match);
+                    self.record_match(text, last, rx.flags.preserve_match)?;
                     if rx.flags.keep_pos {
                         if let Some((k, sig)) = pos_info {
                             self.pos_map.insert(k, (last.full_span.1, sig));
@@ -18424,7 +18612,7 @@ impl Vm {
             }
             if let Some(last) = matches.last() {
                 self.last_successful_regex = Some(Rc::clone(rx));
-                self.record_match(text, last, rx.flags.preserve_match);
+                self.record_match(text, last, rx.flags.preserve_match)?;
                 if rx.flags.keep_pos {
                     if let Some((k, sig)) = pos_info {
                         self.pos_map.insert(k, (last.full_span.1, sig));
@@ -18488,7 +18676,7 @@ impl Vm {
         };
         if let Some(m) = found {
             self.last_successful_regex = Some(Rc::clone(rx));
-            self.record_match(text, &m, rx.flags.preserve_match);
+            self.record_match(text, &m, rx.flags.preserve_match)?;
             if rx.flags.global {
                 if let Some((k, sig)) = pos_info {
                     self.pos_map.insert(k, (m.full_span.1, sig));
@@ -19224,9 +19412,107 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn apply_named_captures(&mut self, named: &[(String, Option<String>)]) {
-        if named.is_empty() {
-            return;
+    fn apply_named_captures(&mut self, named: Vec<(String, usize)>) {
+        if !named.is_empty() {
+            self.last_captures.set_named(named);
+            self.named_hashes_dirty = true;
+            self.named_hashes_populated = true;
+        } else if self.named_hashes_populated {
+            self.last_captures.named = None;
+            self.named_hashes_dirty = true;
+        }
+    }
+
+    #[inline(never)]
+    pub fn read_named_capture_key(&mut self, is_minus: bool, key: &str) -> VmResult<Value> {
+        let Some(named) = self.last_captures.named.clone() else {
+            return Ok(Value::UNDEF);
+        };
+        if !is_minus {
+            for (name, idx) in named.iter() {
+                if name == key
+                    && *idx < self.last_captures.len
+                    && self.last_captures.slots[*idx].valid
+                {
+                    let sl = self.last_captures.slot_str_len(*idx);
+                    if sl > 6 {
+                        self.check_heap_budget_add(sl)?;
+                    }
+                    return Ok(self.last_captures.load_val(*idx, &mut self.heap));
+                }
+            }
+            return Ok(Value::UNDEF);
+        }
+        let mut indices: Vec<usize> = Vec::new();
+        for (name, idx) in named.iter() {
+            if name == key {
+                indices.push(*idx);
+            }
+        }
+        if indices.is_empty() {
+            return Ok(Value::UNDEF);
+        }
+        self.check_arr_and_heap_budget(
+            indices.len(),
+            indices
+                .len()
+                .saturating_mul(std::mem::size_of::<Value>()),
+        )?;
+        let mut vals: Vec<Value> = Vec::with_capacity(indices.len());
+        for idx in indices {
+            let sl = self.last_captures.slot_str_len(idx);
+            if sl > 6 {
+                if let Err(e) = self.check_heap_budget_add(sl) {
+                    for v in vals {
+                        self.heap.release(v);
+                    }
+                    return Err(e);
+                }
+            }
+            vals.push(self.last_captures.load_val(idx, &mut self.heap));
+        }
+        Ok(self.heap.alloc_array_ref(vals))
+    }
+
+    #[inline]
+    pub fn exists_named_capture_key(&self, is_minus: bool, key: &str) -> bool {
+        let Some(ref named) = self.last_captures.named else {
+            return false;
+        };
+        if !is_minus {
+            named.iter().any(|(name, idx)| {
+                name == key
+                    && *idx < self.last_captures.len
+                    && self.last_captures.slots[*idx].valid
+            })
+        } else {
+            named.iter().any(|(name, _)| name == key)
+        }
+    }
+
+    #[inline(never)]
+    pub fn named_capture_keys(&self, is_minus: bool) -> Vec<String> {
+        let Some(ref named) = self.last_captures.named else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = Vec::new();
+        for (name, idx) in named.iter() {
+            if !is_minus
+                && !(*idx < self.last_captures.len && self.last_captures.slots[*idx].valid)
+            {
+                continue;
+            }
+            if !keys.iter().any(|k| k == name) {
+                keys.push(name.clone());
+            }
+        }
+        keys
+    }
+
+    #[inline(never)]
+    pub fn flush_named_capture_hashes(&mut self) -> VmResult<()> {
+        if !self.named_hashes_dirty {
+            return Ok(());
         }
         let plus_hid = self.get_global_hash(SymId::MAIN, SymId::PLUS);
         let minus_hid = self.get_global_hash(SymId::MAIN, SymId::MINUS);
@@ -19240,14 +19526,29 @@ impl Vm {
             let prev = std::mem::replace(hm.as_mut(), PerlHash::new());
             old_minus = prev.into_values_vec();
         }
-        for v in old_plus { self.heap.release(v); }
-        for v in old_minus { self.heap.release(v); }
+        for v in old_plus {
+            self.heap.release(v);
+        }
+        for v in old_minus {
+            self.heap.release(v);
+        }
+        let Some(named) = self.last_captures.named.clone() else {
+            self.named_hashes_dirty = false;
+            return Ok(());
+        };
         let mut grouped: Vec<(String, Vec<Value>)> = Vec::new();
-        for (name, val_opt) in named {
-            let v = match val_opt {
-                Some(val_s) => self.heap.alloc_str_val(val_s),
-                None => Value::UNDEF,
-            };
+        for (name, idx) in named.iter() {
+            let sl = self.last_captures.slot_str_len(*idx);
+            let add_bytes = sl.saturating_add(name.len()).saturating_add(32);
+            if let Err(e) = self.check_heap_budget_add(add_bytes) {
+                for (_, vals) in grouped {
+                    for v in vals {
+                        self.heap.release(v);
+                    }
+                }
+                return Err(e);
+            }
+            let v = self.last_captures.load_val(*idx, &mut self.heap);
             if let Some((_, list)) = grouped.iter_mut().find(|(n, _)| n == name) {
                 list.push(v);
             } else {
@@ -19274,6 +19575,8 @@ impl Vm {
                 self.heap.release(aref);
             }
         }
+        self.named_hashes_dirty = false;
+        Ok(())
     }
 
     fn set_match_offset_arrays(
@@ -19368,8 +19671,18 @@ impl Vm {
 
     #[inline(never)]
     fn sync_caret_capture_array(&mut self) {
+        self.caret_capture_dirty = true;
+        if self.capture_arr_id != GcId(u32::MAX) {
+            let _ = self.sync_caret_capture_array_checked();
+        }
+    }
+
+    #[inline(never)]
+    fn sync_caret_capture_array_checked(&mut self) -> VmResult<()> {
+        if !self.caret_capture_dirty {
+            return Ok(());
+        }
         // Resolve @^CAPTURE directly without flushing pending_match_vars:
-        // apply_match_info_val calls this on every match while deferring $`/$&/$'/@-/@+.
         let cap_id = if self.capture_arr_id != GcId(u32::MAX)
             && matches!(self.heap.get(self.capture_arr_id), Some(HeapObj::Array(_)))
         {
@@ -19401,44 +19714,44 @@ impl Vm {
         while new_len > 0 && !self.last_captures.slots[new_len - 1].valid {
             new_len -= 1;
         }
-        if new_len == 0 {
-            let old = match self.heap.get_mut(cap_id) {
-                Some(HeapObj::Array(a)) if !a.is_empty() => std::mem::take(a),
-                _ => return,
-            };
-            for ov in old {
-                self.heap.release(ov);
-            }
-            return;
-        }
-        let mut old_to_release: Vec<Value> = Vec::new();
-        for i in 0..new_len {
-            let v = self.last_captures.load_val(i, &mut self.heap);
-            if let Some(HeapObj::Array(a)) = self.heap.get_mut(cap_id) {
-                if i < a.len() {
-                    let prev = std::mem::replace(&mut a[i], v);
-                    if prev.is_heap() {
-                        old_to_release.push(prev);
-                    }
-                } else {
-                    a.push(v);
-                }
-            } else {
-                self.heap.release(v);
-            }
-        }
-        if let Some(HeapObj::Array(a)) = self.heap.get_mut(cap_id) {
-            if a.len() > new_len {
-                for ov in a.drain(new_len..) {
-                    if ov.is_heap() {
-                        old_to_release.push(ov);
-                    }
-                }
-            }
-        }
-        for ov in old_to_release {
+        // Release existing entries first so heap budget reflects only the new array.
+        let old = match self.heap.get_mut(cap_id) {
+            Some(HeapObj::Array(a)) if !a.is_empty() => std::mem::take(a),
+            _ => Vec::new(),
+        };
+        for ov in old {
             self.heap.release(ov);
         }
+        if new_len == 0 {
+            self.caret_capture_dirty = false;
+            return Ok(());
+        }
+        self.check_arr_and_heap_budget(
+            new_len,
+            new_len.saturating_mul(std::mem::size_of::<Value>()),
+        )?;
+        let mut new_elems: Vec<Value> = Vec::with_capacity(new_len);
+        for i in 0..new_len {
+            let sl = self.last_captures.slot_str_len(i);
+            if sl > 6 {
+                if let Err(e) = self.check_heap_budget_add(sl) {
+                    for ov in new_elems {
+                        self.heap.release(ov);
+                    }
+                    return Err(e);
+                }
+            }
+            new_elems.push(self.last_captures.load_val(i, &mut self.heap));
+        }
+        if let Some(HeapObj::Array(a)) = self.heap.get_mut(cap_id) {
+            *a = new_elems;
+        } else {
+            for ov in new_elems {
+                self.heap.release(ov);
+            }
+        }
+        self.caret_capture_dirty = false;
+        Ok(())
     }
 
     fn clear_pending_match_vars(&mut self) {
@@ -19463,14 +19776,14 @@ impl Vm {
         let e = e.min(text.len()).max(s);
         let (amp, pre_v, post_v) = {
             let r = self.rare_mut();
-            r.last_prematch = text[..s].to_owned();
-            r.last_match = text[s..e].to_owned();
-            r.last_postmatch = text[e..].to_owned();
+            r.last_prematch = opt_rc_str(&text[..s]);
+            r.last_match = opt_rc_str(&text[s..e]);
+            r.last_postmatch = opt_rc_str(&text[e..]);
             let r = self.rare_state.as_deref().unwrap();
             (
-                self.heap.alloc_str_slice(&r.last_match),
-                self.heap.alloc_str_slice(&r.last_prematch),
-                self.heap.alloc_str_slice(&r.last_postmatch),
+                self.heap.alloc_str_slice(r.last_match.as_deref().unwrap_or("")),
+                self.heap.alloc_str_slice(r.last_prematch.as_deref().unwrap_or("")),
+                self.heap.alloc_str_slice(r.last_postmatch.as_deref().unwrap_or("")),
             )
         };
         self.set_global_scalar(SymId::MAIN, SymId::AMP, amp);
@@ -19484,7 +19797,12 @@ impl Vm {
                 let r = self.rare_state.as_deref().unwrap();
                 (r.last_prematch.clone(), r.last_match.clone(), r.last_postmatch.clone())
             };
-            self.set_caret_match_vars(pm.preserve_match, &pre_s, &m_s, &post_s);
+            self.set_caret_match_vars(
+                pm.preserve_match,
+                pre_s.as_deref().unwrap_or(""),
+                m_s.as_deref().unwrap_or(""),
+                post_s.as_deref().unwrap_or(""),
+            );
         }
         let (starts, ends) = spans_to_char_offsets(&text, (s, e), &pm.cap_spans);
         self.set_match_offset_arrays(&starts, &ends);
@@ -19518,13 +19836,13 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn save_match_state_for_scope(&mut self) {
+    fn save_match_state_for_scope(&mut self) -> VmResult<()> {
         if self.frames.len() <= 1 && self.local_marks.is_empty() {
-            return;
+            return Ok(());
         }
         let depth = (self.frames.len() << 16) | self.local_marks.len();
         if self.match_saved_depth >= depth {
-            return;
+            return Ok(());
         }
         if self.pending_match_vars.is_some() {
             self.flush_pending_match_vars();
@@ -19586,9 +19904,9 @@ impl Vm {
         self.heap.retain(caret_n);
         self.local_undo.push(LocalUndo::MatchState {
             captures: self.last_captures.clone(),
-            prematch: self.rare_state.as_deref().map(|r| r.last_prematch.clone()).unwrap_or_default(),
-            match_str: self.rare_state.as_deref().map(|r| r.last_match.clone()).unwrap_or_default(),
-            postmatch: self.rare_state.as_deref().map(|r| r.last_postmatch.clone()).unwrap_or_default(),
+            prematch: self.rare_state.as_deref().and_then(|r| r.last_prematch.clone()),
+            match_str: self.rare_state.as_deref().and_then(|r| r.last_match.clone()),
+            postmatch: self.rare_state.as_deref().and_then(|r| r.last_postmatch.clone()),
             preserve_match: self.last_preserve_match,
             starts,
             ends,
@@ -19596,6 +19914,10 @@ impl Vm {
             last_successful_regex: self.last_successful_regex.clone(),
             caret_n,
         });
+        if self.heap.max_heap_bytes != 0 {
+            self.check_heap_budget_add(0)?;
+        }
+        Ok(())
     }
 
     #[cold]
@@ -19605,8 +19927,12 @@ impl Vm {
             self.flush_pending_match_vars();
         }
         let n = self.last_captures.len;
+        let saved_subject = self.last_captures.subject.clone();
+        let saved_tainted = self.last_captures.tainted;
+        let saved_named = self.last_captures.named.clone();
         let mut winning_branch: i64 = -1;
         let mut branch_idx: i64 = 0;
+        let mut slot_remap: Vec<Option<usize>> = vec![None; n];
         let mut kept: Vec<CaptureSlot> = Vec::with_capacity(n);
         for i in 0..n {
             let is_marker = i < 64 && ((mask >> i) & 1) != 0;
@@ -19616,11 +19942,28 @@ impl Vm {
                 }
                 branch_idx += 1;
             } else {
+                slot_remap[i] = Some(kept.len());
                 kept.push(self.last_captures.slots[i].clone());
             }
         }
         let new_len = kept.len();
         self.last_captures.set_len(new_len);
+        self.last_captures.subject = saved_subject;
+        self.last_captures.tainted = saved_tainted;
+        if let Some(named) = saved_named {
+            let remapped: Vec<(String, usize)> = named
+                .iter()
+                .filter_map(|(name, idx)| {
+                    slot_remap
+                        .get(*idx)
+                        .copied()
+                        .flatten()
+                        .map(|ni| (name.clone(), ni))
+                })
+                .collect();
+            self.last_captures.set_named(remapped);
+            self.named_hashes_dirty = true;
+        }
         for (i, slot) in kept.into_iter().enumerate() {
             self.last_captures.slots[i] = slot;
         }
@@ -19668,14 +20011,14 @@ impl Vm {
         winning_branch
     }
 
-    fn apply_match_info(&mut self, info: MatchInfo) {
-        self.apply_match_info_val(None, info);
+    fn apply_match_info(&mut self, info: MatchInfo) -> VmResult<()> {
+        self.apply_match_info_val(None, info)
     }
 
-    fn apply_match_info_val(&mut self, text_val: Option<Value>, info: MatchInfo) {
+    fn apply_match_info_val(&mut self, text_val: Option<Value>, info: MatchInfo) -> VmResult<()> {
         self.last_dyn_match_site = None;
         if self.frames.len() > 1 || !self.local_marks.is_empty() {
-            self.save_match_state_for_scope();
+            self.save_match_state_for_scope()?;
         }
         if let (Some(tv), Some((full_span, cap_spans))) = (text_val, info.lazy_span) {
             self.clear_pending_match_vars();
@@ -19698,16 +20041,19 @@ impl Vm {
                     r.last_postmatch = post;
                     (r.last_prematch.clone(), r.last_match.clone(), r.last_postmatch.clone())
                 };
-                let amp = self.heap.alloc_str(m_s.clone());
+                let pre_ref = pre_s.as_deref().unwrap_or("");
+                let m_ref = m_s.as_deref().unwrap_or("");
+                let post_ref = post_s.as_deref().unwrap_or("");
+                let amp = self.heap.alloc_str_slice(m_ref);
                 self.set_global_scalar(SymId::MAIN, SymId::AMP, amp);
-                self.heap.release(amp);
-                let pre_v = self.heap.alloc_str(pre_s.clone());
+                if amp.is_heap() { self.heap.release(amp); }
+                let pre_v = self.heap.alloc_str_slice(pre_ref);
                 self.set_global_scalar(SymId::MAIN, SymId::PREMATCH, pre_v);
-                self.heap.release(pre_v);
-                let post_v = self.heap.alloc_str(post_s.clone());
+                if pre_v.is_heap() { self.heap.release(pre_v); }
+                let post_v = self.heap.alloc_str_slice(post_ref);
                 self.set_global_scalar(SymId::MAIN, SymId::POSTMATCH, post_v);
-                self.heap.release(post_v);
-                self.set_caret_match_vars(info.preserve_match, &pre_s, &m_s, &post_s);
+                if post_v.is_heap() { self.heap.release(post_v); }
+                self.set_caret_match_vars(info.preserve_match, pre_ref, m_ref, post_ref);
             }
             if let Some((ref starts, ref ends)) = info.offsets {
                 self.set_match_offset_arrays(starts, ends);
@@ -19744,20 +20090,25 @@ impl Vm {
             }
             self.sync_caret_capture_array();
         }
-        if !info.named.is_empty() {
-            self.apply_named_captures(&info.named);
-        }
+        self.apply_named_captures(info.named);
         self.update_match_caret_n_and_regmark();
+        if self.heap.max_heap_bytes != 0 {
+            self.check_heap_budget_add(0)?;
+        }
+        Ok(())
     }
 
     #[inline(never)]
     fn clear_match_state_for_failed_dyn_match_cold(&mut self) {
         self.clear_pending_match_vars();
         self.last_captures.clear();
+        if self.named_hashes_populated {
+            self.named_hashes_dirty = true;
+        }
         if let Some(ref mut r) = self.rare_state {
-            r.last_prematch.clear();
-            r.last_match.clear();
-            r.last_postmatch.clear();
+            r.last_prematch = None;
+            r.last_match = None;
+            r.last_postmatch = None;
         }
         self.last_preserve_match = false;
         self.set_global_scalar(SymId::MAIN, SymId::AMP, Value::UNDEF);
@@ -19863,32 +20214,34 @@ impl Vm {
         }
     }
 
-    fn record_match(&mut self, text: &str, m: &crate::regex_engine::MatchResult, preserve_match: bool) {
+    fn record_match(&mut self, text: &str, m: &crate::regex_engine::MatchResult, preserve_match: bool) -> VmResult<()> {
         self.last_dyn_match_site = None;
         self.pos_map.capture_gen = self.pos_map.capture_gen.wrapping_add(1);
         if self.frames.len() > 1 || !self.local_marks.is_empty() {
-            self.save_match_state_for_scope();
+            self.save_match_state_for_scope()?;
         }
         self.clear_pending_match_vars();
         if self.uses_match_vars {
-            let (pre_s, m_s, post_s) = {
+            let pre_ref = &text[..m.full_span.0];
+            let m_ref = &text[m.full_span.0..m.full_span.1];
+            let post_ref = &text[m.full_span.1..];
+            {
                 let r = self.rare_mut();
-                r.last_prematch = text[..m.full_span.0].to_owned();
-                r.last_match = text[m.full_span.0..m.full_span.1].to_owned();
-                r.last_postmatch = text[m.full_span.1..].to_owned();
-                (r.last_prematch.clone(), r.last_match.clone(), r.last_postmatch.clone())
-            };
+                r.last_prematch = opt_rc_str(pre_ref);
+                r.last_match = opt_rc_str(m_ref);
+                r.last_postmatch = opt_rc_str(post_ref);
+            }
 
-            let amp = self.heap.alloc_str(m_s.clone());
+            let amp = self.heap.alloc_str_slice(m_ref);
             self.set_global_scalar(SymId::MAIN, SymId::AMP, amp);
-            self.heap.release(amp);
-            let pre = self.heap.alloc_str(pre_s.clone());
+            if amp.is_heap() { self.heap.release(amp); }
+            let pre = self.heap.alloc_str_slice(pre_ref);
             self.set_global_scalar(SymId::MAIN, SymId::PREMATCH, pre);
-            self.heap.release(pre);
-            let post = self.heap.alloc_str(post_s.clone());
+            if pre.is_heap() { self.heap.release(pre); }
+            let post = self.heap.alloc_str_slice(post_ref);
             self.set_global_scalar(SymId::MAIN, SymId::POSTMATCH, post);
-            self.heap.release(post);
-            self.set_caret_match_vars(preserve_match, &pre_s, &m_s, &post_s);
+            if post.is_heap() { self.heap.release(post); }
+            self.set_caret_match_vars(preserve_match, pre_ref, m_ref, post_ref);
 
             let (starts, ends) = spans_to_char_offsets(text, m.full_span, &m.captures);
             self.set_match_offset_arrays(&starts, &ends);
@@ -19914,10 +20267,12 @@ impl Vm {
         if self.uses_match_vars {
             self.sync_caret_capture_array();
         }
-        if !m.named.is_empty() {
-            self.apply_named_captures(&m.named);
-        }
+        self.apply_named_captures(m.named.clone());
         self.update_match_caret_n_and_regmark();
+        if self.heap.max_heap_bytes != 0 {
+            self.check_heap_budget_add(0)?;
+        }
+        Ok(())
     }
 
     fn exec_subst(&mut self, rx: &CompiledRegex, text: &str, repl: &str) -> VmResult<(String, usize)> {
@@ -19947,7 +20302,7 @@ impl Vm {
                         captures: Vec::new(),
                         named: Vec::new(),
                     };
-                    self.record_match(text, &m, rx.flags.preserve_match);
+                    self.record_match(text, &m, rx.flags.preserve_match)?;
                 }
                 return Ok((out, count));
             }
@@ -19978,14 +20333,14 @@ impl Vm {
                 }
                 if let Some((s, e)) = last_span {
                     if let Some(m) = rx.find_from(text, s) {
-                        self.record_match(text, &m, rx.flags.preserve_match);
+                        self.record_match(text, &m, rx.flags.preserve_match)?;
                     } else {
                         let m = crate::regex_engine::MatchResult {
                             full_span: (s, e),
                             captures: Vec::new(),
                             named: Vec::new(),
                         };
-                        self.record_match(text, &m, rx.flags.preserve_match);
+                        self.record_match(text, &m, rx.flags.preserve_match)?;
                     }
                 }
                 if lazy_ascii_added != 0 {
@@ -20014,14 +20369,14 @@ impl Vm {
                 }
                 if let Some((s, e)) = last_span {
                     if let Some(m) = rx.find_from(text, s) {
-                        self.record_match(text, &m, rx.flags.preserve_match);
+                        self.record_match(text, &m, rx.flags.preserve_match)?;
                     } else {
                         let m = crate::regex_engine::MatchResult {
                             full_span: (s, e),
                             captures: Vec::new(),
                             named: Vec::new(),
                         };
-                        self.record_match(text, &m, rx.flags.preserve_match);
+                        self.record_match(text, &m, rx.flags.preserve_match)?;
                     }
                 }
                 return Ok((out, count));
@@ -20102,7 +20457,7 @@ impl Vm {
             subst_try_push_str(&mut out, &text[pos..], max_str_bytes)?;
         }
         if let Some(m) = last_m {
-            self.record_match(text, &m, rx.flags.preserve_match);
+            self.record_match(text, &m, rx.flags.preserve_match)?;
         }
         Ok((out, count))
     }
@@ -20171,7 +20526,7 @@ impl Vm {
             if m.full_span.0 < copy_from {
                 break;
             }
-            self.record_match(text, &m, rx.flags.preserve_match);
+            self.record_match(text, &m, rx.flags.preserve_match)?;
             if let Some((_, _, _, cap_tainted)) = taint_ctx {
                 self.last_captures.tainted = cap_tainted;
             }
@@ -20266,6 +20621,9 @@ impl Vm {
                             Some(res) => res?,
                             None => Value::UNDEF,
                         }
+                    } else if self.is_named_capture_hash(id) && self.named_hashes_dirty {
+                        let k = idx_v.to_perl_string(&self.heap, &self.interner).into_owned();
+                        self.read_named_capture_key(id == self.minus_hash_id, &k)?
                     } else {
                         let v = if idx_v.is_small_str() {
                             match self.heap.get(id) {
@@ -23310,6 +23668,13 @@ impl Vm {
                         self.list_buf.push(item);
                         continue;
                     }
+                    if self.is_named_capture_hash(id) && self.named_hashes_dirty {
+                        let k = idx_v.to_perl_string(&self.heap, &self.interner).into_owned();
+                        let item = self.read_named_capture_key(id == self.minus_hash_id, &k)?;
+                        self.heap.release(idx_v);
+                        self.list_buf.push(item);
+                        continue;
+                    }
                 } else if let Some(tie_obj) = self.tied_arrays.get_live(id, &self.heap) {
                     let mut idx = idx_v.to_i64(&self.heap);
                     let allow_neg = idx < 0 && self.tied_array_allows_negative_indices(tie_obj);
@@ -26214,7 +26579,7 @@ impl Vm {
             rx_raw
         };
         if self.frames.len() > 1 || !self.local_marks.is_empty() {
-            self.save_match_state_for_scope();
+            self.save_match_state_for_scope()?;
         }
         if rx.flags.match_once {
             let cur_pkg = self.frame_at(fidx).package;
@@ -26354,7 +26719,15 @@ impl Vm {
                 known_ascii,
             );
             if let Some(info) = info_opt {
-                self.apply_match_info_val(Some(tv), info);
+                self.apply_match_info_val(Some(tv), info)?;
+            } else if matched {
+                if self.named_hashes_populated {
+                    self.last_captures.named = None;
+                    self.named_hashes_dirty = true;
+                }
+                if self.heap.max_heap_bytes != 0 {
+                    self.check_heap_budget_add(0)?;
+                }
             }
             if self.pos_map.lazy_regex_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
@@ -26816,7 +27189,7 @@ impl Vm {
             rx_raw
         };
         if self.frames.len() > 1 || !self.local_marks.is_empty() {
-            self.save_match_state_for_scope();
+            self.save_match_state_for_scope()?;
         }
         let tv_in = self.reg_at(base + target as usize);
         self.maybe_warn_malformed_utf8_subst(tv_in)?;
@@ -26907,7 +27280,15 @@ impl Vm {
             }
             self.charge_mctx_steps(mctx.budget.steps_used)?;
             if let Some(info) = match_info {
-                self.apply_match_info(info);
+                self.apply_match_info(info)?;
+            } else if cnt > 0 {
+                if self.named_hashes_populated {
+                    self.last_captures.named = None;
+                    self.named_hashes_dirty = true;
+                }
+                if self.heap.max_heap_bytes != 0 {
+                    self.check_heap_budget_add(0)?;
+                }
             }
             (new_opt.unwrap_or_else(|| text.clone()), cnt)
         } else {
@@ -26988,7 +27369,7 @@ impl Vm {
             rx_raw
         };
         if self.frames.len() > 1 || !self.local_marks.is_empty() {
-            self.save_match_state_for_scope();
+            self.save_match_state_for_scope()?;
         }
         let tv_in = self.reg_at(base + target as usize);
         self.maybe_warn_malformed_utf8_subst(tv_in)?;
@@ -27126,7 +27507,7 @@ impl Vm {
             rx_raw
         };
         if self.frames.len() > 1 || !self.local_marks.is_empty() {
-            self.save_match_state_for_scope();
+            self.save_match_state_for_scope()?;
         }
         let tv_in = self.reg_at(base + target as usize);
         self.maybe_warn_malformed_utf8_subst(tv_in)?;
@@ -28361,7 +28742,7 @@ impl Vm {
             return Err("Infinite recursion via empty pattern".to_owned());
         }
         if self.frames.len() > 1 || !self.local_marks.is_empty() {
-            self.save_match_state_for_scope();
+            self.save_match_state_for_scope()?;
         }
         let tv_in = self.reg_at(base + target as usize);
         self.maybe_warn_malformed_utf8_subst(tv_in)?;
@@ -28553,11 +28934,20 @@ impl Vm {
         }
         let res_tainted = target_tainted || (count > 0 && (pat_tainted || repl_tainted));
         if let Some(info) = match_info {
-            self.apply_match_info(info);
-        } else if count > 0 && self.uses_match_vars {
-            if let Some(lp) = self.last_captures.last_valid_val(&mut self.heap) {
-                self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, lp);
-                self.heap.release(lp);
+            self.apply_match_info(info)?;
+        } else if count > 0 {
+            if self.named_hashes_populated {
+                self.last_captures.named = None;
+                self.named_hashes_dirty = true;
+            }
+            if self.uses_match_vars {
+                if let Some(lp) = self.last_captures.last_valid_val(&mut self.heap) {
+                    self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, lp);
+                    self.heap.release(lp);
+                }
+            }
+            if self.heap.max_heap_bytes != 0 {
+                self.check_heap_budget_add(0)?;
             }
         }
         if !non_destructive && count > 0 && !self.pos_map.is_empty() {
@@ -29959,9 +30349,9 @@ impl Vm {
                 let saved_match = if pass_args_proto {
                     Some((
                         self.last_captures.clone(),
-                        self.rare_state.as_deref().map(|r| r.last_match.clone()).unwrap_or_default(),
-                        self.rare_state.as_deref().map(|r| r.last_prematch.clone()).unwrap_or_default(),
-                        self.rare_state.as_deref().map(|r| r.last_postmatch.clone()).unwrap_or_default(),
+                        self.rare_state.as_deref().and_then(|r| r.last_match.clone()),
+                        self.rare_state.as_deref().and_then(|r| r.last_prematch.clone()),
+                        self.rare_state.as_deref().and_then(|r| r.last_postmatch.clone()),
                     ))
                 } else {
                     None
@@ -29981,7 +30371,10 @@ impl Vm {
                 };
                 if let Some((sc, sm, spre, spost)) = saved_match {
                     self.last_captures = sc;
-                    if !sm.is_empty() || !spre.is_empty() || !spost.is_empty() || self.rare_state.is_some() {
+                    if self.named_hashes_populated || self.last_captures.named.is_some() {
+                        self.named_hashes_dirty = true;
+                    }
+                    if sm.is_some() || spre.is_some() || spost.is_some() || self.rare_state.is_some() {
                         let r = self.rare_mut();
                         r.last_match = sm;
                         r.last_prematch = spre;
@@ -30416,6 +30809,14 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn smartmatch_hash_keys(&mut self, hid: GcId) -> VmResult<Vec<Value>> {
+        if self.is_named_capture_hash(hid) && self.named_hashes_dirty {
+            let keys = self.named_capture_keys(hid == self.minus_hash_id);
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                out.push(self.heap.alloc_str(k));
+            }
+            return Ok(out);
+        }
         if let Some(tie_obj) = self.tied_hashes.get_live(hid, &self.heap) {
             let mut keys = Vec::new();
             let first_sym = self.interner.intern("FIRSTKEY");
@@ -30454,6 +30855,14 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn smartmatch_hash_exists(&mut self, hid: GcId, key: Value) -> VmResult<bool> {
+        if self.is_named_capture_hash(hid) && self.named_hashes_dirty {
+            let k = if !self.overloads.is_empty() && self.is_overloaded(key) {
+                self.overload_to_perl_string(key)?
+            } else {
+                key.to_perl_string(&self.heap, &self.interner).into_owned()
+            };
+            return Ok(self.exists_named_capture_key(hid == self.minus_hash_id, &k));
+        }
         if let Some(tie_obj) = self.tied_hashes.get_live(hid, &self.heap) {
             let exists_sym = self.interner.intern("EXISTS");
             let r = match self.call_tied_container_method(tie_obj, exists_sym, &[key], Context::Scalar) {
@@ -37368,6 +37777,21 @@ impl Vm {
                 if let Some(ov) = ov_opt { self.heap.release(ov); }
                 return Ok(());
             }
+            if self.is_named_capture_hash(id) && self.named_hashes_dirty {
+                let ks = self.subs[fid].const_strs[key_idx as usize].clone();
+                let v = match self.read_named_capture_key(id == self.minus_hash_id, &ks) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
+                        if let Some(ov) = ov_opt { self.heap.release(ov); }
+                        return Err(e);
+                    }
+                };
+                self.set_reg_owned(base, dst, v);
+                if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
+                if let Some(ov) = ov_opt { self.heap.release(ov); }
+                return Ok(());
+            }
             if let Some(pkg) = self.stash_hash_pkg(id) {
                 self.sync_stash_hash(pkg, id);
             }
@@ -37967,6 +38391,9 @@ impl Vm {
                     let b = rv.is_truthy(&self.heap);
                     self.heap.release(rv);
                     b
+                } else if self.is_named_capture_hash(id) && self.named_hashes_dirty {
+                    let k = kv.to_perl_string(&self.heap, &self.interner);
+                    self.exists_named_capture_key(id == self.minus_hash_id, &k)
                 } else {
                     if let Some(pkg) = self.stash_hash_pkg(id) {
                         self.sync_stash_hash(pkg, id);
@@ -38443,8 +38870,8 @@ pub struct PendingMatchVars {
 }
 
 pub struct MatchInfo {
-    pub amp_vars: Option<(String, String, String)>,
-    pub named: Vec<(String, Option<String>)>,
+    pub amp_vars: Option<(Option<Rc<str>>, Option<Rc<str>>, Option<Rc<str>>)>,
+    pub named: Vec<(String, usize)>,
     pub offsets: Option<(Vec<Option<i64>>, Vec<Option<i64>>)>,
     pub lazy_span: Option<((usize, usize), Vec<Option<(usize, usize)>>)>,
     pub preserve_match: bool,
@@ -39239,7 +39666,11 @@ fn exec_subst_two_class(
         set_capture_in_place(last_captures, 1, Some(&text[last_c2.0..last_c2.1]));
         let info = if need_match_vars {
             Some(MatchInfo {
-                amp_vars: Some((text[..last_s].to_owned(), text[last_s..last_e].to_owned(), text[last_e..].to_owned())),
+                amp_vars: Some((
+                    opt_rc_str(&text[..last_s]),
+                    opt_rc_str(&text[last_s..last_e]),
+                    opt_rc_str(&text[last_e..]),
+                )),
                 named: Vec::new(),
                 offsets: Some(spans_to_char_offsets(text, (last_s, last_e), &[Some(last_c1), Some(last_c2)])),
                 lazy_span: None,
@@ -39342,7 +39773,11 @@ fn exec_subst_two_class(
     set_capture_in_place(last_captures, 1, Some(&text[c2.0..c2.1]));
     let info = if need_match_vars {
         Some(MatchInfo {
-            amp_vars: Some((text[..s].to_owned(), text[s..e].to_owned(), text[e..].to_owned())),
+            amp_vars: Some((
+                opt_rc_str(&text[..s]),
+                opt_rc_str(&text[s..e]),
+                opt_rc_str(&text[e..]),
+            )),
             named: Vec::new(),
             offsets: Some(spans_to_char_offsets(text, (s, e), &[Some(c1), Some(c2)])),
             lazy_span: None,
@@ -39528,9 +39963,9 @@ fn exec_subst_pure_from(
         if need_match_vars || !m.named.is_empty() {
             let amp_vars = if need_match_vars {
                 Some((
-                    text[..m.full_span.0].to_owned(),
-                    text[m.full_span.0..m.full_span.1].to_owned(),
-                    text[m.full_span.1..].to_owned(),
+                    opt_rc_str(&text[..m.full_span.0]),
+                    opt_rc_str(&text[m.full_span.0..m.full_span.1]),
+                    opt_rc_str(&text[m.full_span.1..]),
                 ))
             } else {
                 None
@@ -39617,7 +40052,11 @@ pub fn exec_subst_pure_ctx(
             last_captures.clear();
             let info = if need_match_vars {
                 last_span.map(|(s, e)| MatchInfo {
-                    amp_vars: Some((text[..s].to_owned(), text[s..e].to_owned(), text[e..].to_owned())),
+                    amp_vars: Some((
+                        opt_rc_str(&text[..s]),
+                        opt_rc_str(&text[s..e]),
+                        opt_rc_str(&text[e..]),
+                    )),
                     named: Vec::new(),
                     offsets: Some(spans_to_char_offsets(text, (s, e), &[])),
                     lazy_span: None,
@@ -39674,7 +40113,11 @@ pub fn exec_subst_pure_ctx(
                 }
                 if need_match_vars || !named.is_empty() {
                     let amp_vars = if need_match_vars {
-                        Some((text[..s].to_owned(), text[s..e].to_owned(), text[e..].to_owned()))
+                        Some((
+                            opt_rc_str(&text[..s]),
+                            opt_rc_str(&text[s..e]),
+                            opt_rc_str(&text[e..]),
+                        ))
                     } else {
                         None
                     };
@@ -39730,7 +40173,11 @@ pub fn exec_subst_pure_ctx(
                 }
                 if need_match_vars || !named.is_empty() {
                     let amp_vars = if need_match_vars {
-                        Some((text[..s].to_owned(), text[s..e].to_owned(), text[e..].to_owned()))
+                        Some((
+                            opt_rc_str(&text[..s]),
+                            opt_rc_str(&text[s..e]),
+                            opt_rc_str(&text[e..]),
+                        ))
                     } else {
                         None
                     };
@@ -39848,15 +40295,16 @@ pub fn exec_subst_pure_ctx(
             let mut named = Vec::new();
             for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                 if let Some(ref name) = name_opt {
-                    named.push((
-                        name.clone(),
-                        locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
-                    ));
+                    named.push((name.clone(), idx));
                 }
             }
             if need_match_vars || !named.is_empty() {
                 let amp_vars = if need_match_vars {
-                    Some((text[..s].to_owned(), text[s..e].to_owned(), text[e..].to_owned()))
+                    Some((
+                        opt_rc_str(&text[..s]),
+                        opt_rc_str(&text[s..e]),
+                        opt_rc_str(&text[e..]),
+                    ))
                 } else {
                     None
                 };
@@ -39946,15 +40394,16 @@ pub fn exec_subst_pure_ctx(
                 let mut named = Vec::new();
                 for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                     if let Some(ref name) = name_opt {
-                        named.push((
-                            name.clone(),
-                            locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
-                        ));
+                        named.push((name.clone(), idx));
                     }
                 }
                 if need_match_vars || !named.is_empty() {
                     let amp_vars = if need_match_vars {
-                        Some((text[..s].to_owned(), text[s..e].to_owned(), text[e..].to_owned()))
+                        Some((
+                            opt_rc_str(&text[..s]),
+                            opt_rc_str(&text[s..e]),
+                            opt_rc_str(&text[e..]),
+                        ))
                     } else {
                         None
                     };
@@ -40060,9 +40509,9 @@ pub fn exec_subst_pure_ctx(
         if need_match_vars || !m.named.is_empty() {
             let amp_vars = if need_match_vars {
                 Some((
-                    text[..m.full_span.0].to_owned(),
-                    text[m.full_span.0..m.full_span.1].to_owned(),
-                    text[m.full_span.1..].to_owned(),
+                    opt_rc_str(&text[..m.full_span.0]),
+                    opt_rc_str(&text[m.full_span.0..m.full_span.1]),
+                    opt_rc_str(&text[m.full_span.1..]),
                 ))
             } else {
                 None
@@ -42400,6 +42849,26 @@ impl Vm {
                 self.pos_map.g_budget.reset();
             }
         }
+        if let Some(err) = mctx.oom_error.take() {
+            for v in list_items {
+                self.heap.release(v);
+            }
+            for (cid, _, _) in saved_closures {
+                self.heap.release_id(cid);
+            }
+            return Err(err);
+        }
+        if mctx.fallback_bytes_added != 0 {
+            if let Err(e) = self.sync_lazy_regex_budget() {
+                for v in list_items {
+                    self.heap.release(v);
+                }
+                for (cid, _, _) in saved_closures {
+                    self.heap.release_id(cid);
+                }
+                return Err(e);
+            }
+        }
         self.charge_mctx_steps(steps_delta)?;
         self.drain_regex_match_warnings()?;
         if is_global_list {
@@ -42412,7 +42881,7 @@ impl Vm {
             if let Some(ref m) = last_match_res {
                 self.last_successful_regex = Some(Rc::clone(rx));
                 self.save_last_re_code_owned_cold(&rx.pattern, saved_closures);
-                self.record_match(text, m, rx.flags.preserve_match);
+                self.record_match(text, m, rx.flags.preserve_match)?;
                 if rx.flags.keep_pos {
                     if let Some((k, sig)) = pos_info {
                         let sig = self.refresh_pos_sig_for_cell_cold(k, sig);
@@ -42446,7 +42915,7 @@ impl Vm {
         if let Some(ref m) = last_match_res {
             self.last_successful_regex = Some(Rc::clone(rx));
             self.save_last_re_code_owned_cold(&rx.pattern, saved_closures);
-            self.record_match(text, m, rx.flags.preserve_match);
+            self.record_match(text, m, rx.flags.preserve_match)?;
         } else {
             for (cid, _, _) in saved_closures {
                 self.heap.release_id(cid);
@@ -42804,7 +43273,7 @@ impl Vm {
                 break;
             };
             let (ms, me) = m.full_span;
-            self.record_match(text, &m, rx.flags.preserve_match);
+            self.record_match(text, &m, rx.flags.preserve_match)?;
             let fetched = match self.call_tied_container_method(tie_obj, SymId::FETCH, &[key_val], Context::Scalar) {
                 Some(Ok(v)) => v,
                 Some(Err(e)) => {
@@ -42843,6 +43312,12 @@ impl Vm {
         }
         self.heap.release(key_val);
         self.heap.release(tie_obj);
+        if let Some(e) = mctx.oom_error.take() {
+            return Err(e);
+        }
+        if mctx.fallback_bytes_added != 0 {
+            self.sync_lazy_regex_budget()?;
+        }
         self.charge_mctx_steps(mctx.budget.steps_used)?;
         if let Some(e) = err {
             return Err(e);
@@ -42945,7 +43420,15 @@ impl Vm {
         let raw_codes: Vec<String> = rx.raw_code_blocks().iter().map(|(c, _, _)| c.clone()).collect();
         let has_g = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
         let has_any_g = rx.has_g_anchor() || matches!(&rx.backend, RegexBackend::AnchoredGMini(_));
-        let mut out = String::with_capacity(text.len());
+        let mut out = match self.try_alloc_str_with_capacity(text.len()) {
+            Ok(s) => s,
+            Err(e) => {
+                for cid in owned {
+                    self.heap.release_id(cid);
+                }
+                return Err(e);
+            }
+        };
         let mut pos = if rx.flags.global || has_any_g {
             if let Some((k, sig)) = pos_info {
                 match self.pos_map.get_copied(&k) {
@@ -43027,6 +43510,12 @@ impl Vm {
             return Err(e);
         }
         hook.finish(count > 0, last_reg_val_id);
+        if let Some(err) = mctx.oom_error.take() {
+            return Err(err);
+        }
+        if mctx.fallback_bytes_added != 0 {
+            self.sync_lazy_regex_budget()?;
+        }
         self.charge_mctx_steps(mctx.budget.steps_used)?;
         if count == 0 {
             return Ok((text.to_owned(), 0));
@@ -43035,7 +43524,7 @@ impl Vm {
             subst_try_push_str(&mut out, &text[pos..], self.budget.max_str_bytes)?;
         }
         if let Some(ref m) = last_match_res {
-            self.record_match(text, m, rx.flags.preserve_match);
+            self.record_match(text, m, rx.flags.preserve_match)?;
         }
         Ok((out, count))
     }
@@ -43062,7 +43551,15 @@ impl Vm {
         let raw_codes: Vec<String> = rx.raw_code_blocks().iter().map(|(c, _, _)| c.clone()).collect();
         let has_g = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
         let has_any_g = rx.has_g_anchor() || matches!(&rx.backend, RegexBackend::AnchoredGMini(_));
-        let mut out = String::with_capacity(text.len());
+        let mut out = match self.try_alloc_str_with_capacity(text.len()) {
+            Ok(s) => s,
+            Err(e) => {
+                for cid in owned {
+                    self.heap.release_id(cid);
+                }
+                return Err(e);
+            }
+        };
         let mut pos = if rx.flags.global || has_any_g {
             if let Some((k, sig)) = pos_ctx {
                 match self.pos_map.get_copied(&k) {
@@ -43108,7 +43605,7 @@ impl Vm {
                     captures: mm.captures,
                     named: mm.named,
                 };
-                hook.vm.record_match(text, &m, rx.flags.preserve_match);
+                hook.vm.record_match(text, &m, rx.flags.preserve_match)?;
                 if let Some((_, _, _, cap_tainted)) = taint_ctx {
                     hook.vm.last_captures.tainted = cap_tainted;
                 }
@@ -43383,9 +43880,9 @@ struct VmReEvalHook<'a> {
     saved_ends: Vec<Option<i64>>,
     saved_captures: CaptureBuf,
     saved_match_pos: usize,
-    saved_match: String,
-    saved_prematch: String,
-    saved_postmatch: String,
+    saved_match: Option<Rc<str>>,
+    saved_prematch: Option<Rc<str>>,
+    saved_postmatch: Option<Rc<str>>,
     saved_preserve_match: bool,
     saved_amp: Value,
     saved_pre_v: Value,
@@ -43397,7 +43894,6 @@ struct VmReEvalHook<'a> {
     saved_caret_post: Value,
     saved_reg_r: Value,
     named_groups: Vec<(String, usize)>,
-    saved_named_hashes: Option<(Vec<(String, Value)>, Vec<(String, Value)>)>,
     raw_pattern: String,
     reg_r_stack: Vec<Value>,
     undo_entries: Vec<ReEvalUndoEntry>,
@@ -43507,7 +44003,6 @@ impl<'a> VmReEvalHook<'a> {
             saved_caret_post,
             saved_reg_r,
             named_groups: Vec::new(),
-            saved_named_hashes: None,
             raw_pattern: String::new(),
             reg_r_stack: Vec::new(),
             undo_entries: Vec::new(),
@@ -43547,22 +44042,6 @@ impl<'a> VmReEvalHook<'a> {
                 .collect(),
         };
         if !named_groups.is_empty() {
-            let snap_hash = |vm: &mut Vm, sym: SymId| -> Vec<(String, Value)> {
-                let Some(hid) = vm.get_global_hash_opt(SymId::MAIN, sym) else {
-                    return Vec::new();
-                };
-                let pairs: Vec<(String, Value)> = match vm.heap.get(hid) {
-                    Some(HeapObj::Hash(hm)) => hm.entries_vec(),
-                    _ => Vec::new(),
-                };
-                for &(_, v) in &pairs {
-                    vm.heap.retain(v);
-                }
-                pairs
-            };
-            let plus = snap_hash(self.vm, SymId::PLUS);
-            let minus = snap_hash(self.vm, SymId::MINUS);
-            self.saved_named_hashes = Some((plus, minus));
             self.named_groups = named_groups;
         }
         if rx.has_code_eval() || !self.raw_codes.is_empty() {
@@ -43574,12 +44053,19 @@ impl<'a> VmReEvalHook<'a> {
     #[inline(never)]
     fn restore_saved_match_vars(&mut self) {
         self.vm.last_captures = std::mem::take(&mut self.saved_captures);
+        if self.vm.named_hashes_populated || self.vm.last_captures.named.is_some() {
+            self.vm.named_hashes_dirty = true;
+        }
         self.vm.last_match_pos = self.saved_match_pos;
-        if !self.saved_match.is_empty() || !self.saved_prematch.is_empty() || !self.saved_postmatch.is_empty() || self.vm.rare_state.is_some() {
+        if self.saved_match.is_some()
+            || self.saved_prematch.is_some()
+            || self.saved_postmatch.is_some()
+            || self.vm.rare_state.is_some()
+        {
             let r = self.vm.rare_mut();
-            r.last_match = std::mem::take(&mut self.saved_match);
-            r.last_prematch = std::mem::take(&mut self.saved_prematch);
-            r.last_postmatch = std::mem::take(&mut self.saved_postmatch);
+            r.last_match = self.saved_match.take();
+            r.last_prematch = self.saved_prematch.take();
+            r.last_postmatch = self.saved_postmatch.take();
         }
         self.vm.last_preserve_match = self.saved_preserve_match;
         self.vm.set_global_scalar(SymId::MAIN, SymId::AMP, self.saved_amp);
@@ -43609,28 +44095,6 @@ impl<'a> VmReEvalHook<'a> {
         if self.vm.uses_match_vars {
             self.vm.set_match_offset_arrays(&self.saved_starts, &self.saved_ends);
             self.vm.sync_caret_capture_array();
-        }
-        if let Some((plus_entries, minus_entries)) = self.saved_named_hashes.take() {
-            let restore_hash = |vm: &mut Vm, sym: SymId, entries: Vec<(String, Value)>| {
-                let hid = vm.get_global_hash(SymId::MAIN, sym);
-                let mut old_vals = Vec::new();
-                if let Some(HeapObj::Hash(hm)) = vm.heap.get_mut(hid) {
-                    let prev = std::mem::replace(hm.as_mut(), PerlHash::new());
-                    old_vals = prev.into_values_vec();
-                    for (k, v) in entries {
-                        hm.insert(k, v);
-                    }
-                } else {
-                    for (_, v) in entries {
-                        vm.heap.release(v);
-                    }
-                }
-                for v in old_vals {
-                    vm.heap.release(v);
-                }
-            };
-            restore_hash(self.vm, SymId::PLUS, plus_entries);
-            restore_hash(self.vm, SymId::MINUS, minus_entries);
         }
         if self.vm.local_undo.len() > self.base_local_undo_mark {
             self.vm.restore_locals_to(self.base_local_undo_mark);
@@ -44153,12 +44617,9 @@ impl<'a> VmReEvalHook<'a> {
         let post = text.get(hi..).unwrap_or("");
         {
             let r = self.vm.rare_mut();
-            r.last_prematch.clear();
-            r.last_prematch.push_str(pre);
-            r.last_match.clear();
-            r.last_match.push_str(m);
-            r.last_postmatch.clear();
-            r.last_postmatch.push_str(post);
+            r.last_prematch = opt_rc_str(pre);
+            r.last_match = opt_rc_str(m);
+            r.last_postmatch = opt_rc_str(post);
         }
         let pv = self.vm.heap.alloc_str_val(pre);
         self.vm.set_global_scalar(SymId::MAIN, SymId::PREMATCH, pv);
@@ -44224,18 +44685,12 @@ impl<'a> VmReEvalHook<'a> {
             self.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
         }
         if !self.named_groups.is_empty() {
-            let named: Vec<(String, Option<String>)> = self
+            let named: Vec<(String, usize)> = self
                 .named_groups
                 .iter()
-                .map(|(name, g)| {
-                    let val_opt = g
-                        .checked_sub(1)
-                        .and_then(|idx| captures.get(idx).copied().flatten())
-                        .and_then(|(s, e)| text.get(s..e).map(str::to_owned));
-                    (name.clone(), val_opt)
-                })
+                .filter_map(|(name, g)| g.checked_sub(1).map(|idx| (name.clone(), idx)))
                 .collect();
-            self.vm.apply_named_captures(&named);
+            self.vm.apply_named_captures(named);
         }
     }
     #[cold]
@@ -44292,18 +44747,6 @@ impl Drop for VmReEvalHook<'_> {
         }
         if !self.finished {
             self.restore_saved_match_vars();
-        }
-        if let Some((plus_entries, minus_entries)) = self.saved_named_hashes.take() {
-            for (_, v) in plus_entries {
-                if v.is_heap() {
-                    self.vm.heap.release(v);
-                }
-            }
-            for (_, v) in minus_entries {
-                if v.is_heap() {
-                    self.vm.heap.release(v);
-                }
-            }
         }
         for v in self.reg_r_stack.drain(..) {
             if v.is_heap() {

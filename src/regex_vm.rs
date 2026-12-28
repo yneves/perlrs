@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 pub struct MiniMatch {
     pub full_span: (usize, usize),
     pub captures: Vec<Option<(usize, usize)>>,
-    pub named: Vec<(String, Option<String>)>,
+    /// `(name, capture_slot_idx)` where `capture_slot_idx` is a 0-indexed slot in `captures`.
+    pub named: Vec<(String, usize)>,
     /// 0-indexed capture slot (`captures[idx]`) of the most-recently-closed capture group (`$^N`).
     pub last_closed_capture: Option<usize>,
     /// Mark name of the last passed `(*MARK:NAME)` / `(*:NAME)` / `(*ACCEPT:NAME)` etc. (`$::REGMARK`).
@@ -7660,7 +7661,7 @@ impl MiniProg {
 
     fn build_result(
         &self,
-        text: &str,
+        _text: &str,
         start: usize,
         end: usize,
         state: &MiniExecState,
@@ -7673,15 +7674,16 @@ impl MiniProg {
             let sp = caps.get(i).copied().flatten();
             if !self.has_branch_reset {
                 if let Some(Some(name)) = capture_names.get(i - 1) {
-                    named.push((name.clone(), sp.map(|span| text[span.0..span.1].to_owned())));
+                    named.push((name.clone(), i - 1));
                 }
             }
             captures.push(sp);
         }
         if self.has_branch_reset {
             for (name, g) in &self.named_groups {
-                let sp = caps.get(*g).copied().flatten();
-                named.push((name.clone(), sp.map(|span| text[span.0..span.1].to_owned())));
+                if *g >= 1 && *g <= self.num_caps {
+                    named.push((name.clone(), *g - 1));
+                }
             }
         }
         MiniMatch {

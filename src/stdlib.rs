@@ -4459,6 +4459,9 @@ fn write_json_container(
         Hash(Vec<(String, Value)>),
         Other,
     }
+    if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
+        vm.flush_named_capture_hashes()?;
+    }
     let cont = match vm.heap.get(id) {
         Some(HeapObj::Array(arr)) => JsonCont::Arr(arr.clone()),
         Some(HeapObj::Hash(map)) => JsonCont::Hash(map.entries_vec()),
@@ -5246,6 +5249,9 @@ fn format_dump(vm: &mut Vm, v: Value, out: &mut String, indent: usize, seen: &mu
                     Hash(Vec<(String, Value)>),
                     Other,
                 }
+                if vm.is_named_capture_hash(t) && vm.named_hashes_dirty {
+                    vm.flush_named_capture_hashes()?;
+                }
                 let dt = match vm.heap.get(t) {
                     Some(HeapObj::Array(a)) => DumpTarget::Arr(a.clone()),
                     Some(HeapObj::Hash(m)) => {
@@ -5660,6 +5666,9 @@ fn tm_like(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         };
         let mut mctx = vm.make_match_context();
         let ok = rx.find_from_with_ctx(&got, 0, &mut mctx).is_some();
+        if let Some(err) = mctx.oom_error.take() {
+            return Err(err);
+        }
         if mctx.fallback_bytes_added != 0 {
             vm.sync_lazy_regex_budget()?;
         }
@@ -5671,6 +5680,9 @@ fn tm_like(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
             Ok(r) => {
                 let mut mctx = vm.make_match_context();
                 let ok = r.find_from_with_ctx(&got, 0, &mut mctx).is_some();
+                if let Some(err) = mctx.oom_error.take() {
+                    return Err(err);
+                }
                 if mctx.fallback_bytes_added != 0 {
                     vm.sync_lazy_regex_budget()?;
                 }
@@ -5695,6 +5707,9 @@ fn tm_unlike(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         };
         let mut mctx = vm.make_match_context();
         let ok = rx.find_from_with_ctx(&got, 0, &mut mctx).is_some();
+        if let Some(err) = mctx.oom_error.take() {
+            return Err(err);
+        }
         if mctx.fallback_bytes_added != 0 {
             vm.sync_lazy_regex_budget()?;
         }
@@ -5706,6 +5721,9 @@ fn tm_unlike(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
             Ok(r) => {
                 let mut mctx = vm.make_match_context();
                 let ok = r.find_from_with_ctx(&got, 0, &mut mctx).is_some();
+                if let Some(err) = mctx.oom_error.take() {
+                    return Err(err);
+                }
                 if mctx.fallback_bytes_added != 0 {
                     vm.sync_lazy_regex_budget()?;
                 }
@@ -5773,6 +5791,9 @@ fn deep_eq_inner(
                 Arr(Vec<(Value, Value)>),
                 Hash(Vec<(Value, Value)>),
                 False,
+            }
+            if (vm.is_named_capture_hash(ta) || vm.is_named_capture_hash(tb)) && vm.named_hashes_dirty {
+                vm.flush_named_capture_hashes()?;
             }
             let pair = match (vm.heap.get(ta), vm.heap.get(tb)) {
                 (Some(HeapObj::Array(aa)), Some(HeapObj::Array(ab))) => {

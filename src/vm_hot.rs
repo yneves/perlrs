@@ -2130,6 +2130,9 @@ impl VmHotExt for Vm {
                             if ctx != Context::List
                                 && !has_overloads
                                 && !has_malformed_utf8
+                                && !has_named_captures
+                                && !self.named_hashes_populated
+                                && (max_heap_bytes == 0 || frames.len() <= 1)
                                 && (local_marks.len() <= match_saved_depth || last_captures.len == 0) =>
                         {
                             if vm_uses_match_vars {
@@ -2170,11 +2173,11 @@ impl VmHotExt for Vm {
                                 break Some(cur_op);
                             }
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
-                                let scope_safe = local_marks.len() <= match_saved_depth
+                                let scope_safe = (local_marks.len() <= match_saved_depth
                                     || (last_captures.len == 0
                                         && !rx.flags.global
-                                        && !rx.capture_names.iter().any(|n| n.is_some())
-                                        && !rx.flags.preserve_match);
+                                        && !rx.flags.preserve_match))
+                                    && !rx.capture_names.iter().any(|n| n.is_some());
                                 if scope_safe && !rx.flags.match_once && !rx.pattern.is_empty() && !rx.has_code_eval() {
                                     if !rx.flags.global && !rx.flags.keep_pos && !rx.flags.match_once && !rx.flags.preserve_match {
                                         if let RegexBackend::Literal(finder) = &rx.backend {
@@ -2269,6 +2272,9 @@ impl VmHotExt for Vm {
                             if ctx != Context::List
                                 && !has_overloads
                                 && !has_malformed_utf8
+                                && !has_named_captures
+                                && !self.named_hashes_populated
+                                && (max_heap_bytes == 0 || frames.len() <= 1)
                                 && (local_marks.len() <= match_saved_depth || last_captures.len == 0) =>
                         {
                             if vm_uses_match_vars {
@@ -3177,9 +3183,17 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::SubstRegex { dst, target_out, target, rx_idx, repl_reg, negated, non_destructive }
-                            if !vm_uses_match_vars && pos_map.is_empty() && !has_overloads =>
+                            if !vm_uses_match_vars
+                                && pos_map.is_empty()
+                                && !has_overloads
+                                && !has_named_captures
+                                && !self.named_hashes_populated
+                                && (max_heap_bytes == 0 || frames.len() <= 1) =>
                         {
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
+                                if rx.capture_names.iter().any(|n| n.is_some()) {
+                                    break Some(cur_op);
+                                }
                                 let handled = fast_subst_regex_op(
                                     rx,
                                     regs,
@@ -12856,7 +12870,7 @@ fn exec_match_scalar_borrowed_hot_inner(
     };
 
     let mut matched_span: Option<(usize, usize)> = None;
-    let mut named_out: Vec<(String, Option<String>)> = Vec::new();
+    let mut named_out: Vec<(String, usize)> = Vec::new();
     let mut handled = false;
 
     let mut cap_spans_out: Vec<Option<(usize, usize)>> = Vec::new();
@@ -13155,11 +13169,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                         last_captures.set_bytes_locs_offset(text, start, nc, loc);
                         for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                             if let Some(ref name) = name_opt {
-                                named_out.push((
-                                    name.clone(),
-                                    loc.get(idx + 1)
-                                        .map(|(cs, ce)| text[start + cs..start + ce].to_owned()),
-                                ));
+                                named_out.push((name.clone(), idx));
                             }
                         }
                         matched_span = Some((start + m.start(), start + m.end()));
@@ -13189,10 +13199,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                     last_captures.set_bytes_locs(text, nc, locs);
                     for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                         if let Some(ref name) = name_opt {
-                            named_out.push((
-                                name.clone(),
-                                locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
-                            ));
+                            named_out.push((name.clone(), idx));
                         }
                     }
                     matched_span = Some((m.start(), m.end()));
@@ -13215,10 +13222,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                     last_captures.set_locs(text, nc, locs);
                     for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                         if let Some(ref name) = name_opt {
-                            named_out.push((
-                                name.clone(),
-                                locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
-                            ));
+                            named_out.push((name.clone(), idx));
                         }
                     }
                     matched_span = Some((m.start(), m.end()));
@@ -13266,10 +13270,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                             last_captures.set_locs(text, nc, locs);
                             for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                                 if let Some(ref name) = name_opt {
-                                    named_out.push((
-                                        name.clone(),
-                                        locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
-                                    ));
+                                    named_out.push((name.clone(), idx));
                                 }
                             }
                             matched_span = Some((m.start(), m.end()));
@@ -13301,10 +13302,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                             last_captures.set_bytes_locs(text, nc, locs);
                             for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                                 if let Some(ref name) = name_opt {
-                                    named_out.push((
-                                        name.clone(),
-                                        locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
-                                    ));
+                                    named_out.push((name.clone(), idx));
                                 }
                             }
                             matched_span = Some((m.start(), m.end()));
@@ -13352,10 +13350,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                             last_captures.set_bytes_locs(text, nc, locs);
                             for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                                 if let Some(ref name) = name_opt {
-                                    named_out.push((
-                                        name.clone(),
-                                        locs.get(idx + 1).map(|(cs, ce)| text[cs..ce].to_owned()),
-                                    ));
+                                    named_out.push((name.clone(), idx));
                                 }
                             }
                             matched_span = Some((m.start(), m.end()));

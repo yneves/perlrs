@@ -1498,6 +1498,10 @@ pub fn call_builtin(
             if let Some(&h) = args.first() {
                 if let Some(hid) = h.as_ref_target(&vm.heap).or_else(|| h.as_heap()) {
                     if vm.stash_hash_pkg(hid).is_none() {
+                        if vm.is_named_capture_hash(hid) && vm.named_hashes_dirty {
+                            let n = vm.named_capture_keys(hid == vm.minus_hash_id).len() as i64;
+                            return Ok(Value::from_i48_unchecked(n));
+                        }
                         vm.refresh_errno_hash_if_needed(hid);
                         if let Some(HeapObj::Hash(m)) = vm.heap.get(hid) {
                             return Ok(Value::from_i48_unchecked(m.len() as i64));
@@ -4768,6 +4772,10 @@ fn call_builtin_rest(
                     if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                         return tied_hash_scalar_or_firstkey(vm, id, tie_obj);
                     }
+                    if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
+                        let n = vm.named_capture_keys(id == vm.minus_hash_id).len() as i64;
+                        return Ok(Value::from_i48_unchecked(n));
+                    }
                     if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
                         if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
                             return res;
@@ -4807,6 +4815,17 @@ fn call_builtin_rest(
                 vm.sync_stash_hash(pkg, id);
             }
             vm.refresh_errno_hash_if_needed(id);
+            if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
+                let keys = vm.named_capture_keys(id == vm.minus_hash_id);
+                let count = keys.len() as i64;
+                if ctx == Context::List {
+                    vm.list_buf.clear();
+                    for k in keys {
+                        vm.list_buf.push(vm.heap.alloc_str(k));
+                    }
+                }
+                return Ok(Value::from_i48_unchecked(count));
+            }
             if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                 if ctx != Context::List && is_builtin_bool_context(vm, false) {
                     return tied_hash_scalar_or_firstkey(vm, id, tie_obj);
@@ -4892,6 +4911,13 @@ fn call_builtin_rest(
                 vm.sync_stash_hash(pkg, id);
             }
             vm.refresh_errno_hash_if_needed(id);
+            if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
+                if ctx != Context::List {
+                    let n = vm.named_capture_keys(id == vm.minus_hash_id).len() as i64;
+                    return Ok(Value::from_i48_unchecked(n));
+                }
+                vm.flush_named_capture_hashes()?;
+            }
             if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                 if ctx != Context::List && is_builtin_bool_context(vm, false) {
                     return tied_hash_scalar_or_firstkey(vm, id, tie_obj);
@@ -4982,6 +5008,9 @@ fn call_builtin_rest(
                 return Ok(Value::UNDEF);
             };
             vm.refresh_errno_hash_if_needed(id);
+            if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
+                vm.flush_named_capture_hashes()?;
+            }
             if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                 return builtin_each_tied_hash(vm, id, tie_obj, ctx);
             }

@@ -3727,3 +3727,167 @@ fn final_closure_v4_r1_miniprog_call_budget_capturebuf_spans_and_split_budgets_g
         );
     }
 }
+
+#[test]
+fn final_closure_v4_r2_named_captures_match_state_undo_oom_and_alt_marker_g70_to_g73() {
+    // G70 (P0): Named captures use O(1) (name, slot_idx) backed by CaptureBuf Rc<str>
+    // with lazy %+/%- reads and heap-budgeted full materialization.
+    {
+        let code = r#"
+my $s = "a" x 250000;
+my $open = join("", map { "(?<k$_>" } 1..200);
+my $re = $open . "a+" . (")" x 200);
+my $ok = ($s =~ /$re/);
+my $len1 = length($+{k1});
+my $ex = exists $+{k200} ? 1 : 0;
+my $nk = scalar(keys %+);
+my $mref = $-{k1};
+my $mlen = length($mref->[0]);
+my $s2 = $s;
+my $sc = ($s2 =~ s/$re/x/);
+my $sp = scalar(split /$re/, $s);
+print "OK=$ok LEN1=$len1 EX=$ex NK=$nk MLEN=$mlen SC=$sc SP=$sp\n";
+"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G70 lazy named captures failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OK=1 LEN1=250000 EX=1 NK=200 MLEN=250000 SC=1 SP=201\n");
+
+        // Full materialization via `values %+` on 200 x 400KB (80MB > 32MiB sandbox cap) must OOM cleanly.
+        let mat_code = r#"
+my $s = "a" x 400000;
+my $open = join("", map { "(?<k$_>" } 1..200);
+my $re = $open . "a+" . (")" x 200);
+$s =~ /$re/;
+my @v = values %+;
+print scalar(@v);
+"#;
+        let run_mat = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(mat_code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_mat.exit_code, 0, "G70 values %+ bypassed 32MiB sandbox cap");
+        assert!(
+            run_mat.stderr.contains("Out of memory"),
+            "G70 values %+ unexpected stderr={}",
+            run_mat.stderr
+        );
+    }
+
+    // G71 (P0): LocalUndo::MatchState + rare_state are accounted in extra_vm_bytes()
+    // and checked in save_match_state_for_scope()/record_match()/apply_match_info();
+    // sort ($$) clones Rc<str> in O(1) without deep-cloning $&/$`/$'.
+    for (label, code) in [
+        (
+            "rec_100_capturebuf_5mb",
+            r#"my $s = "a" x 5000000; sub f { my $d = shift; $s =~ /(a+)/; f($d - 1) if $d > 0; } f(100); print "DONE";"#,
+        ),
+        (
+            "rec_100_rare_state_amp_5mb",
+            r#"my $s = "a" x 5000000; sub f { my $d = shift; $s =~ /a+/; my $x = $&; f($d - 1) if $d > 0; } f(100); print "DONE";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G71 {label} bypassed 32MiB sandbox cap");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G71 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+    {
+        let sort_code = r#"
+my $s = "x" x 200000;
+$s =~ /x+/;
+sub cmp_proto ($$) { my ($x, $y) = @_; return $x <=> $y; }
+my @a = reverse(1..200);
+my @b = sort cmp_proto @a;
+print "HEAD=$b[0] TAIL=$b[-1] AMP=", length($&), "\n";
+"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(sort_code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G71 sort ($$) failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "HEAD=1 TAIL=200 AMP=200000\n");
+    }
+
+    // G72 (P1): Tied-hash s///, Test::More::like/unlike, and code-eval m///s///
+    // propagate mctx.oom_error instead of silently returning no-match / false PASS.
+    for (label, code) in [
+        (
+            "tied_hash_subst_oom",
+            r#"package T; sub TIEHASH { bless {}, shift } sub FETCH { 'x' } package main; tie my %h, 'T'; my $k = 'k'; my $s = 'a' x 400000; my $n = ($s =~ s/(?=(.+))/$h{$k}/g); print "N=$n";"#,
+        ),
+        (
+            "test_more_unlike_oom",
+            r#"use Test::More; my $s = 'a' x 400000; my $ok = unlike($s, qr/(?=(.+))/, 't'); print "OK=$ok";"#,
+        ),
+        (
+            "test_more_like_oom",
+            r#"use Test::More; my $s = 'a' x 400000; my $ok = like($s, qr/(?=(.+))/, 't'); print "OK=$ok";"#,
+        ),
+        (
+            "re_eval_subst_oom",
+            r#"my $s = 'a' x 400000; my $n = ($s =~ s/(?{1})(?=(.+))/x/); print "N=$n";"#,
+        ),
+        (
+            "re_eval_match_oom",
+            r#"my $s = 'a' x 400000; my $n = ($s =~ /(?{1})(?=(.+))/); print "N=$n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G72 {label} silently swallowed OOM");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G72 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G73 (P1): strip_alt_marker_captures preserves CaptureBuf.subject & named bindings
+    // for captures > 6 bytes when Op::MatchAltMarker compacts marker slots.
+    {
+        let alt_code = r#"
+my $s = "prefix_abcdefghij_1234567890_suffix";
+my $hit = 0;
+if ($s =~ /nomatch_xyzzy_12345/) {
+    $hit = 1;
+} elsif ($s =~ /prefix_([a-z]+)_([0-9]+)_suffix/) {
+    $hit = 2;
+    print "HIT=$hit C1=$1 C2=$2 LP=$+\n";
+} elsif ($s =~ /other_(foo)/) {
+    $hit = 3;
+}
+my $s2 = "hello_world_longcapture_value";
+if ($s2 =~ /nope_9999999/) {
+    print "BAD\n";
+} elsif ($s2 =~ /hello_(?<w>[a-z_]+)/) {
+    print "NAMED=$+{w} C1=$1\n";
+}
+"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(alt_code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G73 MatchAltMarker failed: stderr={}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            "HIT=2 C1=abcdefghij C2=1234567890 LP=1234567890\nNAMED=world_longcapture_value C1=world_longcapture_value\n"
+        );
+    }
+}
