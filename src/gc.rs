@@ -558,6 +558,7 @@ pub struct IoObj {
     pub raw_is_ascii: bool,
     pub is_eof_reached: bool,
     pub had_read: bool,
+    pub in_memory_dirty: bool,
     read_chunk_cap: usize,
     pub last_bad_utf8_byte: Option<u8>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -634,6 +635,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -660,6 +662,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -686,6 +689,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -715,6 +719,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -749,6 +754,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -776,6 +782,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -804,6 +811,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -842,6 +850,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -880,6 +889,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -908,6 +918,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -936,6 +947,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -964,6 +976,7 @@ impl IoObj {
             raw_is_ascii: false,
             is_eof_reached: false,
             had_read: false,
+            in_memory_dirty: false,
             read_chunk_cap: 0,
             last_bad_utf8_byte: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1129,14 +1142,16 @@ impl IoObj {
     }
 
     /// Close the underlying handle cleanly (releasing owned FDs or reaping pipe children).
-    /// Returns `Some((cell_id, buf))` when closing an `InMemoryWrite` bound to a scalar cell.
-    pub fn close_io(&mut self) -> Option<(GcId, Vec<u8>)> {
+    /// Returns `Some((cell_id, buf, dirty))` when closing an `InMemoryWrite`/`InMemoryRw` bound to a scalar cell.
+    pub fn close_io(&mut self) -> Option<(GcId, Vec<u8>, bool)> {
         let _ = self.flush_write();
         self.raw_buf.clear();
         self.raw_pos = 0;
         self.raw_is_ascii = false;
         self.eof = true;
         self.is_eof_reached = true;
+        let dirty = self.in_memory_dirty;
+        self.in_memory_dirty = false;
         let old = std::mem::replace(&mut self.inner, IoInner::Closed);
         if !matches!(
             old,
@@ -1145,8 +1160,8 @@ impl IoObj {
             crate::platform::notify_fd_changed();
         }
         match old {
-            IoInner::InMemoryWrite(buf, Some(cell_id)) => Some((cell_id, buf)),
-            IoInner::InMemoryRw(cursor, Some(cell_id)) => Some((cell_id, cursor.into_inner())),
+            IoInner::InMemoryWrite(buf, Some(cell_id)) => Some((cell_id, buf, dirty)),
+            IoInner::InMemoryRw(cursor, Some(cell_id)) => Some((cell_id, cursor.into_inner(), dirty)),
             IoInner::File(file) => {
                 drop(file);
                 None
@@ -1542,6 +1557,7 @@ impl IoObj {
                     )
                 })?;
                 buf.extend_from_slice(data);
+                self.in_memory_dirty = true;
                 Ok(data.len())
             }
             IoInner::InMemoryRw(cursor, _) => {
@@ -1563,6 +1579,7 @@ impl IoObj {
                     })?;
                 }
                 cursor.write_all(data)?;
+                self.in_memory_dirty = true;
                 Ok(data.len())
             }
             #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -1733,6 +1750,7 @@ impl IoObj {
                     )
                 })?;
                 buf.extend_from_slice(data);
+                self.in_memory_dirty = true;
                 Ok(data.len())
             }
             IoInner::InMemoryRw(cursor, _) => {
@@ -1754,6 +1772,7 @@ impl IoObj {
                     })?;
                 }
                 cursor.write_all(data)?;
+                self.in_memory_dirty = true;
                 Ok(data.len())
             }
             #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -2261,6 +2280,7 @@ impl IoObj {
             raw_is_ascii: if is_closed { false } else { self.raw_is_ascii },
             is_eof_reached: if is_closed { true } else { self.is_eof_reached },
             had_read: self.had_read,
+            in_memory_dirty: self.in_memory_dirty,
             read_chunk_cap: self.read_chunk_cap,
             last_bad_utf8_byte: self.last_bad_utf8_byte,
             #[cfg(not(target_arch = "wasm32"))]
@@ -7089,8 +7109,11 @@ impl Heap {
                                     .live_container_bytes
                                     .saturating_sub(io.in_memory_bytes() as u64);
                                 let utf8_layer = io.utf8_layer;
-                                if let Some((cell_id, buf)) = io.close_io() {
-                                    if !self.teardown {
+                                if let Some((cell_id, buf, dirty)) = io.close_io() {
+                                    if dirty
+                                        && !self.teardown
+                                        && matches!(self.get(cell_id), Some(HeapObj::ScalarCell(_)))
+                                    {
                                         let avail_budget = if self.max_heap_bytes != 0 {
                                             Some(
                                                 self.max_heap_bytes

@@ -8102,42 +8102,61 @@ fn hash_util_bucket_info(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
 
 #[cold]
 #[inline(never)]
-fn hash_util_lock_keys_impl(vm: &mut Vm, args: Vec<Value>, plus: bool) -> VmResult<Value> {
-    let v = args.first().copied().unwrap_or(Value::UNDEF);
+fn hash_util_require_hash_id(vm: &Vm, v: Value) -> VmResult<GcId> {
     if let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
-        if let Some(HeapObj::Hash(hm)) = vm.heap.get(hid) {
-            let existing = hm.keys_vec();
-            let gen = vm.heap.gen_of(hid);
-            let mut allowed: HashSet<String> = HashSet::default();
-            if args.len() > 1 {
-                if plus {
-                    for k in existing {
-                        allowed.insert(k);
-                    }
-                    for &kv in &args[1..] {
-                        allowed.insert(kv.to_perl_string(&vm.heap, &vm.interner).into_owned());
-                    }
-                } else {
-                    for &kv in &args[1..] {
-                        allowed.insert(kv.to_perl_string(&vm.heap, &vm.interner).into_owned());
-                    }
-                    for k in &existing {
-                        if !allowed.contains(k) {
-                            return Err(vm.err_at(&format!(
-                                "Hash has key '{}' which is not in the new key set",
-                                k
-                            )));
-                        }
-                    }
-                }
-            } else {
-                for k in existing {
-                    allowed.insert(k);
-                }
-            }
-            vm.set_restricted_hash_keys(hid, gen, allowed)?;
+        if matches!(vm.heap.get(hid), Some(HeapObj::Hash(_))) {
+            return Ok(hid);
         }
     }
+    if !v.is_defined(&vm.heap) {
+        return Err(vm.err_at("Can't use an undefined value as a HASH reference"));
+    }
+    if v.as_ref_target(&vm.heap).is_some() {
+        return Err(vm.err_at("Not a HASH reference"));
+    }
+    let s = v.to_perl_string(&vm.heap, &vm.interner);
+    Err(vm.err_at(&format!(
+        "Can't use string (\"{}\") as a HASH ref while \"strict refs\" in use",
+        s
+    )))
+}
+
+fn hash_util_lock_keys_impl(vm: &mut Vm, args: Vec<Value>, plus: bool) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    let hid = hash_util_require_hash_id(vm, v)?;
+    let existing = match vm.heap.get(hid) {
+        Some(HeapObj::Hash(hm)) => hm.keys_vec(),
+        _ => Vec::new(),
+    };
+    let gen = vm.heap.gen_of(hid);
+    let mut allowed: HashSet<String> = HashSet::default();
+    if args.len() > 1 {
+        if plus {
+            for k in existing {
+                allowed.insert(k);
+            }
+            for &kv in &args[1..] {
+                allowed.insert(kv.to_perl_string(&vm.heap, &vm.interner).into_owned());
+            }
+        } else {
+            for &kv in &args[1..] {
+                allowed.insert(kv.to_perl_string(&vm.heap, &vm.interner).into_owned());
+            }
+            for k in &existing {
+                if !allowed.contains(k) {
+                    return Err(vm.err_at(&format!(
+                        "Hash has key '{}' which is not in the new key set",
+                        k
+                    )));
+                }
+            }
+        }
+    } else {
+        for k in existing {
+            allowed.insert(k);
+        }
+    }
+    vm.set_restricted_hash_keys(hid, gen, allowed)?;
     vm.heap.retain(v);
     Ok(v)
 }
@@ -8158,12 +8177,9 @@ fn hash_util_lock_keys_plus(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
 #[inline(never)]
 fn hash_util_unlock_keys(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    if let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
-        if matches!(vm.heap.get(hid), Some(HeapObj::Hash(_))) {
-            let gen = vm.heap.gen_of(hid);
-            vm.unlock_restricted_hash_keys(hid, gen);
-        }
-    }
+    let hid = hash_util_require_hash_id(vm, v)?;
+    let gen = vm.heap.gen_of(hid);
+    vm.unlock_restricted_hash_keys(hid, gen);
     vm.heap.retain(v);
     Ok(v)
 }
@@ -8187,18 +8203,7 @@ fn hash_util_lock_one_hash(vm: &mut Vm, hid: GcId, lock: bool) -> VmResult<()> {
         }
     } else {
         vm.unlock_restricted_hash_keys(hid, gen);
-        let to_remove: Vec<String> = vm
-            .readonly_hash_keys
-            .iter()
-            .filter(|(c, g, _)| *c == hid && *g == gen)
-            .map(|(_, _, k)| k.clone())
-            .collect();
-        for k in to_remove {
-            vm.remove_readonly_hash_key(hid, gen, k);
-        }
-        for k in keys {
-            vm.remove_readonly_hash_key(hid, gen, k);
-        }
+        vm.clear_readonly_hash_keys_for_hash(hid);
     }
     Ok(())
 }
@@ -8207,9 +8212,8 @@ fn hash_util_lock_one_hash(vm: &mut Vm, hid: GcId, lock: bool) -> VmResult<()> {
 #[inline(never)]
 fn hash_util_lock_hash_impl(vm: &mut Vm, args: Vec<Value>, lock: bool) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    if let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
-        hash_util_lock_one_hash(vm, hid, lock)?;
-    }
+    let hid = hash_util_require_hash_id(vm, v)?;
+    hash_util_lock_one_hash(vm, hid, lock)?;
     vm.heap.retain(v);
     Ok(v)
 }
@@ -8230,10 +8234,7 @@ fn hash_util_unlock_hash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
 #[inline(never)]
 fn hash_util_lock_hash_recurse_impl(vm: &mut Vm, args: Vec<Value>, lock: bool) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    let Some(root_hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
-        vm.heap.retain(v);
-        return Ok(v);
-    };
+    let root_hid = hash_util_require_hash_id(vm, v)?;
     let mut visited: HashSet<GcId> = HashSet::default();
     let mut stack: Vec<GcId> = vec![root_hid];
     while let Some(hid) = stack.pop() {
@@ -8275,16 +8276,13 @@ fn hash_util_unlock_hash_recurse(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -
 fn hash_util_lock_value_impl(vm: &mut Vm, args: Vec<Value>, lock: bool) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     let kv = args.get(1).copied().unwrap_or(Value::UNDEF);
-    if let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
-        if matches!(vm.heap.get(hid), Some(HeapObj::Hash(_))) {
-            let k = kv.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let gen = vm.heap.gen_of(hid);
-            if lock {
-                vm.insert_readonly_hash_key(hid, gen, k)?;
-            } else {
-                vm.remove_readonly_hash_key(hid, gen, k);
-            }
-        }
+    let hid = hash_util_require_hash_id(vm, v)?;
+    let k = kv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let gen = vm.heap.gen_of(hid);
+    if lock {
+        vm.insert_readonly_hash_key(hid, gen, k)?;
+    } else {
+        vm.remove_readonly_hash_key(hid, gen, k);
     }
     vm.heap.retain(v);
     Ok(v)
@@ -8306,10 +8304,8 @@ fn hash_util_unlock_value(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
 #[inline(never)]
 fn hash_util_hash_locked(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    let locked = v
-        .as_ref_target(&vm.heap)
-        .or_else(|| v.as_heap())
-        .is_some_and(|hid| vm.is_hash_restricted(hid) || vm.is_readonly(hid));
+    let hid = hash_util_require_hash_id(vm, v)?;
+    let locked = vm.is_hash_restricted(hid) || vm.is_readonly(hid);
     Ok(if locked { Value::ONE } else { Value::FALSE })
 }
 
@@ -8317,9 +8313,7 @@ fn hash_util_hash_locked(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
 #[inline(never)]
 fn hash_util_legal_keys(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
-        return Ok(Value::ZERO);
-    };
+    let hid = hash_util_require_hash_id(vm, v)?;
     let gen = vm.heap.gen_of(hid);
     let keys: Vec<String> = if let Some(allowed) = vm.restricted_hashes.get(&(hid, gen)) {
         allowed.iter().cloned().collect()
@@ -8335,6 +8329,7 @@ fn hash_util_legal_keys(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult
             let sv = vm.heap.alloc_str(k);
             vm.list_buf.push(sv);
         }
+        vm.list_written = true;
     }
     Ok(Value::from_i48_unchecked(count))
 }
@@ -8343,9 +8338,7 @@ fn hash_util_legal_keys(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult
 #[inline(never)]
 fn hash_util_hidden_keys(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
-        return Ok(Value::ZERO);
-    };
+    let hid = hash_util_require_hash_id(vm, v)?;
     let gen = vm.heap.gen_of(hid);
     let hidden: Vec<String> = if let Some(allowed) = vm.restricted_hashes.get(&(hid, gen)) {
         if let Some(HeapObj::Hash(hm)) = vm.heap.get(hid) {
@@ -8363,6 +8356,7 @@ fn hash_util_hidden_keys(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
             let sv = vm.heap.alloc_str(k);
             vm.list_buf.push(sv);
         }
+        vm.list_written = true;
     }
     Ok(Value::from_i48_unchecked(count))
 }
@@ -14056,6 +14050,7 @@ struct ThreadClonePacket {
     readonly_ids: HashMap<GcId, u32>,
     readonly_hash_keys: HashSet<(GcId, u32, String)>,
     restricted_hashes: HashMap<(GcId, u32), HashSet<String>>,
+    readonly_array_elems: HashSet<(GcId, u32, usize)>,
     os_err_hash_id: GcId,
     sv_yes_cell: Option<GcId>,
     sv_no_cell: Option<GcId>,
@@ -14470,6 +14465,7 @@ fn snapshot_vm_for_thread(
             .iter()
             .map(|(&k, v)| (k, v.iter().cloned().collect()))
             .collect(),
+        readonly_array_elems: vm.readonly_array_elems.iter().copied().collect(),
         os_err_hash_id: vm.os_err_hash_id,
         sv_yes_cell: vm.sv_yes_cell,
         sv_no_cell: vm.sv_no_cell,
@@ -14594,6 +14590,10 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
         .into_iter()
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect();
+    vm.readonly_array_elems = pkt.readonly_array_elems.into_iter().collect();
+    vm.prune_readonly_hash_keys();
+    vm.prune_restricted_hashes();
+    vm.prune_readonly_array_elems();
     vm.os_err_hash_id = pkt.os_err_hash_id;
     vm.sv_yes_cell = pkt.sv_yes_cell;
     vm.sv_no_cell = pkt.sv_no_cell;

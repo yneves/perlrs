@@ -7037,7 +7037,8 @@ sub ok_dies {
     Internals::SvREADONLY($late, 1);
     ok_dies("v1_late_print", sub { print $wfh "PWNED" }, qr/Modification of a read-only value/);
     ok_dies("v1_late_syswrite", sub { syswrite($wfh, "PWNED") }, qr/Modification of a read-only value/);
-    ok_dies("v1_late_close", sub { close($wfh) }, qr/Modification of a read-only value/);
+    eval { close($wfh) };
+    ok_eq("v1_late_close_no_clobber", $@ // '', '');
     ok_eq("v1_late_preserved", $late, "LOCKED_NOW");
 }
 
@@ -7202,4 +7203,219 @@ if (@fail) {
     );
     assert_eq!(run.exit_code, 0, "G134 err={}", run.stderr);
     assert_eq!(run.stdout, "G134_ALL_OK\n", "G134 failures: {}", run.stdout);
+}
+
+#[test]
+fn final_closure_v8_r2_g135_to_g140_readonly_array_copy_fh_hash_util_containers_and_foreach_cleanup() {
+    let code = r#"
+use strict;
+use warnings;
+use bytes ();
+use Encode ();
+use Hash::Util ();
+
+my @fail;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    push @fail, "$name: got=[$got] want=[$want]" if ($got // '<undef>') ne ($want // '<undef>');
+}
+sub ok_dies {
+    my ($name, $sub, $re) = @_;
+    eval { $sub->() };
+    my $err = $@ // '';
+    push @fail, "$name: expected /$re/, got=[$err]" unless $err =~ $re;
+}
+
+# G135: Array element SvREADONLY must NOT alias or corrupt across copy/flatten/push/unshift/slice/reverse/sort/splice/return
+{
+    my @a = ("SECRET", "OK");
+    Internals::SvREADONLY($a[0], 1);
+
+    my @b = @a;
+    $b[0] = "MUTATED_COPY";
+    ok_eq("g135_copy_a0", $a[0], "SECRET");
+    ok_eq("g135_copy_b0", $b[0], "MUTATED_COPY");
+
+    my @c = @a;
+    Internals::SvREADONLY($c[0], 0);
+    $c[0] = "PWNED";
+    ok_eq("g135_unlock_copy_a0", $a[0], "SECRET");
+
+    my @p; push @p, @a; $p[0] = "P";
+    my @u; unshift @u, @a; $u[0] = "U";
+    my $ar = [@a]; $ar->[0] = "AR";
+    my @rev = reverse @a; $rev[1] = "REV";
+    my @srt = sort @a; $srt[1] = "SRT";
+    my @sp; splice @sp, 0, 0, @a; $sp[0] = "SP";
+    sub ret_arr { my @x = @_; return @x; }
+    my @ret = ret_arr(@a); $ret[0] = "RET";
+    my @sl = @a[0]; $sl[0] = "SL";
+    ok_eq("g135_all_copies_isolated", $a[0], "SECRET");
+
+    # Unlocking $a[0] and copying must not alias either
+    Internals::SvREADONLY($a[0], 0);
+    my @d = @a;
+    $d[0] = "CHANGED_D";
+    ok_eq("g135_post_unlock_isolated", $a[0], "SECRET");
+
+    # Unshift/shift/splice preserve readonly tracking on shifted element index
+    my @sh = ("LOCKED", "FREE");
+    Internals::SvREADONLY($sh[0], 1);
+    unshift @sh, "HEAD";
+    $sh[0] = "HEAD2";
+    ok_dies("g135_unshift_tracks_idx1", sub { $sh[1] = "PWN" }, qr/Modification of a read-only value/);
+    my $head = shift @sh;
+    ok_eq("g135_shift_head", $head, "HEAD2");
+    ok_dies("g135_shift_tracks_idx0", sub { $sh[0] = "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g135_sh0_intact", $sh[0], "LOCKED");
+}
+
+# G136: Handle-creating builtins must NEVER overwrite readonly scalars, locked hash values, or readonly array elements
+{
+    my $src = "hello\n";
+    my %h = (s => "SECRET", u => undef);
+    Hash::Util::lock_hash(%h);
+    ok_dies("g136_open_hash", sub { open($h{s}, "<", \$src) }, qr/Modification of a read-only value/);
+    ok_dies("g136_opendir_hash", sub { opendir($h{s}, ".") }, qr/Modification of a read-only value/);
+    ok_dies("g136_pipe_hash", sub { pipe($h{s}, my $w) }, qr/Modification of a read-only value/);
+    ok_dies("g136_open_hash_u", sub { open($h{u}, "<", \$src) }, qr/Modification of a read-only value/);
+    ok_dies("g136_opendir_hash_u", sub { opendir($h{u}, ".") }, qr/Modification of a read-only value/);
+    ok_dies("g136_pipe_hash_u", sub { pipe($h{u}, my $w) }, qr/Modification of a read-only value/);
+    ok_eq("g136_hash_intact", $h{s}, "SECRET");
+    ok_eq("g136_hash_u_undef", defined($h{u}) ? "DEF" : "UNDEF", "UNDEF");
+
+    my @a = ("ASECRET", undef);
+    Internals::SvREADONLY($a[0], 1);
+    Internals::SvREADONLY($a[1], 1);
+    ok_dies("g136_open_arr", sub { open($a[0], "<", \$src) }, qr/Modification of a read-only value/);
+    ok_dies("g136_opendir_arr", sub { opendir($a[0], ".") }, qr/Modification of a read-only value/);
+    ok_dies("g136_pipe_arr", sub { pipe($a[0], my $w) }, qr/Modification of a read-only value/);
+    ok_dies("g136_open_arr_u", sub { open($a[1], "<", \$src) }, qr/Modification of a read-only value/);
+    ok_dies("g136_opendir_arr_u", sub { opendir($a[1], ".") }, qr/Modification of a read-only value/);
+    ok_dies("g136_pipe_arr_u", sub { pipe($a[1], my $w) }, qr/Modification of a read-only value/);
+    ok_eq("g136_arr_intact", $a[0], "ASECRET");
+    ok_eq("g136_arr_u_undef", defined($a[1]) ? "DEF" : "UNDEF", "UNDEF");
+
+    my $ro = undef;
+    Internals::SvREADONLY($ro, 1);
+    ok_dies("g136_open_undef_ro", sub { open($ro, "<", \$src) }, qr/Modification of a read-only value/);
+    ok_dies("g136_opendir_undef_ro", sub { opendir($ro, ".") }, qr/Modification of a read-only value/);
+    ok_dies("g136_pipe_undef_ro", sub { pipe($ro, my $w) }, qr/Modification of a read-only value/);
+    ok_eq("g136_undef_ro_intact", defined($ro) ? "DEF" : "UNDEF", "UNDEF");
+}
+
+# G137: `use Hash::Util ();` registers prototypes, non-hashref fails closed, legal_keys/hidden_keys/all_keys return lists
+{
+    my %h = (s => "ADMIN", k => "V");
+    Hash::Util::lock_hash(%h);
+    ok_dies("g137_empty_import_lock_hash", sub { $h{s} = "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g137_empty_import_intact", $h{s}, "ADMIN");
+
+    # Fail closed on non-hashref
+    ok_dies("g137_fail_closed_str", sub { Hash::Util::lock_hashref("not_a_hash") }, qr/HASH ref/);
+    ok_dies("g137_fail_closed_undef", sub { Hash::Util::lock_hashref(undef) }, qr/HASH ref/);
+
+    # legal_keys, hidden_keys, all_keys return key lists (not counts)
+    my %lk = (a => 1);
+    Hash::Util::lock_keys(%lk, "a", "b");
+    my @leg = sort(Hash::Util::legal_keys(%lk));
+    my @hid = sort(Hash::Util::hidden_keys(%lk));
+    my (@ak, @ap);
+    Hash::Util::all_keys(%lk, @ak, @ap);
+    ok_eq("g137_legal_keys", join(",", @leg), "a,b");
+    ok_eq("g137_hidden_keys", join(",", @hid), "b");
+    ok_eq("g137_all_keys", join(",", sort @ak) . "|" . join(",", sort @ap), "a|b");
+}
+
+# G138: Container-level Internals::SvREADONLY(%h, 1) and Internals::SvREADONLY(@a, 1)
+{
+    my %h = (a => 1);
+    Internals::SvREADONLY(%h, 1);
+    my $k = "b";
+    ok_dies("g138_hash_const_set", sub { $h{b} = 2 }, qr/Modification of a read-only value/);
+    ok_dies("g138_hash_dyn_set", sub { $h{$k} = 2 }, qr/Modification of a read-only value/);
+    ok_dies("g138_hash_inc", sub { $h{b}++ }, qr/Modification of a read-only value/);
+    ok_dies("g138_hash_read_disallowed", sub { my $x = $h{b} }, qr/Attempt to access disallowed key 'b'/);
+    ok_eq("g138_hash_existing_ok", $h{a}, 1);
+
+    my @a = (10, 20, 30);
+    Internals::SvREADONLY(@a, 1);
+    ok_dies("g138_arr_clear", sub { @a = () }, qr/Modification of a read-only value/);
+    ok_dies("g138_arr_assign", sub { @a = (99) }, qr/Modification of a read-only value/);
+    ok_dies("g138_arr_del_elem", sub { delete $a[0] }, qr/Modification of a read-only value/);
+    ok_dies("g138_arr_del_slice", sub { delete @a[0, 1] }, qr/Modification of a read-only value/);
+    ok_dies("g138_arr_len_set", sub { $#a = 0 }, qr/Modification of a read-only value/);
+    ok_eq("g138_arr_intact", join(",", @a), "10,20,30");
+}
+
+# G139: Readonly foreach cleanup on last/die/return, no-write in-memory close, implicit-$_ chomp, and $$r deref lvalues
+{
+    my @a = ("RO\n", "OK\n");
+    Internals::SvREADONLY($a[0], 1);
+    $_ = "BEFORE";
+    for (@a) { last }
+    $_ = "AFTER_LAST";
+    ok_eq("g139_after_last", $_, "AFTER_LAST");
+
+    eval { for (@a) { die "boom\n" } };
+    $_ = "AFTER_DIE";
+    ok_eq("g139_after_die", $_, "AFTER_DIE");
+
+    sub early_ret_for {
+        my ($aref) = @_;
+        for (@$aref) { return 1 }
+    }
+    early_ret_for(\@a);
+    $_ = "AFTER_RET";
+    ok_eq("g139_after_ret", $_, "AFTER_RET");
+
+    # No-write in-memory close must succeed on readonly scalar
+    my $ro = "READONLY_STR";
+    Internals::SvREADONLY($ro, 1);
+    open(my $afh, ">>", \$ro) or die $!;
+    close($afh) or die $!;
+    open(my $rwfh, "+<", \$ro) or die $!;
+    my $rd = <$rwfh>;
+    close($rwfh) or die $!;
+    ok_eq("g139_nowrite_close_ok", "$rd/$ro", "READONLY_STR/READONLY_STR");
+
+    # Implicit-$_ chomp inside `for (values %h)` and `for ($h{a})`
+    my %lh = (s => "LOCKED\n");
+    Hash::Util::lock_hash(%lh);
+    ok_dies("g139_for_values_chomp_ro", sub { for (values %lh) { chomp } }, qr/Modification of a read-only value/);
+    ok_dies("g139_for_elem_chomp_ro", sub { for ($lh{s}) { chomp } }, qr/Modification of a read-only value/);
+    ok_eq("g139_lh_intact", $lh{s}, "LOCKED\n");
+
+    my %uh = (s => "HELLO\n");
+    for (values %uh) { chomp }
+    ok_eq("g139_for_values_chomp_unlocked", $uh{s}, "HELLO");
+
+    # Deref `$$r` where `$r = \$h{s}` in substr, bytes::substr, chop, chomp, utf8::encode
+    my $r = \$lh{s};
+    ok_dies("g139_deref_substr", sub { substr($$r, 0, 2, "XX") }, qr/Modification of a read-only value/);
+    ok_dies("g139_deref_bytes_substr", sub { bytes::substr($$r, 0, 2, "XX") }, qr/Modification of a read-only value/);
+    ok_dies("g139_deref_chop", sub { chop($$r) }, qr/Modification of a read-only value/);
+    ok_dies("g139_deref_chomp", sub { chomp($$r) }, qr/Modification of a read-only value/);
+    ok_dies("g139_deref_utf8_encode", sub { utf8::encode($$r) }, qr/Modification of a read-only value/);
+    ok_eq("g139_deref_intact", $lh{s}, "LOCKED\n");
+}
+
+if (@fail) {
+    print "FAIL: ", join(" | ", @fail), "\n";
+} else {
+    print "G135_TO_G140_ALL_OK\n";
+}
+"#;
+    let run = execute_captured_with_config(
+        RunConfig::default().with_eval(code),
+        b"",
+        Some(16384),
+    );
+    assert_eq!(run.exit_code, 0, "G135-G140 err={}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "G135_TO_G140_ALL_OK\n",
+        "G135-G140 failures: {}",
+        run.stdout
+    );
 }

@@ -2700,6 +2700,10 @@ impl<'a> Compiler<'a> {
         if let Some(arg_expr) = args {
             extract_pragma_strings(arg_expr, &mut req);
         }
+        if module == "Hash::Util" {
+            let hu_pkg = self.interner.intern("Hash::Util");
+            self.register_hash_util_all_protos_cold(hu_pkg);
+        }
         let use_defaults = args.is_none() || req.iter().any(|s| s.starts_with(':'));
         if use_defaults {
             for c in default_consts.split_ascii_whitespace() {
@@ -2715,10 +2719,6 @@ impl<'a> Compiler<'a> {
                     self.register_threads_shared_protos_cold(pkg, default_subs);
                 }
             }
-            if module == "Hash::Util" {
-                let hu_pkg = self.interner.intern("Hash::Util");
-                self.register_hash_util_all_protos_cold(hu_pkg);
-            }
         }
         for raw in req {
             let short = raw.strip_prefix('&').unwrap_or(&raw);
@@ -2726,8 +2726,6 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             if module == "Hash::Util" {
-                let hu_pkg = self.interner.intern("Hash::Util");
-                self.register_hash_util_all_protos_cold(hu_pkg);
                 self.register_hash_util_one_proto_cold(pkg, short);
             }
             if module == "POSIX" {
@@ -3977,8 +3975,13 @@ impl<'a> Compiler<'a> {
                         );
                     }
                 }
-                if !*negated && !skip_import {
-                    self.register_use_imports(module, args);
+                if !*negated {
+                    if !skip_import {
+                        self.register_use_imports(module, args);
+                    } else if module == "Hash::Util" {
+                        let hu_pkg = self.interner.intern("Hash::Util");
+                        self.register_hash_util_all_protos_cold(hu_pkg);
+                    }
                 }
                 Ok(())
     }
@@ -33456,6 +33459,10 @@ impl Compiler<'_> {
         collect_begin_import_calls(stmts, &mut imports);
         for (mod_name, args_opt) in &imports {
             self.register_use_imports(mod_name, args_opt.as_ref());
+        }
+        if paths.iter().any(|p| p == "Hash/Util.pm" || p == "Hash::Util") {
+            let hu_pkg = self.interner.intern("Hash::Util");
+            self.register_hash_util_all_protos_cold(hu_pkg);
         }
         if let Some(resolver) = self.begin_require_resolver {
             for path in paths {

@@ -272,6 +272,7 @@ impl VmHotExt for Vm {
                 let has_malformed_utf8 = Self::has_malformed_utf8_strs();
                 let has_tied_scalars = !self.tied_scalars.is_empty();
                 let readonly_ids = &self.readonly_ids;
+                let has_readonly_array_elems = !self.readonly_array_elems.is_empty();
                 let has_lvalue_substr = self.has_lvalue_substr;
                 let has_tied_containers = !self.tied_arrays.is_empty() || !self.tied_hashes.is_empty();
                 let has_hash_utf8_keys = self.hash_utf8_keys.as_ref().is_some_and(|m| !m.is_empty());
@@ -284,6 +285,7 @@ impl VmHotExt for Vm {
                     || has_dirty_named_hashes
                     || !self.readonly_hash_keys.is_empty()
                     || !self.restricted_hashes.is_empty()
+                    || !self.readonly_ids.is_empty()
                     || self.os_err_hash_id != GcId(u32::MAX);
                 let has_sig_handlers = self.has_sig_handlers;
                 let db_sub_active = self.db_sub_active;
@@ -665,7 +667,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::IndexSet { target, key, val, is_hash: false } => {
-                            if key == u16::MAX || max_heap_bytes != 0 || has_tied_containers || has_tied_scalars || has_overloads || has_deleted_array_slots || !pos_map.is_empty() {
+                            if key == u16::MAX || max_heap_bytes != 0 || has_tied_containers || has_tied_scalars || has_overloads || has_deleted_array_slots || has_readonly_array_elems || !pos_map.is_empty() {
                                 break Some(cur_op);
                             }
                             let tv = regs[target as usize];
@@ -714,7 +716,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ArraySetImm { target, idx, val } => {
-                            if max_heap_bytes != 0 || (idx as usize) >= max_arr_len || has_tied_containers || has_tied_scalars || has_overloads || has_deleted_array_slots || !pos_map.is_empty() {
+                            if max_heap_bytes != 0 || (idx as usize) >= max_arr_len || has_tied_containers || has_tied_scalars || has_overloads || has_deleted_array_slots || has_readonly_array_elems || !pos_map.is_empty() {
                                 break Some(cur_op);
                             }
                             let tv = regs[target as usize];
@@ -1326,7 +1328,7 @@ impl VmHotExt for Vm {
                                         continue;
                                     }
                                 }
-                            } else if has_lvalue_substr && tgt > ip && local_marks.len() > frames[fidx].local_marks_len {
+                            } else if (has_lvalue_substr || has_readonly) && tgt > ip && local_marks.len() > frames[fidx].local_marks_len {
                                 break Some(cur_op);
                             }
                             ip = tgt;
@@ -2689,6 +2691,7 @@ impl VmHotExt for Vm {
                             let can_fast = !has_overloads
                                 && !has_tied_scalars
                                 && !has_tied_containers
+                                && !has_readonly_array_elems
                                 && isa_array_mask == 0;
                             let allow_list = id == BuiltinId::Ref as u16
                                 || id == BuiltinId::Push as u16
@@ -2888,7 +2891,7 @@ impl VmHotExt for Vm {
                             local_marks.push(local_undo.len());
                             continue;
                         }
-                        Op::PopLocalMark if !has_tied_scalars => {
+                        Op::PopLocalMark if !has_tied_scalars && !has_readonly => {
                             if let Some(&mark) = local_marks.last() {
                                 if match_saved_depth < local_marks.len() {
                                     if local_undo.len() == mark {
@@ -2997,6 +3000,8 @@ impl VmHotExt for Vm {
                                 && pos_map.is_empty()
                                 && !has_tied_scalars
                                 && !has_readonly
+                                && !has_stash_hashes
+                                && !has_readonly_array_elems
                                 && !has_overloads =>
                         {
                             if fast_chomp_builtin(heap, regs, list_buf, dst, irs_cell, nl_val, underscore_cell, ascii_str_cache) {
@@ -3112,6 +3117,8 @@ impl VmHotExt for Vm {
                                 && !has_overloads
                                 && !has_lvalue_substr
                                 && !has_deleted_array_slots
+                                && !has_readonly_array_elems
+                                && readonly_ids.is_empty()
                                 && self.each_iters.is_empty()
                             {
                                 list_written_out = false;
@@ -3152,6 +3159,7 @@ impl VmHotExt for Vm {
                                 && max_arr_len == usize::MAX
                                 && !has_tied_containers
                                 && !has_overloads
+                                && !has_readonly_array_elems
                                 && fast_array_extend_list(regs, arr, list_buf, heap, isa_array_mask, readonly_ids)
                             {
                                 continue;
@@ -3191,6 +3199,7 @@ impl VmHotExt for Vm {
                                 || has_deleted_array_slots
                                 || has_lvalue_substr
                                 || has_dirty_capture_arr
+                                || has_readonly_array_elems
                                 || !readonly_ids.is_empty()
                             {
                                 break Some(cur_op);
@@ -3547,7 +3556,7 @@ impl VmHotExt for Vm {
                         Op::Return { src, has_val, from_list: false } if !has_sig_handlers => {
                             let f = &frames[fidx];
                             let undo_ok = local_undo.len() == f.local_undo_mark
-                                || (!has_tied_scalars && undo_is_underscore_only(local_undo, f.local_undo_mark));
+                                || (!has_tied_scalars && !has_readonly && undo_is_underscore_only(local_undo, f.local_undo_mark));
                             if !f.return_to_host
                                 && undo_ok
                                 && heap.pending_destroys.is_empty()
@@ -3777,6 +3786,7 @@ impl VmHotExt for Vm {
                             && self.minus_hash_id == GcId(u32::MAX)
                             && self.readonly_hash_keys.is_empty()
                             && self.restricted_hashes.is_empty()
+                            && self.readonly_ids.is_empty()
                             && self.list_buf.len() <= 512
                             && (self.list_buf.len() & 1) == 0
                             && fast_assign_list_to_hash_hot(self, base, dst)
@@ -4482,7 +4492,7 @@ fn exec_outer_slow_dispatch_cold(
                 return None;
             }
         }
-        Op::Jump { target } if vm.has_lvalue_substr && vm.taint_mode == 0 => {
+        Op::Jump { target } if (vm.has_lvalue_substr && vm.taint_mode == 0) || !vm.readonly_ids.is_empty() => {
             if try_jump_unwind_locals_cold(vm, fidx, fid, ip, target) {
                 return None;
             }
@@ -14345,7 +14355,11 @@ fn fast_chomp_builtin(
 ) -> bool {
     if heap.cell_get(irs_cell) == nl_val {
         let target_cell = if list_buf.is_empty() {
-            Some(underscore_cell)
+            if matches!(heap.get(underscore_cell), Some(HeapObj::ScalarCell(_))) {
+                Some(underscore_cell)
+            } else {
+                None
+            }
         } else if let Some(cid) = list_buf[0].as_heap() {
             if matches!(heap.get(cid), Some(HeapObj::ScalarCell(_))) {
                 Some(cid)
@@ -14662,6 +14676,11 @@ pub fn fast_push_lvalue_elem(
         }) else {
             return false;
         };
+        if matches!(heap.get(cid), Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
+            heap.retain_id(cid);
+            list_buf.push(Value::from_heap(cid));
+            return true;
+        }
         heap.retain_id(cid);
         let eid = heap.alloc(HeapObj::LvalueElem {
             container: cid,
