@@ -1,0 +1,20 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-final-v8-r4-g148-g153",
+  "clearanceId": "clr-814005ab3994",
+  "commitSha": "388c1ffb57adb40107e3438505ffaf85a2711e2b",
+  "treeSha": "0e8248473e286457dbb4c8b55b5793b1ff827e11",
+  "zones": [
+    "src/builtins.rs",
+    "src/compiler.rs",
+    "src/vm.rs",
+    "src/vm_hot.rs",
+    "tests/security_parity.rs"
+  ],
+  "mapHash": "65d778a4c4edf7b636fb2ae875703e0c35cf2fd4983573df00589dd98393bc1b",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-28T15:04:18.317Z"
+}
