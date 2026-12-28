@@ -17626,16 +17626,58 @@ fn formline_take_fill_chunk(slot: &mut String, width: usize) -> (String, bool) {
     (chunk, has_more)
 }
 
+#[inline]
+fn check_formline_budget(
+    vm: &Vm,
+    acc_prev_len: usize,
+    out_len: usize,
+    rendered_len: usize,
+    add_len: usize,
+) -> VmResult<()> {
+    let pending = out_len.saturating_add(rendered_len).saturating_add(add_len);
+    let total = acc_prev_len.saturating_add(pending);
+    vm.check_str_budget(total)?;
+    vm.check_heap_budget_add(pending)
+}
+
 #[cold]
 #[inline(never)]
-fn flush_formline_acc(vm: &mut Vm, out: &str, any_utf8: bool, any_tainted: bool) {
+fn flush_formline_acc(vm: &mut Vm, out: &str, any_utf8: bool, any_tainted: bool) -> VmResult<()> {
     let acc_sym = vm.interner.intern("^A");
     let prev_v = vm.get_global_scalar(SymId::MAIN, acc_sym);
     let prev_utf8 = crate::stdlib::is_utf8_flagged(vm, prev_v);
     let prev_tainted = vm.taint_mode != 0 && vm.is_value_tainted(prev_v);
-    let prev = prev_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-    let combined = format!("{}{}", prev, out);
-    let mut nv = if any_utf8 || prev_utf8 || combined.chars().any(|c| (c as u32) > 0xFF) {
+    let need_taint = vm.taint_mode != 0 && (any_tainted || prev_tainted);
+    let need_utf8 = any_utf8 || prev_utf8 || out.chars().any(|c| (c as u32) > 0xFF);
+    // Append into `$^A` in-place when uniquely owned (`rc == 1`) to avoid O(N^2) copy churn
+    // across repeated `formline` calls (G58).
+    if let Some(prev_id) = prev_v.as_heap() {
+        if vm.heap.rc_of(prev_id) == 1 && (!need_taint || prev_tainted) {
+            if let Some(HeapObj::Str(s)) = vm.heap.get(prev_id) {
+                let combined_len = s.len().saturating_add(out.len());
+                vm.check_str_budget(combined_len)?;
+                let cap_need = if combined_len > s.capacity() {
+                    combined_len.saturating_sub(s.capacity()).max(out.len())
+                } else {
+                    0
+                };
+                vm.check_heap_budget_add(cap_need)?;
+                vm.heap.append_str_in_place(prev_id, out);
+                if need_utf8 && !prev_utf8 {
+                    crate::stdlib::mark_utf8_str_val(vm, prev_v);
+                }
+                return Ok(());
+            }
+        }
+    }
+    let prev = prev_v.to_perl_string(&vm.heap, &vm.interner);
+    let combined_len = prev.len().saturating_add(out.len());
+    vm.check_str_budget(combined_len)?;
+    vm.check_heap_budget_add(combined_len)?;
+    let mut combined = String::with_capacity(combined_len);
+    combined.push_str(&prev);
+    combined.push_str(out);
+    let mut nv = if need_utf8 || prev.chars().any(|c| (c as u32) > 0xFF) {
         let sid = vm.heap.alloc(HeapObj::Str(combined));
         let v = Value::from_heap(sid);
         crate::stdlib::mark_utf8_str_val(vm, v);
@@ -17643,7 +17685,7 @@ fn flush_formline_acc(vm: &mut Vm, out: &str, any_utf8: bool, any_tainted: bool)
     } else {
         vm.heap.alloc_str(combined)
     };
-    if vm.taint_mode != 0 && (any_tainted || prev_tainted) {
+    if need_taint {
         let tv = vm.taint_value(nv);
         if nv.is_heap() {
             vm.heap.release(nv);
@@ -17652,6 +17694,7 @@ fn flush_formline_acc(vm: &mut Vm, out: &str, any_utf8: bool, any_tainted: bool)
     }
     vm.set_global_scalar(SymId::MAIN, acc_sym, nv);
     vm.heap.release(nv);
+    Ok(())
 }
 
 #[cold]
@@ -17660,6 +17703,11 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&pic_v) = args.first() else {
         return Ok(Value::ONE);
     };
+    let acc_sym = vm.interner.intern("^A");
+    let acc_prev_len = vm
+        .get_global_scalar(SymId::MAIN, acc_sym)
+        .to_perl_string(&vm.heap, &vm.interner)
+        .len();
     let in_bytes = is_cur_bytes_mode(vm);
     let any_tainted = vm.taint_mode != 0 && args.iter().any(|&a| vm.is_value_tainted(a));
     let (mut pic, mut pic_is_utf8, _) = formline_fetch_field(vm, Some(pic_v))?;
@@ -17728,16 +17776,23 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                             any_fill_field = true;
                             if !val_s.is_empty() {
                                 any_nonblank_field = true;
-                                let rem = if let Some(nl) = val_s.find('\n') {
-                                    rendered.push_str(&val_s[..nl]);
-                                    val_s[nl + 1..].to_owned()
+                                let (piece, rem) = if let Some(nl) = val_s.find('\n') {
+                                    (&val_s[..nl], val_s[nl + 1..].to_owned())
                                 } else {
-                                    rendered.push_str(&val_s);
-                                    String::new()
+                                    (val_s.as_str(), String::new())
                                 };
+                                check_formline_budget(
+                                    vm,
+                                    acc_prev_len,
+                                    out.len(),
+                                    rendered.len(),
+                                    piece.len(),
+                                )?;
+                                rendered.push_str(piece);
                                 if let Err(e) = formline_store_field(vm, arg_v, rem, v_u8) {
+                                    check_formline_budget(vm, acc_prev_len, out.len(), 0, rendered.len())?;
                                     out.push_str(&rendered);
-                                    flush_formline_acc(vm, &out, any_utf8, any_tainted);
+                                    flush_formline_acc(vm, &out, any_utf8, any_tainted)?;
                                     return Err(e);
                                 }
                             }
@@ -17745,11 +17800,15 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                             if !val_s.is_empty() {
                                 any_nonblank_field = true;
                             }
-                            if let Some(stripped) = val_s.strip_suffix('\n') {
-                                rendered.push_str(stripped);
-                            } else {
-                                rendered.push_str(&val_s);
-                            }
+                            let piece = val_s.strip_suffix('\n').unwrap_or(&val_s);
+                            check_formline_budget(
+                                vm,
+                                acc_prev_len,
+                                out.len(),
+                                rendered.len(),
+                                piece.len(),
+                            )?;
+                            rendered.push_str(piece);
                             let _ = &mut val_s;
                         }
                         val_idx += 1;
@@ -17784,6 +17843,13 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         any_utf8 |= v_u8;
                         val_idx += 1;
                         if is_fill && (!is_def || raw_val.is_empty()) {
+                            check_formline_budget(
+                                vm,
+                                acc_prev_len,
+                                out.len(),
+                                rendered.len(),
+                                i - start,
+                            )?;
                             rendered.push_str(&" ".repeat(i - start));
                         } else {
                             if !is_fill {
@@ -17792,6 +17858,13 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                             any_nonblank_field = true;
                             let mut one_val = [raw_val];
                             let formatted = crate::perlfunc_ext::format_picture(&field_pic, &mut one_val);
+                            check_formline_budget(
+                                vm,
+                                acc_prev_len,
+                                out.len(),
+                                rendered.len(),
+                                formatted.len(),
+                            )?;
                             rendered.push_str(&formatted);
                         }
                         min_no_nl_len = rendered.len();
@@ -17816,6 +17889,13 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         i += 3;
                     }
                     let total_width = if has_ellipsis { base_width + 3 } else { base_width };
+                    check_formline_budget(
+                        vm,
+                        acc_prev_len,
+                        out.len(),
+                        rendered.len(),
+                        total_width,
+                    )?;
                     let arg_v = val_args.get(val_idx).copied();
                     let (mut val_s, v_u8, _) = formline_fetch_field(vm, arg_v)?;
                     any_utf8 |= v_u8;
@@ -17851,6 +17931,13 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                             s.push_str("...");
                             let len = s.chars().count();
                             let pad = total_width.saturating_sub(len);
+                            check_formline_budget(
+                                vm,
+                                acc_prev_len,
+                                out.len(),
+                                rendered.len(),
+                                s.len().saturating_add(pad),
+                            )?;
                             rendered.push_str(&s);
                             for _ in 0..pad {
                                 rendered.push(' ');
@@ -17869,6 +17956,14 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                             for ch in &mut cell[start_dots..] {
                                 *ch = '.';
                             }
+                            let add_bytes: usize = cell.iter().map(|ch| ch.len_utf8()).sum();
+                            check_formline_budget(
+                                vm,
+                                acc_prev_len,
+                                out.len(),
+                                rendered.len(),
+                                add_bytes,
+                            )?;
                             for ch in cell {
                                 rendered.push(ch);
                             }
@@ -17882,6 +17977,13 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         };
                         let len = display_val.chars().count();
                         let pad = total_width.saturating_sub(len);
+                        check_formline_budget(
+                            vm,
+                            acc_prev_len,
+                            out.len(),
+                            rendered.len(),
+                            display_val.len().saturating_add(pad),
+                        )?;
                         match align {
                             '<' => {
                                 rendered.push_str(&display_val);
@@ -17918,13 +18020,21 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     min_no_nl_len = rendered.len().saturating_sub(right_pad);
                     if let Some(new_fill) = pending_fill_store {
                         if let Err(e) = formline_store_field(vm, arg_v, new_fill, v_u8) {
+                            check_formline_budget(vm, acc_prev_len, out.len(), 0, rendered.len())?;
                             out.push_str(&rendered);
-                            flush_formline_acc(vm, &out, any_utf8, any_tainted);
+                            flush_formline_acc(vm, &out, any_utf8, any_tainted)?;
                             return Err(e);
                         }
                     }
                     continue;
                 }
+                check_formline_budget(
+                    vm,
+                    acc_prev_len,
+                    out.len(),
+                    rendered.len(),
+                    c.len_utf8(),
+                )?;
                 rendered.push(c);
                 if c != ' ' && c != '\t' {
                     min_no_nl_len = rendered.len();
@@ -17939,7 +18049,9 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 break;
             }
             if has_nl {
-                out.push_str(rendered.trim_end_matches([' ', '\t']));
+                let trimmed = rendered.trim_end_matches([' ', '\t']);
+                check_formline_budget(vm, acc_prev_len, out.len(), 0, trimmed.len().saturating_add(1))?;
+                out.push_str(trimmed);
                 out.push('\n');
             } else {
                 let mut end = rendered.len();
@@ -17947,6 +18059,7 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 while end > min_no_nl_len && matches!(rb[end - 1], b' ' | b'\t') {
                     end -= 1;
                 }
+                check_formline_budget(vm, acc_prev_len, out.len(), 0, end)?;
                 out.push_str(&rendered[..end]);
             }
             if !repeat_until_empty || !any_fill_field {
@@ -17955,7 +18068,7 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
     }
 
-    flush_formline_acc(vm, &out, any_utf8, any_tainted);
+    flush_formline_acc(vm, &out, any_utf8, any_tainted)?;
     Ok(Value::ONE)
 }
 

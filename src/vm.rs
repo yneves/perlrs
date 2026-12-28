@@ -18,7 +18,7 @@ use crate::jit::{
     try_compile_float_for_loop, try_compile_float_while_loop, try_compile_for_loop_with_consts,
     CompiledLoop,
 };
-use crate::lexer::apply_case_modes;
+use crate::lexer::apply_case_modes_capped;
 use crate::parser::Parser;
 use crate::regex_engine::{CompiledRegex, RegexBackend, RegexCache, RegexFlags};
 use crate::stdlib;
@@ -989,6 +989,7 @@ pub struct VmRareState {
     pub method_ic: HashMap<(SymId, SymId), CachedMethod>,
     pub once_regex_cache: HashMap<(usize, usize), Rc<CompiledRegex>>,
     pub case_buf: Vec<(Option<CaseMode>, String)>,
+    pub case_buf_bytes: usize,
     pub match_once_fired: HashSet<(SymId, usize, usize)>,
     pub last_prematch: String,
     pub last_postmatch: String,
@@ -17002,7 +17003,10 @@ impl Vm {
             Op::UseModule { negated, mod_sym, has_args } => {
                 self.exec_use_module_op(fidx, negated, mod_sym, has_args)?;
             }
-            Op::ClearCaseBuf => if let Some(ref mut r) = self.rare_state { r.case_buf.clear(); },
+            Op::ClearCaseBuf => if let Some(ref mut r) = self.rare_state {
+                r.case_buf.clear();
+                r.case_buf_bytes = 0;
+            },
             Op::PushCaseMode { mode } => {
                 self.exec_push_case_mode_op(mode);
             }
@@ -17010,7 +17014,7 @@ impl Vm {
                 self.exec_push_case_text_op(base, src)?;
             }
             Op::ApplyCaseModes { dst, .. } => {
-                self.exec_apply_case_modes_op(base, dst);
+                self.exec_apply_case_modes_op(base, dst)?;
             }
             Op::SetPackage { pkg } => {
                 self.frames[fidx].package = pkg;
@@ -21394,7 +21398,21 @@ impl Vm {
         } else {
             v.to_perl_string(&self.heap, &self.interner).into_owned()
         };
-        self.rare_mut().case_buf.push((None, s));
+        let prev_bytes = self.rare_state.as_deref().map_or(0, |r| r.case_buf_bytes);
+        let new_total = prev_bytes.saturating_add(s.len());
+        if let Err(e) = self
+            .check_str_budget(new_total)
+            .and_then(|()| self.check_heap_budget_add(new_total))
+        {
+            if let Some(ref mut r) = self.rare_state {
+                r.case_buf.clear();
+                r.case_buf_bytes = 0;
+            }
+            return Err(e);
+        }
+        let r = self.rare_mut();
+        r.case_buf_bytes = new_total;
+        r.case_buf.push((None, s));
         Ok(())
     }
 
@@ -36795,10 +36813,38 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_apply_case_modes_op(&mut self, base: usize, dst: Reg) {
-        let buf = self.rare_state.as_deref_mut().map(|r| std::mem::take(&mut r.case_buf)).unwrap_or_default();
+    fn exec_apply_case_modes_op(&mut self, base: usize, dst: Reg) -> VmResult<()> {
+        let buf = self
+            .rare_state
+            .as_deref_mut()
+            .map(|r| {
+                r.case_buf_bytes = 0;
+                std::mem::take(&mut r.case_buf)
+            })
+            .unwrap_or_default();
         let has_case_mode = buf.iter().any(|(m, _)| m.is_some());
-        let out = apply_case_modes(buf);
+        let str_cap = self.budget.max_str_bytes;
+        let heap_rem = if self.heap.max_heap_bytes > 0 {
+            let cur_bytes = self
+                .heap
+                .estimated_heap_bytes()
+                .saturating_add(self.extra_vm_bytes());
+            self.heap.max_heap_bytes.saturating_sub(cur_bytes)
+        } else {
+            usize::MAX
+        };
+        let effective_cap = str_cap.min(heap_rem);
+        let out = match apply_case_modes_capped(buf, effective_cap) {
+            Ok(s) => s,
+            Err(()) => {
+                if heap_rem < str_cap {
+                    return Err("Out of memory: heap byte limit exceeded\n".to_owned());
+                }
+                return Err("Out of memory during string extend\n".to_owned());
+            }
+        };
+        self.check_str_budget(out.len())?;
+        self.check_heap_budget_add(out.capacity())?;
         let mut sv = self.heap.alloc_str(out);
         if self.taint_mode != 0 && has_case_mode {
             let in_locale = self.cur_use_locale()
@@ -36816,6 +36862,7 @@ impl Vm {
             }
         }
         self.set_reg_owned(base, dst, sv);
+        Ok(())
     }
 
     #[inline(never)]

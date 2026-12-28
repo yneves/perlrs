@@ -3151,3 +3151,129 @@ fn final_closure_v3_r2_u16_const_eval_list_paren_drefs_and_capped_read_record_g4
         );
     }
 }
+
+#[test]
+fn final_closure_v3_r3_sig_subdef_hash_sentinel_case_formline_var_attrs_g55_to_g59() {
+    // G55 (P0): Nested signature subdefs compile in O(N) without 2^N BEGIN AST duplication
+    // while preserving nested sub default/external-call semantics (t146/t160).
+    {
+        let mut code = String::from("use feature 'signatures'; no warnings 'experimental::signatures';\n");
+        for i in 0..20 {
+            use std::fmt::Write;
+            let _ = write!(&mut code, "sub f{i}($a) {{ ");
+        }
+        code.push_str("return $a + 1;");
+        for _ in 0..20 {
+            code.push_str(" }");
+        }
+        code.push_str("\nprint \"NEST=\", f19(41), \"\\n\";\n");
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G55 depth-20 nested sig subs failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "NEST=42\n");
+
+        // Verify nested sub default-call and external-call semantics still work.
+        let sem = r#"
+use feature 'signatures'; no warnings 'experimental::signatures';
+sub t146 ($a = t146x()) { sub t146x { $a = "abc"; 1 } $a }
+sub t160 ($s, @a) { sub t160x { @a = qw(x y); t160(1, $a[1], $a[0]); } join(":", $s, @a) }
+print "T146=", t146(), " T160=", t160x(), "\n";
+"#;
+        let run_sem = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(sem),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run_sem.exit_code, 0, "G55 t146/t160 semantics failed: stderr={}", run_sem.stderr);
+        assert_eq!(run_sem.stdout, "T146=1 T160=1:y:x\n");
+    }
+
+    // G56 (P0): Op::HashIncConcat2 does not collide const_strs[65535] with u16::MAX no-sep sentinel.
+    {
+        let mut code = String::from("my $s;\n");
+        for i in 0..65533 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut code, "$s = \"k{i}\";");
+        }
+        code.push_str("my %h; my $a='foo'; my $b='bar'; $h{\"$a:$b\"}++; print \"KEYS=\", join(',', keys %h), \"\\n\";\n");
+        let run = execute_captured_with_config(
+            RunConfig::default().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G56 HashIncConcat2 at 65535 failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "KEYS=foo:bar\n", "G56 silently dropped ':' separator!");
+    }
+
+    // G57 (P1): PushCaseText / ApplyCaseModes enforce max_str_bytes & max_heap_bytes and
+    // avoid u16 counter overflow on 65536 interpolated parts inside \U...
+    {
+        let code_u = format!(
+            "my $a = 'a' x 500000; my $s = \"\\U{}\"; print \"LEN=\", length($s), \"\\n\";",
+            "$a".repeat(10)
+        );
+        let mut cfg = RunConfig::default().with_eval(&code_u);
+        cfg.budget.max_str_bytes = 1048576;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_ne!(run.exit_code, 0, "G57 \\U bypassed max_str_bytes=1MiB");
+        assert!(run.stderr.contains("Out of memory"), "G57 \\U stderr={}", run.stderr);
+
+        let code_q = "my $a = '!' x 900000; my $s = \"\\Q$a\"; print \"LEN=\", length($s), \"\\n\";";
+        let mut cfg_q = RunConfig::default().with_eval(code_q);
+        cfg_q.budget.max_str_bytes = 1048576;
+        let run_q = execute_captured_with_config(cfg_q, b"", Some(65536));
+        assert_ne!(run_q.exit_code, 0, "G57 \\Q bypassed max_str_bytes=1MiB");
+        assert!(run_q.stderr.contains("Out of memory"), "G57 \\Q stderr={}", run_q.stderr);
+
+        let code_65536 = format!(
+            "my $a = 'x'; my $s = \"\\U{}\"; print \"LEN=\", length($s), \"\\n\";",
+            "$a".repeat(65536)
+        );
+        let run_cnt = execute_captured_with_config(
+            RunConfig::default().with_eval(&code_65536),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run_cnt.exit_code, 0, "G57 65536 \\U parts failed: stderr={}", run_cnt.stderr);
+        assert_eq!(run_cnt.stdout, "LEN=65536\n");
+    }
+
+    // G58 (P1): builtin_formline and flush_formline_acc enforce max_str_bytes & max_heap_bytes.
+    {
+        let code_loop = "my $a = 'a' x 500000; for (1..10) { formline('@*', $a); } print \"LEN=\", length($^A), \"\\n\";";
+        let mut cfg = RunConfig::default().with_eval(code_loop);
+        cfg.budget.max_str_bytes = 1048576;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_ne!(run.exit_code, 0, "G58 looped formline bypassed max_str_bytes=1MiB");
+        assert!(run.stderr.contains("Out of memory"), "G58 loop stderr={}", run.stderr);
+
+        let code_single = "my $a = 'a' x 500000; formline('@*' x 40, ($a) x 40); print \"LEN=\", length($^A), \"\\n\";";
+        let run_sb = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code_single),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_sb.exit_code, 0, "G58 single formline bypassed sandboxed heap cap");
+        assert!(run_sb.stderr.contains("Out of memory"), "G58 single stderr={}", run_sb.stderr);
+    }
+
+    // G59 (P1): Multi-variable attribute declarations use O(|vars| + |attrs|) AST desugaring
+    // (zero Cartesian O(|vars| * |attrs|) attribute string cloning) and preserve semantics.
+    {
+        let vars = (0..150).map(|i| format!("$v{i}")).collect::<Vec<_>>().join(",");
+        let big_attr = "x".repeat(200_000);
+        let code = format!(
+            "package P59; our @seen; sub MODIFY_SCALAR_ATTRIBUTES {{ my ($pkg, $ref, @a) = @_; push @seen, scalar(@a); return (); }}\nmy ({vars}) :Foo({big_attr}); print \"SEEN=\", scalar(@seen), \":\", $seen[0], \"\\n\";"
+        );
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G59 multi-var attr failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "SEEN=150:1\n");
+    }
+}

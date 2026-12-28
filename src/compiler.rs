@@ -5344,7 +5344,13 @@ impl<'a> Compiler<'a> {
         }
         if let Some((expr_a, sep_opt, expr_b)) = match_concat2(index) {
             let sep_idx_opt = if let Some(sep) = sep_opt {
-                u16::try_from(self.cur().sub.add_const_str(sep.to_owned())).ok()
+                // `u16::MAX` is reserved as the "no separator" sentinel in `Op::HashIncConcat2`.
+                let sidx = self.cur().sub.add_const_str(sep.to_owned());
+                if sidx < u16::MAX as u32 {
+                    Some(sidx as u16)
+                } else {
+                    None
+                }
             } else {
                 Some(u16::MAX)
             };
@@ -12274,7 +12280,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             self.cur().sub.emit(Op::ClearCaseBuf, line);
-            let mut count = 0u16;
+            let mut count = 0usize;
             for p in parts {
                 match p {
                     InterpPartRef::Lit(s) => {
@@ -12283,7 +12289,7 @@ impl<'a> Compiler<'a> {
                         self.cur().sub.emit(Op::LoadStr { dst: r, idx: sidx }, line);
                         self.cur().sub.emit(Op::PushCaseText { src: r }, line);
                         self.cur().free_to(r);
-                        count += 1;
+                        count = count.saturating_add(1);
                     }
                     InterpPartRef::Expr(e) => {
                         let r = self.cur().alloc_reg();
@@ -12321,15 +12327,21 @@ impl<'a> Compiler<'a> {
                         }
                         self.cur().sub.emit(Op::PushCaseText { src: r }, line);
                         self.cur().free_to(r);
-                        count += 1;
+                        count = count.saturating_add(1);
                     }
                     InterpPartRef::CaseMode(m) => {
                         self.cur().sub.emit(Op::PushCaseMode { mode: *m as u8 }, line);
-                        count += 1;
+                        count = count.saturating_add(1);
                     }
                 }
             }
-            self.cur().sub.emit(Op::ApplyCaseModes { dst, count }, line);
+            self.cur().sub.emit(
+                Op::ApplyCaseModes {
+                    dst,
+                    count: count.min(u16::MAX as usize) as u16,
+                },
+                line,
+            );
             return Ok(());
         }
 

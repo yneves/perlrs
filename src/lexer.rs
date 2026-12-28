@@ -6057,6 +6057,17 @@ fn resolve_multiline_heredocs_in_str(s: &str) -> String {
 #[cold]
 #[inline(never)]
 pub fn apply_case_modes(parts: Vec<(Option<CaseMode>, String)>) -> String {
+    apply_case_modes_capped(parts, usize::MAX).unwrap_or_default()
+}
+
+/// Bounded variant of `apply_case_modes` returning `Err(())` before the materialized output
+/// exceeds `max_bytes` (covering `\Q` 2x escaping and `\U`/`\F` multi-byte Unicode expansion).
+#[cold]
+#[inline(never)]
+pub fn apply_case_modes_capped(
+    parts: Vec<(Option<CaseMode>, String)>,
+    max_bytes: usize,
+) -> Result<String, ()> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SpanMode {
         UpperAll,
@@ -6156,10 +6167,13 @@ pub fn apply_case_modes(parts: Vec<(Option<CaseMode>, String)>) -> String {
                 }
                 c_str = q;
             }
+            if out.len().saturating_add(c_str.len()) > max_bytes {
+                return Err(());
+            }
             out.push_str(&c_str);
         }
     }
-    out
+    Ok(out)
 }
 
 #[cold]

@@ -9776,13 +9776,15 @@ impl<'a> Parser<'a> {
 
         // If `user_body` contains nested named `sub` definitions (e.g. `sub t146 ($a = t146x()) { sub t146x { ... } }`),
         // hoist the `my` declarations AND the nested `SubDef`s before default evaluation so those nested subs
-        // are already defined and capture the parameter lexicals when defaults run!
+        // are already defined and capture the parameter lexicals when defaults run.
+        // Do NOT clone `st` into a duplicate `BEGIN` block: `compile_stmt_sub_def` already registers
+        // nested named subs at compile time (via `emit_named_closure_default_pad_begin_cold`), so cloning
+        // would cause exponential 2^N AST duplication on nested signature subs (G55).
         let has_nested_subdef = user_body
             .iter()
             .any(|s| matches!(s.kind, StmtKind::SubDef { .. }));
         let mut remaining_body = Vec::new();
         if has_nested_subdef {
-            let mut param_decls: Vec<Stmt> = Vec::new();
             for p in &params {
                 let pline = p.line;
                 let decl_var = match &p.kind {
@@ -9792,7 +9794,7 @@ impl<'a> Parser<'a> {
                     _ => None,
                 };
                 if let Some((sigil, vname)) = decl_var {
-                    let decl_stmt = Stmt {
+                    prologue.push(Stmt {
                         kind: StmtKind::Expr(Expr {
                             kind: ExprKind::Decl {
                                 kind: DeclKind::My,
@@ -9804,36 +9806,11 @@ impl<'a> Parser<'a> {
                             line: pline,
                         }),
                         line: pline,
-                    };
-                    param_decls.push(decl_stmt.clone());
-                    prologue.push(decl_stmt);
+                    });
                 }
             }
             for st in user_body {
                 if matches!(st.kind, StmtKind::SubDef { .. }) {
-                    let sline = st.line;
-                    let mut begin_body = Vec::with_capacity(param_decls.len() + 2);
-                    begin_body.push(Stmt {
-                        kind: StmtKind::Use {
-                            negated: true,
-                            module: "warnings".to_owned(),
-                            version: None,
-                            args: Some(Box::new(Expr {
-                                kind: ExprKind::Str("redefine".to_owned()),
-                                line: sline,
-                            })),
-                        },
-                        line: sline,
-                    });
-                    begin_body.extend(param_decls.iter().cloned());
-                    begin_body.push(st.clone());
-                    prologue.push(Stmt {
-                        kind: StmtKind::PhaseBlock {
-                            phase: "BEGIN".to_owned(),
-                            body: begin_body,
-                        },
-                        line: sline,
-                    });
                     prologue.push(st);
                 } else {
                     remaining_body.push(st);
@@ -13153,7 +13130,7 @@ impl<'a> Parser<'a> {
         if vars.is_empty() {
             return;
         }
-        let mut body: Vec<Stmt> = Vec::with_capacity(1 + vars.len());
+        let mut body: Vec<Stmt> = Vec::with_capacity(2 + vars.len());
         body.push(Stmt {
             kind: StmtKind::Expr(Expr {
                 kind: ExprKind::Require(Box::new(Expr {
@@ -13164,8 +13141,51 @@ impl<'a> Parser<'a> {
             }),
             line,
         });
+        // Avoid Cartesian O(|vars| * |attrs|) AST cloning when multiple variables share attributes
+        // (G59): bind the attribute strings ONCE into a scoped lexical array and pass it by variable.
+        let shared_attrs_var = if vars.len() > 1 && !attrs.is_empty() {
+            let tmp_id = self.tmp_counter;
+            self.tmp_counter += 1;
+            let arr_name = format!("__perlrs_vattrs_{}", tmp_id);
+            let attr_exprs: Vec<Expr> = attrs
+                .iter()
+                .map(|a| Expr {
+                    kind: ExprKind::Str(a.clone()),
+                    line,
+                })
+                .collect();
+            body.push(Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Assign,
+                        lhs: Box::new(Expr {
+                            kind: ExprKind::Decl {
+                                kind: DeclKind::My,
+                                target: Box::new(Expr {
+                                    kind: ExprKind::Var {
+                                        sigil: VarSigil::Array,
+                                        name: arr_name.clone(),
+                                    },
+                                    line,
+                                }),
+                            },
+                            line,
+                        }),
+                        rhs: Box::new(Expr {
+                            kind: ExprKind::List(attr_exprs),
+                            line,
+                        }),
+                    },
+                    line,
+                }),
+                line,
+            });
+            Some(arr_name)
+        } else {
+            None
+        };
         for (sigil, name) in vars {
-            let mut call_args = Vec::with_capacity(2 + attrs.len());
+            let mut call_args = Vec::with_capacity(if shared_attrs_var.is_some() { 3 } else { 2 + attrs.len() });
             let pkg_expr = match typed_cls {
                 Some(cls) if cls != "__PACKAGE__" => Expr {
                     kind: ExprKind::Str(cls.to_owned()),
@@ -13187,11 +13207,21 @@ impl<'a> Parser<'a> {
                 },
                 line,
             });
-            for a in attrs {
+            if let Some(ref arr_name) = shared_attrs_var {
                 call_args.push(Expr {
-                    kind: ExprKind::Str(a.clone()),
+                    kind: ExprKind::Var {
+                        sigil: VarSigil::Array,
+                        name: arr_name.clone(),
+                    },
                     line,
                 });
+            } else {
+                for a in attrs {
+                    call_args.push(Expr {
+                        kind: ExprKind::Str(a.clone()),
+                        line,
+                    });
+                }
             }
             body.push(Stmt {
                 kind: StmtKind::Expr(Expr {
@@ -13209,6 +13239,7 @@ impl<'a> Parser<'a> {
                 line,
             });
         }
+        let wrap_block = shared_attrs_var.is_some() && !matches!(kind, DeclKind::Our | DeclKind::State);
         if kind == DeclKind::Our {
             self.pending_after_stmts.push(Stmt {
                 kind: StmtKind::PhaseBlock {
@@ -13283,7 +13314,19 @@ impl<'a> Parser<'a> {
                 line,
             });
         } else if before_stmt {
-            self.pending_begin_stmts.extend(body);
+            if wrap_block {
+                self.pending_begin_stmts.push(Stmt {
+                    kind: StmtKind::Block(body),
+                    line,
+                });
+            } else {
+                self.pending_begin_stmts.extend(body);
+            }
+        } else if wrap_block {
+            self.pending_after_stmts.push(Stmt {
+                kind: StmtKind::Block(body),
+                line,
+            });
         } else {
             self.pending_after_stmts.extend(body);
         }
