@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use crate::ast::*;
 use crate::lexer::{Lexer, RawInterpPart, Token, TokenKind};
 
@@ -47,15 +49,16 @@ pub struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     data_section: Option<String>,
-    declared_subs: HashSet<String>,
-    sub_protos: HashMap<String, String>,
-    lex_subs: HashMap<String, LexSubEntry>,
+    declared_subs: Rc<HashSet<String>>,
+    sub_protos: Rc<HashMap<String, String>>,
+    lex_subs: Rc<HashMap<String, LexSubEntry>>,
     current_package: String,
     current_file: String,
     expr_depth: usize,
     stmt_depth: usize,
     block_depth: usize,
-    declared_ref_nodes: usize,
+    sub_parse_depth: usize,
+    declared_ref_nodes: Rc<Cell<usize>>,
     brace_deref_depth: usize,
     tmp_counter: usize,
     feature_evalbytes: bool,
@@ -81,7 +84,7 @@ pub struct Parser<'a> {
     anon_sub_depth: u32,
     has_line_file_directive: bool,
     defined_formats: HashSet<String>,
-    declared_packages: HashSet<String>,
+    declared_packages: Rc<HashSet<String>>,
     typed_my_classes: Vec<(String, String, u32, usize)>,
     typed_var_types: HashMap<String, (String, usize)>,
     begin_count: usize,
@@ -225,15 +228,16 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             data_section,
-            declared_subs,
-            sub_protos,
-            lex_subs: HashMap::new(),
+            declared_subs: Rc::new(declared_subs),
+            sub_protos: Rc::new(sub_protos),
+            lex_subs: Rc::new(HashMap::new()),
             current_package: "main".to_owned(),
             current_file: "-".to_owned(),
             expr_depth: 0,
             stmt_depth: 0,
             block_depth: 0,
-            declared_ref_nodes: 0,
+            sub_parse_depth: 0,
+            declared_ref_nodes: Rc::new(Cell::new(0)),
             brace_deref_depth: 0,
             tmp_counter: 0,
             feature_evalbytes: false,
@@ -259,7 +263,7 @@ impl<'a> Parser<'a> {
             anon_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
-            declared_packages: HashSet::new(),
+            declared_packages: Rc::new(HashSet::new()),
             typed_my_classes: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: 0,
@@ -419,15 +423,16 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             data_section,
-            declared_subs: HashSet::new(),
-            sub_protos: HashMap::new(),
-            lex_subs: HashMap::new(),
+            declared_subs: Rc::new(HashSet::new()),
+            sub_protos: Rc::new(HashMap::new()),
+            lex_subs: Rc::new(HashMap::new()),
             current_package: "main".to_owned(),
             current_file: "-".to_owned(),
             expr_depth: 0,
             stmt_depth: 0,
             block_depth: 0,
-            declared_ref_nodes: 0,
+            sub_parse_depth: 0,
+            declared_ref_nodes: Rc::new(Cell::new(0)),
             brace_deref_depth: 0,
             tmp_counter: 0,
             feature_evalbytes: false,
@@ -453,7 +458,7 @@ impl<'a> Parser<'a> {
             anon_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
-            declared_packages: HashSet::new(),
+            declared_packages: Rc::new(HashSet::new()),
             typed_my_classes: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: 0,
@@ -816,7 +821,7 @@ impl<'a> Parser<'a> {
         let saved_lex_subs = if self.lex_subs.is_empty() {
             None
         } else {
-            Some(self.lex_subs.clone())
+            Some(Rc::clone(&self.lex_subs))
         };
         let saved_evalbytes = self.feature_evalbytes;
         let saved_fc = self.feature_fc;
@@ -860,7 +865,7 @@ impl<'a> Parser<'a> {
         if let Some(s) = saved_lex_subs {
             self.lex_subs = s;
         } else if !self.lex_subs.is_empty() {
-            self.lex_subs.clear();
+            Rc::make_mut(&mut self.lex_subs).clear();
         }
         self.feature_evalbytes = saved_evalbytes;
         self.feature_fc = saved_fc;
@@ -1193,12 +1198,14 @@ impl<'a> Parser<'a> {
                             .and_then(|resolver| resolver(&path))
                         {
                             for (name, proto_opt) in extract_file_sub_protos(&src) {
-                                self.declared_subs.insert(name.clone());
+                                let dsubs = Rc::make_mut(&mut self.declared_subs);
+                                dsubs.insert(name.clone());
                                 let fq = format!("main::{}", name);
-                                self.declared_subs.insert(fq.clone());
+                                dsubs.insert(fq.clone());
                                 if let Some(proto) = proto_opt {
-                                    self.sub_protos.entry(name).or_insert_with(|| proto.clone());
-                                    self.sub_protos.entry(fq).or_insert(proto);
+                                    let sprotos = Rc::make_mut(&mut self.sub_protos);
+                                    sprotos.entry(name).or_insert_with(|| proto.clone());
+                                    sprotos.entry(fq).or_insert(proto);
                                 }
                             }
                         }
@@ -1212,13 +1219,14 @@ impl<'a> Parser<'a> {
                 if let Some(pos) = es.find("qw(") {
                     let rest = &es[pos + 3..];
                     if let Some(end) = rest.find(')') {
+                        let dsubs = Rc::make_mut(&mut self.declared_subs);
                         for tok in rest[..end].split_whitespace() {
                             if !tok.is_empty()
                                 && !tok.starts_with(':')
                                 && !tok.starts_with('-')
                                 && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                             {
-                                self.declared_subs.insert(tok.to_owned());
+                                dsubs.insert(tok.to_owned());
                             }
                         }
                     }
@@ -1234,7 +1242,7 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) => s,
             _ => unreachable!(),
         };
-        self.declared_subs.insert(name.clone());
+        Rc::make_mut(&mut self.declared_subs).insert(name.clone());
         let body = self.parse_block()?;
         Ok(Stmt {
             kind: StmtKind::SubDef {
@@ -2499,7 +2507,7 @@ impl<'a> Parser<'a> {
         if self.eat(&TokenKind::Semi) || self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
             self.register_declared_sub(&emit_name, proto.as_deref());
             if let Some((short, entry)) = lex_binding {
-                self.lex_subs.insert(short, entry);
+                Rc::make_mut(&mut self.lex_subs).insert(short, entry);
             }
             if !sub_cattrs.is_empty() {
                 self.queue_sub_attr_calls(&emit_name, &sub_cattrs, line);
@@ -2523,7 +2531,7 @@ impl<'a> Parser<'a> {
         let user_body = self.parse_block()?;
         self.register_declared_sub(&emit_name, proto.as_deref());
         if let Some((short, entry)) = lex_binding {
-            self.lex_subs.insert(short, entry);
+            Rc::make_mut(&mut self.lex_subs).insert(short, entry);
         }
         if !sub_cattrs.is_empty() {
             self.queue_sub_attr_calls(&emit_name, &sub_cattrs, line);
@@ -3010,7 +3018,7 @@ impl<'a> Parser<'a> {
             }
             _ => None,
         };
-        self.declared_packages.insert(name.trim_end_matches("::").to_owned());
+        Rc::make_mut(&mut self.declared_packages).insert(name.trim_end_matches("::").to_owned());
         if version.is_some() {
             self.begin_count += 1;
         }
@@ -3527,6 +3535,7 @@ impl<'a> Parser<'a> {
             self.register_file_spec_functions_subs_cold(false);
         }
         if module == "mro" {
+            let dsubs = Rc::make_mut(&mut self.declared_subs);
             for fn_name in [
                 "mro::get_isarev",
                 "mro::get_linear_isa",
@@ -3537,7 +3546,7 @@ impl<'a> Parser<'a> {
                 "mro::invalidate_all_method_caches",
                 "mro::is_universal",
             ] {
-                self.declared_subs.insert(fn_name.to_owned());
+                dsubs.insert(fn_name.to_owned());
             }
         }
         Ok(Stmt {
@@ -7277,7 +7286,7 @@ impl<'a> Parser<'a> {
             );
         }
         if is_decl_ref {
-            let mut budget = self.declared_ref_nodes;
+            let mut budget = self.declared_ref_nodes.get();
             let res = build_declared_ref_expr(
                 kind,
                 t,
@@ -7286,7 +7295,7 @@ impl<'a> Parser<'a> {
                 line,
                 &mut budget,
             );
-            self.declared_ref_nodes = budget;
+            self.declared_ref_nodes.set(budget);
             return res.map_err(|_| self.expr_depth_overflow_err());
         }
         Ok(Expr {
@@ -10292,6 +10301,19 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_sub_source_with_context(&self, code: &str, base_line: u32) -> Result<Vec<Stmt>, String> {
+        // Propagate parent nesting depth and cap recursive sub-parses (`s///e`, `(?{...})`,
+        // interpolated expressions) to prevent native Rust stack overflow (G60).
+        let next_sub_depth = self.sub_parse_depth.saturating_add(1);
+        let next_expr_depth = self.expr_depth.saturating_add(1);
+        let next_stmt_depth = self.stmt_depth.saturating_add(1);
+        let next_block_depth = self.block_depth.saturating_add(1);
+        if next_sub_depth > 32
+            || next_expr_depth > 200
+            || next_stmt_depth > 200
+            || next_block_depth > 200
+        {
+            return Err(self.expr_depth_overflow_err());
+        }
         let (mut tokens, data_section, _lex_warnings) =
             Lexer::new_with_utf8(code, self.utf8_mode).tokenize_all_with_warnings()?;
         let delta = base_line.saturating_sub(1);
@@ -10304,16 +10326,17 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             data_section,
-            declared_subs: self.declared_subs.clone(),
-            sub_protos: self.sub_protos.clone(),
-            lex_subs: self.lex_subs.clone(),
+            declared_subs: Rc::clone(&self.declared_subs),
+            sub_protos: Rc::clone(&self.sub_protos),
+            lex_subs: Rc::clone(&self.lex_subs),
             current_package: self.current_package.clone(),
             current_file: self.current_file.clone(),
-            expr_depth: 0,
-            stmt_depth: 0,
-            block_depth: 0,
-            declared_ref_nodes: 0,
-            brace_deref_depth: 0,
+            expr_depth: next_expr_depth,
+            stmt_depth: next_stmt_depth,
+            block_depth: next_block_depth,
+            sub_parse_depth: next_sub_depth,
+            declared_ref_nodes: Rc::clone(&self.declared_ref_nodes),
+            brace_deref_depth: self.brace_deref_depth,
             tmp_counter: self.tmp_counter,
             feature_evalbytes: self.feature_evalbytes,
             feature_fc: self.feature_fc,
@@ -10338,7 +10361,7 @@ impl<'a> Parser<'a> {
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: HashSet::new(),
-            declared_packages: self.declared_packages.clone(),
+            declared_packages: Rc::clone(&self.declared_packages),
             typed_my_classes: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
@@ -10379,6 +10402,17 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_sub_expr_with_context(&self, code: &str, base_line: u32) -> Result<Expr, String> {
+        let next_sub_depth = self.sub_parse_depth.saturating_add(1);
+        let next_expr_depth = self.expr_depth.saturating_add(1);
+        let next_stmt_depth = self.stmt_depth.saturating_add(1);
+        let next_block_depth = self.block_depth.saturating_add(1);
+        if next_sub_depth > 32
+            || next_expr_depth > 200
+            || next_stmt_depth > 200
+            || next_block_depth > 200
+        {
+            return Err(self.expr_depth_overflow_err());
+        }
         let (mut tokens, data_section) =
             Lexer::new_with_utf8(code, self.utf8_mode).tokenize_all()?;
         let delta = base_line.saturating_sub(1);
@@ -10391,16 +10425,17 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             data_section,
-            declared_subs: self.declared_subs.clone(),
-            sub_protos: self.sub_protos.clone(),
-            lex_subs: self.lex_subs.clone(),
+            declared_subs: Rc::clone(&self.declared_subs),
+            sub_protos: Rc::clone(&self.sub_protos),
+            lex_subs: Rc::clone(&self.lex_subs),
             current_package: self.current_package.clone(),
             current_file: self.current_file.clone(),
-            expr_depth: 0,
-            stmt_depth: 0,
-            block_depth: 0,
-            declared_ref_nodes: 0,
-            brace_deref_depth: 0,
+            expr_depth: next_expr_depth,
+            stmt_depth: next_stmt_depth,
+            block_depth: next_block_depth,
+            sub_parse_depth: next_sub_depth,
+            declared_ref_nodes: Rc::clone(&self.declared_ref_nodes),
+            brace_deref_depth: self.brace_deref_depth,
             tmp_counter: self.tmp_counter,
             feature_evalbytes: self.feature_evalbytes,
             feature_fc: self.feature_fc,
@@ -10425,7 +10460,7 @@ impl<'a> Parser<'a> {
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: HashSet::new(),
-            declared_packages: self.declared_packages.clone(),
+            declared_packages: Rc::clone(&self.declared_packages),
             typed_my_classes: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
@@ -10494,7 +10529,7 @@ impl<'a> Parser<'a> {
             line,
         };
 
-        self.declared_subs.insert("utf8::upgrade".to_owned());
+        Rc::make_mut(&mut self.declared_subs).insert("utf8::upgrade".to_owned());
         let mut out = Vec::with_capacity(raw_parts.len());
         let mut cur_line = base_line;
         for part in raw_parts {
@@ -12291,44 +12326,42 @@ impl<'a> Parser<'a> {
         if let Some(pos) = name.rfind("::") {
             let p = name[..pos].trim_end_matches("::");
             if !p.is_empty() {
-                self.declared_packages.insert(p.to_owned());
+                Rc::make_mut(&mut self.declared_packages).insert(p.to_owned());
             }
         }
+        let dsubs = Rc::make_mut(&mut self.declared_subs);
         if name.contains("::") {
-            self.declared_subs.insert(name.to_owned());
+            dsubs.insert(name.to_owned());
             if let Some(short) = name.strip_prefix("main::") {
-                self.declared_subs.insert(short.to_owned());
+                dsubs.insert(short.to_owned());
             } else if let Some(short) = name.strip_prefix("::") {
-                self.declared_subs.insert(short.to_owned());
-                self.declared_subs.insert(format!("main::{}", short));
+                dsubs.insert(short.to_owned());
+                dsubs.insert(format!("main::{}", short));
             }
         } else if self.current_package == "main" {
-            self.declared_subs.insert(name.to_owned());
-            self.declared_subs.insert(format!("main::{}", name));
+            dsubs.insert(name.to_owned());
+            dsubs.insert(format!("main::{}", name));
         } else {
-            self.declared_subs
-                .insert(format!("{}::{}", self.current_package, name));
+            dsubs.insert(format!("{}::{}", self.current_package, name));
         }
         if let Some(p) = proto {
             if p != "\x01lvalue" {
                 let clean_p = p.strip_prefix("\x01lvalue:").unwrap_or(p);
                 if !is_parser_signature_not_proto(clean_p) {
+                    let sprotos = Rc::make_mut(&mut self.sub_protos);
                     if name.contains("::") {
-                        self.sub_protos.insert(name.to_owned(), clean_p.to_owned());
+                        sprotos.insert(name.to_owned(), clean_p.to_owned());
                         if let Some(short) = name.strip_prefix("main::") {
-                            self.sub_protos.insert(short.to_owned(), clean_p.to_owned());
+                            sprotos.insert(short.to_owned(), clean_p.to_owned());
                         } else if let Some(short) = name.strip_prefix("::") {
-                            self.sub_protos.insert(short.to_owned(), clean_p.to_owned());
-                            self.sub_protos
-                                .insert(format!("main::{}", short), clean_p.to_owned());
+                            sprotos.insert(short.to_owned(), clean_p.to_owned());
+                            sprotos.insert(format!("main::{}", short), clean_p.to_owned());
                         }
                     } else if self.current_package == "main" {
-                        self.sub_protos.insert(name.to_owned(), clean_p.to_owned());
-                        self.sub_protos
-                            .insert(format!("main::{}", name), clean_p.to_owned());
+                        sprotos.insert(name.to_owned(), clean_p.to_owned());
+                        sprotos.insert(format!("main::{}", name), clean_p.to_owned());
                     } else {
-                        self.sub_protos
-                            .insert(format!("{}::{}", self.current_package, name), clean_p.to_owned());
+                        sprotos.insert(format!("{}::{}", self.current_package, name), clean_p.to_owned());
                     }
                 }
             }

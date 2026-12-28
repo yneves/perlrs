@@ -30109,7 +30109,20 @@ impl Vm {
     #[inline(never)]
     fn eval_smartmatch(&mut self, topic: Value, pat: Value) -> VmResult<bool> {
         let mut seen = HashSet::new();
-        self.eval_smartmatch_depth(topic, pat, 0, &mut seen)
+        let mut seen_in_arr = HashSet::new();
+        let mut memo_arr = HashMap::new();
+        let mut memo_in_arr = HashMap::new();
+        let mut saw_side_effect = false;
+        self.eval_smartmatch_depth(
+            topic,
+            pat,
+            0,
+            &mut seen,
+            &mut seen_in_arr,
+            &mut memo_arr,
+            &mut memo_in_arr,
+            &mut saw_side_effect,
+        )
     }
 
     #[cold]
@@ -30247,13 +30260,19 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn eval_smartmatch_depth(
         &mut self,
         topic: Value,
         pat: Value,
         depth: u32,
         seen: &mut HashSet<(GcId, GcId)>,
+        seen_in_arr: &mut HashSet<(u64, GcId)>,
+        memo_arr: &mut HashMap<(GcId, GcId), bool>,
+        memo_in_arr: &mut HashMap<(u64, GcId), bool>,
+        saw_side_effect: &mut bool,
     ) -> VmResult<bool> {
+        self.charge_mctx_steps(1)?;
         if depth > 128 {
             return Err(self.err_at("Deep recursion on smartmatch"));
         }
@@ -30262,6 +30281,7 @@ impl Vm {
             let is_regex = matches!(self.heap.get(pid), Some(HeapObj::Regex(_)));
             if !is_regex && self.heap.blessed(pid).is_some() {
                 if let Some(h) = self.find_overload(pat, "~~") {
+                    *saw_side_effect = true;
                     self.heap.retain(pat);
                     self.heap.retain(topic);
                     let r = self.call_overload_handler(pat, h, vec![pat, topic, Value::ONE])?;
@@ -30301,6 +30321,7 @@ impl Vm {
             match rhs_kind {
                 1 => {
                     // RHS is CODE
+                    *saw_side_effect = true;
                     if lhs_is_array {
                         let elems = self.smartmatch_array_elems(lhs_id.unwrap())?;
                         let mut all_ok = true;
@@ -30425,20 +30446,38 @@ impl Vm {
                 }
                 3 => {
                     // RHS is ARRAY
+                    let can_memo = self.overloads.is_empty()
+                        && self.tied_arrays.is_empty()
+                        && self.tied_hashes.is_empty();
                     if lhs_is_array {
                         let la = lhs_id.unwrap();
                         if la == tid {
                             return Ok(true);
                         }
+                        if can_memo {
+                            if let Some(&cached) = memo_arr.get(&(la, tid)) {
+                                return Ok(cached);
+                            }
+                        }
                         if !seen.insert((la, tid)) {
                             return Ok(false);
                         }
+                        let before_se = *saw_side_effect;
                         let lhs_elems = self.smartmatch_array_elems(la)?;
                         let rhs_elems = self.smartmatch_array_elems(tid)?;
                         let mut ok = lhs_elems.len() == rhs_elems.len();
                         if ok {
                             for (&le, &re) in lhs_elems.iter().zip(rhs_elems.iter()) {
-                                match self.eval_smartmatch_depth(le, re, depth + 1, seen) {
+                                match self.eval_smartmatch_depth(
+                                    le,
+                                    re,
+                                    depth + 1,
+                                    seen,
+                                    seen_in_arr,
+                                    memo_arr,
+                                    memo_in_arr,
+                                    saw_side_effect,
+                                ) {
                                     Ok(true) => {}
                                     Ok(false) => {
                                         ok = false;
@@ -30456,12 +30495,19 @@ impl Vm {
                         for x in lhs_elems { self.heap.release(x); }
                         for x in rhs_elems { self.heap.release(x); }
                         seen.remove(&(la, tid));
+                        if can_memo && *saw_side_effect == before_se {
+                            memo_arr.insert((la, tid), ok);
+                        }
                         return Ok(ok);
                     }
                     let rhs_elems = self.smartmatch_array_elems(tid)?;
                     if lhs_is_hash {
                         let mut matched = false;
                         for &re in &rhs_elems {
+                            if let Err(err) = self.charge_mctx_steps(1) {
+                                for x in rhs_elems { self.heap.release(x); }
+                                return Err(err);
+                            }
                             match self.smartmatch_hash_exists(lhs_id.unwrap(), re) {
                                 Ok(true) => {
                                     matched = true;
@@ -30480,6 +30526,10 @@ impl Vm {
                     if let Some(rx) = lhs_rx {
                         let mut matched = false;
                         for &re in &rhs_elems {
+                            if let Err(err) = self.charge_mctx_steps(1) {
+                                for x in rhs_elems { self.heap.release(x); }
+                                return Err(err);
+                            }
                             match self.smartmatch_regex(&rx, topic, re) {
                                 Ok(true) => {
                                     matched = true;
@@ -30500,9 +30550,30 @@ impl Vm {
                         for x in rhs_elems { self.heap.release(x); }
                         return Ok(matched);
                     }
+                    let key_in = (topic.to_bits(), tid);
+                    if can_memo {
+                        if let Some(&cached) = memo_in_arr.get(&key_in) {
+                            for x in rhs_elems { self.heap.release(x); }
+                            return Ok(cached);
+                        }
+                    }
+                    if !seen_in_arr.insert(key_in) {
+                        for x in rhs_elems { self.heap.release(x); }
+                        return Ok(false);
+                    }
+                    let before_se = *saw_side_effect;
                     let mut matched = false;
                     for &re in &rhs_elems {
-                        match self.eval_smartmatch_depth(topic, re, depth + 1, seen) {
+                        match self.eval_smartmatch_depth(
+                            topic,
+                            re,
+                            depth + 1,
+                            seen,
+                            seen_in_arr,
+                            memo_arr,
+                            memo_in_arr,
+                            saw_side_effect,
+                        ) {
                             Ok(true) => {
                                 matched = true;
                                 break;
@@ -30510,11 +30581,16 @@ impl Vm {
                             Ok(false) => {}
                             Err(err) => {
                                 for x in rhs_elems { self.heap.release(x); }
+                                seen_in_arr.remove(&key_in);
                                 return Err(err);
                             }
                         }
                     }
                     for x in rhs_elems { self.heap.release(x); }
+                    seen_in_arr.remove(&key_in);
+                    if can_memo && *saw_side_effect == before_se {
+                        memo_in_arr.insert(key_in, matched);
+                    }
                     return Ok(matched);
                 }
                 4 => {

@@ -4368,7 +4368,7 @@ fn stdlib_try_push_char(out: &mut String, ch: char, max_str_bytes: usize) -> VmR
 }
 
 fn write_json(
-    vm: &Vm,
+    vm: &mut Vm,
     v: Value,
     out: &mut String,
     canonical: bool,
@@ -4376,6 +4376,7 @@ fn write_json(
     depth: usize,
     seen: &mut HashSet<GcId>,
 ) -> VmResult<()> {
+    vm.charge_mctx_steps(1)?;
     let max_depth = vm.budget.max_depth;
     let max_str_bytes = vm.budget.max_str_bytes;
     if depth > max_depth {
@@ -4405,32 +4406,37 @@ fn write_json(
         return Ok(());
     }
     if let Some(id) = v.as_heap() {
-        match vm.heap.get(id) {
-            Some(HeapObj::BigInt(i)) => {
-                stdlib_try_push_str(out, &i.get().to_string(), max_str_bytes)?;
+        enum JsonHeapKind {
+            BigInt(String),
+            ScalarCell(Value),
+            Str(String),
+            Ref(GcId),
+            Null,
+        }
+        let kind = match vm.heap.get(id) {
+            Some(HeapObj::BigInt(i)) => JsonHeapKind::BigInt(i.get().to_string()),
+            Some(HeapObj::ScalarCell(inner)) => JsonHeapKind::ScalarCell(*inner),
+            Some(HeapObj::Str(s)) => JsonHeapKind::Str(s.clone()),
+            Some(HeapObj::DualVar(dv)) => JsonHeapKind::Str(dv.str_val.clone()),
+            Some(HeapObj::Ref(t)) => JsonHeapKind::Ref(*t),
+            Some(HeapObj::WeakRef(t, g)) if vm.heap.is_alive_gen(*t, *g) => JsonHeapKind::Ref(*t),
+            _ => JsonHeapKind::Null,
+        };
+        match kind {
+            JsonHeapKind::BigInt(s) => stdlib_try_push_str(out, &s, max_str_bytes)?,
+            JsonHeapKind::ScalarCell(inner) => {
+                write_json(vm, inner, out, canonical, pretty, depth + 1, seen)?;
             }
-            Some(HeapObj::ScalarCell(inner)) => {
-                write_json(vm, *inner, out, canonical, pretty, depth + 1, seen)?;
-            }
-            Some(HeapObj::Str(s)) => write_json_str(s, out, max_str_bytes)?,
-            Some(HeapObj::DualVar(dv)) => write_json_str(&dv.str_val, out, max_str_bytes)?,
-            Some(HeapObj::Ref(t)) => {
-                if !seen.insert(*t) {
+            JsonHeapKind::Str(s) => write_json_str(&s, out, max_str_bytes)?,
+            JsonHeapKind::Ref(t) => {
+                if !seen.insert(t) {
                     return Err("Circular reference encountered in JSON encoding\n".to_owned());
                 }
-                let res = write_json_container(vm, *t, out, canonical, pretty, depth, seen);
-                seen.remove(t);
+                let res = write_json_container(vm, t, out, canonical, pretty, depth, seen);
+                seen.remove(&t);
                 res?;
             }
-            Some(HeapObj::WeakRef(t, g)) if vm.heap.is_alive_gen(*t, *g) => {
-                if !seen.insert(*t) {
-                    return Err("Circular reference encountered in JSON encoding\n".to_owned());
-                }
-                let res = write_json_container(vm, *t, out, canonical, pretty, depth, seen);
-                seen.remove(t);
-                res?;
-            }
-            _ => stdlib_try_push_str(out, "null", max_str_bytes)?,
+            JsonHeapKind::Null => stdlib_try_push_str(out, "null", max_str_bytes)?,
         }
     }
     Ok(())
@@ -4439,7 +4445,7 @@ fn write_json(
 #[cold]
 #[inline(never)]
 fn write_json_container(
-    vm: &Vm,
+    vm: &mut Vm,
     id: crate::gc::GcId,
     out: &mut String,
     canonical: bool,
@@ -4448,10 +4454,21 @@ fn write_json_container(
     seen: &mut HashSet<GcId>,
 ) -> VmResult<()> {
     let max_str_bytes = vm.budget.max_str_bytes;
-    match vm.heap.get(id) {
-        Some(HeapObj::Array(arr)) => {
+    enum JsonCont {
+        Arr(Vec<Value>),
+        Hash(Vec<(String, Value)>),
+        Other,
+    }
+    let cont = match vm.heap.get(id) {
+        Some(HeapObj::Array(arr)) => JsonCont::Arr(arr.clone()),
+        Some(HeapObj::Hash(map)) => JsonCont::Hash(map.entries_vec()),
+        _ => JsonCont::Other,
+    };
+    match cont {
+        JsonCont::Arr(arr) => {
             stdlib_try_push_char(out, '[', max_str_bytes)?;
-            for (i, &item) in arr.iter().enumerate() {
+            let nonempty = !arr.is_empty();
+            for (i, item) in arr.into_iter().enumerate() {
                 if i > 0 { stdlib_try_push_char(out, ',', max_str_bytes)?; }
                 if pretty {
                     stdlib_try_push_char(out, '\n', max_str_bytes)?;
@@ -4459,77 +4476,36 @@ fn write_json_container(
                 }
                 write_json(vm, item, out, canonical, pretty, depth + 1, seen)?;
             }
-            if pretty && !arr.is_empty() {
+            if pretty && nonempty {
                 stdlib_try_push_char(out, '\n', max_str_bytes)?;
                 for _ in 0..depth { stdlib_try_push_str(out, "   ", max_str_bytes)?; }
             }
             stdlib_try_push_char(out, ']', max_str_bytes)?;
         }
-        Some(HeapObj::Hash(map)) => {
+        JsonCont::Hash(mut entries) => {
             stdlib_try_push_char(out, '{', max_str_bytes)?;
             if canonical {
-                let mut entries = map.entries_vec();
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
-                for (i, (k, val)) in entries.iter().enumerate() {
-                    if i > 0 { stdlib_try_push_char(out, ',', max_str_bytes)?; }
-                    if pretty {
-                        stdlib_try_push_char(out, '\n', max_str_bytes)?;
-                        for _ in 0..depth + 1 { stdlib_try_push_str(out, "   ", max_str_bytes)?; }
-                    }
-                    write_json_str(k, out, max_str_bytes)?;
-                    stdlib_try_push_char(out, ':', max_str_bytes)?;
-                    if pretty { stdlib_try_push_char(out, ' ', max_str_bytes)?; }
-                    write_json(vm, *val, out, canonical, pretty, depth + 1, seen)?;
-                }
-                if pretty && !entries.is_empty() {
+            }
+            let nonempty = !entries.is_empty();
+            for (i, (k, val)) in entries.into_iter().enumerate() {
+                if i > 0 { stdlib_try_push_char(out, ',', max_str_bytes)?; }
+                if pretty {
                     stdlib_try_push_char(out, '\n', max_str_bytes)?;
-                    for _ in 0..depth { stdlib_try_push_str(out, "   ", max_str_bytes)?; }
+                    for _ in 0..depth + 1 { stdlib_try_push_str(out, "   ", max_str_bytes)?; }
                 }
-            } else {
-                let mut count = 0usize;
-                let mut err: Option<String> = None;
-                map.for_each_str_entry(|k, val| {
-                    if err.is_some() {
-                        return;
-                    }
-                    if count > 0 {
-                        if let Err(e) = stdlib_try_push_char(out, ',', max_str_bytes) {
-                            err = Some(e);
-                            return;
-                        }
-                    }
-                    count += 1;
-                    if pretty {
-                        if let Err(e) = stdlib_try_push_char(out, '\n', max_str_bytes) {
-                            err = Some(e);
-                            return;
-                        }
-                        for _ in 0..depth + 1 {
-                            if let Err(e) = stdlib_try_push_str(out, "   ", max_str_bytes) {
-                                err = Some(e);
-                                return;
-                            }
-                        }
-                    }
-                    if let Err(e) = write_json_str(k, out, max_str_bytes)
-                        .and_then(|()| stdlib_try_push_char(out, ':', max_str_bytes))
-                        .and_then(|()| if pretty { stdlib_try_push_char(out, ' ', max_str_bytes) } else { Ok(()) })
-                        .and_then(|()| write_json(vm, val, out, false, pretty, depth + 1, seen))
-                    {
-                        err = Some(e);
-                    }
-                });
-                if let Some(e) = err {
-                    return Err(e);
-                }
-                if pretty && count > 0 {
-                    stdlib_try_push_char(out, '\n', max_str_bytes)?;
-                    for _ in 0..depth { stdlib_try_push_str(out, "   ", max_str_bytes)?; }
-                }
+                write_json_str(&k, out, max_str_bytes)?;
+                stdlib_try_push_char(out, ':', max_str_bytes)?;
+                if pretty { stdlib_try_push_char(out, ' ', max_str_bytes)?; }
+                write_json(vm, val, out, canonical, pretty, depth + 1, seen)?;
+            }
+            if pretty && nonempty {
+                stdlib_try_push_char(out, '\n', max_str_bytes)?;
+                for _ in 0..depth { stdlib_try_push_str(out, "   ", max_str_bytes)?; }
             }
             stdlib_try_push_char(out, '}', max_str_bytes)?;
         }
-        _ => stdlib_try_push_str(out, "null", max_str_bytes)?,
+        JsonCont::Other => stdlib_try_push_str(out, "null", max_str_bytes)?,
     }
     Ok(())
 }
@@ -5164,7 +5140,8 @@ fn format_dump_quoted_str(s: &str, out: &mut String, max_str_bytes: usize) -> Vm
 
 #[cold]
 #[inline(never)]
-fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize, seen: &mut HashSet<GcId>) -> VmResult<()> {
+fn format_dump(vm: &mut Vm, v: Value, out: &mut String, indent: usize, seen: &mut HashSet<GcId>) -> VmResult<()> {
+    vm.charge_mctx_steps(1)?;
     let max_depth = vm.budget.max_depth;
     let max_str_bytes = vm.budget.max_str_bytes;
     if indent > max_depth {
@@ -5185,20 +5162,48 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize, seen: &mut Ha
         return stdlib_try_push_str(out, &crate::value::format_perl_float(f), max_str_bytes);
     }
     if let Some(id) = v.as_heap() {
-        match vm.heap.get(id) {
-            Some(HeapObj::Str(s)) => format_dump_quoted_str(s, out, max_str_bytes)?,
-            Some(HeapObj::BigInt(i)) => stdlib_try_push_str(out, &i.get().to_string(), max_str_bytes)?,
-            Some(HeapObj::ScalarCell(inner)) => format_dump(vm, *inner, out, indent + 1, seen)?,
-            Some(HeapObj::Ref(t)) => {
-                if !seen.insert(*t) {
+        enum DumpKind {
+            Str(String),
+            BigInt(String),
+            ScalarCell(Value),
+            Ref(GcId),
+            Fallback,
+        }
+        let dk = match vm.heap.get(id) {
+            Some(HeapObj::Str(s)) => DumpKind::Str(s.clone()),
+            Some(HeapObj::BigInt(i)) => DumpKind::BigInt(i.get().to_string()),
+            Some(HeapObj::ScalarCell(inner)) => DumpKind::ScalarCell(*inner),
+            Some(HeapObj::Ref(t)) => DumpKind::Ref(*t),
+            _ => DumpKind::Fallback,
+        };
+        match dk {
+            DumpKind::Str(s) => format_dump_quoted_str(&s, out, max_str_bytes)?,
+            DumpKind::BigInt(s) => stdlib_try_push_str(out, &s, max_str_bytes)?,
+            DumpKind::ScalarCell(inner) => format_dump(vm, inner, out, indent + 1, seen)?,
+            DumpKind::Ref(t) => {
+                if !seen.insert(t) {
                     return stdlib_try_push_str(out, "$VAR_CYCLE", max_str_bytes);
                 }
                 let pad = "  ".repeat(indent + 1);
                 let end_pad = "  ".repeat(indent);
-                let res = match vm.heap.get(*t) {
-                    Some(HeapObj::Array(a)) => (|| -> VmResult<()> {
+                enum DumpTarget {
+                    Arr(Vec<Value>),
+                    Hash(Vec<(String, Value)>),
+                    Other,
+                }
+                let dt = match vm.heap.get(t) {
+                    Some(HeapObj::Array(a)) => DumpTarget::Arr(a.clone()),
+                    Some(HeapObj::Hash(m)) => {
+                        let mut entries = m.entries_vec();
+                        entries.sort_by(|a, b| a.0.cmp(&b.0));
+                        DumpTarget::Hash(entries)
+                    }
+                    _ => DumpTarget::Other,
+                };
+                let res = match dt {
+                    DumpTarget::Arr(a) => (|| -> VmResult<()> {
                         stdlib_try_push_str(out, "[\n", max_str_bytes)?;
-                        for &item in a {
+                        for item in a {
                             stdlib_try_push_str(out, &pad, max_str_bytes)?;
                             format_dump(vm, item, out, indent + 1, seen)?;
                             stdlib_try_push_str(out, ",\n", max_str_bytes)?;
@@ -5206,9 +5211,7 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize, seen: &mut Ha
                         stdlib_try_push_str(out, &end_pad, max_str_bytes)?;
                         stdlib_try_push_char(out, ']', max_str_bytes)
                     })(),
-                    Some(HeapObj::Hash(m)) => (|| -> VmResult<()> {
-                        let mut entries = m.entries_vec();
-                        entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    DumpTarget::Hash(entries) => (|| -> VmResult<()> {
                         stdlib_try_push_str(out, "{\n", max_str_bytes)?;
                         for (k, val) in entries {
                             stdlib_try_push_str(out, &pad, max_str_bytes)?;
@@ -5221,12 +5224,16 @@ fn format_dump(vm: &Vm, v: Value, out: &mut String, indent: usize, seen: &mut Ha
                         stdlib_try_push_str(out, &end_pad, max_str_bytes)?;
                         stdlib_try_push_char(out, '}', max_str_bytes)
                     })(),
-                    _ => stdlib_try_push_str(out, &v.to_perl_string(&vm.heap, &vm.interner), max_str_bytes),
+                    DumpTarget::Other => {
+                        stdlib_try_push_str(out, &v.to_perl_string(&vm.heap, &vm.interner), max_str_bytes)
+                    }
                 };
-                seen.remove(t);
+                seen.remove(&t);
                 res?;
             }
-            _ => stdlib_try_push_str(out, &v.to_perl_string(&vm.heap, &vm.interner), max_str_bytes)?,
+            DumpKind::Fallback => {
+                stdlib_try_push_str(out, &v.to_perl_string(&vm.heap, &vm.interner), max_str_bytes)?;
+            }
         }
     }
     Ok(())
@@ -5676,56 +5683,97 @@ fn tm_cmp_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     tm_emit(vm, ok, &name)
 }
 
-fn deep_eq(vm: &Vm, a: Value, b: Value) -> bool {
+fn deep_eq(vm: &mut Vm, a: Value, b: Value) -> VmResult<bool> {
     let max_depth = vm.budget.max_depth;
     let mut seen: HashSet<(GcId, GcId)> = HashSet::new();
-    deep_eq_inner(vm, a, b, 0, max_depth, &mut seen)
+    let mut memo: HashMap<(GcId, GcId), bool> = HashMap::new();
+    deep_eq_inner(vm, a, b, 0, max_depth, &mut seen, &mut memo)
 }
 
 fn deep_eq_inner(
-    vm: &Vm,
+    vm: &mut Vm,
     a: Value,
     b: Value,
     depth: usize,
     max_depth: usize,
     seen: &mut HashSet<(GcId, GcId)>,
-) -> bool {
+    memo: &mut HashMap<(GcId, GcId), bool>,
+) -> VmResult<bool> {
+    vm.charge_mctx_steps(1)?;
     if a == b {
-        return true;
+        return Ok(true);
     }
     if depth > max_depth {
-        return false;
+        return Ok(false);
     }
     match (a.as_ref_target(&vm.heap), b.as_ref_target(&vm.heap)) {
         (Some(ta), Some(tb)) => {
-            if !seen.insert((ta, tb)) {
-                return true;
+            if let Some(&cached) = memo.get(&(ta, tb)) {
+                return Ok(cached);
             }
-            let eq = match (vm.heap.get(ta), vm.heap.get(tb)) {
+            if !seen.insert((ta, tb)) {
+                return Ok(true);
+            }
+            enum EqPair {
+                Arr(Vec<(Value, Value)>),
+                Hash(Vec<(Value, Value)>),
+                False,
+            }
+            let pair = match (vm.heap.get(ta), vm.heap.get(tb)) {
                 (Some(HeapObj::Array(aa)), Some(HeapObj::Array(ab))) => {
-                    aa.len() == ab.len()
-                        && aa
-                            .iter()
-                            .zip(ab.iter())
-                            .all(|(&x, &y)| deep_eq_inner(vm, x, y, depth + 1, max_depth, seen))
+                    if aa.len() != ab.len() {
+                        EqPair::False
+                    } else {
+                        EqPair::Arr(aa.iter().copied().zip(ab.iter().copied()).collect())
+                    }
                 }
                 (Some(HeapObj::Hash(ha)), Some(HeapObj::Hash(hb))) => {
-                    ha.len() == hb.len()
-                        && ha.entries_vec().iter().all(|(k, v)| {
-                            hb.get_str(k)
-                                .map(|bv| deep_eq_inner(vm, *v, bv, depth + 1, max_depth, seen))
-                                .unwrap_or(false)
-                        })
+                    if ha.len() != hb.len() {
+                        EqPair::False
+                    } else {
+                        let mut pairs = Vec::with_capacity(ha.len());
+                        let mut missing = false;
+                        for (k, v) in ha.entries_vec() {
+                            if let Some(bv) = hb.get_str(&k) {
+                                pairs.push((v, bv));
+                            } else {
+                                missing = true;
+                                break;
+                            }
+                        }
+                        if missing { EqPair::False } else { EqPair::Hash(pairs) }
+                    }
                 }
-                _ => false,
+                _ => EqPair::False,
+            };
+            let eq = match pair {
+                EqPair::Arr(pairs) | EqPair::Hash(pairs) => {
+                    let mut all_ok = true;
+                    for (x, y) in pairs {
+                        match deep_eq_inner(vm, x, y, depth + 1, max_depth, seen, memo) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                all_ok = false;
+                                break;
+                            }
+                            Err(e) => {
+                                seen.remove(&(ta, tb));
+                                return Err(e);
+                            }
+                        }
+                    }
+                    all_ok
+                }
+                EqPair::False => false,
             };
             seen.remove(&(ta, tb));
-            eq
+            memo.insert((ta, tb), eq);
+            Ok(eq)
         }
-        (None, None) => {
-            a.to_perl_string(&vm.heap, &vm.interner) == b.to_perl_string(&vm.heap, &vm.interner)
-        }
-        _ => false,
+        (None, None) => Ok(
+            a.to_perl_string(&vm.heap, &vm.interner) == b.to_perl_string(&vm.heap, &vm.interner),
+        ),
+        _ => Ok(false),
     }
 }
 
@@ -5733,7 +5781,7 @@ fn tm_is_deeply(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     let a = args.first().copied().unwrap_or(Value::UNDEF);
     let b = args.get(1).copied().unwrap_or(Value::UNDEF);
     let name = args.get(2).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
-    let ok = deep_eq(vm, a, b);
+    let ok = deep_eq(vm, a, b)?;
     tm_emit(vm, ok, &name)
 }
 
@@ -7440,13 +7488,13 @@ fn tm_use_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 fn tm_eq_array(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let a = args.first().copied().unwrap_or(Value::UNDEF);
     let b = args.get(1).copied().unwrap_or(Value::UNDEF);
-    Ok(Value::from_bool(deep_eq(vm, a, b)))
+    Ok(Value::from_bool(deep_eq(vm, a, b)?))
 }
 
 fn tm_eq_hash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let a = args.first().copied().unwrap_or(Value::UNDEF);
     let b = args.get(1).copied().unwrap_or(Value::UNDEF);
-    Ok(Value::from_bool(deep_eq(vm, a, b)))
+    Ok(Value::from_bool(deep_eq(vm, a, b)?))
 }
 
 fn tm_eq_set(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {

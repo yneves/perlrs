@@ -3277,3 +3277,138 @@ print "T146=", t146(), " T160=", t160x(), "\n";
         assert_eq!(run.stdout, "SEEN=150:1\n");
     }
 }
+
+#[test]
+fn final_closure_v3_r4_subparser_depth_cow_metadata_and_dag_step_budgets_g60_to_g62() {
+    // G60 (P0): Recursive sub-parsers (s///e, (?{...}), qq($a[...])) propagate depth caps
+    // cleanly without native Rust stack overflow, and share declared_ref_nodes across sub-parses.
+    {
+        let mut s_nested = String::from("1");
+        for _ in 0..300 {
+            s_nested = format!("s{{a}}{{{s_nested}}}e");
+        }
+        let run_s = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&s_nested),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_s.exit_code, 0, "G60 deep s///e should reject cleanly");
+        assert!(
+            run_s.stderr.contains("Expression nested too deeply"),
+            "G60 s///e unexpected stderr={}",
+            run_s.stderr
+        );
+
+        let mut re_nested = String::from("1");
+        for _ in 0..300 {
+            re_nested = format!("m{{(?{{{re_nested}}})}}");
+        }
+        let run_re = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&re_nested),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_re.exit_code, 0, "G60 deep (?{{...}}) should reject cleanly");
+        assert!(
+            run_re.stderr.contains("Expression nested too deeply"),
+            "G60 (?{{...}}) unexpected stderr={}",
+            run_re.stderr
+        );
+
+        let mut qq_nested = String::from("0");
+        for _ in 0..300 {
+            qq_nested = format!("qq($a[{qq_nested}])");
+        }
+        let run_qq = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&qq_nested),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_qq.exit_code, 0, "G60 deep qq($a[...]) should reject cleanly");
+        assert!(
+            run_qq.stderr.contains("Expression nested too deeply"),
+            "G60 qq unexpected stderr={}",
+            run_qq.stderr
+        );
+
+        // Shared declared_ref_nodes across s///e sub-parses rejects cumulative > 4096 nodes.
+        let vars = (0..100).map(|i| format!("$v{i}")).collect::<Vec<_>>().join(",");
+        let piece = format!("s{{a}}{{my {}({vars});}}e;\n", "\\".repeat(16));
+        let code_drefs = format!("use feature 'declared_refs';\n{}", piece.repeat(10));
+        let run_d = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code_drefs),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_d.exit_code, 0, "G60 s///e declared_ref_nodes reset bypassed 4096 cap");
+        assert!(
+            run_d.stderr.contains("Expression nested too deeply"),
+            "G60 declared_ref_nodes stderr={}",
+            run_d.stderr
+        );
+    }
+
+    // G61 (P1): Smartmatch (ARRAY~~ARRAY, SCALAR~~ARRAY), Test::More::is_deeply, JSON::PP,
+    // and Data::Dumper enforce vm.steps against max_steps and memoize pure DAGs in O(V).
+    {
+        // Depth-25 shared binary DAG completes in O(V) (not 2^25!) under --sandboxed & --max-steps=1000.
+        let dag_sm = "no warnings 'experimental::smartmatch'; my $a = [1]; my $b = [1]; for (1..25) { $a = [$a, $a]; $b = [$b, $b]; } print 'EQ=', ($a ~~ $b ? 1 : 0), ' IN=', (9 ~~ $a ? 1 : 0), \"\\n\";";
+        let mut cfg = RunConfig::sandboxed().with_eval(dag_sm);
+        cfg.budget.max_steps = 1000;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_eq!(run.exit_code, 0, "G61 DAG smartmatch failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "EQ=1 IN=0\n");
+
+        // Non-DAG large array smartmatch strictly enforces --max-steps=1000.
+        let big_sm = "no warnings 'experimental::smartmatch'; my @a = (1..2000); my @b = (1..2000); print (@a ~~ @b ? 1 : 0);";
+        let mut cfg_big = RunConfig::default().with_eval(big_sm);
+        cfg_big.budget.max_steps = 1000;
+        let run_big = execute_captured_with_config(cfg_big, b"", Some(65536));
+        assert_ne!(run_big.exit_code, 0, "G61 big array smartmatch bypassed max_steps=1000");
+        assert!(run_big.stderr.contains("Execution step limit exceeded"), "stderr={}", run_big.stderr);
+
+        // Depth-25 shared binary DAG in Test::More::is_deeply completes in O(V) under max_steps=5000.
+        let dag_tm = "use Test::More tests => 1; my $a = [1]; my $b = [1]; for (1..25) { $a = [$a, $a]; $b = [$b, $b]; } is_deeply($a, $b, 'dag');";
+        let mut cfg_tm = RunConfig::sandboxed().with_eval(dag_tm);
+        cfg_tm.budget.max_steps = 5000;
+        let run_tm = execute_captured_with_config(cfg_tm, b"", Some(65536));
+        assert_eq!(run_tm.exit_code, 0, "G61 DAG is_deeply failed: stderr={}", run_tm.stderr);
+        assert!(run_tm.stdout.contains("ok 1 - dag"), "stdout={}", run_tm.stdout);
+
+        // JSON::PP and Data::Dumper on depth-22 DAG respect --max-steps=1000.
+        for (label, code) in [
+            ("json_dag_steps", "use JSON::PP; my $a = [1]; for (1..22) { $a = [$a, $a]; } my $j = encode_json($a); print length($j);"),
+            ("dumper_dag_steps", "use Data::Dumper; my $a = [1]; for (1..22) { $a = [$a, $a]; } my $d = Dumper($a); print length($d);"),
+        ] {
+            let mut cfg_s = RunConfig::default().with_eval(code);
+            cfg_s.budget.max_steps = 1000;
+            let run_s = execute_captured_with_config(cfg_s, b"", Some(65536));
+            assert_ne!(run_s.exit_code, 0, "G61 {label} bypassed max_steps=1000");
+            assert!(
+                run_s.stderr.contains("Execution step limit exceeded"),
+                "G61 {label} stderr={}",
+                run_s.stderr
+            );
+        }
+    }
+
+    // G62 (P2): Rc CoW metadata sharing eliminates O(N_subs * N_subparses) quadratic cloning.
+    {
+        let mut code = String::new();
+        for i in 0..2000 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut code, "sub f{i} {{ 1 }}");
+        }
+        for _ in 0..500 {
+            code.push_str("$_ =~ s/a/1/e;\n");
+        }
+        code.push_str("print \"OK\\n\";\n");
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G62 many subs + s///e failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OK\n");
+    }
+}
