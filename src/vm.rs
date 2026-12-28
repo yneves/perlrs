@@ -1379,8 +1379,10 @@ pub struct Vm {
     pub utf8_loaded: bool,
     pub re_loaded: bool,
     pub bootstrapping_core_re: bool,
+    pub bootstrapping_core_utf8: bool,
     pub cg_require_done_mod: Option<SymId>,
     pub module_reg_err: Option<String>,
+    pub vars_imported: HashSet<(SymId, u8, SymId)>,
     pub universal_loaded: bool,
     pub exec_name_loaded: bool,
     pub perl_ver_loaded: bool,
@@ -1660,8 +1662,10 @@ impl Vm {
             utf8_loaded: false,
             re_loaded: false,
             bootstrapping_core_re: false,
+            bootstrapping_core_utf8: false,
             cg_require_done_mod: None,
             module_reg_err: None,
+            vars_imported: HashSet::default(),
             universal_loaded: false,
             exec_name_loaded: false,
             perl_ver_loaded: false,
@@ -3298,20 +3302,26 @@ impl Vm {
 
         // %ENV, %SIG, $^X, $a/$b, UNIVERSAL::, utf8::, and re:: are populated lazily on first access.
 
+        // Seed `@INC` with the virtual core stdlib sentinel (so `local @INC = (@INC, $hook)`
+        // preserves core module precedence ahead of appended hooks, matching Perl 5).
         // CVE-2016-1238: omit "." from default @INC unless PERL_USE_UNSAFE_INC=1 and taint_mode == 0.
-        if self.taint_mode == 0
-            && self
-                .sysops
-                .env_var("PERL_USE_UNSAFE_INC")
-                .ok()
-                .flatten()
-                .is_some_and(|v| v == "1")
-        {
-            let inc_id = self.get_global_array(SymId::MAIN, SymId::INC);
-            let dot = Value::from_small_str(".").unwrap();
-            if let Some(HeapObj::Array(arr)) = self.heap.get_mut(inc_id) {
+        let inc_id = self.get_global_array(SymId::MAIN, SymId::INC);
+        let core_marker = self.heap.alloc_str("<perlrs-core>".to_owned());
+        if let Some(HeapObj::Array(arr)) = self.heap.get_mut(inc_id) {
+            arr.push(core_marker);
+            if self.taint_mode == 0
+                && self
+                    .sysops
+                    .env_var("PERL_USE_UNSAFE_INC")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v == "1")
+            {
+                let dot = Value::from_small_str(".").unwrap();
                 arr.push(dot);
             }
+        } else {
+            self.heap.release(core_marker);
         }
     }
 
@@ -5137,6 +5147,7 @@ impl Vm {
             || !compiled.typed_field_checks.is_empty()
             || compiled.data_section.is_some()
             || !compiled.begin_ids.is_empty()
+            || !compiled.deferred_strict_errors.is_empty()
             || compiled.num_hint_slots > 1
             || (compiled.num_hint_slots > 0 && has_live_hints)
             || (run_check_init && (!compiled.check_ids.is_empty() || !compiled.init_ids.is_empty()));
@@ -5275,6 +5286,11 @@ impl Vm {
             }
             let mut scope_stack: Vec<(i64, Vec<(String, Value)>)> = Vec::new();
             let mut ran_begins = false;
+            let mut last_begin_noop_warnings = false;
+            let mut last_begin_noop_bitwise = false;
+            let mut warnings_noop_slots: HashSet<u32> = HashSet::default();
+            let mut bitwise_noop_slots: HashSet<u32> = HashSet::default();
+            let feature_sym_hint = self.interner.intern("feature");
             for ev in compiled.hint_events {
                 match ev {
                     crate::bytecode::CompileHintEvent::PushScope => {
@@ -5315,6 +5331,14 @@ impl Vm {
                                 }
                             }
                             self.set_hint_snapshot(idx, snap);
+                        }
+                        if last_begin_noop_warnings {
+                            warnings_noop_slots.insert(hint_base + slot);
+                            last_begin_noop_warnings = false;
+                        }
+                        if last_begin_noop_bitwise {
+                            bitwise_noop_slots.insert(hint_base + slot);
+                            last_begin_noop_bitwise = false;
                         }
                     }
                     crate::bytecode::CompileHintEvent::RunBegin(i) => {
@@ -5386,24 +5410,70 @@ impl Vm {
                             } else {
                                 Vec::new()
                             };
-                            let bres = self.exec_func(begin_fid, Vec::new(), begin_upvals, Context::Void);
-                            let after_wb = self.get_global_scalar(SymId::MAIN, wb_sym);
-                            let wb_cleared = if after_wb != prev_wb || begin_writes_wb {
-                                if !after_wb.is_defined(&self.heap) {
-                                    true
-                                } else {
-                                    let wb_str = after_wb.to_perl_string(&self.heap, &self.interner);
-                                    wb_str.is_empty() || wb_str.bytes().all(|b| b == 0)
-                                }
-                            } else {
-                                false
+                            let (is_use_warnings_begin, is_use_feature_begin) = {
+                                let bops = &self.sub_at(begin_fid as usize).ops;
+                                let uw = bops.iter().any(|op| {
+                                    matches!(
+                                        op,
+                                        Op::UseModule {
+                                            negated: false,
+                                            mod_sym,
+                                            ..
+                                        } if *mod_sym == SymId::WARNINGS
+                                    )
+                                });
+                                let uf = bops.iter().any(|op| {
+                                    matches!(
+                                        op,
+                                        Op::UseModule {
+                                            negated: false,
+                                            mod_sym,
+                                            ..
+                                        } if *mod_sym == feature_sym_hint
+                                    )
+                                });
+                                (uw, uf)
                             };
+                            let saved_cg_done = self.cg_require_done_mod.take();
+                            let bres = self.exec_func(begin_fid, Vec::new(), begin_upvals, Context::Void);
+                            self.cg_require_done_mod = saved_cg_done;
+                            let after_wb = self.get_global_scalar(SymId::MAIN, wb_sym);
+                            let after_wb_empty = !after_wb.is_defined(&self.heap) || {
+                                let wb_str = after_wb.to_perl_string(&self.heap, &self.interner);
+                                wb_str.is_empty() || wb_str.bytes().all(|b| b == 0)
+                            };
+                            let wb_cleared = (after_wb != prev_wb || begin_writes_wb) && after_wb_empty;
+                            if is_use_warnings_begin && after_wb_empty {
+                                last_begin_noop_warnings = true;
+                            }
+                            if is_use_feature_begin {
+                                let snap_now = self.snapshot_live_hints();
+                                let has_bw = snap_now.1.iter().any(|(k, _)| {
+                                    matches!(
+                                        k.as_str(),
+                                        "feature_bitwise"
+                                            | "feature_5.27"
+                                            | "feature_5.28"
+                                            | "feature_5.30"
+                                            | "feature_5.32"
+                                            | "feature_5.34"
+                                            | "feature_5.36"
+                                            | "feature_5.38"
+                                            | "feature_5.40"
+                                            | "feature_all"
+                                    )
+                                });
+                                self.release_hint_snapshot(snap_now);
+                                if !has_bw {
+                                    last_begin_noop_bitwise = true;
+                                }
+                            }
                             if wb_cleared {
                                 self.clear_compile_warnings_after_begin(offset, begin_fid, begin_line);
                             }
                             self.current_begin_pc = prev_bpc;
                             if let Err(e) = bres {
-                                if is_main && run_check_init {
+                                if is_main && run_check_init && self.frames.is_empty() {
                                     let phase_name = if is_unitcheck { "UNITCHECK" } else { "BEGIN" };
                                     self.handle_main_phase_err_cold(
                                         phase_name,
@@ -5452,6 +5522,74 @@ impl Vm {
             }
             if is_main && self.has_live_h_glob() {
                 self.clear_live_hints_only();
+            }
+            if pending_phase_abort.is_none() && !compiled.deferred_strict_errors.is_empty() {
+                let mut active_errs = String::new();
+                for (slot, bit, vars_check, msg) in &compiled.deferred_strict_errors {
+                    if let Some(vc) = vars_check {
+                        if self.vars_imported.contains(vc) {
+                            continue;
+                        }
+                    }
+                    let h_bits = self
+                        .hint_snapshots
+                        .get((hint_base + *slot) as usize)
+                        .map_or(0, |(b, _)| *b);
+                    if (h_bits & *bit) != 0 {
+                        active_errs.push_str(msg);
+                    }
+                }
+                if !active_errs.is_empty() {
+                    return Err(active_errs);
+                }
+            }
+            for sub in &mut self.subs[offset as usize..] {
+                if sub.hint_ranges.is_empty() {
+                    continue;
+                }
+                for (pc, op) in sub.ops.iter_mut().enumerate() {
+                    let pc_u32 = pc as u32;
+                    let slot = sub
+                        .hint_ranges
+                        .iter()
+                        .rev()
+                        .find(|&&(hpc, _)| hpc <= pc_u32)
+                        .map(|&(_, s)| s);
+                    let Some(s) = slot else {
+                        continue;
+                    };
+                    match op {
+                        Op::SetWarnings { mask } => {
+                            let h_bits = self
+                                .hint_snapshots
+                                .get(s as usize)
+                                .map_or(0, |(b, _)| *b);
+                            if (*mask & crate::bytecode::warn_flags::STRICT_REFS) != 0
+                                && (h_bits & 0x0002) == 0
+                            {
+                                *mask &= !crate::bytecode::warn_flags::STRICT_REFS;
+                            }
+                            if (*mask & crate::bytecode::warn_flags::LOCALE) != 0
+                                && (h_bits & 0x0004) == 0
+                            {
+                                *mask &= !crate::bytecode::warn_flags::LOCALE;
+                            }
+                            if warnings_noop_slots.contains(&s) {
+                                *mask &= crate::bytecode::warn_flags::SPECIAL_BITS;
+                            }
+                        }
+                        Op::BitOrNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
+                            *op = Op::BitOr { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::BitAndNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
+                            *op = Op::BitAnd { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::BitXorNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
+                            *op = Op::BitXor { dst: *dst, a: *a, b: *b };
+                        }
+                        _ => {}
+                    }
+                }
             }
         } else {
             for sub in &mut self.subs[offset as usize..] {
@@ -6231,20 +6369,48 @@ impl Vm {
             }
         }
         if pkg == SymId::MAIN && name == SymId::OS_ERR {
-            self.ensure_errno_hash_populated(hid);
+            self.os_err_hash_id = hid;
         }
         hid
     }
 
+    #[cold]
     #[inline(never)]
-    fn ensure_errno_hash_populated(&mut self, hid: GcId) {
+    pub fn require_module_via_global(&mut self, mod_name: &str) -> VmResult<()> {
+        let cg_pkg = self.interner.intern("CORE::GLOBAL");
+        let req_sym = self.interner.intern("require");
+        if let Some(override_fn) = self.find_sub_in_pkg(cg_pkg, req_sym) {
+            let pm_path = format!("{}.pm", mod_name.replace("::", "/"));
+            let arg_v = self.heap.alloc_str(pm_path);
+            let saved_list = std::mem::take(&mut self.list_buf);
+            let saved_lw = self.list_written;
+            self.heap.retain(override_fn);
+            let res = self.call_value(override_fn, vec![arg_v], Context::Scalar);
+            self.heap.release(override_fn);
+            for v in self.list_buf.drain(..) {
+                self.heap.release(v);
+            }
+            self.list_buf = saved_list;
+            self.list_written = saved_lw;
+            let rv = res?;
+            self.heap.release(rv);
+            return Ok(());
+        }
+        crate::stdlib::require_module(self, mod_name)
+    }
+
+    #[inline(never)]
+    fn ensure_errno_hash_populated(&mut self, hid: GcId) -> VmResult<()> {
         self.os_err_hash_id = hid;
         let is_empty = match self.heap.get(hid) {
             Some(HeapObj::Hash(m)) => m.is_empty(),
             _ => false,
         };
-        if is_empty {
-            let _ = crate::stdlib::require_module(self, "Errno");
+        if is_empty && !self.has_inc("Errno.pm") {
+            self.require_module_via_global("Errno")?;
+            if !self.has_inc("Errno.pm") && !self.tied_hashes.contains_live(hid, &self.heap) {
+                return Err(self.err_at("panic: Can't use %! because Errno is not available"));
+            }
         }
         let cur_err = self.get_global_scalar(SymId::MAIN, SymId::OS_ERR).to_i64(&self.heap);
         let pairs = Self::errno_table();
@@ -6254,13 +6420,15 @@ impl Vm {
                 m.insert(k.to_owned(), v);
             }
         }
+        Ok(())
     }
 
     #[inline(never)]
-    pub fn refresh_errno_hash_if_needed(&mut self, hid: GcId) {
+    pub fn refresh_errno_hash_if_needed(&mut self, hid: GcId) -> VmResult<()> {
         if hid == self.os_err_hash_id {
-            self.ensure_errno_hash_populated(hid);
+            self.ensure_errno_hash_populated(hid)?;
         }
+        Ok(())
     }
 
     #[inline(never)]
@@ -10207,7 +10375,9 @@ impl Vm {
                     self.subs.push(sub);
                 }
                 for bid in bc.begin_ids {
+                    let saved_cg_done = self.cg_require_done_mod.take();
                     let _ = self.exec_func(bid + boff, Vec::new(), Vec::new(), Context::Void);
+                    self.cg_require_done_mod = saved_cg_done;
                 }
             }
         }
@@ -11253,7 +11423,9 @@ impl Vm {
     pub fn ensure_builtin_pkg_loaded(&mut self, pkg: SymId) {
         if pkg == self.utf8_sym && !self.utf8_loaded {
             self.utf8_loaded = true;
+            self.bootstrapping_core_utf8 = true;
             let _ = crate::stdlib::load_module(self, "utf8", false, None, SymId::MAIN);
+            self.bootstrapping_core_utf8 = false;
         } else if pkg == self.re_sym && !self.re_loaded {
             self.re_loaded = true;
             self.bootstrapping_core_re = true;
@@ -15265,10 +15437,11 @@ impl Vm {
                             }
                         }
                         GlobalSigil::Glob => {
-                            if pkg == SymId::MAIN && name == SymId::OS_ERR {
-                                let _ = self.get_global_hash(SymId::MAIN, SymId::OS_ERR);
-                            }
                             self.check_stash_new_glob_allowed(pkg, name)?;
+                            if pkg == SymId::MAIN && name == SymId::OS_ERR {
+                                let hid = self.get_global_hash(SymId::MAIN, SymId::OS_ERR);
+                                self.ensure_errno_hash_populated(hid)?;
+                            }
                             Value::from_heap(self.get_or_create_glob(pkg, name))
                         }
                         GlobalSigil::Scalar => unreachable!(),
@@ -15340,6 +15513,9 @@ impl Vm {
                     GlobalSigil::Hash => {
                         self.check_stash_new_glob_allowed(pkg, name)?;
                         let hid = self.get_global_hash(pkg, name);
+                        if pkg == SymId::MAIN && name == SymId::OS_ERR {
+                            self.ensure_errno_hash_populated(hid)?;
+                        }
                         self.record_container_ic4(sigil, pkg, name, hid);
                         hid
                     }
@@ -15388,10 +15564,11 @@ impl Vm {
                         }
                     }
                     _ => {
-                        if pkg == SymId::MAIN && name == SymId::OS_ERR {
-                            let _ = self.get_global_hash(SymId::MAIN, SymId::OS_ERR);
-                        }
                         self.check_stash_new_glob_allowed(pkg, name)?;
+                        if pkg == SymId::MAIN && name == SymId::OS_ERR {
+                            let hid = self.get_global_hash(SymId::MAIN, SymId::OS_ERR);
+                            self.ensure_errno_hash_populated(hid)?;
+                        }
                         self.get_or_create_glob(pkg, name)
                     }
                 };
@@ -16475,7 +16652,7 @@ impl Vm {
                         if let Some(pkg) = self.stash_hash_pkg(id) {
                             self.sync_stash_hash(pkg, id);
                         }
-                        self.refresh_errno_hash_if_needed(id);
+                        self.refresh_errno_hash_if_needed(id)?;
                         if self.is_named_capture_hash(id) && self.named_hashes_dirty {
                             self.flush_named_capture_hashes()?;
                         }
@@ -16966,6 +17143,11 @@ impl Vm {
                 let out = if let Some(id) = tid {
                     if is_hash {
                         if id == self.os_err_hash_id {
+                            if let Err(e) = self.ensure_errno_hash_populated(id) {
+                                if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
+                                if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                return Err(e);
+                            }
                             let k = kv.to_perl_string(&self.heap, &self.interner);
                             let v = self.read_errno_hash_entry(&k);
                             self.set_reg_owned(base, dst, v);
@@ -23842,7 +24024,7 @@ impl Vm {
         };
         if let Some(id) = tid {
             if is_hash {
-                self.refresh_errno_hash_if_needed(id);
+                self.refresh_errno_hash_if_needed(id)?;
             }
             for idx_v in indices {
                 if is_hash {
@@ -26893,7 +27075,11 @@ impl Vm {
         let cur_pkg = self.frames.last().map(|f| f.package).unwrap_or(SymId::MAIN);
         let (gpkg, gsym) = self.split_symref_name(&ns, cur_pkg)?;
         self.check_stash_new_glob_allowed(gpkg, gsym)?;
-        Ok(Some(self.get_global_hash(gpkg, gsym)))
+        let hid = self.get_global_hash(gpkg, gsym);
+        if gpkg == SymId::MAIN && gsym == SymId::OS_ERR {
+            self.ensure_errno_hash_populated(hid)?;
+        }
+        Ok(Some(hid))
     }
 
     #[inline(never)]
@@ -27215,7 +27401,7 @@ impl Vm {
         };
         if let Some(id) = tid {
             if is_hash {
-                self.refresh_errno_hash_if_needed(id);
+                self.refresh_errno_hash_if_needed(id)?;
             }
             for idx_v in indices {
                 if is_hash {
@@ -28907,11 +29093,11 @@ impl Vm {
         match self.heap.get(tid) {
             Some(HeapObj::Regex(_)) => Ok(self.interner.intern("Regexp")),
             Some(HeapObj::Io(_)) => {
-                let _ = crate::stdlib::require_module(self, "IO::File");
+                let _ = self.require_module_via_global("IO::File");
                 Ok(self.interner.intern("IO::File"))
             }
             Some(HeapObj::Glob(g)) if g.io.is_some() => {
-                let _ = crate::stdlib::require_module(self, "IO::File");
+                let _ = self.require_module_via_global("IO::File");
                 Ok(self.interner.intern("IO::File"))
             }
             _ => Err(self.err_at_cur_parts("Can't call method \"", method_name_str, "\" on unblessed reference")),
@@ -28965,7 +29151,7 @@ impl Vm {
         }
         let saved_list = std::mem::take(&mut self.list_buf);
         let saved_lw = self.list_written;
-        let _ = crate::stdlib::require_module(self, "IO::File");
+        let _ = self.require_module_via_global("IO::File");
         self.list_buf = saved_list;
         self.list_written = saved_lw;
         self.interner.intern("IO::File")
@@ -29000,7 +29186,7 @@ impl Vm {
             if !matches!(eff_name, "DESTROY" | "import" | "unimport") {
                 let saved_list = std::mem::take(&mut self.list_buf);
                 let saved_lw = self.list_written;
-                let _ = crate::stdlib::require_module(self, "IO::File");
+                let _ = self.require_module_via_global("IO::File");
                 self.list_buf = saved_list;
                 self.list_written = saved_lw;
                 return self.lookup_method(lookup_pkg, eff_method, false);
@@ -31605,7 +31791,7 @@ impl Vm {
                         if let Some(pkg) = self.stash_hash_pkg(tid) {
                             self.sync_stash_hash(pkg, tid);
                         }
-                        self.refresh_errno_hash_if_needed(tid);
+                        self.refresh_errno_hash_if_needed(tid)?;
                         if self.is_named_capture_hash(tid) && self.named_hashes_dirty {
                             if let Err(e) = self.flush_named_capture_hashes() {
                                 if let Some(ov) = ov_opt {
@@ -40826,6 +41012,16 @@ impl Vm {
                 let res = self.run_source_in_file(&src, &spec, self.frame_at(fidx).package);
                 self.restore_and_release_live_hints(saved_hints);
                 let v = res?;
+                if !v.is_truthy(&self.heap) {
+                    let _ = self.remove_inc_checked(&spec);
+                    self.heap.release(v);
+                    return Err(format!(
+                        "{} did not return a true value at {} line {}.\n",
+                        spec,
+                        self.current_file(),
+                        self.current_line()
+                    ));
+                }
                 self.set_reg_owned(base, dst, v);
                 return Ok(());
             }
@@ -40915,32 +41111,7 @@ impl Vm {
                         self.set_reg_owned(base, dst, v);
                     }
                     Err(eno) => {
-                        if let Some(path) = stdlib::find_file_in_inc(self, &spec) {
-                            let bytes = match self.sysops.read_file(std::path::Path::new(&path)) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    let io_e = e.to_io_error();
-                                    let os_msg = os_error_message(&io_e);
-                                    return Err(format!(
-                                        "Can't locate {}: {} at {} line {}.\n",
-                                        spec,
-                                        os_msg,
-                                        self.current_file(),
-                                        self.current_line()
-                                    ));
-                                }
-                            };
-                            let src = self.decode_require_source_bytes(&bytes);
-                            let pv = self.heap.alloc_str(path.clone());
-                            let set_res = self.set_inc_checked(&spec, pv);
-                            self.heap.release(pv);
-                            set_res?;
-                            let saved_hints = self.save_and_clear_live_hints();
-                            let res = self.run_source_in_file(&src, &path, self.frame_at(fidx).package);
-                            self.restore_and_release_live_hints(saved_hints);
-                            let v = res?;
-                            self.set_reg_owned(base, dst, v);
-                        } else if spec == "Config_heavy.pl" {
+                        if spec == "Config_heavy.pl" {
                             let pv = self.heap.alloc_str("<native:Config_heavy.pl>".to_owned());
                             let set_res = self.set_inc_checked(&spec, pv);
                             self.heap.release(pv);
@@ -42454,6 +42625,11 @@ impl Vm {
                 return Ok(());
             }
             if id == self.os_err_hash_id {
+                if let Err(e) = self.ensure_errno_hash_populated(id) {
+                    if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
+                    if let Some(ov) = ov_opt { self.heap.release(ov); }
+                    return Err(e);
+                }
                 let ks = &self.subs[fid].const_strs[key_idx as usize];
                 let v = self.read_errno_hash_entry(ks);
                 self.set_reg_owned(base, dst, v);
@@ -43587,7 +43763,7 @@ fn universal_can(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
             None if matches!(vm.heap.get(tid), Some(HeapObj::Glob(g)) if g.io.is_some())
                 || matches!(vm.heap.get(tid), Some(HeapObj::Io(_))) =>
             {
-                let _ = crate::stdlib::require_module(vm, "IO::File");
+                let _ = vm.require_module_via_global("IO::File");
                 vm.interner.intern("IO::File")
             }
             None => return Ok(Value::UNDEF),
@@ -43599,7 +43775,7 @@ fn universal_can(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
         if let Some(p) = vm.heap.blessed(hid) {
             p
         } else {
-            let _ = crate::stdlib::require_module(vm, "IO::File");
+            let _ = vm.require_module_via_global("IO::File");
             vm.interner.intern("IO::File")
         }
     } else {
@@ -43611,7 +43787,7 @@ fn universal_can(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
             || vm.stashes.get(&(cur_pkg, sym)).and_then(|&gid| match vm.heap.get(gid) { Some(HeapObj::Glob(g)) => g.io, _ => None }).is_some()
             || vm.stashes.get(&(SymId::MAIN, sym)).and_then(|&gid| match vm.heap.get(gid) { Some(HeapObj::Glob(g)) => g.io, _ => None }).is_some();
         if has_io {
-            let _ = crate::stdlib::require_module(vm, "IO::File");
+            let _ = vm.require_module_via_global("IO::File");
             vm.interner.intern("IO::File")
         } else {
             sym
@@ -50107,6 +50283,7 @@ mod re_eval_lane4_tests {
             hint_events: Vec::new(),
             num_hint_slots: 0,
             has_svreadonly: false,
+            deferred_strict_errors: Vec::new(),
         };
         let (off, _) = vm
             .install_compiled_program(prog, SymId::MAIN, "-e", None, false, false)

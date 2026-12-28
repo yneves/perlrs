@@ -10647,3 +10647,303 @@ print "G40_OK\n";
     assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "G40_OK", "stderr={}", res.stderr);
 }
+
+#[test]
+fn final_closure_v11_r3_g41_to_g45_inc_fallback_local_hook_cg_stale_embedded_and_sub_use() {
+    // G41: (1) tied @INC + -T taint must NOT fall back to raw find_file_in_inc;
+    // (2) explicit require './false.pl' returning 0 must die and roll back %INC.
+    let tmp = std::env::temp_dir().join(format!(
+        "perlrs_v11_r3_g41_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir g41");
+    let evil_pl = tmp.join("evil.pl");
+    let false_pl = tmp.join("false.pl");
+    std::fs::write(&evil_pl, "print \"EVIL_EXECUTED\"; 1;\n").expect("write evil.pl");
+    std::fs::write(&false_pl, "0;\n").expect("write false.pl");
+    let tmp_s = tmp.to_string_lossy().replace('\\', "/").replace('\'', "\\'");
+    let false_s = false_pl.to_string_lossy().replace('\\', "/").replace('\'', "\\'");
+
+    let g41_taint_script = format!(
+        r#"
+package DenyINC;
+sub TIEARRAY {{ bless [], shift }}
+sub FETCHSIZE {{ 0 }}
+sub FETCH {{ undef }}
+package main;
+@INC = ('{tmp_s}' . substr($ENV{{PATH}} // '', 0, 0));
+tie @INC, 'DenyINC';
+eval {{ require 'evil.pl' }};
+print $@ ? "OK_BLOCKED\n" : "BYPASS\n";
+"#
+    );
+    let res = execute_captured_with_config(
+        RunConfig::default().with_taint_mode(1).with_eval(&g41_taint_script),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(res.exit_code, 0, "g41 taint stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "OK_BLOCKED", "g41 taint stdout={}", res.stdout);
+
+    let g41_false_script = format!(
+        r#"
+eval {{ require '{false_s}' }};
+my $err = $@ =~ /did not return a true value/ ? "OK_ERR" : "NO_ERR";
+my $inc = exists($INC{{'{false_s}'}}) ? "INC_POISONED" : "INC_CLEAN";
+print "$err:$inc\n";
+"#
+    );
+    let res = execute_captured_with_config(
+        RunConfig::default().with_eval(&g41_false_script),
+        b"",
+        Some(4096),
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(res.exit_code, 0, "g41 false stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "OK_ERR:INC_CLEAN", "g41 false stdout={}", res.stdout);
+
+    // G42: local @INC = (sub { die 'POLICY_DENIED' }) must NOT be bypassed for core pragmas / require / use () / no ().
+    let g42_script = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+for my $m (qw(strict warnings utf8 integer feature overload)) {
+    local @INC = (sub { die "POLICY_DENIED:$_[1]" });
+    delete $INC{"$m.pm"};
+    eval "require $m; 1";
+    ok_eq("g42_req_$m", $@ =~ /POLICY_DENIED:$m\.pm/ ? "D" : "O:$@", "D");
+    delete $INC{"$m.pm"};
+    eval "use $m (); 1";
+    ok_eq("g42_use_empty_$m", $@ =~ /POLICY_DENIED:$m\.pm/ ? "D" : "O:$@", "D");
+    delete $INC{"$m.pm"};
+    eval "no $m (); 1";
+    ok_eq("g42_no_empty_$m", $@ =~ /POLICY_DENIED:$m\.pm/ ? "D" : "O:$@", "D");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G42_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g42_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g42 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G42_OK", "g42 stdout={}", res.stdout);
+
+    // G43: Stale vm.cg_require_done_mod after failed version check must NOT bypass later *CORE::GLOBAL::require or @INC hooks.
+    let g43_script = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+*CORE::GLOBAL::require = sub { 1 };
+eval 'use POSIX 999;';
+ok_eq("g43_ver_fail", $@ ? "D" : "O", "D");
+*CORE::GLOBAL::require = sub { die "POLICY_DENIED:$_[0]" };
+eval 'use POSIX;';
+ok_eq("g43_next_cg_deny", $@ =~ /POLICY_DENIED:POSIX\.pm/ ? "D" : "O:$@", "D");
+
+*CORE::GLOBAL::require = sub { 1 };
+eval 'use JSON::PP 999;';
+ok_eq("g43_ver_fail2", $@ ? "D" : "O", "D");
+undef *CORE::GLOBAL::require;
+local @INC = (sub { die "INC_DENIED:$_[1]" });
+eval 'use JSON::PP;';
+ok_eq("g43_next_inc_deny", $@ =~ /INC_DENIED:JSON\/PP\.pm/ ? "D" : "O:$@", "D");
+die "FAILURES=$fail\n" if $fail;
+print "G43_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g43_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g43 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G43_OK", "g43 stdout={}", res.stdout);
+
+    // G44: (1) Embedded-source module errors propagate & roll back %INC (CG deny + locked companion stash);
+    // (2) Autoloaded IO::File & Errno respect *CORE::GLOBAL::require; utf8::is_utf8 does NOT spuriously trigger require/import;
+    // (3) Locked/readonly %Config::Config, $Unicode::UCD::MAX_CP, @re::EXPORT_OK, %POSIX::EXPORT_TAGS fail cleanly without mutating.
+    let g44_embedded_script = r#"
+use Hash::Util qw(lock_hash);
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+# (1a) Embedded module secondary require denied by *CORE::GLOBAL::require
+{
+    local *CORE::GLOBAL::require = sub {
+        my ($f) = @_;
+        die "CG_BLOCK:$f" if $f eq 'attributes.pm' || $f eq 'overload.pm' || $f eq 'Config.pm';
+        CORE::require($f);
+    };
+    for my $pair (['Attribute::Handlers', 'Attribute/Handlers.pm'], ['Math::BigInt', 'Math/BigInt.pm'], ['deprecate', 'deprecate.pm']) {
+        my ($m, $k) = @$pair;
+        eval "CORE::require('$k'); 1";
+        ok_eq("g44_emb_err_$m", $@ =~ /CG_BLOCK:/ ? "D" : "O:$@", "D");
+        ok_eq("g44_emb_inc_$m", defined($INC{$k}) ? 1 : 0, 0);
+    }
+}
+# (1b) Locked companion stash %Tie::StdArray:: blocks require Tie::Array without leaving %INC populated
+{
+    lock_hash(%Tie::StdArray::);
+    eval { require Tie::Array };
+    ok_eq("g44_tie_stdarray_err", $@ ? "D" : "O", "D");
+    ok_eq("g44_tie_stdarray_inc", defined($INC{'Tie/Array.pm'}) ? 1 : 0, 0);
+}
+# (3) Locked/readonly module globals fail cleanly without mutation
+{
+    lock_hash(%Config::Config);
+    eval { require Config };
+    ok_eq("g44_cfg_err", $@ ? "D" : "O", "D");
+    ok_eq("g44_cfg_clean", scalar(keys %Config::Config), 0);
+    ok_eq("g44_cfg_inc", defined($INC{'Config.pm'}) ? 1 : 0, 0);
+}
+{
+    Internals::SvREADONLY($Unicode::UCD::MAX_CP, 1);
+    eval { require Unicode::UCD };
+    ok_eq("g44_ucd_err", $@ ? "D" : "O", "D");
+    ok_eq("g44_ucd_clean", defined($Unicode::UCD::MAX_CP) ? 1 : 0, 0);
+}
+{
+    Internals::SvREADONLY(@re::EXPORT_OK, 1);
+    eval { require re };
+    ok_eq("g44_re_ok_err", $@ ? "D" : "O", "D");
+    ok_eq("g44_re_ok_len", scalar(@re::EXPORT_OK), 0);
+}
+{
+    lock_hash(%POSIX::EXPORT_TAGS);
+    eval { require POSIX };
+    ok_eq("g44_posix_tags_err", $@ ? "D" : "O", "D");
+    ok_eq("g44_posix_tags_len", scalar(keys %POSIX::EXPORT_TAGS), 0);
+}
+die "FAILURES=$fail\n" if $fail;
+print "G44_PART13_OK\n";
+"#;
+    let res = execute_captured_with_config(
+        RunConfig::default().with_eval(g44_embedded_script),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(res.exit_code, 0, "g44 part13 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G44_PART13_OK", "g44 part13 stdout={}", res.stdout);
+
+    let g44_autoload_script = r#"
+my @cg_seen;
+BEGIN {
+    *CORE::GLOBAL::require = sub { push @cg_seen, $_[0]; die "CG_DENY:$_[0]" };
+    *utf8::import = sub { die "UTF8_IMP_DENY" };
+}
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+# Built-in utf8::is_utf8 must NOT trigger CORE::GLOBAL::require or utf8::import
+ok_eq("g44_utf8_core", (utf8::is_utf8("a") ? 1 : 0) . ":" . (exists($INC{"utf8.pm"}) ? 1 : 0) . ":" . scalar(@cg_seen), "0:0:0");
+# *STDOUT{IO}->autoflush(1) must invoke CORE::GLOBAL::require('IO/File.pm') and fail method lookup
+eval { *STDOUT{IO}->autoflush(1) };
+ok_eq("g44_io_err", $@ =~ /Can't locate object method "autoflush"/ ? "D" : "O:$@", "D");
+ok_eq("g44_io_cg", (grep { $_ eq 'IO/File.pm' } @cg_seen) ? 1 : 0, 1);
+# $!{ENOENT} must invoke CORE::GLOBAL::require('Errno.pm') and propagate CG_DENY
+eval { my $x = ${"!"}{ENOENT} };
+ok_eq("g44_errno_err", $@ =~ /CG_DENY:Errno\.pm/ ? "D" : "O:$@", "D");
+die "FAILURES=$fail\n" if $fail;
+print "G44_PART2_OK\n";
+"#;
+    let res = execute_captured_with_config(
+        RunConfig::default().with_eval(g44_autoload_script),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(res.exit_code, 0, "g44 part2 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G44_PART2_OK", "g44 part2 stdout={}", res.stdout);
+
+    // G45: (1) lexical-capturing `use` inside sub still enforces compile-time require & version check;
+    // (2) `use base`/`use parent` never invoke Foo->import();
+    // (3) `use strict` with no-op *strict::import or *CORE::GLOBAL::require = sub { 1 } does not enforce strict.
+    let g45_sub_ver = r#"
+BEGIN { $INC{"G45Foo.pm"} = 1; $G45Foo::VERSION = 1; }
+sub f { my $x = 1; use G45Foo 999 ($x, 2); }
+print "DROPPED_VER\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g45_sub_ver), b"", Some(4096));
+    assert_ne!(res.exit_code, 0, "g45 sub ver should die at compile time");
+    assert!(res.stderr.contains("G45Foo version 999 required"), "stderr={}", res.stderr);
+
+    let g45_sub_cg = r#"
+BEGIN { *CORE::GLOBAL::require = sub { die "CG_DENY:$_[0]" }; }
+sub f { my $x = 1; use POSIX ($x); }
+print "CG_SKIPPED\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g45_sub_cg), b"", Some(4096));
+    assert_ne!(res.exit_code, 0, "g45 sub cg should die at compile time");
+    assert!(res.stderr.contains("CG_DENY:POSIX.pm"), "stderr={}", res.stderr);
+
+    let g45_base_parent = r#"
+BEGIN {
+    $INC{"G45Base.pm"} = 1;
+    $INC{"G45Par.pm"} = 1;
+    our $imp = 0;
+    *G45Base::import = sub { $main::imp++ };
+    *G45Par::import = sub { $main::imp++ };
+}
+package C1; use base 'G45Base';
+package C2; use parent 'G45Par';
+package main;
+print "IMP=$main::imp\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g45_base_parent), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g45 base/parent stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "IMP=0");
+
+    let g45_strict_noop = r#"
+BEGIN { $INC{"strict.pm"} = 1; *strict::import = sub {}; }
+use strict;
+$x = 42;
+my $r = "x";
+my $b = BAREWORD_OK;
+print "STRICT_NOOP=", $$r, ":", $b, "\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g45_strict_noop), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g45 strict noop stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "STRICT_NOOP=42:BAREWORD_OK");
+
+    let g45_strict_cg = r#"
+BEGIN { *CORE::GLOBAL::require = sub { 1 }; }
+use strict;
+$y = 99;
+print "STRICT_CG=$y\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g45_strict_cg), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g45 strict cg stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "STRICT_CG=99");
+
+    // G45(3) extended: no-op warnings::import, feature::import, and vars::import
+    let g45_warn_noop = r#"
+BEGIN { $INC{"warnings.pm"} = 1; *warnings::import = sub {}; }
+use warnings FATAL => "uninitialized";
+my $u; my $z = $u . "a";
+print "WARN_NOOP=$z\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g45_warn_noop), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g45 warn noop stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "WARN_NOOP=a");
+    assert_eq!(res.stderr, "", "g45 warn noop emitted warning: {}", res.stderr);
+
+    let g45_feat_noop = r#"
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "bitwise";
+print "BITWISE=", ("a" | "b"), "\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g45_feat_noop), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g45 feat noop stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "BITWISE=c");
+
+    let g45_vars_noop = r#"
+BEGIN { $INC{"vars.pm"} = 1; *vars::import = sub {}; }
+use strict;
+use vars qw($x);
+$x = 1;
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g45_vars_noop), b"", Some(4096));
+    assert_ne!(res.exit_code, 0, "g45 vars noop should fail strict vars");
+    assert!(res.stderr.contains("Global symbol \"$x\""), "stderr={}", res.stderr);
+}

@@ -1433,7 +1433,7 @@ pub fn call_builtin(
                             let n = vm.named_capture_keys(vm.is_all_named_capture_hash(hid)).len() as i64;
                             return Ok(Value::from_i48_unchecked(n));
                         }
-                        vm.refresh_errno_hash_if_needed(hid);
+                        vm.refresh_errno_hash_if_needed(hid)?;
                         if let Some(HeapObj::Hash(m)) = vm.heap.get(hid) {
                             return Ok(Value::from_i48_unchecked(m.len() as i64));
                         }
@@ -5077,7 +5077,7 @@ fn call_builtin_rest(
             if let Some(pkg) = vm.stash_hash_pkg(id) {
                 vm.sync_stash_hash(pkg, id);
             }
-            vm.refresh_errno_hash_if_needed(id);
+            vm.refresh_errno_hash_if_needed(id)?;
             if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
                 let keys = vm.named_capture_keys(vm.is_all_named_capture_hash(id));
                 let count = keys.len() as i64;
@@ -5183,7 +5183,7 @@ fn call_builtin_rest(
             if let Some(pkg) = vm.stash_hash_pkg(id) {
                 vm.sync_stash_hash(pkg, id);
             }
-            vm.refresh_errno_hash_if_needed(id);
+            vm.refresh_errno_hash_if_needed(id)?;
             if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
                 if ctx != Context::List {
                     let n = vm.named_capture_keys(vm.is_all_named_capture_hash(id)).len() as i64;
@@ -5286,7 +5286,7 @@ fn call_builtin_rest(
             let Some(id) = h.as_ref_target(&vm.heap).or_else(|| h.as_heap()) else {
                 return Ok(Value::UNDEF);
             };
-            vm.refresh_errno_hash_if_needed(id);
+            vm.refresh_errno_hash_if_needed(id)?;
             if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
                 vm.flush_named_capture_hashes()?;
             }

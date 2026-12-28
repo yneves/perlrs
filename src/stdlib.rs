@@ -239,7 +239,7 @@ fn io_file_autoload(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Val
         return Ok(Value::UNDEF);
     }
     clear_bootstrap_io_file_autoload(vm);
-    require_module(vm, "IO::File")?;
+    let _ = vm.require_module_via_global("IO::File");
     let target_pkg = vm.interner.intern(target_pkg_str);
     let method_sym = vm.interner.intern(method_name);
     let mro = vm.linear_isa(target_pkg);
@@ -294,6 +294,10 @@ fn load_module_inner(
     do_import: bool,
 ) -> VmResult<()> {
     let mod_sym = vm.interner.intern(mod_name);
+    if vm.bootstrapping_core_utf8 && mod_name == "utf8" {
+        register_utf8_core_subs(vm, mod_sym);
+        return Ok(());
+    }
     if vm.bootstrapping_core_re && mod_name == "re" {
         let pat_sym = vm.interner.intern("regexp_pattern");
         if vm.find_sub_in_pkg(mod_sym, pat_sym).is_none() {
@@ -342,32 +346,21 @@ fn load_module_inner(
                 if vm.tied_arrays.contains_live(id, &vm.heap) {
                     return false;
                 }
+                let is_str = |elem: Value, expected: &str| -> bool {
+                    if let Some((b, l)) = elem.as_small_str() {
+                        &b[..l] == expected.as_bytes()
+                    } else if let Some(eid) = elem.as_heap() {
+                        matches!(vm.heap.get(eid), Some(HeapObj::Str(s)) if s == expected)
+                    } else {
+                        false
+                    }
+                };
                 match vm.heap.get(id) {
                     Some(HeapObj::Array(a)) if a.len() == 1 => {
-                        let elem = a[0];
-                        if let Some((b, l)) = elem.as_small_str() {
-                            l == 1 && b[0] == b'.'
-                        } else if let Some(eid) = elem.as_heap() {
-                            match vm.heap.get(eid) {
-                                Some(HeapObj::Str(s)) => s == ".",
-                                // Compat while `local @INC = (@INC, sub {})` clears @INC before RHS eval
-                                Some(HeapObj::Closure { .. }) if !do_import => {
-                                    vm.local_undo.iter().any(|u| {
-                                        matches!(
-                                            u,
-                                            crate::vm::LocalUndo::GlobalArray {
-                                                pkg: SymId::MAIN,
-                                                name: SymId::INC,
-                                                ..
-                                            }
-                                        )
-                                    })
-                                }
-                                _ => false,
-                            }
-                        } else {
-                            false
-                        }
+                        is_str(a[0], "<perlrs-core>") || is_str(a[0], ".")
+                    }
+                    Some(HeapObj::Array(a)) if a.len() == 2 => {
+                        is_str(a[0], "<perlrs-core>") && is_str(a[1], ".")
                     }
                     _ => false,
                 }
@@ -499,6 +492,27 @@ fn load_module_inner(
 fn register_re_core_subs(vm: &mut Vm, pkg: SymId) {
     register_native(vm, pkg, "is_regexp", re_is_regexp, false);
     register_native(vm, pkg, "regexp_pattern", re_regexp_pattern, false);
+}
+
+#[cold]
+#[inline(never)]
+fn register_utf8_core_subs(vm: &mut Vm, pkg: SymId) {
+    let subs: [(&str, NativeFn); 8] = [
+        ("native_to_unicode", utf8_identity),
+        ("unicode_to_native", utf8_identity),
+        ("is_utf8", utf8_true),
+        ("upgrade", utf8_upgrade),
+        ("downgrade", utf8_downgrade),
+        ("encode", utf8_encode),
+        ("decode", utf8_decode),
+        ("valid", utf8_valid),
+    ];
+    for (name, f) in subs {
+        let sym = vm.interner.intern(name);
+        if vm.find_sub_in_pkg(pkg, sym).is_none() {
+            vm.register_native_sub(pkg, sym, f);
+        }
+    }
 }
 
 #[inline(never)]
@@ -633,6 +647,24 @@ fn load_module_slow(
                 continue;
             }
             let dir = entry.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            if dir == "<perlrs-core>" {
+                match try_load_builtin_or_native_module(vm, mod_name, &inc_key) {
+                    Ok(true) => {
+                        for &v in &inc_entries {
+                            vm.heap.release(v);
+                        }
+                        loaded = true;
+                        break;
+                    }
+                    Ok(false) => continue,
+                    Err(e) => {
+                        for &v in &inc_entries {
+                            vm.heap.release(v);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
             if !dir.is_empty() {
                 let d = dir.trim_end_matches('/');
                 let pm_path = if d.is_empty() {
@@ -697,29 +729,7 @@ fn load_module_slow(
             for &v in &inc_entries {
                 vm.heap.release(v);
             }
-            if !is_non_searchable && try_load_native_module(vm, mod_name, &inc_key)? {
-                loaded = true;
-            }
-            if !loaded && !is_non_searchable && register_builtin_pragma_module(vm, mod_name, &inc_key)? {
-                loaded = true;
-            }
-            if !loaded && mod_name == "AnyDBM_File" && !is_non_searchable {
-                check_module_stashes_writable(vm, "AnyDBM_File")?;
-                let val = vm.heap.alloc_str("<native:AnyDBM_File>".to_owned());
-                let set_res = vm.set_inc_checked(&inc_key, val);
-                vm.heap.release(val);
-                set_res?;
-                match vm.run_source_in_file(
-                    "package AnyDBM_File; our @ISA = ('PerlRS::DBM'); 1;",
-                    "<AnyDBM_File.pm>",
-                    SymId::MAIN,
-                ) {
-                    Ok(v) => vm.heap.release(v),
-                    Err(e) => {
-                        let _ = vm.remove_inc_checked(&inc_key);
-                        return Err(e);
-                    }
-                }
+            if !is_non_searchable && try_load_builtin_or_native_module(vm, mod_name, &inc_key)? {
                 loaded = true;
             }
             if !loaded {
@@ -738,6 +748,37 @@ fn load_module_slow(
     }
 
     dispatch_module_import_only(vm, mod_name, negated, args, caller_pkg)
+}
+
+#[cold]
+#[inline(never)]
+fn try_load_builtin_or_native_module(vm: &mut Vm, mod_name: &str, inc_key: &str) -> VmResult<bool> {
+    if try_load_native_module(vm, mod_name, inc_key)? {
+        return Ok(true);
+    }
+    if register_builtin_pragma_module(vm, mod_name, inc_key)? {
+        return Ok(true);
+    }
+    if mod_name == "AnyDBM_File" {
+        check_module_stashes_writable(vm, "AnyDBM_File")?;
+        let val = vm.heap.alloc_str("<native:AnyDBM_File>".to_owned());
+        let set_res = vm.set_inc_checked(inc_key, val);
+        vm.heap.release(val);
+        set_res?;
+        match vm.run_source_in_file(
+            "package AnyDBM_File; our @ISA = ('PerlRS::DBM'); 1;",
+            "<AnyDBM_File.pm>",
+            SymId::MAIN,
+        ) {
+            Ok(v) => vm.heap.release(v),
+            Err(e) => {
+                let _ = vm.remove_inc_checked(inc_key);
+                return Err(e);
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[inline(never)]
@@ -995,6 +1036,68 @@ fn register_const(vm: &mut Vm, pkg: SymId, name: &str, val: Value, default_expor
 
 #[cold]
 #[inline(never)]
+fn run_embedded_module_source(vm: &mut Vm, src: &str, file: &str, pkg: SymId) -> bool {
+    if vm.module_reg_err.is_some() {
+        return false;
+    }
+    match vm.run_source_in_file(src, file, pkg) {
+        Ok(v) => {
+            vm.heap.release(v);
+            true
+        }
+        Err(e) => {
+            vm.module_reg_err = Some(e);
+            false
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn register_export_ok(vm: &mut Vm, pkg: SymId, names: &[&str]) {
+    if vm.module_reg_err.is_some() {
+        return;
+    }
+    if let Err(e) = vm.check_stash_write_allowed(pkg, "EXPORT_OK") {
+        vm.module_reg_err = Some(e);
+        return;
+    }
+    let ok_id = vm.get_global_array(pkg, SymId::EXPORT_OK);
+    if vm.is_readonly(ok_id)
+        || vm.is_readonly_match_array(ok_id)
+        || shared_is_readonly(vm, ok_id)
+    {
+        vm.module_reg_err = Some(vm.err_at("Modification of a read-only value attempted"));
+        return;
+    }
+    for &nm in names {
+        if let Some(tie_obj) = vm.tied_arrays.get_live(ok_id, &vm.heap) {
+            vm.heap.retain(tie_obj);
+            let sv = vm.heap.alloc_str(nm.to_owned());
+            let res = call_tied_inc_method(vm, tie_obj, "PUSH", &[sv]);
+            vm.heap.release(sv);
+            vm.heap.release(tie_obj);
+            match res {
+                Ok(Some(rv)) => vm.heap.release(rv),
+                Ok(None) => {}
+                Err(e) => {
+                    vm.module_reg_err = Some(e);
+                    return;
+                }
+            }
+            continue;
+        }
+        let sv = vm.heap.alloc_str(nm.to_owned());
+        if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(ok_id) {
+            arr.push(sv);
+        } else {
+            vm.heap.release(sv);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn register_export_tag(vm: &mut Vm, pkg: SymId, tag: &str, names: &[&str]) {
     if vm.module_reg_err.is_some() {
         return;
@@ -1003,12 +1106,32 @@ fn register_export_tag(vm: &mut Vm, pkg: SymId, tag: &str, names: &[&str]) {
         vm.module_reg_err = Some(e);
         return;
     }
+    let tags_id = vm.get_global_hash(pkg, SymId::EXPORT_TAGS);
+    if vm.is_named_capture_hash(tags_id) {
+        vm.module_reg_err = Some(vm.err_at("Modification of a read-only value attempted"));
+        return;
+    }
+    if let Err(e) = vm.check_hash_write_allowed(tags_id, tag) {
+        vm.module_reg_err = Some(e);
+        return;
+    }
     let mut vals = Vec::with_capacity(names.len());
     for &n in names {
         vals.push(vm.heap.alloc_str(n.to_owned()));
     }
     let ref_val = vm.heap.alloc_array_ref(vals);
-    let tags_id = vm.get_global_hash(pkg, SymId::EXPORT_TAGS);
+    if let Some(tie_obj) = vm.tied_hashes.get_live(tags_id, &vm.heap) {
+        let kv = vm.heap.alloc_str(tag.to_owned());
+        let res = call_tied_inc_method(vm, tie_obj, "STORE", &[kv, ref_val]);
+        vm.heap.release(kv);
+        vm.heap.release(ref_val);
+        match res {
+            Ok(Some(rv)) => vm.heap.release(rv),
+            Ok(None) => {}
+            Err(e) => vm.module_reg_err = Some(e),
+        }
+        return;
+    }
     if let Some(HeapObj::Hash(hm)) = vm.heap.get_mut(tags_id) {
         if let Some(old) = hm.insert(tag.to_owned(), ref_val) {
             if old.is_heap() {
@@ -1040,6 +1163,19 @@ fn check_module_stashes_writable(vm: &mut Vm, mod_name: &str) -> VmResult<()> {
     let pkgs: &[&str] = match mod_name {
         "IO::Handle" | "IO::File" | "FileHandle" => &["IO::Handle", "IO::File", "FileHandle"],
         "Config" | "Config_heavy.pl" => &["Config"],
+        "Tie::RefHash" | "Tie::RefHash::Nestable" => &["Tie::RefHash", "Tie::RefHash::Nestable"],
+        "Tie::Array" | "Tie::StdArray" => &["Tie::Array", "Tie::StdArray"],
+        "Tie::Hash" | "Tie::StdHash" | "Tie::ExtraHash" => &["Tie::Hash", "Tie::StdHash", "Tie::ExtraHash"],
+        "Tie::Scalar" | "Tie::StdScalar" => &["Tie::Scalar", "Tie::StdScalar"],
+        "Tie::Handle" | "Tie::StdHandle" => &["Tie::Handle", "Tie::StdHandle"],
+        "version" => &["version", "version::regex"],
+        "PerlIO" => &["PerlIO", "PerlIO::Layer"],
+        "threads::shared" => &["threads::shared", "threads::shared::_LockGuard"],
+        "B" => &[
+            "B", "B::OBJECT", "B::SV", "B::NULL", "B::SPECIAL", "B::IV", "B::NV", "B::PV",
+            "B::RV", "B::PVIV", "B::PVNV", "B::PVMG", "B::GV", "B::CV", "B::HV", "B::AV",
+            "B::IO", "B::REGEXP", "B::OP",
+        ],
         _ => &[mod_name],
     };
     for &p in pkgs {
@@ -1266,16 +1402,10 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native(vm, pkg, "reftype", su_reftype, false);
             register_native_if_absent(vm, pkg, "import", attributes_import, false);
             register_native(vm, pkg, "bootstrap", warnings_noop, false);
-            let ok_id = vm.get_global_array(pkg, SymId::EXPORT_OK);
-            for nm in ["get", "reftype"] {
-                let sv = vm.heap.alloc_str(nm.to_owned());
-                if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(ok_id) {
-                    arr.push(sv);
-                }
-            }
+            register_export_ok(vm, pkg, &["get", "reftype"]);
         }
         "Attribute::Handlers" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Attribute::Handlers;
                 require attributes;
@@ -1435,7 +1565,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             );
         }
         "Tie::RefHash" | "Tie::RefHash::Nestable" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Tie::RefHash;
                 require Tie::Hash;
@@ -1494,7 +1624,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             );
         }
         "Math::BigInt" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Math::BigInt;
                 use overload
@@ -1570,7 +1700,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native(vm, thr_pkg, "_os_list_tids", threads_os_list_tids_native, false);
             register_native(vm, thr_pkg, "_os_ctx", threads_os_ctx_native, false);
             let pre_globs = snapshot_internal_plex_globs(vm);
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package threads;
                 our $VERSION = '2.26';
@@ -1802,7 +1932,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             let ts_pkg = vm.interner.intern("threads::shared");
             ensure_shared_proxy_packages(vm);
             let pre_globs = snapshot_internal_plex_globs(vm);
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package threads::shared;
                 require Scalar::Util;
@@ -1913,7 +2043,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native(vm, ts_pkg, "_bless_native", ts_bless_native, false);
         }
         "Tie::Array" | "Tie::StdArray" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Tie::Array;
                 sub TIEARRAY { my $c = shift; bless [], $c }
@@ -2007,7 +2137,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             );
         }
         "Tie::Hash" | "Tie::StdHash" | "Tie::ExtraHash" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Tie::Hash;
                 sub TIEHASH { my $c = shift; bless {}, $c }
@@ -2039,7 +2169,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             );
         }
         "Tie::Scalar" | "Tie::StdScalar" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Tie::Scalar;
                 sub TIESCALAR { my $c = shift; my $v = shift; bless \$v, $c }
@@ -2054,7 +2184,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             );
         }
         "Tie::Handle" | "Tie::StdHandle" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Tie::Handle;
                 sub TIEHANDLE {
@@ -2129,7 +2259,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             );
         }
         "version" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package version::regex;
                 our $STRICT_DECIMAL_VERSION = qr/(?:0|[1-9][0-9]*)(?:\.[0-9]+)?/;
@@ -2189,7 +2319,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             );
         }
         "PerlIO" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package PerlIO::Layer;
                 sub find {
@@ -2247,14 +2377,14 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 1;
                 "#
             );
-            let _ = vm.run_source_in_file(&errno_src, "<Errno.pm>", SymId::MAIN);
+            run_embedded_module_source(vm, &errno_src, "<Errno.pm>", SymId::MAIN);
             vm.set_global_scalar(SymId::MAIN, SymId::OS_ERR, saved_err);
             vm.heap.release(saved_err);
             let errno_pkg = vm.interner.intern("Errno");
             register_native_if_absent(vm, errno_pkg, "import", exporter_import, false);
         }
         "Perl::OSType" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Perl::OSType;
                 our @EXPORT_OK = qw(os_type is_os_type);
@@ -2283,14 +2413,14 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native_if_absent(vm, pkg, "unimport", experimental_unimport, false);
         }
         "vmsish" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 "package vmsish; sub import { 1 } sub unimport { 1 } 1;",
                 "<vmsish.pm>",
                 SymId::MAIN,
             );
         }
         "NEXT" => {
-            let _ = vm.run_source_in_file("package NEXT; 1;", "<NEXT.pm>", SymId::MAIN);
+            run_embedded_module_source(vm, "package NEXT; 1;", "<NEXT.pm>", SymId::MAIN);
         }
         _ => {}
     }
@@ -2681,7 +2811,7 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "qualify_to_ref", sym_qualify_to_ref, true);
             register_native(vm, pkg, "geniosym", sym_geniosym, false);
             register_native(vm, pkg, "delete_package", sym_delete_package, false);
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Symbol;
                 our @EXPORT_OK = qw(delete_package geniosym);
@@ -2751,13 +2881,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             }
             register_native(vm, pkg, "optimization", re_optimization, false);
             register_native(vm, pkg, "regmust", re_regmust, false);
-            let ok_id = vm.get_global_array(pkg, SymId::EXPORT_OK);
-            for nm in ["is_regexp", "regexp_pattern", "optimization", "regmust"] {
-                let sv = vm.heap.alloc_str(nm.to_owned());
-                if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(ok_id) {
-                    arr.push(sv);
-                }
-            }
+            register_export_ok(vm, pkg, &["is_regexp", "regexp_pattern", "optimization", "regmust"]);
             true
         }
         "Hash::Util" => {
@@ -2779,7 +2903,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "_legal_keys", hash_util_legal_keys, false);
             register_native(vm, pkg, "_hidden_keys", hash_util_hidden_keys, false);
             register_native(vm, pkg, "_hash_seed", hash_util_hash_seed, false);
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Hash::Util;
                 no warnings 'prototype';
@@ -2836,7 +2960,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
         }
         "Text::ParseWords" => {
             register_native_if_absent(vm, pkg, "import", exporter_import, false);
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Text::ParseWords;
                 our $VERSION = '3.31';
@@ -3005,7 +3129,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
         }
         "IO::Handle" | "IO::File" | "FileHandle" => {
             clear_bootstrap_io_file_autoload(vm);
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 &r#"
                 package IO::Handle;
                 sub new { my $c = shift; my $fh; open($fh, '<', \my $s); bless $fh, $c }
@@ -3089,7 +3213,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             true
         }
         "Tie::Hash::NamedCapture" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Tie::Hash::NamedCapture;
                 sub _usage { my ($m, $s) = @_; die "Usage: Tie::Hash::NamedCapture::$m($s)\n"; }
@@ -3472,7 +3596,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
         }
         "Data::Dumper" => {
             register_native(vm, pkg, "Dumper", dd_dumper, true);
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package Data::Dumper;
                 sub new {
@@ -3507,7 +3631,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             true
         }
         "File::Copy" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package File::Copy;
                 our @EXPORT = qw(copy move);
@@ -3552,7 +3676,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             true
         }
         "deprecate" => {
-            let _ = vm.run_source_in_file(
+            run_embedded_module_source(vm, 
                 r#"
                 package deprecate;
                 use Config;
@@ -3601,10 +3725,16 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             true
         }
         "Config" | "Config_heavy.pl" => {
-            let cfg_hash = vm.get_global_hash(pkg, SymId::MAIN);
-            let _ = cfg_hash;
+            if let Err(e) = vm.check_stash_write_allowed(pkg, "Config") {
+                vm.module_reg_err = Some(e);
+                return true;
+            }
             let cfg_sym = vm.interner.intern("Config");
             let hid = vm.get_global_hash(pkg, cfg_sym);
+            if vm.is_named_capture_hash(hid) {
+                vm.module_reg_err = Some(vm.err_at("Modification of a read-only value attempted"));
+                return true;
+            }
             let osname = crate::platform::perl_osname();
             let ptrsize_s = if crate::platform::perl_ptrsize() == 8 { "8" } else { "4" };
             let use64all_s = if crate::platform::perl_ptrsize() == 8 { "define" } else { "undef" };
@@ -3677,7 +3807,7 @@ extensions=B Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Diges
 static_ext=\n\
 sig_name=ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM IOT\n\
 sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
-            for (k, v) in [
+            let mut entries: Vec<(&str, &str)> = vec![
                 ("osname", osname),
                 ("archname", std::env::consts::ARCH),
                 ("myuname", osname),
@@ -3689,32 +3819,45 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
                 ("ptrsize", ptrsize_s),
                 ("sizesize", ptrsize_s),
                 ("byteorder", byteorder_s),
-            ] {
-                let val = vm.heap.alloc_str_slice(v);
-                if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
-                    m.insert(k.to_owned(), val);
-                }
-            }
+            ];
             for line in CFG_KV.split('\n') {
                 if let Some((k, v)) = line.split_once('=') {
-                    let val = vm.heap.alloc_str_slice(v);
-                    if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
-                        m.insert(k.to_owned(), val);
-                    }
+                    entries.push((k, v));
                 }
             }
             #[cfg(target_os = "macos")]
-            {
-                let val = vm.heap.alloc_str_slice("define");
-                if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
-                    m.insert("usensgetexecutablepath".to_owned(), val);
+            entries.push(("usensgetexecutablepath", "define"));
+            #[cfg(target_os = "linux")]
+            entries.push(("d_procselfexe", "define"));
+            for &(k, _) in &entries {
+                if let Err(e) = vm.check_hash_write_allowed(hid, k) {
+                    vm.module_reg_err = Some(e);
+                    return true;
                 }
             }
-            #[cfg(target_os = "linux")]
-            {
-                let val = vm.heap.alloc_str_slice("define");
-                if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
-                    m.insert("d_procselfexe".to_owned(), val);
+            for (k, v) in entries {
+                let val = vm.heap.alloc_str_slice(v);
+                if let Some(tie_obj) = vm.tied_hashes.get_live(hid, &vm.heap) {
+                    let kv = vm.heap.alloc_str(k.to_owned());
+                    let res = call_tied_inc_method(vm, tie_obj, "STORE", &[kv, val]);
+                    vm.heap.release(kv);
+                    vm.heap.release(val);
+                    match res {
+                        Ok(Some(rv)) => vm.heap.release(rv),
+                        Ok(None) => {}
+                        Err(e) => {
+                            vm.module_reg_err = Some(e);
+                            return true;
+                        }
+                    }
+                } else if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                    if let Some(old) = m.insert(k.to_owned(), val) {
+                        if old.is_heap() {
+                            vm.heap.release(old);
+                        }
+                    }
+                } else {
+                    vm.heap.release(val);
                 }
             }
             register_native_if_absent(vm, pkg, "import", config_import, false);
@@ -3749,17 +3892,19 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
             register_native(vm, pkg, "UnicodeVersion", ucd_unicode_version, false);
             register_native(vm, pkg, "prop_invmap", ucd_prop_invmap, false);
             register_native(vm, pkg, "all_casefolds", ucd_all_casefolds, false);
-            let max_cp_sym = vm.interner.intern("MAX_CP");
-            let max_cp_val = Value::from_i64(i64::MAX, &mut vm.heap);
-            vm.set_global_scalar(pkg, max_cp_sym, max_cp_val);
-            vm.heap.release(max_cp_val);
-            let ok_id = vm.get_global_array(pkg, SymId::EXPORT_OK);
-            for nm in ["UnicodeVersion", "prop_invmap", "all_casefolds"] {
-                let sv = vm.heap.alloc_str(nm.to_owned());
-                if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(ok_id) {
-                    arr.push(sv);
+            if vm.module_reg_err.is_none() {
+                if let Err(e) = vm.check_stash_write_allowed(pkg, "MAX_CP") {
+                    vm.module_reg_err = Some(e);
+                } else {
+                    let max_cp_sym = vm.interner.intern("MAX_CP");
+                    let max_cp_val = Value::from_i64(i64::MAX, &mut vm.heap);
+                    if let Err(e) = vm.set_global_scalar_checked(pkg, max_cp_sym, max_cp_val) {
+                        vm.module_reg_err = Some(e);
+                    }
+                    vm.heap.release(max_cp_val);
                 }
             }
+            register_export_ok(vm, pkg, &["UnicodeVersion", "prop_invmap", "all_casefolds"]);
             true
         }
         "Encode" => {
@@ -7031,12 +7176,15 @@ fn vars_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         match sigil {
             b'$' => {
                 let _ = vm.ensure_global_scalar_cell(pkg, short);
+                vm.vars_imported.insert((pkg, b'$', short));
             }
             b'@' => {
                 let _ = vm.get_global_array(pkg, short);
+                vm.vars_imported.insert((pkg, b'@', short));
             }
             b'%' => {
                 let _ = vm.get_global_hash(pkg, short);
+                vm.vars_imported.insert((pkg, b'%', short));
             }
             _ => {
                 let _ = vm.get_or_create_glob(pkg, short);
@@ -10391,7 +10539,7 @@ fn apply_base_or_parent(
             continue;
         }
         if !norequire {
-            if let Err(e) = load_module(vm, &s, false, None, caller_pkg) {
+            if let Err(e) = vm.require_module_via_global(&s) {
                 let allow_in_memory =
                     is_base && e.starts_with("Can't locate ") && pkg_has_in_memory_symbols(vm, &s);
                 if !allow_in_memory {
@@ -10668,7 +10816,7 @@ fn register_b_module(vm: &mut Vm, pkg: SymId) {
     let b_hv_pkg = vm.interner.intern("B::HV");
     register_native(vm, b_hv_pkg, "NAME", b_hv_name, false);
 
-    let _ = vm.run_source_in_file(
+    run_embedded_module_source(vm, 
         r#"
         package B;
         our @EXPORT_OK = qw(

@@ -667,6 +667,7 @@ pub struct CompiledProgram {
     pub hint_events: Vec<crate::bytecode::CompileHintEvent>,
     pub num_hint_slots: u32,
     pub has_svreadonly: bool,
+    pub deferred_strict_errors: Vec<(u32, i64, Option<(SymId, u8, SymId)>, String)>,
 }
 
 pub struct Compiler<'a> {
@@ -728,7 +729,8 @@ pub struct Compiler<'a> {
     allow_bareword_expr: bool,
     bareword_fh_ptrs: HashSet<usize>,
     vars_declared: HashSet<(SymId, VarSigil, String)>,
-    strict_vars_errors: Vec<String>,
+    use_vars_declared: HashSet<(SymId, VarSigil, String)>,
+    deferred_strict_errors: Vec<(u32, i64, Option<(SymId, u8, SymId)>, String)>,
     compile_fatal_errors: Vec<String>,
     pub compile_warnings: Vec<String>,
     pub emit_debug_lines: bool,
@@ -810,7 +812,8 @@ impl<'a> Compiler<'a> {
             program_has_svreadonly: false,
             bareword_fh_ptrs: HashSet::new(),
             vars_declared: HashSet::new(),
-            strict_vars_errors: Vec::new(),
+            use_vars_declared: HashSet::new(),
+            deferred_strict_errors: Vec::new(),
             compile_fatal_errors: Vec::new(),
             compile_warnings: Vec::new(),
             begin_require_resolver: None,
@@ -1554,10 +1557,6 @@ impl<'a> Compiler<'a> {
             }
             return Err(msg);
         }
-        if !self.strict_vars_errors.is_empty() {
-            return Err(self.strict_vars_errors.join(""));
-        }
-
         Ok(CompiledProgram {
             main_id,
             subs: self.subs,
@@ -1577,6 +1576,7 @@ impl<'a> Compiler<'a> {
             hint_events: self.hint_events,
             num_hint_slots: self.next_hint_slot,
             has_svreadonly: self.program_has_svreadonly,
+            deferred_strict_errors: self.deferred_strict_errors,
         })
     }
 
@@ -1750,9 +1750,6 @@ impl<'a> Compiler<'a> {
         if !self.compile_fatal_errors.is_empty() {
             return Err(self.compile_fatal_errors.join(""));
         }
-        if !self.strict_vars_errors.is_empty() {
-            return Err(self.strict_vars_errors.join(""));
-        }
         let mut typed_my_classes = prog.typed_my_classes.clone();
         let mut typed_field_checks = prog.typed_field_checks.clone();
         if !self.synthetic_begin_user_offsets.is_empty() {
@@ -1784,6 +1781,7 @@ impl<'a> Compiler<'a> {
             hint_events: self.hint_events,
             num_hint_slots: self.next_hint_slot,
             has_svreadonly: self.program_has_svreadonly,
+            deferred_strict_errors: self.deferred_strict_errors,
         })
     }
 
@@ -1987,27 +1985,37 @@ impl<'a> Compiler<'a> {
 
         // Fallback: package global (classic Perl dynamic/package variables!)
         let pkg = self.cur().package;
+        let sym = self.interner.intern(name);
         if (self.cur().strict_flags & 4) != 0
             && matches!(sigil, VarSigil::Scalar | VarSigil::Array | VarSigil::Hash)
             && !is_strict_vars_exempt(sigil, name, self.cur().utf8_mode)
             && !self.vars_declared.contains(&(pkg, sigil, name.to_owned()))
         {
-            let sig_ch = match sigil {
-                VarSigil::Scalar => "$",
-                VarSigil::Array => "@",
-                VarSigil::Hash => "%",
-                _ => "",
+            let (sig_ch, sig_byte) = match sigil {
+                VarSigil::Scalar => ("$", b'$'),
+                VarSigil::Array => ("@", b'@'),
+                VarSigil::Hash => ("%", b'%'),
+                _ => ("", 0),
             };
             let line = self.cur().current_line.max(1);
             let file = self.current_file.clone();
             let msg = format!(
                 "Global symbol \"{sig_ch}{name}\" requires explicit package name (did you forget to declare \"my {sig_ch}{name}\"?) at {file} line {line}.\n"
             );
-            if !self.strict_vars_errors.contains(&msg) {
-                self.strict_vars_errors.push(msg);
+            let vars_check = if self.use_vars_declared.contains(&(pkg, sigil, name.to_owned())) {
+                Some((pkg, sig_byte, sym))
+            } else {
+                None
+            };
+            if !self
+                .deferred_strict_errors
+                .iter()
+                .any(|(s, b, _, m)| *s == self.active_hint_slot && *b == 0x0400 && m == &msg)
+            {
+                self.deferred_strict_errors
+                    .push((self.active_hint_slot, 0x0400, vars_check, msg));
             }
         }
-        let sym = self.interner.intern(name);
         VarResolution::Global(pkg, sym)
     }
 
@@ -3652,12 +3660,6 @@ impl<'a> Compiler<'a> {
                                         | warn_flags::STRICT_REFS))
                                     | (warn_flags::ALL & !WARN_IMPRECISION_OFF);
                             }
-                            let eff = if self.cur().uses_warnings {
-                                self.cur().warnings_mask
-                            } else {
-                                self.cur().warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
-                            };
-                            self.cur().sub.emit(Op::SetWarnings { mask: eff }, line);
                         }
                         "Config" => {
                             if !*negated {
@@ -3686,11 +3688,11 @@ impl<'a> Compiler<'a> {
                                     let cur_pkg = self.cur().package;
                                     for vn in vnames {
                                         if let Some(rest) = vn.strip_prefix('$') {
-                                            self.vars_declared.insert((cur_pkg, VarSigil::Scalar, rest.to_owned()));
+                                            self.use_vars_declared.insert((cur_pkg, VarSigil::Scalar, rest.to_owned()));
                                         } else if let Some(rest) = vn.strip_prefix('@') {
-                                            self.vars_declared.insert((cur_pkg, VarSigil::Array, rest.to_owned()));
+                                            self.use_vars_declared.insert((cur_pkg, VarSigil::Array, rest.to_owned()));
                                         } else if let Some(rest) = vn.strip_prefix('%') {
-                                            self.vars_declared.insert((cur_pkg, VarSigil::Hash, rest.to_owned()));
+                                            self.use_vars_declared.insert((cur_pkg, VarSigil::Hash, rest.to_owned()));
                                         }
                                     }
                                 }
@@ -3728,12 +3730,6 @@ impl<'a> Compiler<'a> {
                             } else {
                                 self.cur().warnings_mask &= !warn_flags::STRICT_REFS;
                             }
-                            let eff = if self.cur().uses_warnings {
-                                self.cur().warnings_mask
-                            } else {
-                                self.cur().warnings_mask & warn_flags::SPECIAL_BITS
-                            };
-                            self.cur().sub.emit(Op::SetWarnings { mask: eff }, line);
                         }
                         "feature" => {
                             if let Some(arg_expr) = args {
@@ -3751,12 +3747,6 @@ impl<'a> Compiler<'a> {
                                     } else {
                                         self.cur().warnings_mask |= warn_flags::UNICODE_STRINGS;
                                     }
-                                    let eff = if self.cur().uses_warnings {
-                                        self.cur().warnings_mask
-                                    } else {
-                                        self.cur().warnings_mask & warn_flags::SPECIAL_BITS
-                                    };
-                                    self.cur().sub.emit(Op::SetWarnings { mask: eff }, line);
                                 }
                             }
                         }
@@ -3766,12 +3756,6 @@ impl<'a> Compiler<'a> {
                             } else {
                                 self.cur().warnings_mask |= warn_flags::LOCALE;
                             }
-                            let eff = if self.cur().uses_warnings {
-                                self.cur().warnings_mask
-                            } else {
-                                self.cur().warnings_mask & warn_flags::SPECIAL_BITS
-                            };
-                            self.cur().sub.emit(Op::SetWarnings { mask: eff }, line);
                         }
                         "mro" => {
                             if let Some(arg_expr) = args {
@@ -3870,15 +3854,32 @@ impl<'a> Compiler<'a> {
                 } else {
                     // Arguments (e.g., `use overload '+' => sub { ... $FIELDS ... }`) capture outer
                     // lexicals from the enclosing pad, which do not exist until RUN time.
-                    // Keep `begin_ids` count synchronized with `parser.begin_count` for `typed_my_classes` checkpoints.
+                    // Still enforce compile-time `require` (including *CORE::GLOBAL::require and @INC)
+                    // and any module version check inside the BEGIN block, keeping `begin_ids` count
+                    // synchronized with `parser.begin_count` for `typed_my_classes` checkpoints.
                     self.subs.truncate(sub_len_before);
-                    let noop_fid = self.subs.len() as u32;
-                    let noop_sym = self.interner.intern("BEGIN");
-                    let mut noop_sub = CompiledSub::new(noop_fid, noop_sym, self.cur().package, self.file);
-                    noop_sub.emit(Op::Return { src: 0, has_val: false, from_list: false }, line);
-                    noop_sub.num_regs = 1;
-                    self.subs.push(noop_sub);
-                    self.push_begin_with_hints(noop_fid);
+                    let req_fid = self.alloc_sub(begin_sym, pkg, false);
+                    let mr = self.cur().alloc_reg();
+                    let sidx = self.cur().sub.add_const_str(module.to_owned());
+                    self.cur().sub.emit(Op::LoadStr { dst: mr, idx: sidx }, line);
+                    self.cur().sub.emit(
+                        Op::RequireModule {
+                            dst: mr,
+                            spec_reg: mr,
+                            is_bareword: 1,
+                        },
+                        line,
+                    );
+                    self.cur().free_to(mr);
+                    if let Some(mve) = mod_ver_expr {
+                        self.emit_module_version_check(module, mve, line)?;
+                    }
+                    self.cur().sub.emit(Op::Return { src: 0, has_val: false, from_list: false }, line);
+                    let mut req_fc = self.pop_func()?;
+                    req_fc.patch_gotos();
+                    shrink_compiled_sub(&mut req_fc.sub);
+                    self.subs[req_fid as usize] = req_fc.sub;
+                    self.push_begin_with_hints(req_fid);
                     if let Some(arg_expr) = args {
                         self.cur().sub.emit(Op::ClearList, line);
                         self.compile_list_expr(arg_expr)?;
@@ -3900,6 +3901,16 @@ impl<'a> Compiler<'a> {
                             line,
                         );
                     }
+                }
+                if matches!(module, "strict" | "warnings" | "feature" | "locale") {
+                    let eff = if self.cur().uses_warnings {
+                        self.cur().warnings_mask
+                    } else if module == "warnings" {
+                        self.cur().warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
+                    } else {
+                        self.cur().warnings_mask & warn_flags::SPECIAL_BITS
+                    };
+                    self.cur().sub.emit(Op::SetWarnings { mask: eff }, line);
                 }
                 if !*negated {
                     if !skip_import {
@@ -3968,6 +3979,7 @@ impl<'a> Compiler<'a> {
             .known_bareword_subs
             .get(&cg_pkg)
             .is_some_and(|s| s.contains("require"));
+        let outer_explicit = self.cur().strict_explicit;
         // Emit a BEGIN block that checks `*CORE::GLOBAL::require` for BOTH `use <ver>` and `no <ver>`.
         // If defined, it calls `CORE::GLOBAL::require($ver)` and skips the built-in version die;
         // otherwise, if `failed`, it dies with the exact Perl 5 version diagnostic.
@@ -4056,6 +4068,49 @@ impl<'a> Compiler<'a> {
                     },
                     line,
                 );
+            } else if !negated {
+                let mut h_bits = 0i64;
+                if (outer_explicit & 1) == 0 {
+                    h_bits |= 0x0002;
+                }
+                if (outer_explicit & 2) == 0 {
+                    h_bits |= 0x0200;
+                }
+                if (outer_explicit & 4) == 0 {
+                    h_bits |= 0x0400;
+                }
+                if h_bits != 0 {
+                    let h_sym = self.interner.intern("^H");
+                    let hr = self.cur().alloc_reg();
+                    let mr = self.cur().alloc_reg();
+                    self.cur().sub.emit(
+                        Op::LoadGlobal {
+                            dst: hr,
+                            sigil: GlobalSigil::Scalar,
+                            pkg: SymId::MAIN,
+                            name: h_sym,
+                        },
+                        line,
+                    );
+                    if req_ver >= (5, 11, 0) {
+                        let cidx = self.cur().sub.add_const_val(Value::from_i48_unchecked(h_bits));
+                        self.cur().sub.emit(Op::LoadConst { dst: mr, idx: cidx }, line);
+                        self.cur().sub.emit(Op::BitOr { dst: hr, a: hr, b: mr }, line);
+                    } else {
+                        let cidx = self.cur().sub.add_const_val(Value::from_i48_unchecked(!h_bits));
+                        self.cur().sub.emit(Op::LoadConst { dst: mr, idx: cidx }, line);
+                        self.cur().sub.emit(Op::BitAnd { dst: hr, a: hr, b: mr }, line);
+                    }
+                    self.cur().sub.emit(
+                        Op::StoreGlobal {
+                            sigil: GlobalSigil::Scalar,
+                            pkg: SymId::MAIN,
+                            name: h_sym,
+                            src: hr,
+                        },
+                        line,
+                    );
+                }
             }
             self.cur().sub.emit(Op::Return { src: cr, has_val: false, from_list: false }, line);
             let mut fc = self.pop_func()?;
@@ -11072,7 +11127,15 @@ impl<'a> Compiler<'a> {
                     && !w.contains("::")
                     && BuiltinId::from_name(w).is_none()
                 {
-                    return Err(self.err_bareword_strict_subs_cold(w, line));
+                    let msg = self.err_bareword_strict_subs_cold(w, line);
+                    if !self
+                        .deferred_strict_errors
+                        .iter()
+                        .any(|(s, b, _, m)| *s == self.active_hint_slot && *b == 0x0200 && m == &msg)
+                    {
+                        self.deferred_strict_errors
+                            .push((self.active_hint_slot, 0x0200, None, msg));
+                    }
                 }
                 // Treat bareword as string constant or zero-arg sub call if needed
                 let idx = self.cur().sub.add_const_str(w.clone());
