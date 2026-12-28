@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
 use crate::bytecode::Context;
+use crate::gc::GcId;
 use crate::intern::SymId;
 use crate::value::Value;
 use crate::vm::{NativeFn, Vm, VmResult};
@@ -24,6 +25,16 @@ pub struct StdlibHooks {
     pub filter_util_pop_stream: fn(&mut Vm),
     pub filter_util_has_active_filters: fn(&Vm) -> bool,
     pub filter_util_drain_filtered: fn(&mut Vm) -> VmResult<String>,
+    pub shared_sync_readonly: fn(&Vm, GcId, bool),
+    pub shared_is_readonly: fn(&Vm, GcId) -> bool,
+    pub shared_is_hash_locked: fn(&Vm, GcId) -> bool,
+    pub shared_hash_contains_key: fn(&Vm, GcId, &str) -> Option<bool>,
+    pub shared_sync_hash_readonly_key: fn(&Vm, GcId, &str, bool),
+    pub shared_is_hash_key_readonly: fn(&Vm, GcId, &str) -> bool,
+    pub shared_check_hash_read_allowed: fn(&Vm, GcId, &str) -> VmResult<()>,
+    pub shared_check_hash_write_allowed: fn(&Vm, GcId, &str) -> VmResult<()>,
+    pub shared_check_hash_delete_allowed: fn(&Vm, GcId, &str) -> VmResult<()>,
+    pub shared_check_hash_clear_allowed: fn(&Vm, GcId) -> VmResult<()>,
 }
 
 static HOOKS: OnceLock<StdlibHooks> = OnceLock::new();
@@ -190,4 +201,92 @@ pub fn is_internal_shared_proxy(vm: &Vm, tie_obj: Value) -> bool {
     let pgen = vm.heap.gen_of(pid);
     vm.ext_state::<SharedProxyCapMap>(EXT_KEY_SHARED_PROXY_CAPS)
         .is_some_and(|m| m.contains_key(&(pid, pgen)))
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_sync_readonly(vm: &Vm, tid: GcId, want_ro: bool) {
+    if let Some(h) = HOOKS.get() {
+        (h.shared_sync_readonly)(vm, tid, want_ro);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_is_readonly(vm: &Vm, tid: GcId) -> bool {
+    match HOOKS.get() {
+        Some(h) => (h.shared_is_readonly)(vm, tid),
+        None => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_is_hash_locked(vm: &Vm, hid: GcId) -> bool {
+    match HOOKS.get() {
+        Some(h) => (h.shared_is_hash_locked)(vm, hid),
+        None => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_hash_contains_key(vm: &Vm, hid: GcId, key: &str) -> Option<bool> {
+    match HOOKS.get() {
+        Some(h) => (h.shared_hash_contains_key)(vm, hid, key),
+        None => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_sync_hash_readonly_key(vm: &Vm, hid: GcId, key: &str, want_ro: bool) {
+    if let Some(h) = HOOKS.get() {
+        (h.shared_sync_hash_readonly_key)(vm, hid, key, want_ro);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_is_hash_key_readonly(vm: &Vm, hid: GcId, key: &str) -> bool {
+    match HOOKS.get() {
+        Some(h) => (h.shared_is_hash_key_readonly)(vm, hid, key),
+        None => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_check_hash_read_allowed(vm: &Vm, hid: GcId, key: &str) -> VmResult<()> {
+    match HOOKS.get() {
+        Some(h) => (h.shared_check_hash_read_allowed)(vm, hid, key),
+        None => Ok(()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_check_hash_write_allowed(vm: &Vm, hid: GcId, key: &str) -> VmResult<()> {
+    match HOOKS.get() {
+        Some(h) => (h.shared_check_hash_write_allowed)(vm, hid, key),
+        None => Ok(()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_check_hash_delete_allowed(vm: &Vm, hid: GcId, key: &str) -> VmResult<()> {
+    match HOOKS.get() {
+        Some(h) => (h.shared_check_hash_delete_allowed)(vm, hid, key),
+        None => Ok(()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn shared_check_hash_clear_allowed(vm: &Vm, hid: GcId) -> VmResult<()> {
+    match HOOKS.get() {
+        Some(h) => (h.shared_check_hash_clear_allowed)(vm, hid),
+        None => Ok(()),
+    }
 }

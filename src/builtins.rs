@@ -7000,7 +7000,7 @@ fn call_builtin_ext(
                 vm.reset_match_once_in_current_pkg();
             } else {
                 let spec = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                vm.reset_pkg_globals(&spec);
+                vm.reset_pkg_globals(&spec)?;
             }
             Ok(Value::ONE)
         }
@@ -10884,6 +10884,13 @@ fn chomp_array_cold(vm: &mut Vm, id: GcId, irs: &str, any_tainted: &mut bool) ->
                 n.max(0) as usize
             })
             .unwrap_or(0);
+        if len > 0
+            && (vm.is_readonly(id)
+                || vm.is_readonly_match_array(id)
+                || crate::stdlib::shared_is_readonly(vm, id))
+        {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
         for idx in 0..len {
             let iv = Value::from_i48_unchecked(idx as i64);
             let el = call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[iv], Context::Scalar)
@@ -11001,6 +11008,11 @@ fn chomp_hash_cold(vm: &mut Vm, id: GcId, irs: &str, any_tainted: &mut bool) -> 
             None => Value::UNDEF,
         };
         while key.is_defined(&vm.heap) {
+            let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            if let Err(e) = vm.check_hash_write_allowed(id, &ks) {
+                vm.heap.release(key);
+                return Err(e);
+            }
             let val = call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[key], Context::Scalar)
                 .transpose()?
                 .unwrap_or(Value::UNDEF);
@@ -11267,6 +11279,13 @@ fn chop_array_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &m
                 n.max(0) as usize
             })
             .unwrap_or(0);
+        if len > 0
+            && (vm.is_readonly(id)
+                || vm.is_readonly_match_array(id)
+                || crate::stdlib::shared_is_readonly(vm, id))
+        {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
         for idx in 0..len {
             let iv = Value::from_i48_unchecked(idx as i64);
             let el = call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[iv], Context::Scalar)
@@ -11385,6 +11404,11 @@ fn chop_hash_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &mu
             None => Value::UNDEF,
         };
         while key.is_defined(&vm.heap) {
+            let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            if let Err(e) = vm.check_hash_write_allowed(id, &ks) {
+                vm.heap.release(key);
+                return Err(e);
+            }
             let val = call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[key], Context::Scalar)
                 .transpose()?
                 .unwrap_or(Value::UNDEF);

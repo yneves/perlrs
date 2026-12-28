@@ -8492,18 +8492,10 @@ sub ok_die {
     ok_eq("g2_tied_arr_intact", join(",", @ta), "x,y");
 }
 
-# G3: threads::_snapshot_state / _restore_state respect SvREADONLY arrays and locked hashes
+# G3: Internal threads::_snapshot_state / _restore_state are not exposed to user code
 {
-    our @SnapArr = ("OLD");
-    our %SnapHash = (k => "OLD");
-    threads::_snapshot_state();
-    @SnapArr = ("NEW");
-    $SnapHash{k} = "NEW";
-    Internals::SvREADONLY(@SnapArr, 1);
-    lock_hash(%SnapHash);
-    threads::_restore_state();
-    ok_eq("g3_snap_arr_preserved", join(",", @SnapArr), "NEW");
-    ok_eq("g3_snap_hash_preserved", $SnapHash{k}, "NEW");
+    ok_die("g3_snapshot_state_unexposed", sub { threads::_snapshot_state() });
+    ok_die("g3_restore_state_unexposed", sub { threads::_restore_state() });
 }
 
 # G4: use lib, use base, use parent, base->import, use fields enforce SvREADONLY / lock_hash
@@ -8598,4 +8590,224 @@ print "V9_R2_ALL_OK\n";
     let res = execute_captured_with_config(RunConfig::default().with_eval(script), b"", Some(4096));
     assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "V9_R2_ALL_OK", "stderr={}", res.stderr);
+}
+
+#[test]
+fn final_closure_v9_r3_g3_g7_to_g10_snapshot_shared_immutability_locked_stashes_reset_and_tied_delete() {
+    let script = r#"
+use strict;
+use warnings;
+use threads;
+use threads::shared;
+use Hash::Util qw(lock_hash lock_keys lock_value unlock_hash);
+
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    $got = defined($got) ? "$got" : "<undef>";
+    $want = defined($want) ? "$want" : "<undef>";
+    if ($got ne $want) {
+        print STDERR "FAIL $name: got=[$got] want=[$want]\n";
+        $fail++;
+    }
+}
+sub ok_die {
+    my ($name, $code) = @_;
+    eval { $code->() };
+    if (!$@) {
+        print STDERR "FAIL $name: expected DIE, got OK\n";
+        $fail++;
+    }
+}
+
+# G3: threads::_snapshot_state / _restore_state are inaccessible to user code
+{
+    package G3Vault;
+    my $attempts = 0;
+    my $locked = 0;
+    sub fail_login { $attempts++; $locked = 1 if $attempts >= 3; }
+    sub state { "$attempts:$locked" }
+    package main;
+    ok_die("g3_snap_undef", sub { threads::_snapshot_state() });
+    G3Vault::fail_login() for 1..3;
+    ok_eq("g3_vault_before", G3Vault::state(), "3:1");
+    ok_die("g3_restore_undef", sub { threads::_restore_state() });
+    ok_eq("g3_vault_after", G3Vault::state(), "3:1");
+}
+
+# G7(1): Shared-ref deref & shared array ref respect SvREADONLY on SharedSlot
+{
+    my $a :shared = "SECRET";
+    my $r :shared = \$a;
+    Internals::SvREADONLY($a, 1);
+    ok_eq("g7_svro_deref_r", Internals::SvREADONLY($$r) ? 1 : 0, 1);
+    ok_die("g7_write_via_shared_ref", sub { $$r = "PWN_VIA_REF" });
+    ok_eq("g7_a_intact", $a, "SECRET");
+
+    my $s2 :shared = "SECRET2";
+    my @box :shared = (\$s2);
+    Internals::SvREADONLY($s2, 1);
+    ok_die("g7_write_via_shared_box", sub { ${$box[0]} = "PWN_VIA_BOX" });
+    ok_eq("g7_s2_intact", $s2, "SECRET2");
+}
+
+# G7(2): Hash::Util::lock_hash / lock_keys / lock_value & SvREADONLY on :shared hashes
+{
+    my %sh2 :shared = (a => "1\n", b => "2\n");
+    lock_hash(%sh2);
+    ok_die("g7_sh_set_existing", sub { $sh2{a} = "9" });
+    ok_die("g7_sh_set_new", sub { $sh2{c} = "3" });
+    ok_die("g7_sh_delete", sub { delete $sh2{a} });
+    ok_die("g7_sh_clear", sub { %sh2 = () });
+    ok_die("g7_sh_slice_set", sub { @sh2{"a","c"} = ("9","3") });
+    ok_die("g7_sh_slice_del", sub { delete @sh2{"a"} });
+    ok_die("g7_sh_chomp", sub { chomp %sh2 });
+    ok_die("g7_sh_chop", sub { chop %sh2 });
+    ok_die("g7_sh_utf8_enc", sub { utf8::encode($sh2{a}) });
+    ok_die("g7_sh_inc", sub { $sh2{a}++ });
+    my $shr :shared = \%sh2;
+    ok_die("g7_shr_set_existing", sub { $shr->{a} = "9" });
+    ok_die("g7_shr_set_new", sub { $shr->{c} = "3" });
+    ok_eq("g7_sh2_keys", join(",", sort keys %sh2), "a,b");
+    ok_eq("g7_sh2_a", $sh2{a}, "1\n");
+
+    my %sh3 :shared = (a => 1);
+    Internals::SvREADONLY(%sh3, 1);
+    ok_die("g7_sh3_svro_set_new", sub { $sh3{c} = 3 });
+    ok_die("g7_sh3_svro_set_a", sub { $sh3{a} = 9 });
+    ok_eq("g7_sh3_keys", join(",", sort keys %sh3), "a");
+}
+
+# G7(3): threads::shared::bless enforces SvREADONLY on ref scalar & shared referent
+{
+    my $sh_ref :shared = shared_clone({});
+    Internals::SvREADONLY($sh_ref, 1);
+    ok_die("g7_bless_ro_sh_ref", sub { threads::shared::bless($sh_ref, "Evil1") });
+    ok_eq("g7_bless_ro_sh_ref_cls", ref($sh_ref), "HASH");
+
+    my $sh_ref2 :shared = shared_clone({});
+    Internals::SvREADONLY(%$sh_ref2, 1);
+    ok_die("g7_bless_ro_sh_target", sub { threads::shared::bless($sh_ref2, "Evil2") });
+    ok_eq("g7_bless_ro_sh_target_cls", ref($sh_ref2), "HASH");
+
+    my $plain = {};
+    Internals::SvREADONLY($plain, 1);
+    ok_die("g7_bless_ro_plain_ref", sub { threads::shared::bless($plain, "Evil3") });
+    ok_eq("g7_bless_ro_plain_ref_cls", ref($plain), "HASH");
+}
+
+# G7(4): threads::shared::share rejects lock_value hashes and SvREADONLY array elements
+{
+    my %lv = (k => "KEEP");
+    lock_value(%lv, "k");
+    ok_die("g7_share_lock_value_hash", sub { threads::shared::share(\%lv) });
+    ok_eq("g7_lv_intact", $lv{k}, "KEEP");
+    ok_die("g7_lv_still_ro", sub { $lv{k} = "PWN" });
+
+    my @rae = ("KEEP_A");
+    Internals::SvREADONLY($rae[0], 1);
+    ok_die("g7_share_ro_arr_elem", sub { threads::shared::share(\@rae) });
+    ok_eq("g7_rae_intact", $rae[0], "KEEP_A");
+    ok_die("g7_rae_still_ro", sub { $rae[0] = "PWN" });
+}
+
+# G8: Locked package stashes block const-key assign, ref autoviv, Exporter::import, and use constant
+{
+    {
+        package G8LockedStash;
+        our $x = 1;
+        sub greet { "SAFE" }
+    }
+    Hash::Util::lock_hash(%G8LockedStash::);
+    ok_die("g8_stash_overwrite_sub", sub { $G8LockedStash::{greet} = *main::injected_var });
+    ok_eq("g8_greet_still_safe", G8LockedStash::greet(), "SAFE");
+    ok_die("g8_stash_inject_sub", sub { $G8LockedStash::{evil_sub} = sub { "HIJACKED" } });
+    ok_eq("g8_evil_sub_absent", exists($G8LockedStash::{evil_sub}) ? 1 : 0, 0);
+    ok_die("g8_stash_ref_autoviv", sub { my $r = \$G8LockedStash::{autoviv_evil}; $r });
+    ok_eq("g8_autoviv_absent", exists($G8LockedStash::{autoviv_evil}) ? 1 : 0, 0);
+
+    {
+        package G8ExpSrc;
+        use Exporter "import";
+        our @EXPORT_OK = qw(injected_fn);
+        sub injected_fn { "EXPORTED" }
+    }
+    {
+        package G8LockedStash;
+        eval { G8ExpSrc->import("injected_fn") };
+        main::ok_eq("g8_exporter_into_locked_died", $@ ? 1 : 0, 1);
+        eval q{ use constant G8_LOCKED_CONST => 777; };
+        main::ok_eq("g8_const_into_locked_died", $@ ? 1 : 0, 1);
+        eval q{ use overload q{""} => sub { "HIJACKED" }; };
+        main::ok_eq("g8_overload_into_locked_died", $@ ? 1 : 0, 1);
+        eval q{ use subs qw(g8_evil_decl); };
+        main::ok_eq("g8_subs_into_locked_died", $@ ? 1 : 0, 1);
+        eval q{ no strict "refs"; *{"G8LockedStash::evil_glob"} = sub { "G" }; };
+        main::ok_eq("g8_symref_new_glob_died", $@ ? 1 : 0, 1);
+        eval q{ no strict "refs"; *{"G8LockedStash::greet"} = sub { "PWN" }; };
+        main::ok_eq("g8_symref_existing_glob_died", $@ ? 1 : 0, 1);
+        eval q{ *G8LockedStash::greet = sub { "PWN2" }; };
+        main::ok_eq("g8_lit_glob_existing_died", $@ ? 1 : 0, 1);
+        eval q{ sub G8LockedStash::evil_def { "PWN" } };
+        main::ok_eq("g8_eval_new_sub_died", $@ ? 1 : 0, 1);
+        eval q{ $G8LockedStash::evil_var = 1; };
+        main::ok_eq("g8_eval_new_var_died", $@ ? 1 : 0, 1);
+        eval q{ no strict "refs"; ${"G8LockedStash::sym_var"} = 1; };
+        main::ok_eq("g8_symref_new_var_died", $@ ? 1 : 0, 1);
+        eval q{ use parent -norequire, "G8EvilParent"; };
+        main::ok_eq("g8_parent_into_locked_died", $@ ? 1 : 0, 1);
+        eval q{ use fields qw(g8_evil_field); };
+        main::ok_eq("g8_fields_into_locked_died", $@ ? 1 : 0, 1);
+        eval { require Config; Config->import() };
+        main::ok_eq("g8_config_into_locked_died", $@ ? 1 : 0, 1);
+    }
+    ok_eq("g8_exported_absent", exists($G8LockedStash::{injected_fn}) ? 1 : 0, 0);
+    ok_eq("g8_const_absent", exists($G8LockedStash::{G8_LOCKED_CONST}) ? 1 : 0, 0);
+    ok_eq("g8_greet_unhijacked", G8LockedStash::greet(), "SAFE");
+}
+
+# G9: reset builtin rejects SvREADONLY scalars/arrays and locked hashes without wiping any of them
+{
+    package G9RstPkg;
+    our $x = "KEEP";
+    our @x = ("KEEP");
+    our %x = (k => "KEEP");
+    Internals::SvREADONLY($x, 1);
+    Internals::SvREADONLY(@x, 1);
+    Hash::Util::lock_hash(%x);
+    eval { reset "x" };
+    main::ok_eq("g9_reset_died", $@ ? 1 : 0, 1);
+    main::ok_eq("g9_scalar_intact", $x, "KEEP");
+    main::ok_eq("g9_array_intact", join(",", @x), "KEEP");
+    main::ok_eq("g9_hash_intact", $x{k}, "KEEP");
+}
+
+# G10: Element and slice delete on SvREADONLY tied & :shared arrays die and leave array intact
+{
+    my @sa :shared = ("a", "b", "c");
+    Internals::SvREADONLY(@sa, 1);
+    ok_die("g10_shared_del_elem", sub { delete $sa[0] });
+    ok_die("g10_shared_del_slice", sub { delete @sa[0, 1] });
+    ok_die("g10_shared_set_elem", sub { $sa[0] = "z" });
+    ok_die("g10_shared_set_slice", sub { @sa[0, 1] = ("z", "y") });
+    ok_eq("g10_shared_arr_intact", join(",", @sa), "a,b,c");
+
+    require Tie::Array;
+    my @ta;
+    tie @ta, "Tie::StdArray";
+    @ta = ("p", "q", "r");
+    Internals::SvREADONLY(@ta, 1);
+    ok_die("g10_tied_del_elem", sub { delete $ta[0] });
+    ok_die("g10_tied_del_slice", sub { delete @ta[0, 1] });
+    ok_die("g10_tied_set_elem", sub { $ta[0] = "z" });
+    ok_die("g10_tied_set_slice", sub { @ta[0, 1] = ("z", "y") });
+    ok_eq("g10_tied_arr_intact", join(",", @ta), "p,q,r");
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "V9_R3_ALL_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "V9_R3_ALL_OK", "stderr={}", res.stderr);
 }
