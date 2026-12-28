@@ -26327,11 +26327,12 @@ impl Vm {
                                 return Err(e);
                             }
                         }
+                        let max_str = self.budget.max_str_bytes;
                         let (next_res, bad_utf8, lineno) = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
                             let r = if let Some(nb) = fixed_bytes {
                                 io.read_n_bytes(nb)
                             } else {
-                                io.read_record(irs.as_deref())
+                                io.read_record_capped(irs.as_deref(), max_str)
                             };
                             (r, io.last_bad_utf8_byte.take(), io.lineno)
                         } else {
@@ -26361,6 +26362,12 @@ impl Vm {
                                 lines.push(lv);
                             }
                             Ok(None) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                                for lv in lines {
+                                    self.heap.release(lv);
+                                }
+                                return Err("Out of memory during string extend\n".to_owned());
+                            }
                             Err(e) => {
                                 let eno = e.raw_os_error().unwrap_or(21);
                                 let did = self.heap.alloc(HeapObj::DualVar(Box::new(crate::gc::DualVarData {
@@ -26401,11 +26408,12 @@ impl Vm {
                         };
                         self.check_heap_budget_add(alloc_need)?;
                     }
+                    let max_str = self.budget.max_str_bytes;
                     let (next_res, lineno, bad_utf8) = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
                         let l = if let Some(nb) = fixed_bytes {
                             io.read_n_bytes(nb)
                         } else {
-                            io.read_record(irs.as_deref())
+                            io.read_record_capped(irs.as_deref(), max_str)
                         };
                         (l, io.lineno, io.last_bad_utf8_byte.take())
                     } else {
@@ -26421,6 +26429,9 @@ impl Vm {
                             Some(l)
                         }
                         Ok(None) => None,
+                        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                            return Err("Out of memory during string extend\n".to_owned());
+                        }
                         Err(e) => {
                             let eno = e.raw_os_error().unwrap_or(21);
                             let did = self.heap.alloc(HeapObj::DualVar(Box::new(crate::gc::DualVarData {
@@ -34803,8 +34814,18 @@ impl Vm {
                         live_so_far,
                     )?;
                     let mut line = String::new();
+                    let rem_str_budget = self
+                        .budget
+                        .max_str_bytes
+                        .saturating_sub(out.len().saturating_add(fh_lines_bytes));
                     let got = match self.heap.get_mut(io_id) {
-                        Some(HeapObj::Io(io)) => io.read_line_into(&mut line).unwrap_or(false),
+                        Some(HeapObj::Io(io)) => match io.read_line_into_capped(&mut line, rem_str_budget) {
+                            Ok(b) => b,
+                            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                                return Err("Out of memory during string extend\n".to_owned());
+                            }
+                            Err(_) => false,
+                        },
                         _ => false,
                     };
                     if got {
@@ -36041,7 +36062,13 @@ impl Vm {
                             Err(_) => Ok(None),
                         }
                     } else {
-                        Ok(io.read_record(irs).unwrap_or(None))
+                        match io.read_record_capped(irs, max_str) {
+                            Ok(opt) => Ok(opt),
+                            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                                Err("Out of memory during string extend\n".to_owned())
+                            }
+                            Err(_) => Ok(None),
+                        }
                     };
                     let ln = io.lineno;
                     (r, ln)

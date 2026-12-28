@@ -2956,3 +2956,198 @@ fn final_closure_v3_r1_compiler_u16_bounds_free_to_and_argv_max_str_bytes_g45_to
         );
     }
 }
+
+#[test]
+fn final_closure_v3_r2_u16_const_eval_list_paren_drefs_and_capped_read_record_g49_to_g54() {
+    // G49 (P0): Op::Translit / SubstRegexDyn / SubstRegexDynEval reject const_strs > 65535
+    // cleanly instead of silently wrapping u32 -> u16 onto unrelated constants or flags.
+    {
+        let mut tr_code = String::from("my $u = \"a\"; my $v = \"X\"; my $s;\n");
+        for i in 0..65536 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut tr_code, "$s = \"k{i}\";");
+        }
+        tr_code.push_str("my $t = \"a\"; $t =~ tr/b/Z/; print \"TR_RESULT=$t\\n\";");
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&tr_code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G49 tr/// with >65535 const_strs should fail cleanly");
+        assert!(
+            !run.stdout.contains("TR_RESULT=X"),
+            "G49 tr/// silently wrapped const_strs! stdout={}",
+            run.stdout
+        );
+        assert!(
+            run.stderr.contains("Too many string constants"),
+            "G49 tr/// unexpected stderr={}",
+            run.stderr
+        );
+
+        let mut subst_code = String::from("my $flag = \"g\"; my $s;\n");
+        for i in 0..65536 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut subst_code, "$s = \"m{i}\";");
+        }
+        subst_code.push_str("my $p = \"a\"; my $t = \"aaa\"; $t =~ s/$p/X/; print \"SUBST_RESULT=$t\\n\";");
+        let run_s = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&subst_code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_s.exit_code, 0, "G49 dynamic s/// with >65535 const_strs should fail cleanly");
+        assert!(
+            !run_s.stdout.contains("SUBST_RESULT=XXX"),
+            "G49 dynamic s/// silently injected /g! stdout={}",
+            run_s.stdout
+        );
+        assert!(
+            run_s.stderr.contains("Too many string constants"),
+            "G49 dynamic s/// unexpected stderr={}",
+            run_s.stderr
+        );
+
+        let mut subst_e_code = String::from("my $flag = \"g\"; my $s;\n");
+        for i in 0..65536 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut subst_e_code, "$s = \"e{i}\";");
+        }
+        subst_e_code.push_str("my $p = \"a\"; my $t = \"aaa\"; $t =~ s/$p/\"X\"/e; print \"SUBST_E_RESULT=$t\\n\";");
+        let run_se = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&subst_e_code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_se.exit_code, 0, "G49 dynamic s///e with >65535 const_strs should fail cleanly");
+        assert!(
+            !run_se.stdout.contains("SUBST_E_RESULT=XXX"),
+            "G49 dynamic s///e silently injected /g! stdout={}",
+            run_se.stdout
+        );
+        assert!(
+            run_se.stderr.contains("Too many string constants"),
+            "G49 dynamic s///e unexpected stderr={}",
+            run_se.stderr
+        );
+    }
+
+    // G50 (P0): Combined outer + inner eval_env > 65535 lexicals rejects cleanly instead of
+    // wrapping pos as u16 onto unrelated variables.
+    {
+        let mut code = String::from("sub outer {\n");
+        for i in 0..35000 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut code, "my $a{i} = 1;");
+        }
+        code.push_str("my $inner = sub {\n");
+        for i in 0..35000 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut code, "my $b{i} = 2;");
+        }
+        code.push_str("$b34999 = 999; my $r = eval('join(\",\", $a4463, $a4464, $a4462)'); print \"RES=$r\\n\";\n};\n$inner->();\n}\nouter();\n");
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G50 eval_env > 65535 should reject cleanly");
+        assert!(
+            !run.stdout.contains("RES=999"),
+            "G50 eval_env wrapped lexical index! stdout={}",
+            run.stdout
+        );
+        assert!(
+            run.stderr.contains("Too many lexical variables captured by eval"),
+            "G50 unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G51 (P0): List-context LHS assignment with > 65535 `undef` placeholders uses usize index
+    // and dynamic IndexGet without u16 wrap or debug arithmetic-overflow panic.
+    {
+        let mut undefs = String::with_capacity(65537 * 6);
+        for i in 0..65537 {
+            if i > 0 {
+                undefs.push(',');
+            }
+            undefs.push_str("undef");
+        }
+        let code = format!(
+            "my @src = (999, (0) x 65535, 123); my @r = (({undefs}) = @src); print \"R0=$r[0] R65536=$r[65536] LEN=\", scalar(@r), \"\\n\";"
+        );
+        let run = execute_captured_with_config(
+            RunConfig::default().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G51 list undef assign failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "R0=999 R65536=123 LEN=65537\n");
+    }
+
+    // G52: Parenthesized declared_refs (`my (\\...($a,...))`) charges cumulative declared_ref_nodes
+    // budget just like unparenthesized `my \\...($a,...)`.
+    {
+        let stmt = format!(
+            "sub {{ my ({}({})); }};\n",
+            "\\".repeat(60),
+            vec!["$a"; 60].join(",")
+        );
+        let code = format!("use feature 'declared_refs';\n{}", stmt.repeat(500));
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G52 parenthesized declared_refs bypassed budget");
+        assert!(
+            run.stderr.contains("Expression nested too deeply"),
+            "G52 unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G53: Mid-read `read_record_capped` enforces `max_str_bytes` across `<STDIN>`, `local $/; <>`,
+    // and `CORE::readline(STDIN)` before buffering oversized records.
+    {
+        let payload = vec![b'a'; 8 * 1024 * 1024];
+        for (label, code) in [
+            ("stdin_readline_capped", "my $x = <STDIN>; die \"DONE\\n\";"),
+            ("argv_slurp_capped", "local $/; my $x = <>; die \"DONE\\n\";"),
+            ("core_readline_stdin_capped", r#"my $f = \&CORE::readline; local $/; my $x = $f->(*STDIN); die "DONE\n";"#),
+        ] {
+            let mut cfg = RunConfig::default().with_eval(code);
+            cfg.budget.max_str_bytes = 1048576;
+            let run = execute_captured_with_config(cfg, &payload, Some(65536));
+            assert_ne!(run.exit_code, 0, "G53 {label} bypassed max_str_bytes=1MiB");
+            assert!(
+                run.stderr.contains("Out of memory"),
+                "G53 {label} unexpected stderr={}",
+                run.stderr
+            );
+        }
+    }
+
+    // G54: ConcatRange / AppendConcatRange near u16::MAX - 1 checks overflow_err before
+    // computing `start + k as u16` (zero debug arithmetic overflow panic).
+    {
+        let mut code = String::new();
+        for i in 0..65520 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut code, "my $v{i};");
+        }
+        code.push_str("my $z = \"a$v0 b$v1 c$v2 d$v3 e$v4 f$v5 g$v6 h$v7 i$v8 j$v9 k$v10 l$v11 m$v12 n$v13 o$v14 p$v15\";\n");
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G54 ConcatRange overflow should fail cleanly");
+        assert!(
+            run.stderr.contains("Too many registers/locals"),
+            "G54 unexpected stderr={}",
+            run.stderr
+        );
+    }
+}

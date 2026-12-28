@@ -1638,6 +1638,9 @@ impl<'a> Compiler<'a> {
         eval_env: &[(VarSigil, String)],
         eval_ctx: Context,
     ) -> Result<CompiledProgram, String> {
+        if eval_env.len() > u16::MAX as usize {
+            return Err("Too many lexical variables captured by eval (> 65535)".to_owned());
+        }
         if !self.emit_debug_lines && ast_mentions_caret_p(&prog.stmts) {
             self.emit_debug_lines = true;
         }
@@ -12048,6 +12051,12 @@ impl<'a> Compiler<'a> {
             let pr = self.cur().alloc_reg();
             self.compile_regex_interp_parts(pparts, pr, line)?;
             let fidx = self.cur().sub.add_const_str(subst.flags.clone());
+            let Ok(fidx16) = u16::try_from(fidx) else {
+                return Err(
+                    "Too many string constants in single subroutine for dynamic s/// (> 65535)"
+                        .to_owned(),
+                );
+            };
             self.ensure_re_eval_outer_env();
             self.cur().sub.emit(
                 Op::SubstRegexDyn {
@@ -12055,7 +12064,7 @@ impl<'a> Compiler<'a> {
                     target_out: out_reg,
                     target: tr,
                     pat_reg: pr,
-                    flags_str: fidx as u16,
+                    flags_str: fidx16,
                     repl_reg: repl,
                     negated,
                     non_destructive,
@@ -12544,6 +12553,9 @@ impl<'a> Compiler<'a> {
             let start = self.cur().next_reg;
             for _ in 0..parts.len() {
                 let _ = self.cur().alloc_reg();
+            }
+            if let Some(ref err) = self.cur().overflow_err {
+                return Err(err.clone());
             }
             for (k, p) in parts.iter().enumerate() {
                 let slot = start + k as u16;
@@ -14602,7 +14614,7 @@ impl<'a> Compiler<'a> {
                 self.compile_list_args(std::slice::from_ref(rhs), line)?;
                 let arr_r = self.cur().alloc_reg();
                 self.cur().sub.emit(Op::NewArrayFromList { dst: arr_r }, line);
-                let mut k = 0u16;
+                let mut k = 0usize;
                 if items.len() == 1 && is_paren_array_refalias_item(&items[0]) {
                     self.compile_refalias_array_elems_cold(&items[0], arr_r, k, rhs_is_elem_ref, line)?;
                 } else {
@@ -14610,7 +14622,7 @@ impl<'a> Compiler<'a> {
                         if idx + 1 == items.len() && is_paren_array_refalias_item(it) {
                             let mark = self.cur().next_reg;
                             let vr = self.cur().alloc_reg();
-                            self.cur().sub.emit(Op::ArrayGetImm { dst: vr, target: arr_r, idx: k }, line);
+                            self.emit_array_get_usize(vr, arr_r, k, line);
                             let rt = self.cur().alloc_reg();
                             self.cur().sub.emit(Op::ClearList, line);
                             self.cur().sub.emit(Op::PushList { src: vr }, line);
@@ -14659,7 +14671,7 @@ impl<'a> Compiler<'a> {
                 self.compile_list_args(std::slice::from_ref(rhs), line)?;
                 let arr_r = self.cur().alloc_reg();
                 self.cur().sub.emit(Op::NewArrayFromList { dst: arr_r }, line);
-                let mut k = 0u16;
+                let mut k = 0usize;
                 if is_paren_array_refalias_item(operand) {
                     self.compile_refalias_array_elems_cold(operand, arr_r, k, rhs_is_elem_ref, line)?;
                 } else {
@@ -14694,7 +14706,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         it: &Expr,
         arr_r: Reg,
-        k: &mut u16,
+        k: &mut usize,
         rhs_is_elem_ref: bool,
         line: u32,
     ) -> Result<(), String> {
@@ -14719,8 +14731,8 @@ impl<'a> Compiler<'a> {
                     }
                     _ => {
                         let vr = self.cur().alloc_reg();
-                        self.cur().sub.emit(Op::ArrayGetImm { dst: vr, target: arr_r, idx: *k }, line);
-                        *k += 1;
+                        self.emit_array_get_usize(vr, arr_r, *k, line);
+                        *k = k.saturating_add(1);
                         self.compile_refalias_target_ex(it, vr, rhs_is_elem_ref, line)?;
                         self.cur().free_to(vr);
                         Ok(())
@@ -14742,8 +14754,8 @@ impl<'a> Compiler<'a> {
                     Ok(())
                 } else {
                     let vr = self.cur().alloc_reg();
-                    self.cur().sub.emit(Op::ArrayGetImm { dst: vr, target: arr_r, idx: *k }, line);
-                    *k += 1;
+                    self.emit_array_get_usize(vr, arr_r, *k, line);
+                    *k = k.saturating_add(1);
                     self.compile_refalias_target_ex(it, vr, rhs_is_elem_ref, line)?;
                     self.cur().free_to(vr);
                     Ok(())
@@ -14764,8 +14776,8 @@ impl<'a> Compiler<'a> {
             }
             _ => {
                 let vr = self.cur().alloc_reg();
-                self.cur().sub.emit(Op::ArrayGetImm { dst: vr, target: arr_r, idx: *k }, line);
-                *k += 1;
+                self.emit_array_get_usize(vr, arr_r, *k, line);
+                *k = k.saturating_add(1);
                 self.compile_refalias_target_ex(it, vr, rhs_is_elem_ref, line)?;
                 self.cur().free_to(vr);
                 Ok(())
@@ -14779,7 +14791,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         item: &Expr,
         arr_r: Reg,
-        start_k: u16,
+        start_k: usize,
         rhs_is_elem_ref: bool,
         line: u32,
     ) -> Result<(), String> {
@@ -14920,7 +14932,7 @@ impl<'a> Compiler<'a> {
         is_hash: bool,
         is_local: bool,
         arr_r: Reg,
-        k: &mut u16,
+        k: &mut usize,
         rhs_is_elem_ref: bool,
         line: u32,
     ) -> Result<(), String> {
@@ -15728,6 +15740,9 @@ impl<'a> Compiler<'a> {
         let start = self.cur().next_reg;
         for _ in 0..merged.len() {
             let _ = self.cur().alloc_reg();
+        }
+        if let Some(ref err) = self.cur().overflow_err {
+            return Err(err.clone());
         }
         for (i, p) in merged.iter().enumerate() {
             let slot = start + i as u16;
@@ -17650,6 +17665,7 @@ impl<'a> Compiler<'a> {
                         if matches!(kind, DeclKind::My)
                             && !has_phase_lex
                             && ctx == Context::Void
+                            && items.len() <= u16::MAX as usize
                             && matches!(&rhs.kind, ExprKind::Var { sigil: VarSigil::Array, name } if name == "_")
                             && items.iter().all(|it| matches!(it.kind, ExprKind::Var { sigil: VarSigil::Scalar, .. }))
                         {
@@ -17672,6 +17688,7 @@ impl<'a> Compiler<'a> {
                             && !has_phase_lex
                             && !self.has_tie
                             && ctx == Context::Void
+                            && items.len() <= u16::MAX as usize
                             && items.iter().all(|it| matches!(it.kind, ExprKind::Var { sigil: VarSigil::Scalar, .. }))
                         {
                             let arr_loaded: Option<(Reg, bool)> = match &rhs.kind {
@@ -18236,13 +18253,33 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn list_lhs_flat_count(items: &[Expr]) -> usize {
+        let mut total = 0usize;
+        for it in items {
+            match &it.kind {
+                ExprKind::List(sub) => total = total.saturating_add(Self::list_lhs_flat_count(sub)),
+                ExprKind::Decl { target, .. } => match &target.kind {
+                    ExprKind::List(sub) => total = total.saturating_add(Self::list_lhs_flat_count(sub)),
+                    _ => total = total.saturating_add(1),
+                },
+                _ => total = total.saturating_add(1),
+            }
+        }
+        total
+    }
+
     fn assign_list_targets(&mut self, items: &[Expr], line: u32) -> Result<(), String> {
         let has_slice = list_has_slice_target(items);
         let has_repeat_or_call = items.iter().any(|it| {
             matches!(it.kind, ExprKind::Binary { op: BinOp::Repeat, .. })
                 || self.expr_is_callable_lvalue_lhs(it)
         });
+        // Route > u16::MAX flat LHS lists through the dynamic usize-indexed path so
+        // `Op::ListBufGet { idx: u16 }` / `Op::ListBufTailToArray { from: u16 }` never
+        // wrap or overflow u16.
+        let exceeds_u16 = Self::list_lhs_flat_count(items) > u16::MAX as usize;
         if has_slice
+            || exceeds_u16
             || (has_repeat_or_call
                 && !items.iter().any(|it| matches!(it.kind, ExprKind::List(_) | ExprKind::Decl { .. })))
         {
@@ -18560,7 +18597,29 @@ impl<'a> Compiler<'a> {
                     self.cur().free_to(cnt_r);
                 }
                 _ => {
-                    if let ExprKind::Var { sigil: sigil @ (VarSigil::Array | VarSigil::Hash), name } = &it.kind {
+                    if let ExprKind::Deref { sigil: sigil @ (VarSigil::Array | VarSigil::Hash), operand } = &it.kind {
+                        let len_r = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::ArrayLen { dst: len_r, arr: arr_r }, line);
+                        self.cur().sub.emit(Op::ClearList, line);
+                        let sloop = self.cur().sub.ops.len() as u32;
+                        let cond_r = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::NumLt { dst: cond_r, a: idx_r, b: len_r }, line);
+                        let exit_j = self.cur().sub.emit(Op::JumpIfFalse { cond: cond_r, target: 0 }, line);
+                        self.cur().free_to(cond_r);
+                        let vr = self.cur().alloc_reg();
+                        self.cur().sub.emit(
+                            Op::IndexGet { dst: vr, target: arr_r, key: idx_r, is_hash: false },
+                            line,
+                        );
+                        self.cur().sub.emit(Op::PushList { src: vr }, line);
+                        self.cur().free_to(vr);
+                        self.cur().sub.emit(Op::Add { dst: idx_r, a: idx_r, b: one_r }, line);
+                        self.cur().sub.emit(Op::Jump { target: sloop }, line);
+                        let after = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(exit_j, after);
+                        self.cur().free_to(len_r);
+                        self.compile_list_assign_deref_container(*sigil, operand, Some(0), line)?;
+                    } else if let ExprKind::Var { sigil: sigil @ (VarSigil::Array | VarSigil::Hash), name } = &it.kind {
                         let len_r = self.cur().alloc_reg();
                         self.cur().sub.emit(Op::ArrayLen { dst: len_r, arr: arr_r }, line);
                         self.cur().sub.emit(Op::ClearList, line);
@@ -21254,7 +21313,7 @@ impl<'a> Compiler<'a> {
             self.pre_collect_hash_keys_cold(items, &mut pre_hash_keys, line);
         }
         self.cur().sub.emit(Op::ClearList, line);
-        self.emit_list_assign_lhs_items(items, as_lvalue, rhs_saved, &pre_hash_keys, &mut 0u16, line)?;
+        self.emit_list_assign_lhs_items(items, as_lvalue, rhs_saved, &pre_hash_keys, &mut 0usize, line)?;
         for &ka in pre_hash_keys.values() {
             self.cur().sub.emit(Op::ClearReg { reg: ka }, line);
         }
@@ -21308,6 +21367,32 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[inline]
+    fn emit_array_get_usize(&mut self, dst: Reg, target: Reg, idx: usize, line: u32) {
+        if let Ok(imm) = u16::try_from(idx) {
+            self.cur()
+                .sub
+                .emit(Op::ArrayGetImm { dst, target, idx: imm }, line);
+        } else {
+            let kr = self.cur().alloc_reg();
+            let cidx = self
+                .cur()
+                .sub
+                .add_const_val(Value::from_i48_unchecked(idx as i64));
+            self.cur().sub.emit(Op::LoadConst { dst: kr, idx: cidx }, line);
+            self.cur().sub.emit(
+                Op::IndexGet {
+                    dst,
+                    target,
+                    key: kr,
+                    is_hash: false,
+                },
+                line,
+            );
+            self.cur().free_to(kr);
+        }
+    }
+
     #[inline(never)]
     #[cold]
     fn emit_list_assign_lhs_items(
@@ -21316,7 +21401,7 @@ impl<'a> Compiler<'a> {
         as_lvalue: bool,
         rhs_saved: Option<Reg>,
         pre_hash_keys: &HashMap<usize, Reg>,
-        idx: &mut u16,
+        idx: &mut usize,
         line: u32,
     ) -> Result<(), String> {
         for it in items {
@@ -21331,7 +21416,7 @@ impl<'a> Compiler<'a> {
                 ExprKind::Undef => {
                     if let Some(s) = rhs_saved {
                         let vr = self.cur().alloc_reg();
-                        self.cur().sub.emit(Op::ArrayGetImm { dst: vr, target: s, idx: *idx }, line);
+                        self.emit_array_get_usize(vr, s, *idx, line);
                         self.cur().sub.emit(Op::PushList { src: vr }, line);
                         self.cur().free_to(vr);
                     } else {
@@ -21340,7 +21425,7 @@ impl<'a> Compiler<'a> {
                         self.cur().sub.emit(Op::PushList { src: ur }, line);
                         self.cur().free_to(ur);
                     }
-                    *idx += 1;
+                    *idx = idx.saturating_add(1);
                 }
                 ExprKind::Var { sigil: VarSigil::Scalar, name } => {
                     if as_lvalue {
@@ -21628,12 +21713,12 @@ impl<'a> Compiler<'a> {
                             }
                             if let Some(s) = rhs_saved {
                                 let vr = self.cur().alloc_reg();
-                                self.cur().sub.emit(Op::ArrayGetImm { dst: vr, target: s, idx: i as u16 }, line);
+                                self.emit_array_get_usize(vr, s, i, line);
                                 self.cur().sub.emit(Op::PushList { src: vr }, line);
                                 self.cur().free_to(vr);
                             }
                         } else {
-                            let mut dummy_idx = i as u16;
+                            let mut dummy_idx = i;
                             self.emit_list_assign_lhs_items(std::slice::from_ref(it), true, rhs_saved, &pre_hash_keys, &mut dummy_idx, line)?;
                         }
                     }
@@ -21642,7 +21727,7 @@ impl<'a> Compiler<'a> {
                         self.cur().free_to(s);
                     }
                 } else {
-                    self.emit_list_assign_lhs_items(items, true, None, &pre_hash_keys, &mut 0u16, line)?;
+                    self.emit_list_assign_lhs_items(items, true, None, &pre_hash_keys, &mut 0usize, line)?;
                 }
                 for &ka in pre_hash_keys.values() {
                     self.cur().sub.emit(Op::ClearReg { reg: ka }, line);
@@ -23076,6 +23161,11 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 self.collect_outer_eval_env_descs(&mut seen, &mut env_descs);
+                if env_descs.len() > u16::MAX as usize {
+                    return Err(
+                        "Too many lexical variables captured by eval (> 65535)".to_owned(),
+                    );
+                }
                 let env_idx = if env_descs.is_empty() {
                     u16::MAX
                 } else {
@@ -23773,6 +23863,12 @@ impl<'a> Compiler<'a> {
                         } else {
                             self.cur().sub.add_const_str(subst.flags.clone())
                         };
+                        let Ok(fidx16) = u16::try_from(fidx) else {
+                            return Err(
+                                "Too many string constants in single subroutine for dynamic s///e (> 65535)"
+                                    .to_owned(),
+                            );
+                        };
                         self.ensure_re_eval_outer_env();
                         self.cur().sub.emit(
                             Op::SubstRegexDynEval {
@@ -23780,7 +23876,7 @@ impl<'a> Compiler<'a> {
                                 target_out: out_reg,
                                 target: tr,
                                 pat_reg: pr,
-                                flags_str: fidx as u16,
+                                flags_str: fidx16,
                                 eval_sub_idx: pidx,
                                 negated: *negated,
                                 non_destructive,
@@ -23825,6 +23921,12 @@ impl<'a> Compiler<'a> {
                         } else {
                             self.cur().sub.add_const_str(subst.flags.clone())
                         };
+                        let Ok(fidx16) = u16::try_from(fidx) else {
+                            return Err(
+                                "Too many string constants in single subroutine for dynamic s/// (> 65535)"
+                                    .to_owned(),
+                            );
+                        };
                         self.ensure_re_eval_outer_env();
                         self.cur().sub.emit(
                             Op::SubstRegexDyn {
@@ -23832,7 +23934,7 @@ impl<'a> Compiler<'a> {
                                 target_out: out_reg,
                                 target: tr,
                                 pat_reg: pr,
-                                flags_str: fidx as u16,
+                                flags_str: fidx16,
                                 repl_reg: repl,
                                 negated: *negated,
                                 non_destructive,
@@ -23911,14 +24013,22 @@ impl<'a> Compiler<'a> {
                 let sidx = self.cur().sub.add_const_str(translit.search.clone());
                 let ridx = self.cur().sub.add_const_str(translit.replace.clone());
                 let fidx = self.cur().sub.add_const_str(translit.flags.clone());
+                let (Ok(sidx16), Ok(ridx16), Ok(fidx16)) =
+                    (u16::try_from(sidx), u16::try_from(ridx), u16::try_from(fidx))
+                else {
+                    return Err(
+                        "Too many string constants in single subroutine for tr/// (> 65535)"
+                            .to_owned(),
+                    );
+                };
                 self.cur().sub.emit(
                     Op::Translit {
                         dst,
                         target_out: out_reg,
                         target: tr,
-                        search_str: sidx as u16,
-                        replace_str: ridx as u16,
-                        flags_str: fidx as u16,
+                        search_str: sidx16,
+                        replace_str: ridx16,
+                        flags_str: fidx16,
                         negated: *negated,
                         non_destructive,
                     },
@@ -26870,7 +26980,7 @@ impl<'a> Compiler<'a> {
                     self.pre_collect_hash_keys_cold(lhs_items, &mut pre_hash_keys, line);
                     self.cur().sub.emit(Op::ClearList, line);
                     self.cur().sub.emit(Op::ArrayToList { arr: saved }, line);
-                    self.emit_list_assign_lhs_items(lhs_items, true, rhs_saved, &pre_hash_keys, &mut 0u16, line)?;
+                    self.emit_list_assign_lhs_items(lhs_items, true, rhs_saved, &pre_hash_keys, &mut 0usize, line)?;
                     for &ka in pre_hash_keys.values() {
                         self.cur().sub.emit(Op::ClearReg { reg: ka }, line);
                     }

@@ -7277,22 +7277,17 @@ impl<'a> Parser<'a> {
             );
         }
         if is_decl_ref {
-            if ref_count > 1 {
-                if let ExprKind::List(items) = &t.kind {
-                    let added = (ref_count - 1).saturating_mul(items.len());
-                    self.declared_ref_nodes = self.declared_ref_nodes.saturating_add(added);
-                    if added > 2048 || self.declared_ref_nodes > 4096 {
-                        return Err(self.expr_depth_overflow_err());
-                    }
-                }
-            }
-            return Ok(build_declared_ref_expr(
+            let mut budget = self.declared_ref_nodes;
+            let res = build_declared_ref_expr(
                 kind,
                 t,
                 ref_count,
                 self.at(&TokenKind::Eq),
                 line,
-            ));
+                &mut budget,
+            );
+            self.declared_ref_nodes = budget;
+            return res.map_err(|_| self.expr_depth_overflow_err());
         }
         Ok(Expr {
             kind: ExprKind::Decl {
@@ -14257,13 +14252,14 @@ fn build_declared_ref_expr(
     ref_count: usize,
     is_assign_lhs: bool,
     line: u32,
-) -> Expr {
+    declared_ref_nodes: &mut usize,
+) -> Result<Expr, ()> {
     if ref_count > 0 {
         let extra = ref_count - 1;
         match target.kind {
             ExprKind::List(items) => {
                 if is_assign_lhs && extra == 0 {
-                    return Expr {
+                    return Ok(Expr {
                         kind: ExprKind::Unary {
                             op: UnOp::Ref,
                             operand: Box::new(Expr {
@@ -14278,18 +14274,33 @@ fn build_declared_ref_expr(
                             }),
                         },
                         line,
-                    };
+                    });
+                }
+                if extra > 0 {
+                    let added = extra.saturating_mul(items.len());
+                    *declared_ref_nodes = declared_ref_nodes.saturating_add(added);
+                    if added > 2048 || *declared_ref_nodes > 4096 {
+                        return Err(());
+                    }
                 }
                 let built: Vec<Expr> = items
                     .into_iter()
                     .map(|it| build_single_declared_ref(kind, it, extra, is_assign_lhs, line))
                     .collect();
-                Expr {
+                Ok(Expr {
                     kind: ExprKind::List(built),
                     line,
-                }
+                })
             }
-            _ => build_single_declared_ref(kind, target, extra, is_assign_lhs, line),
+            _ => {
+                if extra > 0 {
+                    *declared_ref_nodes = declared_ref_nodes.saturating_add(extra);
+                    if *declared_ref_nodes > 4096 {
+                        return Err(());
+                    }
+                }
+                Ok(build_single_declared_ref(kind, target, extra, is_assign_lhs, line))
+            }
         }
     } else {
         // `my (\$a)`, `my (\$f, $g)`, `my (\($d, $e))`, `my (\\$i)`
@@ -14297,14 +14308,20 @@ fn build_declared_ref_expr(
             ExprKind::List(items) => {
                 let mut built = Vec::with_capacity(items.len());
                 for it in items {
-                    built.push(expand_decl_list_item(kind, it, is_assign_lhs, line));
+                    built.push(expand_decl_list_item(
+                        kind,
+                        it,
+                        is_assign_lhs,
+                        line,
+                        declared_ref_nodes,
+                    )?);
                 }
-                Expr {
+                Ok(Expr {
                     kind: ExprKind::List(built),
                     line,
-                }
+                })
             }
-            _ => expand_decl_list_item(kind, target, is_assign_lhs, line),
+            _ => expand_decl_list_item(kind, target, is_assign_lhs, line, declared_ref_nodes),
         }
     }
 }
@@ -14316,22 +14333,23 @@ fn expand_decl_list_item(
     mut item: Expr,
     is_assign_lhs: bool,
     line: u32,
-) -> Expr {
+    declared_ref_nodes: &mut usize,
+) -> Result<Expr, ()> {
     let mut depth = 0usize;
     while let ExprKind::Unary { op: UnOp::Ref, operand } = item.kind {
         depth += 1;
         item = *operand;
     }
     if depth == 0 {
-        Expr {
+        Ok(Expr {
             kind: ExprKind::Decl {
                 kind,
                 target: Box::new(item),
             },
             line,
-        }
+        })
     } else {
-        build_declared_ref_expr(kind, item, depth, is_assign_lhs, line)
+        build_declared_ref_expr(kind, item, depth, is_assign_lhs, line, declared_ref_nodes)
     }
 }
 

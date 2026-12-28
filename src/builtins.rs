@@ -19947,8 +19947,15 @@ fn core_sub_readline(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Valu
                 irs_opt.as_deref().map(|s| s.as_bytes()),
                 total_bytes,
             )?;
+            let max_str = vm.budget.max_str_bytes;
             let rec = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
-                io.read_record(irs_opt.as_deref()).ok().flatten()
+                match io.read_record_capped(irs_opt.as_deref(), max_str) {
+                    Ok(opt) => opt,
+                    Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                        return Err("Out of memory during string extend\n".to_owned());
+                    }
+                    Err(_) => None,
+                }
             } else {
                 None
             };
@@ -19992,8 +19999,15 @@ fn core_sub_readline(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Valu
             irs_opt.as_deref().map(|s| s.as_bytes()),
             0,
         )?;
+        let max_str = vm.budget.max_str_bytes;
         let rec = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
-            io.read_record(irs_opt.as_deref()).ok().flatten()
+            match io.read_record_capped(irs_opt.as_deref(), max_str) {
+                Ok(opt) => opt,
+                Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                    return Err("Out of memory during string extend\n".to_owned());
+                }
+                Err(_) => None,
+            }
         } else {
             None
         };

@@ -2219,8 +2219,18 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
                     live_so_far,
                 )?;
                 let mut line = String::new();
+                let rem_str_budget = vm
+                    .budget
+                    .max_str_bytes
+                    .saturating_sub(out.len().saturating_add(fh_lines_bytes));
                 let got = match vm.heap.get_mut(io_id) {
-                    Some(HeapObj::Io(io)) => io.read_line_into(&mut line).unwrap_or(false),
+                    Some(HeapObj::Io(io)) => match io.read_line_into_capped(&mut line, rem_str_budget) {
+                        Ok(b) => b,
+                        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                            return Err("Out of memory during string extend\n".to_owned());
+                        }
+                        Err(_) => false,
+                    },
                     _ => false,
                 };
                 if got {

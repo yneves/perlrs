@@ -2272,13 +2272,34 @@ impl IoObj {
     /// Read one record delimited by `irs` (`None` = slurp mode, `Some("")` = paragraph mode).
     #[inline(never)]
     pub fn read_record(&mut self, irs: Option<&str>) -> std::io::Result<Option<String>> {
+        self.read_record_capped(irs, usize::MAX)
+    }
+
+    /// Bounded record reader rejecting records exceeding `max_str_bytes` mid-read with
+    /// `ErrorKind::OutOfMemory` before allocating unbounded record buffers.
+    #[inline(never)]
+    pub fn read_record_capped(
+        &mut self,
+        irs: Option<&str>,
+        max_str_bytes: usize,
+    ) -> std::io::Result<Option<String>> {
         self.last_bad_utf8_byte = None;
+        let oom_err = || {
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "Out of memory during string extend",
+            )
+        };
         // Slurp mode ($/ = undef)
         let Some(sep) = irs else {
             let was_eof = self.eof || self.is_eof_reached;
             let mut all = Vec::new();
             if self.raw_pos < self.raw_buf.len() {
-                all.extend_from_slice(&self.raw_buf[self.raw_pos..]);
+                let rem = &self.raw_buf[self.raw_pos..];
+                if rem.len() > max_str_bytes {
+                    return Err(oom_err());
+                }
+                all.extend_from_slice(rem);
                 self.raw_buf.clear();
                 self.raw_pos = 0;
                 self.raw_is_ascii = false;
@@ -2287,6 +2308,9 @@ impl IoObj {
                 let chunk = self.read_some(65536)?;
                 if chunk.is_empty() {
                     break;
+                }
+                if all.len().saturating_add(chunk.len()) > max_str_bytes {
+                    return Err(oom_err());
                 }
                 all.extend_from_slice(&chunk);
             }
@@ -2318,6 +2342,9 @@ impl IoObj {
                 let avail = &self.raw_buf[self.raw_pos..];
                 if let Some(pos) = memchr::memchr(b'\n', avail) {
                     let take = pos + 1;
+                    if take > max_str_bytes {
+                        return Err(oom_err());
+                    }
                     let is_raw = self.is_raw_layer();
                     let crlf_layer = self.crlf_layer;
                     let s = Self::decode_bytes_slice_parts(
@@ -2326,6 +2353,9 @@ impl IoObj {
                         &mut self.last_bad_utf8_byte,
                         &self.raw_buf[self.raw_pos..self.raw_pos + take],
                     );
+                    if s.len() > max_str_bytes {
+                        return Err(oom_err());
+                    }
                     self.raw_pos += take;
                     if self.raw_pos == self.raw_buf.len() {
                         self.raw_buf.clear();
@@ -2361,6 +2391,9 @@ impl IoObj {
                 if self.raw_pos < self.raw_buf.len() {
                     let avail = &self.raw_buf[self.raw_pos..];
                     if prev_nl && avail[0] == b'\n' {
+                        if out.len().saturating_add(1) > max_str_bytes {
+                            return Err(oom_err());
+                        }
                         out.push(b'\n');
                         self.raw_pos += 1;
                         if self.raw_pos == self.raw_buf.len() {
@@ -2373,6 +2406,9 @@ impl IoObj {
                     if let Some(pos) = memchr::memchr(b'\n', avail) {
                         if pos + 1 < avail.len() {
                             if avail[pos + 1] == b'\n' {
+                                if out.len().saturating_add(pos + 2) > max_str_bytes {
+                                    return Err(oom_err());
+                                }
                                 out.extend_from_slice(&avail[..pos + 2]);
                                 self.raw_pos += pos + 2;
                                 if self.raw_pos == self.raw_buf.len() {
@@ -2382,12 +2418,18 @@ impl IoObj {
                                 }
                                 break;
                             } else {
+                                if out.len().saturating_add(pos + 1) > max_str_bytes {
+                                    return Err(oom_err());
+                                }
                                 out.extend_from_slice(&avail[..pos + 1]);
                                 self.raw_pos += pos + 1;
                                 prev_nl = false;
                                 continue;
                             }
                         } else {
+                            if out.len().saturating_add(avail.len()) > max_str_bytes {
+                                return Err(oom_err());
+                            }
                             out.extend_from_slice(avail);
                             self.raw_buf.clear();
                             self.raw_pos = 0;
@@ -2395,6 +2437,9 @@ impl IoObj {
                             prev_nl = true;
                         }
                     } else {
+                        if out.len().saturating_add(avail.len()) > max_str_bytes {
+                            return Err(oom_err());
+                        }
                         out.extend_from_slice(avail);
                         self.raw_buf.clear();
                         self.raw_pos = 0;
@@ -2428,20 +2473,33 @@ impl IoObj {
             return Ok(Some(self.decode_bytes_vec(out)));
         }
 
-        match self.read_delimited(sep_bytes)? {
+        match self.read_delimited_capped(sep_bytes, max_str_bytes)? {
             None => Ok(None),
             Some(bytes) => Ok(Some(self.decode_bytes_vec(bytes))),
         }
     }
 
     #[inline(never)]
-    fn read_delimited(&mut self, sep: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+    fn read_delimited_capped(
+        &mut self,
+        sep: &[u8],
+        max_str_bytes: usize,
+    ) -> std::io::Result<Option<Vec<u8>>> {
         let mut result = Vec::new();
+        let oom_err = || {
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "Out of memory during string extend",
+            )
+        };
         loop {
             if self.raw_pos < self.raw_buf.len() {
                 let avail = &self.raw_buf[self.raw_pos..];
                 if let Some(pos) = find_subslice(avail, sep) {
                     let take = pos + sep.len();
+                    if result.len().saturating_add(take) > max_str_bytes {
+                        return Err(oom_err());
+                    }
                     result.extend_from_slice(&avail[..take]);
                     self.raw_pos += take;
                     if self.raw_pos == self.raw_buf.len() {
@@ -2451,6 +2509,9 @@ impl IoObj {
                     }
                     self.lineno += 1; self.had_read = true;
                     return Ok(Some(result));
+                }
+                if result.len().saturating_add(avail.len()) > max_str_bytes {
+                    return Err(oom_err());
                 }
                 result.extend_from_slice(avail);
                 self.raw_buf.clear();
