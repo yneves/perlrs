@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T13:19:43.244Z",
-  "seq": 791,
-  "clearances": [],
+  "updatedAt": "2026-12-28T13:21:50.515Z",
+  "seq": 792,
+  "clearances": [
+    {
+      "id": "clr-4630d8a52e74",
+      "flightId": "g139-jump-unwind",
+      "flightName": "g139-jump-unwind",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-28T13:21:50.515Z",
+      "initialAcquiredAtMs": 1798464110515,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-28T13:26:50.515Z",
+      "expiresAtMs": 1798464410515,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
