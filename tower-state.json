@@ -1,37 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T12:04:43.947Z",
-  "seq": 760,
-  "clearances": [
-    {
-      "id": "clr-af59b5e7ad65",
-      "flightId": "land-final-v7-r5-g132-g133",
-      "flightName": "land-final-v7-r5-g132-g133",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/bytecode.rs",
-        "src/compiler.rs",
-        "src/regex_engine.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T12:04:43.947Z",
-      "initialAcquiredAtMs": 1798459483947,
-      "renewCount": 0,
-      "ownerPid": 42086,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T12:09:43.947Z",
-      "expiresAtMs": 1798459783947,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T12:04:55.180Z",
+  "seq": 761,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -1537,6 +1509,24 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-final-v7-r4-g131-g132 landed a3d8c16c touching zones [src/builtins.rs, src/compiler.rs, src/parser.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-aa9f18fb77",
+      "ts": "2026-12-28T12:04:55.180Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v7-r5-g132-g133",
+      "headSha": "5c4e3b7e67e3421ede61c579ed78f1a7a0692f41",
+      "zones": [
+        "src/builtins.rs",
+        "src/bytecode.rs",
+        "src/compiler.rs",
+        "src/regex_engine.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-final-v7-r5-g132-g133 landed 5c4e3b7e touching zones [src/builtins.rs, src/bytecode.rs, src/compiler.rs, src/regex_engine.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
