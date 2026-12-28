@@ -1399,6 +1399,114 @@ impl IoObj {
         }
     }
 
+    /// Inspect the next read chunk on an in-memory handle without allocating.
+    /// Returns `Some((raw_bytes, decoded_utf8_bytes))` for `InMemoryRead` / `InMemoryRw`.
+    pub fn in_memory_peek_read_cost(
+        &self,
+        max_bytes: Option<usize>,
+        is_char_limit: bool,
+        irs: Option<&[u8]>,
+    ) -> Option<(usize, usize)> {
+        let mem_rem: &[u8] = match &self.inner {
+            IoInner::InMemoryRead(c) => {
+                let buf = c.get_ref();
+                let pos = (c.position() as usize).min(buf.len());
+                &buf[pos..]
+            }
+            IoInner::InMemoryRw(c, _) => {
+                let buf = c.get_ref();
+                let pos = (c.position() as usize).min(buf.len());
+                &buf[pos..]
+            }
+            _ => return None,
+        };
+        let buf_rem: &[u8] = if self.raw_pos < self.raw_buf.len() {
+            &self.raw_buf[self.raw_pos..]
+        } else {
+            &[]
+        };
+        let (s1, s2): (&[u8], &[u8]) = if let Some(limit) = max_bytes {
+            let byte_limit = if is_char_limit && self.utf8_layer {
+                limit.saturating_mul(4)
+            } else {
+                limit
+            };
+            let take1 = buf_rem.len().min(byte_limit);
+            let rem_lim = byte_limit - take1;
+            let take2 = mem_rem.len().min(rem_lim);
+            (&buf_rem[..take1], &mem_rem[..take2])
+        } else if let Some(sep) = irs {
+            if sep.len() == 1 {
+                let b = sep[0];
+                if let Some(p) = memchr::memchr(b, buf_rem) {
+                    (&buf_rem[..p + 1], &[])
+                } else if let Some(p) = memchr::memchr(b, mem_rem) {
+                    (buf_rem, &mem_rem[..p + 1])
+                } else {
+                    (buf_rem, mem_rem)
+                }
+            } else if sep.is_empty() {
+                // Paragraph mode: skip leading '\n' bytes before locating terminating "\n\n".
+                let mut skip1 = 0usize;
+                while skip1 < buf_rem.len() && buf_rem[skip1] == b'\n' {
+                    skip1 += 1;
+                }
+                let b1 = &buf_rem[skip1..];
+                let b2 = if b1.is_empty() {
+                    let mut skip2 = 0usize;
+                    while skip2 < mem_rem.len() && mem_rem[skip2] == b'\n' {
+                        skip2 += 1;
+                    }
+                    &mem_rem[skip2..]
+                } else {
+                    mem_rem
+                };
+                if let Some(p) = find_subslice(b1, b"\n\n") {
+                    (&b1[..p + 2], &[])
+                } else if let Some(p) = find_subslice(b2, b"\n\n") {
+                    (b1, &b2[..p + 2])
+                } else {
+                    (b1, b2)
+                }
+            } else if let Some(p) = find_subslice(buf_rem, sep) {
+                (&buf_rem[..p + sep.len()], &[])
+            } else if let Some(p) = find_subslice(mem_rem, sep) {
+                (buf_rem, &mem_rem[..p + sep.len()])
+            } else {
+                (buf_rem, mem_rem)
+            }
+        } else {
+            (buf_rem, mem_rem)
+        };
+        let raw_len = s1.len().saturating_add(s2.len());
+        let decoded_len = if self.utf8_layer {
+            let lossy_len = |slice: &[u8]| -> usize {
+                if slice.is_ascii() {
+                    return slice.len();
+                }
+                let mut total = 0usize;
+                for ch in slice.utf8_chunks() {
+                    total = total.saturating_add(ch.valid().len());
+                    if !ch.invalid().is_empty() {
+                        total = total.saturating_add(3);
+                    }
+                }
+                total
+            };
+            lossy_len(s1).saturating_add(lossy_len(s2))
+        } else {
+            let non_ascii = |slice: &[u8]| -> usize {
+                if slice.is_ascii() {
+                    0
+                } else {
+                    slice.iter().filter(|&&b| b >= 0x80).count()
+                }
+            };
+            raw_len.saturating_add(non_ascii(s1).saturating_add(non_ascii(s2)))
+        };
+        Some((raw_len, decoded_len))
+    }
+
     pub fn write_bytes(&mut self, data: &[u8]) -> std::io::Result<usize> {
         let sysops = self.sysops.clone();
         let policy: &dyn perlrs_sys::sysops::SysOps = match sysops.as_deref() {

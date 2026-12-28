@@ -2624,3 +2624,121 @@ fn final_closure_v2_r3_alt_retry_cache_short_uniprop_eval_ternary_and_lossy_io_g
         );
     }
 }
+
+#[test]
+fn final_closure_v2_r4_stacked_filetest_regex_step_propagation_and_inmem_read_g39_to_g41() {
+    // G41 (P0): Stacked filetest chains enforce expr depth limit cleanly (zero SIGABRT stack overflow)
+    // and eval pre-lex estimator weights `-` so dense `-f` / `a-` evals fail cleanly before lexing.
+    {
+        let code = r#"eval(("-f" x 80000) . "1"); print "OK:", ($@ ? 1 : 0), "\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G41 stacked filetest eval crashed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OK:1\n");
+    }
+    for (label, code) in [
+        ("eval_stacked_filetest_320k", r#"eval(("-f" x 320000) . "1"); die "DONE:$@\n";"#),
+        ("eval_minus_chain_325k", r#"eval(("a-" x 325000) . "a"); die "DONE:$@\n";"#),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G41 {label} bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G41 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G39: Cumulative VM step budget propagates across scalar m//g retry, scalar backtracking,
+    // smartmatch ~~, split, and s///e.
+    for (label, code) in [
+        (
+            "scalar_g_retry_loop",
+            r#"for (1..60000) { my $x = "ab"; while ($x =~ /(?:|\p{L}{20})/g) {} } die "DONE\n";"#,
+        ),
+        (
+            "scalar_g_anchor_retry_loop",
+            r#"for (1..60000) { my $x = "ab"; while ($x =~ /\G(?:|\p{L}{20})/g) {} } die "DONE\n";"#,
+        ),
+        (
+            "scalar_backtrack_loop",
+            r#"my $s = ("a" x 24) . "c"; for (1..500) { $s =~ /(a+)+\1b/; } die "DONE\n";"#,
+        ),
+        (
+            "smartmatch_backtrack_loop",
+            r#"no warnings "experimental::smartmatch"; my $s = ("a" x 24) . "c"; for (1..500) { my $r = $s ~~ /(a+)+\1b/; } die "DONE\n";"#,
+        ),
+        (
+            "split_backtrack_loop",
+            r#"my $s = ("a" x 24) . "c"; for (1..500) { my @x = split /(a+)+\1b/, $s; } die "DONE\n";"#,
+        ),
+        (
+            "subst_eval_backtrack_loop",
+            r#"for (1..500) { my $s = ("a" x 24) . "c"; $s =~ s/(a+)+\1b/ "x" /e; } die "DONE\n";"#,
+        ),
+        (
+            "subst_hot_backtrack_loop",
+            r#"for (1..500) { my $s = ("a" x 24) . "c"; $s =~ s/(a+)+\1b/x/; } die "DONE\n";"#,
+        ),
+        (
+            "test_more_like_backtrack_loop",
+            r#"use Test::More; my $s = ("a" x 24) . "c"; my $r = qr/(a+)+\1b/; for (1..500) { like($s, $r); } die "DONE\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G39 {label} bypassed cumulative step budget");
+        assert!(
+            run.stderr.contains("Execution step limit exceeded"),
+            "G39 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G40: In-memory IO read, sysread, and readline (<$fh> slurp & fixed-record) pre-check budgets
+    // before allocating 2x Latin-1 decoded strings.
+    let setup = r#"my $b = ""; open my $fh, "+>", \$b or die $!; binmode $fh; my $c = "\x80" x (1024*1024); for (1..15) { syswrite($fh, $c); } seek($fh, 0, 0);"#;
+    for (label, tail) in [
+        ("inmem_read_15m_0x80", r#"my $out; read($fh, $out, 15*1024*1024); die "DONE\n";"#),
+        ("inmem_sysread_15m_0x80", r#"my $out; sysread($fh, $out, 15*1024*1024); die "DONE\n";"#),
+        ("inmem_readline_slurp_0x80", r#"local $/; my $out = <$fh>; die "DONE\n";"#),
+        ("inmem_readline_fixed_0x80", r#"local $/ = \(15*1024*1024); my $out = <$fh>; die "DONE\n";"#),
+    ] {
+        let code = format!("{setup} {tail}");
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G40 {label} bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G40 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+    {
+        let para_code = r#"my $p = ""; open my $pfh, "+>", \$p or die $!; binmode $pfh; syswrite($pfh, "\n\n"); my $c = "\x80" x (1024*1024); for (1..15) { syswrite($pfh, $c); } seek($pfh, 0, 0); local $/ = ""; my $out = <$pfh>; die "DONE\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(para_code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G40 paragraph mode bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G40 paragraph mode unexpected stderr={}",
+            run.stderr
+        );
+    }
+}

@@ -192,6 +192,8 @@ pub struct PosTable {
     pub locale_is_utf8: bool,
     /// Cumulative bytes allocated by lazy `Utf8Fallback` / ASCII DFA upgrades during hot matches.
     pub lazy_regex_bytes_added: usize,
+    /// Cumulative Tier-3 backtracking / retry regex steps pending propagation to `Vm::steps_executed`.
+    pub regex_steps_added: u64,
 }
 
 impl Default for PosTable {
@@ -206,6 +208,7 @@ impl Default for PosTable {
             default_match_is_utf8: true,
             locale_is_utf8: false,
             lazy_regex_bytes_added: 0,
+            regex_steps_added: 0,
         }
     }
 }
@@ -3095,6 +3098,7 @@ impl Vm {
             let mut branch_ops = 0usize;
             let mut group_or_rx_ops = 0usize;
             let mut expr_ops = 0usize;
+            let mut minus_ops = 0usize;
             let mut sep_tokens = 0usize;
             let mut prev_ws = true;
             for &b in code.as_bytes() {
@@ -3112,6 +3116,9 @@ impl Vm {
                     prev_ws = false;
                 } else if b == b'/' || b == b'(' || b == b'[' {
                     group_or_rx_ops += 1;
+                    prev_ws = false;
+                } else if b == b'-' {
+                    minus_ops += 1;
                     prev_ws = false;
                 } else if matches!(
                     b,
@@ -3140,6 +3147,7 @@ impl Vm {
                 .saturating_add(branch_ops.saturating_mul(224))
                 .saturating_add(group_or_rx_ops.saturating_mul(128))
                 .saturating_add(expr_ops.saturating_mul(64))
+                .saturating_add(minus_ops.saturating_mul(48))
                 .saturating_add(sep_tokens.saturating_mul(128));
             self.check_heap_budget_add(compile_peak)?;
         }
@@ -3554,11 +3562,26 @@ impl Vm {
     }
 
     #[inline]
-    fn charge_mctx_steps(&mut self, steps_used: usize) -> VmResult<()> {
+    pub fn charge_mctx_steps(&mut self, steps_used: usize) -> VmResult<()> {
         if steps_used != 0 && self.budget.max_steps != u64::MAX {
             self.steps_executed = self.steps_executed.saturating_add(steps_used as u64);
             if self.steps_executed > self.budget.max_steps {
                 return Err("Execution step limit exceeded\n".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn drain_pos_table_regex_steps(&mut self) -> VmResult<()> {
+        let add = self.pos_map.regex_steps_added;
+        if add != 0 {
+            self.pos_map.regex_steps_added = 0;
+            if self.budget.max_steps != u64::MAX {
+                self.steps_executed = self.steps_executed.saturating_add(add);
+                if self.steps_executed > self.budget.max_steps {
+                    return Err("Execution step limit exceeded\n".to_owned());
+                }
             }
         }
         Ok(())
@@ -16681,6 +16704,9 @@ impl Vm {
                     if self.pos_map.lazy_regex_bytes_added != 0 {
                         self.sync_lazy_regex_budget()?;
                     }
+                    if self.pos_map.regex_steps_added != 0 {
+                        self.drain_pos_table_regex_steps()?;
+                    }
                     if let Some(info) = info_opt {
                         self.apply_match_info_val(Some(tv), info);
                     }
@@ -19915,6 +19941,7 @@ impl Vm {
         if mctx.fallback_bytes_added != 0 {
             self.sync_lazy_regex_budget()?;
         }
+        self.charge_mctx_steps(mctx.budget.steps_used)?;
         if count == 0 {
             return Ok((text.to_owned(), 0, any_repl_tainted));
         }
@@ -26013,6 +26040,9 @@ impl Vm {
             if self.pos_map.lazy_regex_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
+            if self.pos_map.regex_steps_added != 0 {
+                self.drain_pos_table_regex_steps()?;
+            }
             if matched {
                 self.last_successful_regex = Some(Rc::clone(&rx));
                 self.maybe_set_unnamed_verb_regmark(&rx);
@@ -26217,6 +26247,36 @@ impl Vm {
                 if ctx == Context::List {
                     let mut lines = Vec::new();
                     loop {
+                        if let Some(nb) = fixed_bytes {
+                            if let Err(e) = self.check_str_budget(nb) {
+                                for lv in lines {
+                                    self.heap.release(lv);
+                                }
+                                return Err(e);
+                            }
+                        }
+                        let inmem_cost = self.heap.get(io_id).and_then(|o| match o {
+                            HeapObj::Io(io) => {
+                                io.in_memory_peek_read_cost(fixed_bytes, true, irs.as_deref().map(|s| s.as_bytes()))
+                            }
+                            _ => None,
+                        });
+                        if let Some((raw_len, dec_len)) = inmem_cost {
+                            let alloc_need = if dec_len == raw_len {
+                                raw_len
+                            } else {
+                                raw_len.saturating_add(dec_len)
+                            };
+                            if let Err(e) = self
+                                .check_str_budget(dec_len)
+                                .and_then(|()| self.check_heap_budget_add(alloc_need))
+                            {
+                                for lv in lines {
+                                    self.heap.release(lv);
+                                }
+                                return Err(e);
+                            }
+                        }
                         let (next_res, bad_utf8, lineno) = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
                             let r = if let Some(nb) = fixed_bytes {
                                 io.read_n_bytes(nb)
@@ -26232,6 +26292,16 @@ impl Vm {
                         }
                         match next_res {
                             Ok(Some(l)) => {
+                                if let Err(e) = self
+                                    .check_str_budget(l.len())
+                                    .and_then(|()| self.check_heap_budget_add(l.capacity()))
+                                {
+                                    drop(l);
+                                    for lv in lines {
+                                        self.heap.release(lv);
+                                    }
+                                    return Err(e);
+                                }
                                 let mut lv = self.heap.alloc_str(l);
                                 if self.taint_mode != 0 {
                                     let tlv = self.taint_value(lv);
@@ -26264,6 +26334,23 @@ impl Vm {
                     self.last_read_is_chunk = is_chunk;
                     self.last_read_fh_weak = None;
                     self.record_last_fh_from_arg(fh);
+                    if let Some(nb) = fixed_bytes {
+                        self.check_str_budget(nb)?;
+                    }
+                    if let Some((raw_len, dec_len)) = self.heap.get(io_id).and_then(|o| match o {
+                        HeapObj::Io(io) => {
+                            io.in_memory_peek_read_cost(fixed_bytes, true, irs.as_deref().map(|s| s.as_bytes()))
+                        }
+                        _ => None,
+                    }) {
+                        self.check_str_budget(dec_len)?;
+                        let alloc_need = if dec_len == raw_len {
+                            raw_len
+                        } else {
+                            raw_len.saturating_add(dec_len)
+                        };
+                        self.check_heap_budget_add(alloc_need)?;
+                    }
                     let (next_res, lineno, bad_utf8) = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
                         let l = if let Some(nb) = fixed_bytes {
                             io.read_n_bytes(nb)
@@ -26278,7 +26365,12 @@ impl Vm {
                         self.emit_bad_utf8_read_warning(bad_b, &fh_label, is_chunk, lineno)?;
                     }
                     let next = match next_res {
-                        Ok(v) => v,
+                        Ok(Some(l)) => {
+                            self.check_str_budget(l.len())?;
+                            self.check_heap_budget_add(l.capacity())?;
+                            Some(l)
+                        }
+                        Ok(None) => None,
                         Err(e) => {
                             let eno = e.raw_os_error().unwrap_or(21);
                             let did = self.heap.alloc(HeapObj::DualVar(Box::new(crate::gc::DualVarData {
@@ -30070,6 +30162,7 @@ impl Vm {
         if mctx.fallback_bytes_added != 0 {
             self.sync_lazy_regex_budget()?;
         }
+        self.charge_mctx_steps(mctx.budget.steps_used)?;
         Ok(hit)
     }
 
@@ -41546,6 +41639,11 @@ impl Vm {
                 self.pos_map.zero_width = None;
             }
         }
+        let steps_before = if is_global_scalar {
+            self.pos_map.g_budget.steps_used
+        } else {
+            0
+        };
         let mut mctx = if is_global_scalar {
             self.make_match_context()
                 .with_budget(std::mem::take(&mut self.pos_map.g_budget))
@@ -41639,12 +41737,14 @@ impl Vm {
             Vec::new()
         };
         hook.finish(any_match, last_reg_val_id);
+        let steps_delta = mctx.budget.steps_used.saturating_sub(steps_before);
         if is_global_scalar {
             self.pos_map.g_budget = mctx.budget;
             if !any_match && !rx.flags.keep_pos {
                 self.pos_map.g_budget.reset();
             }
         }
+        self.charge_mctx_steps(steps_delta)?;
         self.drain_regex_match_warnings()?;
         if is_global_list {
             for old in self.list_buf.drain(..) {
@@ -42073,6 +42173,7 @@ impl Vm {
         }
         self.heap.release(key_val);
         self.heap.release(tie_obj);
+        self.charge_mctx_steps(mctx.budget.steps_used)?;
         if let Some(e) = err {
             return Err(e);
         }
@@ -42256,6 +42357,7 @@ impl Vm {
             return Err(e);
         }
         hook.finish(count > 0, last_reg_val_id);
+        self.charge_mctx_steps(mctx.budget.steps_used)?;
         if count == 0 {
             return Ok((text.to_owned(), 0));
         }
@@ -42394,6 +42496,7 @@ impl Vm {
         if mctx.fallback_bytes_added != 0 {
             self.sync_lazy_regex_budget()?;
         }
+        self.charge_mctx_steps(mctx.budget.steps_used)?;
         if count == 0 {
             return Ok((text.to_owned(), 0, any_repl_tainted));
         }
@@ -42481,6 +42584,7 @@ impl Vm {
             return Err(e);
         }
         hook.finish(any_match, last_reg_val_id);
+        self.charge_mctx_steps(mctx.budget.steps_used)?;
         self.drain_regex_match_warnings()?;
         if field_start <= text.len() {
             parts.push(Some(text[field_start..].to_owned()));

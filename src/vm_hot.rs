@@ -2244,6 +2244,11 @@ impl VmHotExt for Vm {
                                         bytes_capture_locs,
                                         vm_ext_state,
                                     ) {
+                                        if pos_map.regex_steps_added != 0 {
+                                            local_steps =
+                                                local_steps.saturating_add(pos_map.regex_steps_added);
+                                            pos_map.regex_steps_added = 0;
+                                        }
                                         let slot = &mut regs[dst as usize];
                                         let old = *slot;
                                         *slot = res;
@@ -2309,6 +2314,11 @@ impl VmHotExt for Vm {
                                 bytes_capture_locs,
                                 vm_ext_state,
                             ) {
+                                if pos_map.regex_steps_added != 0 {
+                                    local_steps =
+                                        local_steps.saturating_add(pos_map.regex_steps_added);
+                                    pos_map.regex_steps_added = 0;
+                                }
                                 let slot = &mut regs[dst as usize];
                                 let old = *slot;
                                 *slot = res;
@@ -3163,10 +3173,11 @@ impl VmHotExt for Vm {
                             if !vm_uses_match_vars && pos_map.is_empty() && !has_overloads =>
                         {
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
-                                if fast_subst_regex_op(
+                                let handled = fast_subst_regex_op(
                                     rx,
                                     regs,
                                     heap,
+                                    pos_map,
                                     last_captures,
                                     dst,
                                     target_out,
@@ -3175,7 +3186,13 @@ impl VmHotExt for Vm {
                                     negated,
                                     non_destructive,
                                     max_str_bytes,
-                                ) {
+                                );
+                                if pos_map.regex_steps_added != 0 {
+                                    local_steps =
+                                        local_steps.saturating_add(pos_map.regex_steps_added);
+                                    pos_map.regex_steps_added = 0;
+                                }
+                                if handled {
                                     continue;
                                 }
                             }
@@ -11408,7 +11425,16 @@ fn fast_match_regex_op(
                         return Some(if m ^ negated { Value::ONE } else { Value::FALSE });
                     }
                 }
-                if let Some(m) = rx.find_from_ascii(s, 0, Some(is_ascii)) {
+                let mut mctx = crate::regex_engine::MatchContext::new()
+                    .with_utf8(pos_map.default_match_is_utf8)
+                    .with_locale_utf8(pos_map.locale_is_utf8);
+                let m_opt = rx.find_from_ascii_with_ctx(s, 0, Some(is_ascii), &mut mctx);
+                if mctx.budget.steps_used != 0 {
+                    pos_map.regex_steps_added = pos_map
+                        .regex_steps_added
+                        .saturating_add(mctx.budget.steps_used as u64);
+                }
+                if let Some(m) = m_opt {
                     let nc = m.captures.len();
                     if nc > 0 {
                         last_captures.set_len(nc);
@@ -11436,6 +11462,7 @@ fn fast_subst_regex_op(
     rx: &CompiledRegex,
     regs: &mut [Value],
     heap: &mut Heap,
+    pos_map: &mut PosTable,
     last_captures: &mut CaptureBuf,
     dst: Reg,
     target_out: Reg,
@@ -11498,9 +11525,25 @@ fn fast_subst_regex_op(
     if rx.flags.global && rx.pattern.contains('|') {
         return false;
     }
-    let Ok((new_text_opt, count, _)) =
-        exec_subst_pure(rx, text_ref, repl_ref, false, last_captures, max_str_bytes)
-    else {
+    let mut mctx = crate::regex_engine::MatchContext::new()
+        .with_utf8(pos_map.default_match_is_utf8)
+        .with_locale_utf8(pos_map.locale_is_utf8);
+    let res = exec_subst_pure_ctx(
+        rx,
+        text_ref,
+        repl_ref,
+        false,
+        last_captures,
+        None,
+        &mut mctx,
+        max_str_bytes,
+    );
+    if mctx.budget.steps_used != 0 {
+        pos_map.regex_steps_added = pos_map
+            .regex_steps_added
+            .saturating_add(mctx.budget.steps_used as u64);
+    }
+    let Ok((new_text_opt, count, _)) = res else {
         return false;
     };
     let tv = if let Some(new_text) = new_text_opt {
@@ -12806,6 +12849,7 @@ fn exec_match_scalar_borrowed_hot_inner(
         let m_opt = if pos_map.g_budget.is_exhausted() {
             None
         } else {
+            let steps_before = pos_map.g_budget.steps_used;
             let mut mctx = crate::regex_engine::MatchContext::new()
                 .with_utf8(pos_map.default_match_is_utf8)
                 .with_locale_utf8(pos_map.locale_is_utf8)
@@ -12817,7 +12861,13 @@ fn exec_match_scalar_borrowed_hot_inner(
                 known_ascii,
                 &mut mctx,
             );
+            let steps_delta = mctx.budget.steps_used.saturating_sub(steps_before);
             pos_map.g_budget = mctx.budget;
+            if steps_delta != 0 {
+                pos_map.regex_steps_added = pos_map
+                    .regex_steps_added
+                    .saturating_add(steps_delta as u64);
+            }
             if mctx.fallback_bytes_added != 0 {
                 pos_map.lazy_regex_bytes_added = pos_map
                     .lazy_regex_bytes_added
@@ -13393,6 +13443,7 @@ fn exec_match_scalar_borrowed_hot_inner(
         let m_opt = if pos_map.g_budget.is_exhausted() {
             None
         } else {
+            let steps_before = pos_map.g_budget.steps_used;
             let mut mctx = crate::regex_engine::MatchContext::new()
                 .with_utf8(pos_map.default_match_is_utf8)
                 .with_locale_utf8(pos_map.locale_is_utf8)
@@ -13402,7 +13453,13 @@ fn exec_match_scalar_borrowed_hot_inner(
             } else {
                 rx.find_from_ascii_with_ctx(text, start, known_ascii, &mut mctx)
             };
+            let steps_delta = mctx.budget.steps_used.saturating_sub(steps_before);
             pos_map.g_budget = mctx.budget;
+            if steps_delta != 0 {
+                pos_map.regex_steps_added = pos_map
+                    .regex_steps_added
+                    .saturating_add(steps_delta as u64);
+            }
             if mctx.fallback_bytes_added != 0 {
                 pos_map.lazy_regex_bytes_added = pos_map
                     .lazy_regex_bytes_added
@@ -13431,12 +13488,19 @@ fn exec_match_scalar_borrowed_hot_inner(
                 let m_opt = if pos_map.g_budget.is_exhausted() {
                     None
                 } else {
+                    let steps_before = pos_map.g_budget.steps_used;
                     let mut mctx = crate::regex_engine::MatchContext::new()
                         .with_utf8(pos_map.default_match_is_utf8)
                         .with_locale_utf8(pos_map.locale_is_utf8)
                         .with_budget(std::mem::take(&mut pos_map.g_budget));
                     let res = crate::vm::find_nonempty_at_cold_ctx(rx, text, start, &mut mctx);
+                    let steps_delta = mctx.budget.steps_used.saturating_sub(steps_before);
                     pos_map.g_budget = mctx.budget;
+                    if steps_delta != 0 {
+                        pos_map.regex_steps_added = pos_map
+                            .regex_steps_added
+                            .saturating_add(steps_delta as u64);
+                    }
                     if mctx.fallback_bytes_added != 0 {
                         pos_map.lazy_regex_bytes_added = pos_map
                             .lazy_regex_bytes_added

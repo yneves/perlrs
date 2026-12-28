@@ -5521,11 +5521,25 @@ fn tm_like(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
             Some(HeapObj::Regex(r)) => r.clone(),
             _ => unreachable!(),
         };
-        rx.find_from(&got, 0).is_some()
+        let mut mctx = vm.make_match_context();
+        let ok = rx.find_from_with_ctx(&got, 0, &mut mctx).is_some();
+        if mctx.fallback_bytes_added != 0 {
+            vm.sync_lazy_regex_budget()?;
+        }
+        vm.charge_mctx_steps(mctx.budget.steps_used)?;
+        ok
     } else {
         let pat = rx_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
         match vm.get_or_compile_regex_cached(&pat, crate::regex_engine::RegexFlags::default()) {
-            Ok(r) => r.find_from(&got, 0).is_some(),
+            Ok(r) => {
+                let mut mctx = vm.make_match_context();
+                let ok = r.find_from_with_ctx(&got, 0, &mut mctx).is_some();
+                if mctx.fallback_bytes_added != 0 {
+                    vm.sync_lazy_regex_budget()?;
+                }
+                vm.charge_mctx_steps(mctx.budget.steps_used)?;
+                ok
+            }
             Err(e) if Vm::is_fatal_budget_err(&e) => return Err(e),
             Err(_) => false,
         }
@@ -5542,11 +5556,25 @@ fn tm_unlike(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
             Some(HeapObj::Regex(r)) => r.clone(),
             _ => unreachable!(),
         };
-        rx.find_from(&got, 0).is_some()
+        let mut mctx = vm.make_match_context();
+        let ok = rx.find_from_with_ctx(&got, 0, &mut mctx).is_some();
+        if mctx.fallback_bytes_added != 0 {
+            vm.sync_lazy_regex_budget()?;
+        }
+        vm.charge_mctx_steps(mctx.budget.steps_used)?;
+        ok
     } else {
         let pat = rx_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
         match vm.get_or_compile_regex_cached(&pat, crate::regex_engine::RegexFlags::default()) {
-            Ok(r) => r.find_from(&got, 0).is_some(),
+            Ok(r) => {
+                let mut mctx = vm.make_match_context();
+                let ok = r.find_from_with_ctx(&got, 0, &mut mctx).is_some();
+                if mctx.fallback_bytes_added != 0 {
+                    vm.sync_lazy_regex_budget()?;
+                }
+                vm.charge_mctx_steps(mctx.budget.steps_used)?;
+                ok
+            }
             Err(e) if Vm::is_fatal_budget_err(&e) => return Err(e),
             Err(_) => false,
         }

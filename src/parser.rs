@@ -5498,6 +5498,9 @@ impl<'a> Parser<'a> {
                 }
                 let mut stacked = vec![flag];
                 while let TokenKind::FileTest(next_flag) = self.peek().kind {
+                    if self.expr_depth + stacked.len() >= 200 {
+                        return Err(self.expr_depth_overflow_err());
+                    }
                     self.bump();
                     stacked.push(next_flag);
                 }

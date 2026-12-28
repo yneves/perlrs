@@ -70,7 +70,10 @@ pub fn raw_bytes_to_perl_str(bytes: &[u8]) -> String {
         // SAFETY: All bytes are valid 7-bit ASCII (hence valid UTF-8).
         return unsafe { String::from_utf8_unchecked(bytes.to_vec()) };
     }
-    let mut out = String::with_capacity(bytes.len() + (bytes.len() >> 2));
+    let exact_len = bytes
+        .len()
+        .saturating_add(bytes.iter().filter(|&&b| b >= 0x80).count());
+    let mut out = String::with_capacity(exact_len);
     for &b in bytes {
         out.push(b as char);
     }
@@ -2073,11 +2076,24 @@ fn call_builtin_rest(
                 set_os_errno(vm, 9);
                 return Ok(Value::UNDEF);
             };
-            let is_utf8 = if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
-                io.utf8_layer
+            let (is_utf8, inmem_cost) = if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+                (io.utf8_layer, io.in_memory_peek_read_cost(Some(len), true, None))
             } else {
                 return Ok(Value::UNDEF);
             };
+            if len > 0 {
+                if let Some((raw_len, dec_len)) = inmem_cost {
+                    vm.check_str_budget(dec_len)?;
+                    let alloc_need = if dec_len == raw_len {
+                        raw_len
+                    } else {
+                        raw_len.saturating_add(dec_len)
+                    };
+                    vm.check_heap_budget_add(alloc_need)?;
+                } else {
+                    vm.check_heap_budget_add(len)?;
+                }
+            }
             let (text, n, valid_utf8) = if len == 0 {
                 (String::new(), 0, true)
             } else if is_utf8 {
@@ -2088,6 +2104,8 @@ fn call_builtin_rest(
                 };
                 match res {
                     Ok(Some((s, all_valid))) => {
+                        vm.check_str_budget(s.len())?;
+                        vm.check_heap_budget_add(s.capacity())?;
                         let chars = s.chars().count();
                         (s, chars, all_valid)
                     }
@@ -2114,9 +2132,16 @@ fn call_builtin_rest(
                 };
                 let n = bytes.len();
                 let t = if bytes.is_ascii() {
+                    vm.check_str_budget(bytes.len())?;
+                    vm.check_heap_budget_add(bytes.capacity())?;
                     // SAFETY: all bytes are ASCII (valid UTF-8)
                     unsafe { String::from_utf8_unchecked(bytes) }
                 } else {
+                    let dec_len = bytes
+                        .len()
+                        .saturating_add(bytes.iter().filter(|&&b| b >= 0x80).count());
+                    vm.check_str_budget(dec_len)?;
+                    vm.check_heap_budget_add(bytes.capacity().saturating_add(dec_len))?;
                     raw_bytes_to_perl_str(&bytes)
                 };
                 (t, n, true)
@@ -3864,6 +3889,7 @@ fn call_builtin_rest(
                             if mctx.fallback_bytes_added != 0 {
                                 vm.sync_lazy_regex_budget()?;
                             }
+                            vm.charge_mctx_steps(mctx.budget.steps_used)?;
                             out
                         } else {
                             let mut mctx = vm.make_match_context();
@@ -3871,6 +3897,7 @@ fn call_builtin_rest(
                             if mctx.fallback_bytes_added != 0 {
                                 vm.sync_lazy_regex_budget()?;
                             }
+                            vm.charge_mctx_steps(mctx.budget.steps_used)?;
                             out
                         }
                     } else {
@@ -3942,6 +3969,7 @@ fn call_builtin_rest(
                                 if mctx.fallback_bytes_added != 0 {
                                     vm.sync_lazy_regex_budget()?;
                                 }
+                                vm.charge_mctx_steps(mctx.budget.steps_used)?;
                                 out
                             }
                         }
@@ -7044,6 +7072,22 @@ fn builtin_sysread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 9);
         return Ok(Value::UNDEF);
     };
+    if len > 0 {
+        let scratch_grow = len.saturating_sub(vm.sysread_buf.capacity());
+        if let Some((_raw_len, dec_len)) = vm
+            .heap
+            .get(io_id)
+            .and_then(|o| match o {
+                HeapObj::Io(io) => io.in_memory_peek_read_cost(Some(len), false, None),
+                _ => None,
+            })
+        {
+            vm.check_str_budget(dec_len)?;
+            vm.check_heap_budget_add(scratch_grow.saturating_add(dec_len))?;
+        } else if scratch_grow > 0 {
+            vm.check_heap_budget_add(scratch_grow)?;
+        }
+    }
     let mut scratch = std::mem::take(&mut vm.sysread_buf);
     if scratch.len() < len {
         let add = len - scratch.len();
@@ -7087,12 +7131,43 @@ fn builtin_sysread(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
         cur_bytes.truncate(start);
         cur_bytes.extend_from_slice(&scratch[..n]);
+        let dec_len = cur_bytes
+            .len()
+            .saturating_add(cur_bytes.iter().filter(|&&b| b >= 0x80).count());
+        if let Err(e) = vm
+            .check_str_budget(dec_len)
+            .and_then(|()| vm.check_heap_budget_add(dec_len))
+        {
+            if scratch.capacity() <= 65536 {
+                vm.sysread_buf = scratch;
+            }
+            return Err(e);
+        }
         vm.heap.alloc_str(raw_bytes_to_perl_str(&cur_bytes))
     } else if scratch[..n].is_ascii() {
+        if let Err(e) = vm
+            .check_str_budget(n)
+            .and_then(|()| vm.check_heap_budget_add(n))
+        {
+            if scratch.capacity() <= 65536 {
+                vm.sysread_buf = scratch;
+            }
+            return Err(e);
+        }
         // SAFETY: All `n` bytes are ASCII (valid UTF-8); allocate exact `n` bytes directly.
         let st = unsafe { std::str::from_utf8_unchecked(&scratch[..n]) };
         vm.heap.alloc_str_val(st)
     } else {
+        let dec_len = n.saturating_add(scratch[..n].iter().filter(|&&b| b >= 0x80).count());
+        if let Err(e) = vm
+            .check_str_budget(dec_len)
+            .and_then(|()| vm.check_heap_budget_add(dec_len))
+        {
+            if scratch.capacity() <= 65536 {
+                vm.sysread_buf = scratch;
+            }
+            return Err(e);
+        }
         vm.heap.alloc_str(raw_bytes_to_perl_str(&scratch[..n]))
     };
     if scratch.capacity() <= 65536 {
