@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T14:49:07.264Z",
-  "seq": 820,
-  "clearances": [],
+  "updatedAt": "2026-12-28T14:49:23.538Z",
+  "seq": 821,
+  "clearances": [
+    {
+      "id": "clr-09dfa89a4928",
+      "flightId": "v8-r4-hotattr",
+      "flightName": "v8-r4-hotattr",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-28T14:49:23.538Z",
+      "initialAcquiredAtMs": 1798469363538,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-28T14:54:23.538Z",
+      "expiresAtMs": 1798469663538,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
