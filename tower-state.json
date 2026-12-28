@@ -1,37 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T11:38:52.902Z",
-  "seq": 750,
-  "clearances": [
-    {
-      "id": "clr-2fbcbab5e028",
-      "flightId": "land-final-v7-r4-g131-g132",
-      "flightName": "land-final-v7-r4-g131-g132",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T11:38:52.902Z",
-      "initialAcquiredAtMs": 1798457932902,
-      "renewCount": 0,
-      "ownerPid": 8249,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T11:43:52.902Z",
-      "expiresAtMs": 1798458232902,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T11:39:03.898Z",
+  "seq": 751,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -1519,6 +1491,24 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-final-v7-r3-g129-g130 landed 95fd2939 touching zones [src/stdlib.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-89484b0ffa",
+      "ts": "2026-12-28T11:39:03.898Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v7-r4-g131-g132",
+      "headSha": "a3d8c16c1fbf858c9677edf62cda52f1cae255b4",
+      "zones": [
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/regex_engine.rs",
+        "src/regex_vm.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-final-v7-r4-g131-g132 landed a3d8c16c touching zones [src/builtins.rs, src/compiler.rs, src/parser.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
