@@ -4848,3 +4848,135 @@ print "G98=", join(":", map { tainted($_)?1:0 } @vs), "\n";
         assert_eq!(run.stdout, "G98=1:1:1:1:1:1:1:1:1\n");
     }
 }
+
+/// Final closure (v5 R4, G99-G103): iterative worklist deep container taint propagation,
+/// `use if` / `Test::More::{require_ok,use_ok}` taint enforcement, `threads::shared` taint
+/// persistence, `localtime`/`gmtime` taint propagation, and `stat`/`lstat`/filetest/`rand`/
+/// lookup builtins/`utf8::upgrade` taint parity:
+#[test]
+fn final_closure_v5_r4_taint_deep_worklist_if_testmore_shared_time_stat_filetest_rand_lookup_utf8_g99_to_g103() {
+    let run_t = |code: &str| {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = 1;
+        execute_captured_with_config(cfg, b"", Some(65536))
+    };
+
+    // G99: 20-deep nested JSON decode/encode and Data::Dumper taint propagation (no depth-32 cutoff)
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+use JSON::PP qw(encode_json decode_json);
+use Data::Dumper;
+my $T = substr($ENV{PATH}, 0, 0);
+my $j = ('[' x 20) . '"/bin/echo"' . (']' x 20) . $T;
+my $d = decode_json($j);
+my $cur = $d;
+for (1..20) { $cur = $cur->[0]; }
+my $nested = "/bin/echo" . $T;
+for (1..20) { $nested = [$nested]; }
+my $ej = encode_json($nested);
+my $dm = Dumper($nested);
+print "G99=", join(":", map { tainted($_)?1:0 } ($cur, $ej, $dm)), "\n";
+"#;
+        let run = run_t(code);
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "G99=1:1:1\n");
+    }
+    for code in [
+        r#"use Data::Dumper; my $T=substr($ENV{PATH},0,0); my $x="PWNED".$T; for (1..20) { $x=[$x]; } eval Dumper($x); print "BYPASSED";"#,
+        r#"use JSON::PP qw(decode_json); my $T=substr($ENV{PATH},0,0); $ENV{PATH}="/bin"; my $d=decode_json(('[' x 20).'"/bin/echo"'.(']' x 20).$T); for (1..20) { $d=$d->[0]; } system($d, "PWNED"); print "BYPASSED";"#,
+    ] {
+        let run = run_t(code);
+        assert_ne!(run.exit_code, 0, "G99 bypassed: stderr={}", run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in "), "stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G100: `use if`, `Test::More::require_ok`, and `Test::More::use_ok` reject tainted module names
+    for code in [
+        r#"BEGIN { our $t = substr($ENV{PATH},0,0); } use if 1, 'Carp'.$t; print "BYPASSED";"#,
+        r#"use Test::More; my $t = substr($ENV{PATH},0,0); require_ok('Carp'.$t); print "BYPASSED";"#,
+        r#"use Test::More; my $t = substr($ENV{PATH},0,0); use_ok('Carp'.$t); print "BYPASSED";"#,
+    ] {
+        let run = run_t(code);
+        assert_ne!(run.exit_code, 0, "G100 bypassed: stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in "), "stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G101: `threads::shared` preserves taint across `:shared` and `share()` scalars/arrays/hashes
+    {
+        let code = r#"
+use threads;
+use threads::shared;
+use Scalar::Util qw(tainted);
+my $t = substr($ENV{PATH}, 0, 0);
+my $x :shared = "/bin/echo" . $t;
+my $y; share($y); $y = "/bin/echo" . $t;
+my @a :shared; $a[0] = "/bin/echo" . $t;
+my %h :shared; $h{k} = "/bin/echo" . $t;
+print "G101=", join(":", map { tainted($_)?1:0 } ($x, $y, $a[0], $h{k})), "\n";
+"#;
+        let run = run_t(code);
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "G101=1:1:1:1\n");
+    }
+
+    // G102: `localtime` and `gmtime` propagate taint in scalar and list contexts
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+my $t = substr($ENV{PATH}, 0, 0);
+my $ls = localtime("0" . $t);
+my $gs = gmtime("0" . $t);
+my @la = localtime("0" . $t);
+my @ga = gmtime("0" . $t);
+print "G102=", join(":", map { tainted($_)?1:0 } ($ls, $gs, $la[0], $ga[0])), "\n";
+"#;
+        let run = run_t(code);
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "G102=1:1:1:1\n");
+    }
+
+    // G103: stat/lstat, Op::FileTest, rand/srand, lookup builtins, and utf8::upgrade taint parity
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+my $t = substr($ENV{PATH}, 0, 0);
+my @st = stat("/etc/hosts" . $t);
+my @lst = lstat("/etc/hosts" . $t);
+my $ft = -s ("/etc/hosts" . $t);
+my $rn = rand("1" . $t);
+my $sr = srand("1" . $t);
+my $pw_s = getpwnam("root" . $t);
+my @pw_l = getpwuid("0" . $t);
+my $pr = getprotobyname("tcp" . $t);
+my $u = "hi" . $t;
+my $ul = utf8::upgrade($u);
+print "G103=", join(":", map { defined $_ ? (tainted($_)?1:0) : 1 } ($st[0], $lst[0], $ft, $rn, $sr, $pw_s, $pw_l[0], $pr, $ul)), "\n";
+"#;
+        let run = run_t(code);
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "G103=1:1:1:1:1:1:1:1:1\n");
+    }
+
+    // die/$@ and $SIG{__DIE__}/$SIG{__WARN__} taint preservation
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+my $t = substr($ENV{PATH}, 0, 0);
+my ($die_sig, $warn_sig) = (0, 0);
+{
+    local $SIG{__DIE__} = sub { $die_sig = tainted($_[0]) ? 1 : 0; };
+    local $SIG{__WARN__} = sub { $warn_sig = tainted($_[0]) ? 1 : 0; };
+    warn "w\n" . $t;
+    eval { die "/bin/echo\n" . $t };
+}
+my $e = $@;
+print "DIE=", (tainted($e)?1:0), ":", $die_sig, ":", $warn_sig, "\n";
+"#;
+        let run = run_t(code);
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "DIE=1:1:1\n");
+    }
+}

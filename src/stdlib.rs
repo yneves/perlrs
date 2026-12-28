@@ -708,6 +708,7 @@ fn load_module_slow(
             }
             "if" => {
                 if import_args.len() >= 2 && import_args[0].is_truthy(&vm.heap) {
+                    vm.require_untainted(import_args[1], "dependency in require")?;
                     let target = import_args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
                     let rest = if import_args.len() > 2 {
                         Some(import_args[2..].to_vec())
@@ -7620,23 +7621,37 @@ fn tm_isa_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 }
 
 fn tm_require_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if let Some(&a0) = args.first() {
+        vm.require_untainted(a0, "dependency in eval")?;
+    }
     let m = args
         .first()
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_default();
     let caller = vm.caller_package();
-    let ok = load_module(vm, &m, false, None, caller).is_ok();
+    let ok = match load_module(vm, &m, false, None, caller) {
+        Ok(()) => true,
+        Err(e) if e.starts_with("Insecure ") => return Err(e),
+        Err(_) => false,
+    };
     tm_emit(vm, ok, &format!("require '{}'", m))
 }
 
 fn tm_use_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if let Some(&a0) = args.first() {
+        vm.require_untainted(a0, "dependency in eval")?;
+    }
     let m = args
         .first()
         .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
         .unwrap_or_default();
     let caller = vm.caller_package();
     let imp = if args.len() > 1 { Some(args[1..].to_vec()) } else { None };
-    let ok = load_module(vm, &m, false, imp, caller).is_ok();
+    let ok = match load_module(vm, &m, false, imp, caller) {
+        Ok(()) => true,
+        Err(e) if e.starts_with("Insecure ") => return Err(e),
+        Err(_) => false,
+    };
     tm_emit(vm, ok, &format!("use '{}'", m))
 }
 
@@ -11708,9 +11723,9 @@ type SharedId = u64;
 #[derive(Clone, Debug)]
 enum SharedVal {
     Undef,
-    Int(i64),
-    Float(f64),
-    Str { text: String, utf8: bool },
+    Int { val: i64, tainted: bool },
+    Float { val: f64, tainted: bool },
+    Str { text: String, utf8: bool, tainted: bool },
     Ref(SharedId),
 }
 
@@ -12279,28 +12294,31 @@ fn value_to_shared_val(vm: &Vm, v: Value) -> VmResult<SharedVal> {
         }
         return Err(vm.err_at_cur("Invalid value for shared scalar"));
     }
+    let tainted = vm.taint_mode != 0 && vm.is_tainted(v);
     if let Some(i) = v.as_inline_int() {
-        return Ok(SharedVal::Int(i));
+        return Ok(SharedVal::Int { val: i, tainted });
     }
     if let Some(f) = v.as_float() {
-        return Ok(SharedVal::Float(f));
+        return Ok(SharedVal::Float { val: f, tainted });
     }
     if let Some(id) = v.as_heap() {
         match vm.heap.get(id) {
             Some(HeapObj::BigInt(n)) => {
                 let n = n.get();
                 if let Ok(i) = i64::try_from(n) {
-                    return Ok(SharedVal::Int(i));
+                    return Ok(SharedVal::Int { val: i, tainted });
                 }
                 return Ok(SharedVal::Str {
                     text: n.to_string(),
                     utf8: false,
+                    tainted,
                 });
             }
             Some(HeapObj::Str(s)) => {
                 return Ok(SharedVal::Str {
                     text: s.clone(),
                     utf8: is_utf8_flagged(vm, v),
+                    tainted,
                 });
             }
             Some(HeapObj::Ref(_) | HeapObj::WeakRef(_, _) | HeapObj::Closure { .. } | HeapObj::Glob(_) | HeapObj::Regex(_) | HeapObj::Io(_)) => {
@@ -12313,6 +12331,7 @@ fn value_to_shared_val(vm: &Vm, v: Value) -> VmResult<SharedVal> {
     Ok(SharedVal::Str {
         text: s,
         utf8: is_utf8_flagged(vm, v),
+        tainted,
     })
 }
 
@@ -12321,14 +12340,44 @@ fn value_to_shared_val(vm: &Vm, v: Value) -> VmResult<SharedVal> {
 fn shared_val_to_value(vm: &mut Vm, sv: &SharedVal) -> Value {
     match sv {
         SharedVal::Undef => Value::UNDEF,
-        SharedVal::Int(i) => Value::from_i64(*i, &mut vm.heap),
-        SharedVal::Float(f) => Value::from_f64(*f),
-        SharedVal::Str { text, utf8 } => {
+        SharedVal::Int { val, tainted } => {
+            let v = Value::from_i64(*val, &mut vm.heap);
+            if *tainted && vm.taint_mode != 0 {
+                let tv = vm.taint_value(v);
+                if v.is_heap() {
+                    vm.heap.release(v);
+                }
+                tv
+            } else {
+                v
+            }
+        }
+        SharedVal::Float { val, tainted } => {
+            let v = Value::from_f64(*val);
+            if *tainted && vm.taint_mode != 0 {
+                let tv = vm.taint_value(v);
+                if v.is_heap() {
+                    vm.heap.release(v);
+                }
+                tv
+            } else {
+                v
+            }
+        }
+        SharedVal::Str { text, utf8, tainted } => {
             let v = vm.heap.alloc_str(text.clone());
             if *utf8 {
                 mark_utf8_str_val(vm, v);
             }
-            v
+            if *tainted && vm.taint_mode != 0 {
+                let tv = vm.taint_value(v);
+                if v.is_heap() {
+                    vm.heap.release(v);
+                }
+                tv
+            } else {
+                v
+            }
         }
         SharedVal::Ref(sid) => {
             let Some(slot) = vm_shared_store(vm).get_slot(*sid) else {

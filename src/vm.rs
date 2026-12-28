@@ -7552,10 +7552,36 @@ impl Vm {
                     }
                 }
             }
-            let res = f(self, eff_args, ctx)?;
+            let mut res = f(self, eff_args, ctx)?;
             if arg0_tainted {
                 if let Some(&a0) = args.first() {
                     self.retaint_lvalue_arg(a0);
+                }
+                if !crate::stdlib::native_skips_taint_propagation(f) {
+                    let mut seen = HashSet::default();
+                    if ctx == Context::List && self.list_written {
+                        for i in 0..self.list_buf.len() {
+                            let item = self.list_buf[i];
+                            if item.is_defined(&self.heap) {
+                                let tv = self.taint_value_recursive(item, &mut seen);
+                                if tv != item {
+                                    if item.is_heap() {
+                                        self.heap.release(item);
+                                    }
+                                    self.list_buf[i] = tv;
+                                }
+                            }
+                        }
+                    }
+                    if res.is_defined(&self.heap) {
+                        let tv = self.taint_value_recursive(res, &mut seen);
+                        if tv != res {
+                            if res.is_heap() {
+                                self.heap.release(res);
+                            }
+                            res = tv;
+                        }
+                    }
                 }
             }
             return Ok(res);
@@ -7604,7 +7630,7 @@ impl Vm {
             let mut seen = HashSet::default();
             let direct = call_args
                 .iter()
-                .any(|&v| self.value_or_nested_tainted(v, 0, &mut seen));
+                .any(|&v| self.value_or_nested_tainted(v, &mut seen));
             if direct {
                 true
             } else if call_args.is_empty() && crate::stdlib::native_reads_implicit_underscore(f) {
@@ -7627,7 +7653,7 @@ impl Vm {
                 for i in 0..self.list_buf.len() {
                     let item = self.list_buf[i];
                     if item.is_defined(&self.heap) {
-                        let tv = self.taint_value_recursive(item, 0, &mut seen);
+                        let tv = self.taint_value_recursive(item, &mut seen);
                         if tv != item {
                             if item.is_heap() {
                                 self.heap.release(item);
@@ -7638,7 +7664,7 @@ impl Vm {
                 }
             }
             if rv.is_defined(&self.heap) {
-                let tv = self.taint_value_recursive(rv, 0, &mut seen);
+                let tv = self.taint_value_recursive(rv, &mut seen);
                 if tv != rv {
                     if rv.is_heap() {
                         self.heap.release(rv);
@@ -7652,155 +7678,240 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn value_or_nested_tainted(&self, v: Value, depth: u8, seen: &mut HashSet<GcId>) -> bool {
-        if self.is_tainted(v) {
-            return true;
-        }
-        if depth >= 32 {
-            return false;
-        }
-        let Some(id) = v.as_heap() else {
-            return false;
-        };
-        if !seen.insert(id) {
-            return false;
-        }
-        match self.heap.get(id) {
-            Some(HeapObj::Ref(tid)) => self.value_or_nested_tainted(Value::from_heap(*tid), depth + 1, seen),
-            Some(HeapObj::WeakRef(tid, gen)) if self.heap.is_alive_gen(*tid, *gen) => {
-                self.value_or_nested_tainted(Value::from_heap(*tid), depth + 1, seen)
+    fn value_or_nested_tainted(&self, root: Value, seen: &mut HashSet<GcId>) -> bool {
+        let mut stack: Vec<Value> = vec![root];
+        while let Some(v) = stack.pop() {
+            if self.is_tainted(v) {
+                return true;
             }
-            Some(HeapObj::ScalarCell(inner)) => self.value_or_nested_tainted(*inner, depth + 1, seen),
-            Some(HeapObj::Array(arr)) => arr
-                .iter()
-                .any(|&el| self.value_or_nested_tainted(el, depth + 1, seen)),
-            Some(HeapObj::Hash(m)) => m
-                .entries_vec()
-                .into_iter()
-                .any(|(_, val)| self.value_or_nested_tainted(val, depth + 1, seen)),
-            _ => false,
+            let Some(id) = v.as_heap() else {
+                continue;
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            match self.heap.get(id) {
+                Some(HeapObj::Ref(tid)) => stack.push(Value::from_heap(*tid)),
+                Some(HeapObj::WeakRef(tid, gen)) if self.heap.is_alive_gen(*tid, *gen) => {
+                    stack.push(Value::from_heap(*tid));
+                }
+                Some(HeapObj::ScalarCell(inner)) => stack.push(*inner),
+                Some(HeapObj::Array(arr)) => stack.extend(arr.iter().copied()),
+                Some(HeapObj::Hash(m)) => {
+                    for (_, val) in m.entries_vec() {
+                        stack.push(val);
+                    }
+                }
+                _ => {}
+            }
         }
+        false
     }
 
     #[cold]
     #[inline(never)]
-    fn taint_value_recursive(&mut self, v: Value, depth: u8, seen: &mut HashSet<GcId>) -> Value {
-        if !v.is_defined(&self.heap) {
-            return v;
+    fn taint_value_recursive(&mut self, root: Value, seen: &mut HashSet<GcId>) -> Value {
+        if !root.is_defined(&self.heap) {
+            return root;
         }
-        if let Some(id) = v.as_heap() {
+        let mut worklist: Vec<GcId> = Vec::new();
+        if let Some(id) = root.as_heap() {
             match self.heap.get(id) {
                 Some(HeapObj::Ref(tid)) => {
                     let tid = *tid;
-                    if depth < 32 && seen.insert(tid) {
-                        self.taint_container_in_place(tid, depth + 1, seen);
+                    if seen.insert(tid) {
+                        worklist.push(tid);
                     }
-                    return v;
+                    self.taint_containers_worklist(&mut worklist, seen);
+                    return root;
                 }
-                Some(HeapObj::Array(_)) | Some(HeapObj::Hash(_)) => {
-                    if depth < 32 && seen.insert(id) {
-                        self.taint_container_in_place(id, depth + 1, seen);
+                Some(HeapObj::Array(_)) | Some(HeapObj::Hash(_)) | Some(HeapObj::ScalarCell(_)) => {
+                    if seen.insert(id) {
+                        worklist.push(id);
                     }
-                    return v;
+                    self.taint_containers_worklist(&mut worklist, seen);
+                    return root;
                 }
                 Some(HeapObj::Closure { .. })
                 | Some(HeapObj::Io(_))
                 | Some(HeapObj::Glob(_))
                 | Some(HeapObj::Regex(_))
                 | Some(HeapObj::WeakRef(_, _)) => {
-                    return v;
+                    return root;
+                }
+                _ => {}
+            }
+        }
+        if self.is_value_tainted(root) {
+            return root;
+        }
+        self.taint_value(root)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn taint_containers_worklist(&mut self, worklist: &mut Vec<GcId>, seen: &mut HashSet<GcId>) {
+        while let Some(cid) = worklist.pop() {
+            match self.heap.get(cid) {
+                Some(HeapObj::Ref(tid)) => {
+                    let tid = *tid;
+                    if seen.insert(tid) {
+                        worklist.push(tid);
+                    }
+                }
+                Some(HeapObj::Array(arr)) => {
+                    let len = arr.len();
+                    for i in 0..len {
+                        let el = match self.heap.get(cid) {
+                            Some(HeapObj::Array(a)) => match a.get(i).copied() {
+                                Some(x) => x,
+                                None => break,
+                            },
+                            _ => break,
+                        };
+                        if !el.is_defined(&self.heap) {
+                            continue;
+                        }
+                        if let Some(eid) = el.as_heap() {
+                            match self.heap.get(eid) {
+                                Some(HeapObj::Ref(tid)) => {
+                                    let tid = *tid;
+                                    if seen.insert(tid) {
+                                        worklist.push(tid);
+                                    }
+                                    continue;
+                                }
+                                Some(HeapObj::Array(_))
+                                | Some(HeapObj::Hash(_))
+                                | Some(HeapObj::ScalarCell(_)) => {
+                                    if seen.insert(eid) {
+                                        worklist.push(eid);
+                                    }
+                                    continue;
+                                }
+                                Some(HeapObj::Closure { .. })
+                                | Some(HeapObj::Io(_))
+                                | Some(HeapObj::Glob(_))
+                                | Some(HeapObj::Regex(_))
+                                | Some(HeapObj::WeakRef(_, _)) => {
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !self.is_value_tainted(el) {
+                            let tv = self.taint_value(el);
+                            if tv != el {
+                                if let Some(HeapObj::Array(a)) = self.heap.get_mut(cid) {
+                                    if let Some(slot) = a.get_mut(i) {
+                                        let old = *slot;
+                                        *slot = tv;
+                                        if old.is_heap() {
+                                            self.heap.release(old);
+                                        }
+                                    } else if tv.is_heap() {
+                                        self.heap.release(tv);
+                                    }
+                                } else if tv.is_heap() {
+                                    self.heap.release(tv);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(HeapObj::Hash(m)) => {
+                    let entries = m.entries_vec();
+                    for (k, val) in entries {
+                        if !val.is_defined(&self.heap) {
+                            continue;
+                        }
+                        if let Some(vid) = val.as_heap() {
+                            match self.heap.get(vid) {
+                                Some(HeapObj::Ref(tid)) => {
+                                    let tid = *tid;
+                                    if seen.insert(tid) {
+                                        worklist.push(tid);
+                                    }
+                                    continue;
+                                }
+                                Some(HeapObj::Array(_))
+                                | Some(HeapObj::Hash(_))
+                                | Some(HeapObj::ScalarCell(_)) => {
+                                    if seen.insert(vid) {
+                                        worklist.push(vid);
+                                    }
+                                    continue;
+                                }
+                                Some(HeapObj::Closure { .. })
+                                | Some(HeapObj::Io(_))
+                                | Some(HeapObj::Glob(_))
+                                | Some(HeapObj::Regex(_))
+                                | Some(HeapObj::WeakRef(_, _)) => {
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !self.is_value_tainted(val) {
+                            let tv = self.taint_value(val);
+                            if tv != val {
+                                if let Some(HeapObj::Hash(hm)) = self.heap.get_mut(cid) {
+                                    if let Some(old) = hm.insert(k, tv) {
+                                        if old.is_heap() {
+                                            self.heap.release(old);
+                                        }
+                                    }
+                                } else if tv.is_heap() {
+                                    self.heap.release(tv);
+                                }
+                            }
+                        }
+                    }
                 }
                 Some(HeapObj::ScalarCell(inner)) => {
                     let inner_v = *inner;
-                    if inner_v.is_defined(&self.heap) && !self.is_value_tainted(inner_v) {
-                        let tv = self.taint_value_recursive(inner_v, depth + 1, seen);
+                    if !inner_v.is_defined(&self.heap) {
+                        continue;
+                    }
+                    if let Some(iid) = inner_v.as_heap() {
+                        match self.heap.get(iid) {
+                            Some(HeapObj::Ref(tid)) => {
+                                let tid = *tid;
+                                if seen.insert(tid) {
+                                    worklist.push(tid);
+                                }
+                                continue;
+                            }
+                            Some(HeapObj::Array(_))
+                            | Some(HeapObj::Hash(_))
+                            | Some(HeapObj::ScalarCell(_)) => {
+                                if seen.insert(iid) {
+                                    worklist.push(iid);
+                                }
+                                continue;
+                            }
+                            Some(HeapObj::Closure { .. })
+                            | Some(HeapObj::Io(_))
+                            | Some(HeapObj::Glob(_))
+                            | Some(HeapObj::Regex(_))
+                            | Some(HeapObj::WeakRef(_, _)) => {
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !self.is_value_tainted(inner_v) {
+                        let tv = self.taint_value(inner_v);
                         if tv != inner_v {
-                            self.heap.cell_set(id, tv);
+                            self.heap.cell_set(cid, tv);
                             if tv.is_heap() {
                                 self.heap.release(tv);
                             }
                         }
                     }
-                    return v;
                 }
                 _ => {}
             }
-        }
-        if self.is_value_tainted(v) {
-            return v;
-        }
-        self.taint_value(v)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn taint_container_in_place(&mut self, id: GcId, depth: u8, seen: &mut HashSet<GcId>) {
-        if depth >= 32 {
-            return;
-        }
-        match self.heap.get(id) {
-            Some(HeapObj::Array(arr)) => {
-                let len = arr.len();
-                for i in 0..len {
-                    let el = match self.heap.get(id) {
-                        Some(HeapObj::Array(a)) => match a.get(i).copied() {
-                            Some(x) => x,
-                            None => break,
-                        },
-                        _ => break,
-                    };
-                    if el.is_defined(&self.heap) {
-                        let tv = self.taint_value_recursive(el, depth + 1, seen);
-                        if tv != el {
-                            if let Some(HeapObj::Array(a)) = self.heap.get_mut(id) {
-                                if let Some(slot) = a.get_mut(i) {
-                                    let old = *slot;
-                                    *slot = tv;
-                                    if old.is_heap() {
-                                        self.heap.release(old);
-                                    }
-                                } else if tv.is_heap() {
-                                    self.heap.release(tv);
-                                }
-                            } else if tv.is_heap() {
-                                self.heap.release(tv);
-                            }
-                        }
-                    }
-                }
-            }
-            Some(HeapObj::Hash(m)) => {
-                let entries = m.entries_vec();
-                for (k, val) in entries {
-                    if val.is_defined(&self.heap) {
-                        let tv = self.taint_value_recursive(val, depth + 1, seen);
-                        if tv != val {
-                            if let Some(HeapObj::Hash(hm)) = self.heap.get_mut(id) {
-                                if let Some(old) = hm.insert(k, tv) {
-                                    if old.is_heap() {
-                                        self.heap.release(old);
-                                    }
-                                }
-                            } else if tv.is_heap() {
-                                self.heap.release(tv);
-                            }
-                        }
-                    }
-                }
-            }
-            Some(HeapObj::ScalarCell(inner)) => {
-                let inner_v = *inner;
-                if inner_v.is_defined(&self.heap) {
-                    let tv = self.taint_value_recursive(inner_v, depth + 1, seen);
-                    if tv != inner_v {
-                        self.heap.cell_set(id, tv);
-                        if tv.is_heap() {
-                            self.heap.release(tv);
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -23840,7 +23951,8 @@ impl Vm {
     fn exec_die_builtin(&mut self, args: &mut Vec<Value>) -> VmResult<()> {
         let file = self.current_file();
         let line = self.current_line();
-        let (die_obj, die_msg): (Option<Value>, String) = if args.len() == 1
+        let mut die_tainted = self.taint_mode != 0 && args.iter().any(|&a| self.is_tainted(a));
+        let (mut die_obj, die_msg): (Option<Value>, String) = if args.len() == 1
             && args[0].as_blessable_or_target(&self.heap).is_some()
         {
             let obj = args[0];
@@ -23857,6 +23969,9 @@ impl Vm {
                 && args[0].to_perl_string(&self.heap, &self.interner).is_empty())
         {
             let cur_err = self.read_cell_maybe_tied(self.eval_err_cell)?;
+            if self.taint_mode != 0 && self.is_tainted(cur_err) {
+                die_tainted = true;
+            }
             if cur_err.as_blessable_or_target(&self.heap).is_some() {
                 let mut obj = cur_err;
                 // Call `$@->PROPAGATE($file, $line)` if blessed object has PROPAGATE method
@@ -23908,6 +24023,9 @@ impl Vm {
                 self.heap.release(a);
             }
         }
+        if die_obj.is_none() && die_tainted {
+            die_obj = Some(self.alloc_tainted_str_always(die_msg.clone()));
+        }
         // Invoke `$SIG{__DIE__}` if installed (receives exact ref/object or string message)
         if self.has_sig_handlers && !self.in_die_handler {
             if let Some(die_cb) = self.resolve_sig_handler_by_name("__DIE__") {
@@ -23952,6 +24070,7 @@ impl Vm {
         } else {
             None
         };
+        let mut warn_tainted = self.taint_mode != 0 && args.iter().any(|&a| self.is_tainted(a));
         let mut ref_arg: Option<Value> = None;
         let mut msg = String::new();
         if args.len() == 1 && args[0].as_blessable_or_target(&self.heap).is_some() {
@@ -23978,6 +24097,9 @@ impl Vm {
             }
             if msg.is_empty() {
                 let cur_err = self.read_cell_maybe_tied(self.eval_err_cell)?;
+                if self.taint_mode != 0 && self.is_tainted(cur_err) {
+                    warn_tainted = true;
+                }
                 if cur_err.as_blessable_or_target(&self.heap).is_some() {
                     if warn_cb.is_some() {
                         ref_arg = Some(cur_err);
@@ -24019,6 +24141,8 @@ impl Vm {
         if let Some(cb) = warn_cb {
             let mv = if let Some(r) = ref_arg {
                 r
+            } else if warn_tainted {
+                self.alloc_tainted_str_always(msg)
             } else {
                 self.heap.alloc_str(msg)
             };
@@ -30439,6 +30563,8 @@ impl Vm {
                         | BuiltinId::Split
                         | BuiltinId::Chomp
                         | BuiltinId::Chop
+                        | BuiltinId::Stat
+                        | BuiltinId::Lstat
                 )
                 || (bid == BuiltinId::Split && args.len() < 2))
                 && self.is_tainted(self.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
@@ -30481,6 +30607,26 @@ impl Vm {
                         | BuiltinId::Crypt
                         | BuiltinId::Chomp
                         | BuiltinId::Chop
+                        | BuiltinId::Localtime
+                        | BuiltinId::Gmtime
+                        | BuiltinId::Stat
+                        | BuiltinId::Lstat
+                        | BuiltinId::Rand
+                        | BuiltinId::Srand
+                        | BuiltinId::Getpwnam
+                        | BuiltinId::Getpwuid
+                        | BuiltinId::Getgrnam
+                        | BuiltinId::Getgrgid
+                        | BuiltinId::Gethostbyname
+                        | BuiltinId::Gethostbyaddr
+                        | BuiltinId::Getnetbyname
+                        | BuiltinId::Getnetbyaddr
+                        | BuiltinId::Getprotobyname
+                        | BuiltinId::Getprotobynumber
+                        | BuiltinId::Getservbyname
+                        | BuiltinId::Getservbyport
+                        | BuiltinId::Getpgrp
+                        | BuiltinId::Getpriority
                 )
             {
                 derived_tainted = true;

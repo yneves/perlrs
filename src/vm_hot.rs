@@ -7724,7 +7724,8 @@ fn taint_op_dst_if_inputs_tainted_cold(vm: &Vm, base: usize, op: Op) -> Option<R
         | Op::BitNotInt { dst, src }
         | Op::BitNotNum { dst, src }
         | Op::StrBitNot { dst, src }
-        | Op::MakeQrDyn { dst, pat_reg: src, .. } => {
+        | Op::MakeQrDyn { dst, pat_reg: src, .. }
+        | Op::FileTest { dst, operand: src, .. } => {
             if vm.is_value_tainted(vm.reg_at(base + src as usize)) {
                 Some(dst)
             } else {
