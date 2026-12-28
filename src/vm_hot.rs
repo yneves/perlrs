@@ -276,9 +276,11 @@ impl VmHotExt for Vm {
                 let has_hash_utf8_keys = self.hash_utf8_keys.as_ref().is_some_and(|m| !m.is_empty());
                 let has_deleted_array_slots = !self.deleted_array_slots.is_empty();
                 let has_named_captures = self.plus_hash_id != GcId(u32::MAX) || self.minus_hash_id != GcId(u32::MAX);
+                let has_dirty_named_hashes = self.named_hashes_dirty;
                 let has_dirty_capture_arr = self.caret_capture_dirty;
                 let has_stash_hashes = !self.stash_hashes.is_empty()
                     || has_named_captures
+                    || has_dirty_named_hashes
                     || !self.readonly_hash_keys.is_empty()
                     || self.os_err_hash_id != GcId(u32::MAX);
                 let has_sig_handlers = self.has_sig_handlers;
@@ -538,7 +540,7 @@ impl VmHotExt for Vm {
                             continue;
                         }
                         Op::LoadCapture { dst, idx } => {
-                            if has_overloads {
+                            if has_overloads || max_heap_bytes != 0 {
                                 break Some(cur_op);
                             }
                             let v = if idx >= 1 {
@@ -1469,6 +1471,7 @@ impl VmHotExt for Vm {
                                     && !has_tied_containers
                                     && !has_overloads
                                     && !has_lvalue_substr
+                                    && !has_dirty_capture_arr
                                 {
                                     match ops[ip] {
                                         Op::ArrayGetImm { dst: out_r, target: it, idx } => {
@@ -1800,7 +1803,12 @@ impl VmHotExt for Vm {
                                             break Some(cur_op);
                                         }
                                         if matches!(heap.get(id), Some(HeapObj::LvalueElem { .. })) {
-                                            if !has_tied_containers && !has_tied_scalars && !has_overloads {
+                                            if !has_tied_containers
+                                                && !has_tied_scalars
+                                                && !has_overloads
+                                                && !has_dirty_capture_arr
+                                                && !has_dirty_named_hashes
+                                            {
                                                 if let Some(dv) = fast_deref_lvalue_elem(heap, id) {
                                                     v = dv;
                                                 } else {
@@ -1842,7 +1850,10 @@ impl VmHotExt for Vm {
                             if !has_perl_arg_lvalue_writer && !has_lvalue_substr && frames[fidx].args_id.is_none() {
                                 let v = if *arg_len > 0 {
                                     let val = arg_stack[*arg_base];
-                                    if has_arg_lvalue_writer {
+                                    if has_arg_lvalue_writer
+                                        || has_dirty_capture_arr
+                                        || has_dirty_named_hashes
+                                    {
                                         if let Some(id) = val.as_heap() {
                                             if matches!(
                                                 heap.get(id),
@@ -2109,7 +2120,10 @@ impl VmHotExt for Vm {
                                 && !has_named_captures
                                 && !self.named_hashes_populated
                                 && self.capture_arr_id == GcId(u32::MAX)
-                                && (max_heap_bytes == 0 || frames.len() <= 1)
+                                && (max_heap_bytes == 0
+                                    || (frames.len() <= 1
+                                        && self.undo_match_rc_counts.is_empty()
+                                        && self.rare_state.is_none()))
                                 && (local_marks.len() <= match_saved_depth || last_captures.len == 0) =>
                         {
                             if vm_uses_match_vars {
@@ -2195,7 +2209,17 @@ impl VmHotExt for Vm {
                                             };
                                             if let Some(hit) = hit_opt {
                                                 if hit && last_captures.len > 0 {
+                                                    let prev_cap_bytes = if max_heap_bytes != 0 {
+                                                        last_captures.estimated_bytes()
+                                                    } else {
+                                                        0
+                                                    };
                                                     last_captures.clear();
+                                                    if max_heap_bytes != 0 {
+                                                        extra_vm_bytes = extra_vm_bytes
+                                                            .saturating_sub(prev_cap_bytes)
+                                                            .saturating_add(last_captures.estimated_bytes());
+                                                    }
                                                 }
                                                 let slot = &mut regs[dst as usize];
                                                 let old = *slot;
@@ -2219,7 +2243,17 @@ impl VmHotExt for Vm {
                                                 rx.flags.is_ascii_aa(),
                                             ) {
                                                 if hit && last_captures.len > 0 {
+                                                    let prev_cap_bytes = if max_heap_bytes != 0 {
+                                                        last_captures.estimated_bytes()
+                                                    } else {
+                                                        0
+                                                    };
                                                     last_captures.clear();
+                                                    if max_heap_bytes != 0 {
+                                                        extra_vm_bytes = extra_vm_bytes
+                                                            .saturating_sub(prev_cap_bytes)
+                                                            .saturating_add(last_captures.estimated_bytes());
+                                                    }
                                                 }
                                                 let slot = &mut regs[dst as usize];
                                                 let old = *slot;
@@ -2300,7 +2334,10 @@ impl VmHotExt for Vm {
                                 && !has_named_captures
                                 && !self.named_hashes_populated
                                 && self.capture_arr_id == GcId(u32::MAX)
-                                && (max_heap_bytes == 0 || frames.len() <= 1)
+                                && (max_heap_bytes == 0
+                                    || (frames.len() <= 1
+                                        && self.undo_match_rc_counts.is_empty()
+                                        && self.rare_state.is_none()))
                                 && (local_marks.len() <= match_saved_depth || last_captures.len == 0) =>
                         {
                             if vm_uses_match_vars {
@@ -2874,6 +2911,8 @@ impl VmHotExt for Vm {
                                 && !has_perl_arg_lvalue_writer
                                 && !has_lvalue_substr
                                 && !has_lvalue_arg
+                                && !has_dirty_capture_arr
+                                && !has_dirty_named_hashes
                             {
                                 if list_buf.is_empty()
                                     && fast_load_args_to_array(
@@ -3072,6 +3111,9 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::PushLvalueElem { target, key, is_hash, for_sub_call } => {
+                            if key != Reg::MAX && (has_dirty_capture_arr || has_dirty_named_hashes) {
+                                break Some(cur_op);
+                            }
                             if !for_sub_call && matches!(ops.get(ip), Some(Op::PopListRaw { .. })) {
                                 break Some(cur_op);
                             }
@@ -3254,7 +3296,10 @@ impl VmHotExt for Vm {
                                 && !has_named_captures
                                 && !self.named_hashes_populated
                                 && self.capture_arr_id == GcId(u32::MAX)
-                                && (max_heap_bytes == 0 || frames.len() <= 1) =>
+                                && (max_heap_bytes == 0
+                                    || (frames.len() <= 1
+                                        && self.undo_match_rc_counts.is_empty()
+                                        && self.rare_state.is_none())) =>
                         {
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
                                 if rx.capture_names.iter().any(|n| n.is_some()) {
@@ -3672,6 +3717,7 @@ impl VmHotExt for Vm {
                             && self.os_err_hash_id == GcId(u32::MAX)
                             && self.plus_hash_id == GcId(u32::MAX)
                             && self.minus_hash_id == GcId(u32::MAX)
+                            && !self.caret_capture_dirty
                             && fast_keys_scalar_hot(self, base, dst)
                         {
                             continue;
@@ -4387,6 +4433,12 @@ fn exec_outer_slow_dispatch_cold(
                 && !vm.uses_match_vars
                 && vm.overloads.is_empty()
                 && vm.taint_mode == 0
+                && vm.heap.max_heap_bytes == 0
+                && vm.budget.max_steps == u64::MAX
+                && !vm.named_hashes_populated
+                && vm.plus_hash_id == GcId(u32::MAX)
+                && vm.minus_hash_id == GcId(u32::MAX)
+                && vm.capture_arr_id == GcId(u32::MAX)
                 && vm.local_marks.len() <= vm.match_saved_depth =>
         {
             if exec_outer_match_regex_dyn_cold(vm, fidx, fid, ip, base, dst, target, pat_reg, flags_str, negated) {
@@ -4394,8 +4446,10 @@ fn exec_outer_slow_dispatch_cold(
             }
         }
         Op::ArrayToList { arr } if vm.has_arg_lvalue_writer => {
-            if try_array_to_list_call_lvalues_cold(vm, fidx, fid, ip, base, arr) {
-                return None;
+            match try_array_to_list_call_lvalues_cold(vm, fidx, fid, ip, base, arr) {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(e) => return Some(Err(e)),
             }
         }
         Op::SliceToList { target, is_hash } if vm.has_arg_lvalue_writer => {
@@ -4462,6 +4516,7 @@ fn exec_outer_slow_dispatch_cold(
             || id == BuiltinId::Bless as u16
             || (id == BuiltinId::Shift as u16
                 && !vm.has_lvalue_substr
+                && !vm.caret_capture_dirty
                 && vm.deleted_array_slots.is_empty()))
             && vm.taint_mode == 0
             && vm.overloads.is_empty()
@@ -5919,7 +5974,7 @@ fn try_array_to_list_call_lvalues_cold(
     ip: usize,
     base: usize,
     arr: Reg,
-) -> bool {
+) -> VmResult<bool> {
     if !matches!(
         vm.subs[fid].ops.get(ip),
         Some(
@@ -5929,24 +5984,27 @@ fn try_array_to_list_call_lvalues_cold(
                 | Op::CallMethodDyn { .. }
         )
     ) {
-        return false;
+        return Ok(false);
     }
     let v = vm.reg_at(base + arr as usize);
     if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-        return false;
+        return Ok(false);
     }
     let Some(id) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
-        return false;
+        return Ok(false);
     };
     if !vm.tied_arrays.is_empty() && vm.tied_arrays.get_live(id, &vm.heap).is_some() {
-        return false;
+        return Ok(false);
     }
     if vm.frames[fidx].args_id == Some(id) {
-        return false;
+        return Ok(false);
+    }
+    if id == vm.capture_arr_id && vm.caret_capture_dirty {
+        vm.sync_caret_capture_array_checked()?;
     }
     let items: Vec<Value> = match vm.heap.get(id) {
         Some(HeapObj::Array(a)) => a.clone(),
-        _ => return false,
+        _ => return Ok(false),
     };
     vm.has_lvalue_substr = true;
     vm.list_buf.reserve(items.len());
@@ -5969,7 +6027,7 @@ fn try_array_to_list_call_lvalues_cold(
             vm.list_buf.push(Value::from_heap(eid));
         }
     }
-    true
+    Ok(true)
 }
 
 #[cold]
@@ -6420,9 +6478,14 @@ fn try_slice_to_list_call_lvalues_cold(
             vm.list_buf.push(Value::from_heap(eid));
         }
     } else {
-        let alen = match vm.heap.get(id) {
-            Some(HeapObj::Array(a)) => a.len() as i64,
-            _ => 0,
+        let is_dirty_caret = id == vm.capture_arr_id && vm.caret_capture_dirty;
+        let alen = if is_dirty_caret {
+            vm.caret_capture_len() as i64
+        } else {
+            match vm.heap.get(id) {
+                Some(HeapObj::Array(a)) => a.len() as i64,
+                _ => 0,
+            }
         };
         for kv in indices {
             let mut idx = kv.to_i64(&vm.heap);
@@ -6432,7 +6495,7 @@ fn try_slice_to_list_call_lvalues_cold(
             if kv.is_heap() {
                 vm.heap.release(kv);
             }
-            let existing_lv = if idx >= 0 && idx < alen {
+            let existing_lv = if !is_dirty_caret && idx >= 0 && idx < alen {
                 match vm.heap.get(id) {
                     Some(HeapObj::Array(a)) => {
                         let ev = a[idx as usize];

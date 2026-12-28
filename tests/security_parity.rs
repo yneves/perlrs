@@ -4035,3 +4035,154 @@ print scalar(@all), "\n";
         );
     }
 }
+
+#[test]
+fn final_closure_v4_r4_hot_undo_rc_sync_and_lazy_capture_lvalue_exists_g79_g80() {
+    // G79 (P1): When LocalUndo::MatchState holds a shared Rc<str> subject (e.g. inside a
+    // `{ local ... }` block at top level where frames.len() == 1), overwriting last_captures
+    // in a subsequent hot-loop regex must not undercount extra_vm_bytes and bypass max_heap_bytes.
+    {
+        let code = r#"
+my $s = "a" x 14_000_000;
+$s =~ /(a+)/;
+$s = "";
+{
+    local $_ = "x";
+    my $z = "b";
+    $z =~ /(?<no>zzz)/;
+    "c" =~ /(c)/;
+    my @chunks;
+    for my $i (1..13) {
+        push @chunks, ("d" x 2_000_000) . $i;
+    }
+    print "LEN=", scalar(@chunks), "\n";
+}
+"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(
+            run.exit_code, 0,
+            "G79 shared-Rc MatchState undo + hot regex bypassed --sandboxed heap cap: stdout={} stderr={}",
+            run.stdout, run.stderr
+        );
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G79 unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G80 (P1): Complete lazy-dirty handling for @{^CAPTURE} and %+/%- across PushLvalueElem,
+    // LoadArgElem, ShiftArg, LoadArgsArray, LvalueElem deref, call-lvalue array/slice paths,
+    // JoinArrayWithListSep, PushElemRefs, smartmatch, and IndexExists.
+    {
+        let code = r#"
+sub f { return defined($_[0]) ? $_[0] : "UNDEF"; }
+sub f_shift { my $x = shift; return defined($x) ? $x : "UNDEF"; }
+sub f_unpack { my ($x) = @_; return defined($x) ? $x : "UNDEF"; }
+sub g { $_[0] = $_[0] if 0; return scalar(@_) . ":" . (defined($_[0]) ? $_[0] : "UNDEF"); }
+
+"hello" =~ /(?<k>hello)/;
+my $cr = \@{^CAPTURE};
+my $hr = \%+;
+
+my $r1 = f($cr->[0]);
+my $r2 = f($hr->{k});
+my $r3 = f(@$cr[0]);
+my $r4 = g(@{^CAPTURE});
+my $r5 = g(@$cr[0]);
+my $r6 = g(@$hr{"k"});
+my $ref_c = \$cr->[0];
+my $ref_h = \$hr->{k};
+my $r7 = defined($$ref_c) ? $$ref_c : "UNDEF";
+my $r8 = defined($$ref_h) ? $$ref_h : "UNDEF";
+my $r9 = exists($cr->[0]) ? 1 : 0;
+my $r10 = exists($cr->[-1]) ? 1 : 0;
+my $r11 = exists($cr->[1]) ? 1 : 0;
+my $r12 = f_shift($cr->[0]) . "/" . f_shift($hr->{k});
+my $r13 = f_unpack($cr->[0]) . "/" . f_unpack($hr->{k});
+my $r14 = "@{^CAPTURE}";
+my @crefs = \(@{^CAPTURE});
+my $r15 = ${$crefs[0]} . "/" . (("hello" ~~ @$cr) ? 1 : 0);
+my $r16 = keys(@$cr) . "/" . scalar(%$hr);
+
+print join("|", $r1, $r2, $r3, $r4, $r5, $r6, $r7, $r8, $r9, $r10, $r11, $r12, $r13, $r14, $r15, $r16), "\n";
+"#;
+        let run = execute_captured_with_config(
+            RunConfig::default().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G80 lazy capture lvalue/exists failed: stderr={}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            "hello|hello|hello|1:hello|1:hello|1:hello|hello|hello|1|1|0|hello/hello|hello/hello|hello|hello/1|1/1\n"
+        );
+
+        let lazy_call = r#"
+sub f { return length($_[0]); }
+sub g { $_[0] = $_[0] if 0; return scalar(@_) . ":" . length($_[0]); }
+my $cr = \@{^CAPTURE};
+my $s = "a" x 250000;
+my $p = ("(" x 200) . "a+" . (")" x 200);
+$s =~ /$p/;
+print f($cr->[0]), "|", g(@$cr[0]), "|", (exists($cr->[199]) ? 1 : 0), "|", (exists($cr->[200]) ? 1 : 0), "\n";
+"#;
+        let mut cfg = RunConfig::default().with_eval(lazy_call);
+        cfg.max_heap_bytes = 32 * 1024 * 1024;
+        let run_lazy = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_eq!(
+            run_lazy.exit_code, 0,
+            "G80 lazy single-element call/slice/exists OOMed unexpectedly: stderr={}",
+            run_lazy.stderr
+        );
+        assert_eq!(run_lazy.stdout, "250000|1:250000|1|0\n");
+
+        let mat_call = r#"
+sub g { $_[0] = $_[0] if 0; return scalar(@_); }
+my $s = "a" x 400000;
+my $p = ("(" x 200) . "a+" . (")" x 200);
+$s =~ /$p/;
+print g(@{^CAPTURE}), "\n";
+"#;
+        let mut cfg2 = RunConfig::default().with_eval(mat_call);
+        cfg2.max_heap_bytes = 32 * 1024 * 1024;
+        let run_mat = execute_captured_with_config(cfg2, b"", Some(65536));
+        assert_ne!(
+            run_mat.exit_code, 0,
+            "G80 g(@^CAPTURE) full materialization bypassed 32MiB cap"
+        );
+        assert!(
+            run_mat.stderr.contains("Out of memory"),
+            "G80 g(@^CAPTURE) unexpected stderr={}",
+            run_mat.stderr
+        );
+
+        // Proactive: repeated Op::LoadCapture ($1 x 10 on 10 MiB match) under --sandboxed
+        // must enforce max_heap_bytes immediately rather than bypassing the 32 MiB cap.
+        let loadcap_code = r#"
+my $s = "a" x 10_000_000;
+$s =~ /(a+)/;
+my @a = ($1, $1, $1, $1, $1, $1, $1, $1, $1, $1);
+print scalar(@a), "\n";
+"#;
+        let run_lc = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(loadcap_code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(
+            run_lc.exit_code, 0,
+            "Op::LoadCapture $1 x 10 bypassed --sandboxed 32MiB cap: stdout={}",
+            run_lc.stdout
+        );
+        assert!(
+            run_lc.stderr.contains("Out of memory"),
+            "Op::LoadCapture unexpected stderr={}",
+            run_lc.stderr
+        );
+    }
+}
