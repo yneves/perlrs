@@ -4521,11 +4521,16 @@ fn call_builtin_rest(
                 }
             }
             }
-            let tmpl = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let data = data_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (tmpl, tmpl_t) = arg_to_pathname_tainted(vm, args[0])?;
+            let (data, data_t) = arg_to_pathname_tainted(vm, data_val)?;
             let data_is_utf8 = crate::stdlib::is_utf8_flagged(vm, data_val);
             let mut vals = perl_unpack_str(vm, &tmpl, &data, data_is_utf8)?;
-            if vm.taint_mode != 0 && (args.iter().any(|&a| vm.is_value_tainted(a)) || vm.is_value_tainted(data_val)) {
+            if vm.taint_mode != 0
+                && (tmpl_t
+                    || data_t
+                    || args.iter().any(|&a| vm.is_value_tainted(a))
+                    || vm.is_value_tainted(data_val))
+            {
                 for v in &mut vals {
                     if v.is_defined(&vm.heap) && !vm.is_value_tainted(*v) {
                         let tv = vm.taint_value(*v);
@@ -5489,12 +5494,18 @@ fn call_builtin_rest(
             vm.heap.flush_all_io();
             let env_overrides = vm.perl_env_overrides();
             let req = if let Some(prog_v) = fh_val {
-                let prog = prog_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                let rest: Vec<String> = args
-                    .iter()
-                    .skip(1)
-                    .map(|a| a.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                    .collect();
+                let (prog, prog_t) = arg_to_pathname_tainted(vm, prog_v)?;
+                if vm.taint_mode != 0 && prog_t {
+                    vm.check_taint_op("dependency in system")?;
+                }
+                let mut rest = Vec::with_capacity(args.len().saturating_sub(1));
+                for &a in args.iter().skip(1) {
+                    let (s, t) = arg_to_pathname_tainted(vm, a)?;
+                    if vm.taint_mode != 0 && t {
+                        vm.check_taint_op("dependency in system")?;
+                    }
+                    rest.push(s);
+                }
                 CommandSpawnRequest {
                     program: prog,
                     args: rest,
@@ -5505,14 +5516,24 @@ fn call_builtin_rest(
                     stderr: StdioMode::Inherit,
                 }
             } else if args.len() == 1 {
-                let cmd = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                let (cmd, cmd_t) = arg_to_pathname_tainted(vm, args[0])?;
+                if vm.taint_mode != 0 && cmd_t {
+                    vm.check_taint_op("dependency in system")?;
+                }
                 build_perl_command_req(&cmd, env_overrides, StdioMode::Inherit, StdioMode::Inherit, StdioMode::Inherit)
             } else {
-                let prog = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                let rest: Vec<String> = args[1..]
-                    .iter()
-                    .map(|a| a.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                    .collect();
+                let (prog, prog_t) = arg_to_pathname_tainted(vm, args[0])?;
+                if vm.taint_mode != 0 && prog_t {
+                    vm.check_taint_op("dependency in system")?;
+                }
+                let mut rest = Vec::with_capacity(args.len().saturating_sub(1));
+                for &a in &args[1..] {
+                    let (s, t) = arg_to_pathname_tainted(vm, a)?;
+                    if vm.taint_mode != 0 && t {
+                        vm.check_taint_op("dependency in system")?;
+                    }
+                    rest.push(s);
+                }
                 CommandSpawnRequest {
                     program: prog,
                     args: rest,
@@ -5591,12 +5612,18 @@ fn call_builtin_rest(
                 vm.heap.flush_all_io();
                 let env_overrides = vm.perl_env_overrides();
                 let req = if let Some(prog_v) = fh_val {
-                    let prog = prog_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    let rest: Vec<String> = args
-                        .iter()
-                        .skip(1)
-                        .map(|a| a.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                        .collect();
+                    let (prog, prog_t) = arg_to_pathname_tainted(vm, prog_v)?;
+                    if vm.taint_mode != 0 && prog_t {
+                        vm.check_taint_op("dependency in exec")?;
+                    }
+                    let mut rest = Vec::with_capacity(args.len().saturating_sub(1));
+                    for &a in args.iter().skip(1) {
+                        let (s, t) = arg_to_pathname_tainted(vm, a)?;
+                        if vm.taint_mode != 0 && t {
+                            vm.check_taint_op("dependency in exec")?;
+                        }
+                        rest.push(s);
+                    }
                     CommandSpawnRequest {
                         program: prog,
                         args: rest,
@@ -5607,14 +5634,24 @@ fn call_builtin_rest(
                         stderr: StdioMode::Inherit,
                     }
                 } else if args.len() == 1 {
-                    let cmd = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let (cmd, cmd_t) = arg_to_pathname_tainted(vm, args[0])?;
+                    if vm.taint_mode != 0 && cmd_t {
+                        vm.check_taint_op("dependency in exec")?;
+                    }
                     build_perl_command_req(&cmd, env_overrides, StdioMode::Inherit, StdioMode::Inherit, StdioMode::Inherit)
                 } else {
-                    let prog = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    let rest: Vec<String> = args[1..]
-                        .iter()
-                        .map(|a| a.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                        .collect();
+                    let (prog, prog_t) = arg_to_pathname_tainted(vm, args[0])?;
+                    if vm.taint_mode != 0 && prog_t {
+                        vm.check_taint_op("dependency in exec")?;
+                    }
+                    let mut rest = Vec::with_capacity(args.len().saturating_sub(1));
+                    for &a in &args[1..] {
+                        let (s, t) = arg_to_pathname_tainted(vm, a)?;
+                        if vm.taint_mode != 0 && t {
+                            vm.check_taint_op("dependency in exec")?;
+                        }
+                        rest.push(s);
+                    }
                     CommandSpawnRequest {
                         program: prog,
                         args: rest,
@@ -5671,7 +5708,10 @@ fn call_builtin_rest(
             let mut n = 0i64;
             if args.is_empty() {
                 let us = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
-                let p = arg_to_pathname(vm, us)?;
+                let (p, pt) = arg_to_pathname_tainted(vm, us)?;
+                if vm.taint_mode != 0 && pt {
+                    vm.check_taint_op("dependency in unlink")?;
+                }
                 if !check_embedded_nul(vm, "unlink", "pathname", &p) {
                     match vm.sysops.remove_file(Path::new(&p)) {
                         Ok(()) => n = 1,
@@ -5680,7 +5720,10 @@ fn call_builtin_rest(
                 }
             } else {
                 for a in args {
-                    let p = arg_to_pathname(vm, a)?;
+                    let (p, pt) = arg_to_pathname_tainted(vm, a)?;
+                    if vm.taint_mode != 0 && pt {
+                        vm.check_taint_op("dependency in unlink")?;
+                    }
                     if check_embedded_nul(vm, "unlink", "pathname", &p) {
                         continue;
                     }
@@ -5704,8 +5747,11 @@ fn call_builtin_rest(
             if vm.taint_mode != 0 {
                 check_taint_args(vm, &args, "dependency in rename")?;
             }
-            let a = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let b = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (a, at) = arg_to_pathname_tainted(vm, args[0])?;
+            let (b, bt) = arg_to_pathname_tainted(vm, args[1])?;
+            if vm.taint_mode != 0 && (at || bt) {
+                vm.check_taint_op("dependency in rename")?;
+            }
             match vm.sysops.rename(Path::new(&a), Path::new(&b)) {
                 Ok(()) => Ok(Value::ONE),
                 Err(e) => {
@@ -5726,7 +5772,15 @@ fn call_builtin_rest(
                     check_taint_args(vm, &args, "dependency in mkdir")?;
                 }
             }
-            let path = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (path, pt) = arg_to_pathname_tainted(vm, p)?;
+            let mut any_t = pt;
+            if let Some(&m_arg) = args.get(1) {
+                let (_, mt) = arg_to_f64_tainted(vm, m_arg)?;
+                any_t |= mt;
+            }
+            if vm.taint_mode != 0 && any_t {
+                vm.check_taint_op("dependency in mkdir")?;
+            }
             match vm.sysops.create_dir(Path::new(&path)) {
                 Ok(()) => Ok(Value::ONE),
                 Err(e) => {
@@ -5743,7 +5797,10 @@ fn call_builtin_rest(
             if vm.taint_mode != 0 {
                 check_taint_args(vm, &[p], "dependency in rmdir")?;
             }
-            let path = p.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (path, pt) = arg_to_pathname_tainted(vm, p)?;
+            if vm.taint_mode != 0 && pt {
+                vm.check_taint_op("dependency in rmdir")?;
+            }
             match vm.sysops.remove_dir(Path::new(&path)) {
                 Ok(()) => Ok(Value::ONE),
                 Err(e) => {
@@ -5760,8 +5817,16 @@ fn call_builtin_rest(
             if vm.taint_mode != 0 {
                 check_taint_args(vm, &args, "dependency in chmod")?;
             }
+            let (mode_f, mode_t) = arg_to_f64_tainted(vm, args[0])?;
+            if vm.taint_mode != 0 && mode_t {
+                vm.check_taint_op("dependency in chmod")?;
+            }
             #[cfg_attr(not(unix), allow(unused_variables))]
-            let mode = args[0].to_i64(&vm.heap) as u32;
+            let mode = if !vm.overloads.is_empty() && vm.is_overloaded(args[0]) {
+                mode_f as i64 as u32
+            } else {
+                args[0].to_i64(&vm.heap) as u32
+            };
             #[cfg_attr(not(unix), allow(unused_mut))]
             let mut n = 0i64;
             #[cfg(unix)]
@@ -5769,7 +5834,10 @@ fn call_builtin_rest(
                 if is_fh_value(vm, *a) {
                     return Err(vm.err_at("The fchmod function is unimplemented"));
                 }
-                let p = arg_to_pathname(vm, *a)?;
+                let (p, pt) = arg_to_pathname_tainted(vm, *a)?;
+                if vm.taint_mode != 0 && pt {
+                    vm.check_taint_op("dependency in chmod")?;
+                }
                 if check_embedded_nul(vm, "chmod", "pathname", &p) {
                     continue;
                 }
@@ -5891,7 +5959,10 @@ fn call_builtin_rest(
             if vm.taint_mode != 0 {
                 vm.require_untainted(pat_val, "dependency in glob")?;
             }
-            let pat = arg_to_pathname(vm, pat_val)?;
+            let (pat, pat_t) = arg_to_pathname_tainted(vm, pat_val)?;
+            if vm.taint_mode != 0 && pat_t {
+                vm.check_taint_op("dependency in glob")?;
+            }
             if check_embedded_nul(vm, "glob", "pattern", &pat) {
                 if ctx == Context::List {
                     vm.list_buf.clear();
@@ -6098,8 +6169,25 @@ fn call_builtin_ext(
             if vm.taint_mode != 0 {
                 check_taint_args(vm, &args, "dependency in setpgrp")?;
             }
-            let pid = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
-            let pgrp = args.get(1).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let (pid, pid_t) = match args.first() {
+                Some(&v) => {
+                    let (f, t) = arg_to_f64_tainted(vm, v)?;
+                    let n = if !vm.overloads.is_empty() && vm.is_overloaded(v) { f as i64 } else { v.to_i64(&vm.heap) };
+                    (n as i32, t)
+                }
+                None => (0, false),
+            };
+            let (pgrp, pgrp_t) = match args.get(1) {
+                Some(&v) => {
+                    let (f, t) = arg_to_f64_tainted(vm, v)?;
+                    let n = if !vm.overloads.is_empty() && vm.is_overloaded(v) { f as i64 } else { v.to_i64(&vm.heap) };
+                    (n as i32, t)
+                }
+                None => (0, false),
+            };
+            if vm.taint_mode != 0 && (pid_t || pgrp_t) {
+                vm.check_taint_op("dependency in setpgrp")?;
+            }
             match vm.sysops.setpgrp(pid, pgrp) {
                 Ok(()) => Ok(Value::ONE),
                 Err(e) => {
@@ -6123,9 +6211,33 @@ fn call_builtin_ext(
             if vm.taint_mode != 0 {
                 check_taint_args(vm, &args, "dependency in setpriority")?;
             }
-            let which = args.first().map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
-            let who = args.get(1).map(|v| v.to_i64(&vm.heap) as u32).unwrap_or(0);
-            let prio = args.get(2).map(|v| v.to_i64(&vm.heap) as i32).unwrap_or(0);
+            let (which, t0) = match args.first() {
+                Some(&v) => {
+                    let (f, t) = arg_to_f64_tainted(vm, v)?;
+                    let n = if !vm.overloads.is_empty() && vm.is_overloaded(v) { f as i64 } else { v.to_i64(&vm.heap) };
+                    (n as i32, t)
+                }
+                None => (0, false),
+            };
+            let (who, t1) = match args.get(1) {
+                Some(&v) => {
+                    let (f, t) = arg_to_f64_tainted(vm, v)?;
+                    let n = if !vm.overloads.is_empty() && vm.is_overloaded(v) { f as i64 } else { v.to_i64(&vm.heap) };
+                    (n as u32, t)
+                }
+                None => (0, false),
+            };
+            let (prio, t2) = match args.get(2) {
+                Some(&v) => {
+                    let (f, t) = arg_to_f64_tainted(vm, v)?;
+                    let n = if !vm.overloads.is_empty() && vm.is_overloaded(v) { f as i64 } else { v.to_i64(&vm.heap) };
+                    (n as i32, t)
+                }
+                None => (0, false),
+            };
+            if vm.taint_mode != 0 && (t0 || t1 || t2) {
+                vm.check_taint_op("dependency in setpriority")?;
+            }
             match vm.sysops.setpriority(which, who, prio) {
                 Ok(()) => Ok(Value::ONE),
                 Err(e) => {
@@ -6142,7 +6254,10 @@ fn call_builtin_ext(
             if vm.taint_mode != 0 {
                 check_taint_args(vm, &[pv], "dependency in chroot")?;
             }
-            let path = pv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (path, pt) = arg_to_pathname_tainted(vm, pv)?;
+            if vm.taint_mode != 0 && pt {
+                vm.check_taint_op("dependency in chroot")?;
+            }
             match vm.sysops.chroot(Path::new(&path)) {
                 Ok(()) => Ok(Value::ONE),
                 Err(e) => {
@@ -6599,8 +6714,11 @@ fn call_builtin_ext(
             if vm.taint_mode != 0 {
                 check_taint_args(vm, &args, "dependency in link")?;
             }
-            let old = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let new = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (old, ot) = arg_to_pathname_tainted(vm, args[0])?;
+            let (new, nt) = arg_to_pathname_tainted(vm, args[1])?;
+            if vm.taint_mode != 0 && (ot || nt) {
+                vm.check_taint_op("dependency in link")?;
+            }
             match vm.sysops.link(Path::new(&old), Path::new(&new)) {
                 Ok(()) => Ok(Value::ONE),
                 Err(e) => {
@@ -6617,8 +6735,11 @@ fn call_builtin_ext(
             if vm.taint_mode != 0 {
                 check_taint_args(vm, &args, "dependency in symlink")?;
             }
-            let old = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let new = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (old, ot) = arg_to_pathname_tainted(vm, args[0])?;
+            let (new, nt) = arg_to_pathname_tainted(vm, args[1])?;
+            if vm.taint_mode != 0 && (ot || nt) {
+                vm.check_taint_op("dependency in symlink")?;
+            }
             match vm.sysops.symlink(Path::new(&old), Path::new(&new)) {
                 Ok(()) => Ok(Value::ONE),
                 Err(e) => {
@@ -6651,7 +6772,20 @@ fn call_builtin_ext(
             if vm.taint_mode != 0 {
                 check_taint_args(vm, &args, "dependency in umask")?;
             }
-            let mask = args.first().map(|v| v.to_i64(&vm.heap) as u32);
+            let mask = if let Some(&v) = args.first() {
+                let (f, mt) = arg_to_f64_tainted(vm, v)?;
+                if vm.taint_mode != 0 && mt {
+                    vm.check_taint_op("dependency in umask")?;
+                }
+                let n = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                    f as i64 as u32
+                } else {
+                    v.to_i64(&vm.heap) as u32
+                };
+                Some(n)
+            } else {
+                None
+            };
             match vm.sysops.umask(mask) {
                 Ok(prev) => Ok(Value::from_i64(prev as i64, &mut vm.heap)),
                 Err(e) => {
@@ -7266,7 +7400,10 @@ fn builtin_kill(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             (n as i32, false)
         }
     } else {
-        let s = sig_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let (s, st) = arg_to_pathname_tainted(vm, sig_v)?;
+        if vm.taint_mode != 0 && st {
+            vm.check_taint_op("dependency in kill")?;
+        }
         let trimmed = s.trim();
         let (name_part, neg) = if let Some(r) = trimmed.strip_prefix('-') {
             (r, true)
@@ -7280,10 +7417,18 @@ fn builtin_kill(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     };
     let mut sent = 0i64;
     for &pv in &args[1..] {
-        if !pv.looks_like_number(&vm.heap) {
-            return Err(vm.err_at("Can't kill a non-numeric process ID"));
-        }
-        let raw_pid = pv.to_i64(&vm.heap) as i32;
+        let raw_pid = if !vm.overloads.is_empty() && vm.is_overloaded(pv) {
+            let (f, pt) = arg_to_f64_tainted(vm, pv)?;
+            if vm.taint_mode != 0 && pt {
+                vm.check_taint_op("dependency in kill")?;
+            }
+            f as i64 as i32
+        } else {
+            if !pv.looks_like_number(&vm.heap) {
+                return Err(vm.err_at("Can't kill a non-numeric process ID"));
+            }
+            pv.to_i64(&vm.heap) as i32
+        };
         let target_pid = if pgrp && raw_pid > 0 { -raw_pid } else { raw_pid };
         match vm.sysops.kill(target_pid, sig_num) {
             Ok(()) => sent += 1,
@@ -7299,8 +7444,24 @@ fn builtin_sysopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 3 {
         return Ok(Value::UNDEF);
     }
-    let path = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
-    let flags = args[2].to_i64(&vm.heap) as i32;
+    let (path, path_t) = arg_to_pathname_tainted(vm, args[1])?;
+    let (flags_f, flags_t) = arg_to_f64_tainted(vm, args[2])?;
+    let flags = if !vm.overloads.is_empty() && vm.is_overloaded(args[2]) {
+        flags_f as i64 as i32
+    } else {
+        args[2].to_i64(&vm.heap) as i32
+    };
+    let (mode, mode_t) = if let Some(&mv) = args.get(3) {
+        let (f, t) = arg_to_f64_tainted(vm, mv)?;
+        let n = if !vm.overloads.is_empty() && vm.is_overloaded(mv) {
+            f as i64 as u32
+        } else {
+            mv.to_i64(&vm.heap) as u32
+        };
+        (n, t)
+    } else {
+        (0o666, false)
+    };
     if vm.taint_mode != 0 {
         let write_mask = crate::platform::O_WRONLY
             | crate::platform::O_RDWR
@@ -7309,9 +7470,11 @@ fn builtin_sysopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             | crate::platform::O_TRUNC;
         if (flags & write_mask) != 0 {
             check_taint_args(vm, &args[1..], "dependency in sysopen")?;
+            if path_t || flags_t || mode_t {
+                vm.check_taint_op("dependency in sysopen")?;
+            }
         }
     }
-    let mode = args.get(3).map(|v| v.to_i64(&vm.heap) as u32).unwrap_or(0o666);
     match vm.sysops.open_fd(Path::new(&path), flags, mode) {
         Ok(fd) => {
             let acc = flags & 3;
@@ -9023,13 +9186,17 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     check_open_handle_conflict(vm, args[0])?;
 
     // Detect 2-arg forking pipe (`open(my $fh, "-|")` / `open(my $fh, "|-")`)
+    let mut two_arg_spec: Option<(String, bool)> = None;
     if args.len() == 2 {
-        let raw_spec = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let (raw_spec, spec_tainted) = arg_to_pathname_tainted(vm, args[1])?;
         let trimmed = raw_spec.trim();
         if trimmed == ">-" || trimmed == "<-" || trimmed == "-" {
             let is_write = trimmed == ">-";
             if vm.taint_mode != 0 && is_write {
                 check_taint_args(vm, &args[1..], "dependency in open")?;
+                if spec_tainted {
+                    vm.check_taint_op("dependency in open")?;
+                }
             }
             let std_sym = if is_write { SymId::STDOUT } else { SymId::STDIN };
             let res_io = if is_write && vm.capture_stdout.is_some() {
@@ -9064,6 +9231,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             if vm.taint_mode != 0 {
                 check_taint_env(vm)?;
                 check_taint_args(vm, &args[1..], "dependency in piped open")?;
+                if spec_tainted {
+                    vm.check_taint_op("dependency in piped open")?;
+                }
             }
             if vm.capture_stdout.is_some() {
                 set_os_errno(vm, 38);
@@ -9127,45 +9297,48 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             }
         }
+        two_arg_spec = Some((raw_spec, spec_tainted));
     }
 
-    let (mode, target_val, target_owned) = if args.len() >= 3 {
-        (
-            args[1].to_perl_string(&vm.heap, &vm.interner).into_owned(),
-            args[2],
-            false,
-        )
+    let (mode, target_val, target_owned, mut spec_or_mode_tainted) = if args.len() >= 3 {
+        let (m, mt) = arg_to_pathname_tainted(vm, args[1])?;
+        (m, args[2], false, mt)
     } else {
-        let s = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let (s, st) = two_arg_spec.unwrap_or_else(|| {
+            (
+                args[1].to_perl_string(&vm.heap, &vm.interner).into_owned(),
+                vm.taint_mode != 0 && vm.is_value_tainted(args[1]),
+            )
+        });
         let trimmed = s.trim_start();
         if let Some(rest) = trimmed.strip_prefix(">&=") {
-            (">&=".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            (">&=".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix("<&=") {
-            ("<&=".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            ("<&=".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix(">&") {
-            (">&".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            (">&".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix("<&") {
-            ("<&".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            ("<&".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix("|-") {
-            ("|-".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            ("|-".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix("-|") {
-            ("-|".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            ("-|".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix('|') {
-            ("|-".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            ("|-".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_suffix('|') {
-            ("-|".to_owned(), vm.heap.alloc_str(rest.trim_end().to_owned()), true)
+            ("-|".to_owned(), vm.heap.alloc_str(rest.trim_end().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix(">>") {
-            (">>".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            (">>".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix("+<") {
-            ("+<".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            ("+<".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix("+>") {
-            ("+>".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            ("+>".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix('>') {
-            (">".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            (">".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix('<') {
-            ("<".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true)
+            ("<".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
         } else {
-            ("<".to_owned(), args[1], false)
+            ("<".to_owned(), vm.heap.alloc_str(s), true, st)
         }
     };
 
@@ -9197,6 +9370,13 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         if vm.taint_mode != 0 && writable {
             if let Err(e) = check_taint_args(vm, &args[1..], "dependency in open")
                 .and_then(|()| vm.require_untainted(target_val, "dependency in open"))
+                .and_then(|()| {
+                    if spec_or_mode_tainted {
+                        vm.check_taint_op("dependency in open")
+                    } else {
+                        Ok(())
+                    }
+                })
             {
                 if target_owned {
                     vm.heap.release(target_val);
@@ -9244,7 +9424,21 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             }
         } else {
-            let ts = target_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (ts, ts_t) = match arg_to_pathname_tainted(vm, target_val) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if target_owned {
+                        vm.heap.release(target_val);
+                    }
+                    return Err(e);
+                }
+            };
+            if vm.taint_mode != 0 && writable && ts_t {
+                if target_owned {
+                    vm.heap.release(target_val);
+                }
+                return Err(vm.check_taint_op("dependency in open").unwrap_err());
+            }
             let trimmed_fd = ts.trim().strip_prefix('=').unwrap_or(ts.trim());
             let fd_mode = is_fdopen || ts.trim().starts_with('=');
             if let Ok(fd) = trimmed_fd.parse::<i32>() {
@@ -9455,7 +9649,16 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
         }
     } else {
-        let target = arg_to_pathname(vm, target_val)?;
+        let (target, t_ov) = match arg_to_pathname_tainted(vm, target_val) {
+            Ok(pair) => pair,
+            Err(e) => {
+                if target_owned {
+                    vm.heap.release(target_val);
+                }
+                return Err(e);
+            }
+        };
+        spec_or_mode_tainted |= t_ov;
         if base_mode != "-|" && base_mode != "|-" && check_embedded_nul(vm, "open", "pathname", &target) {
             if target_owned {
                 vm.heap.release(target_val);
@@ -9466,6 +9669,13 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             if vm.taint_mode != 0 {
                 if let Err(e) = check_taint_args(vm, &args[1..], "dependency in piped open")
                     .and_then(|()| vm.require_untainted(target_val, "dependency in piped open"))
+                    .and_then(|()| {
+                        if spec_or_mode_tainted {
+                            vm.check_taint_op("dependency in piped open")
+                        } else {
+                            Ok(())
+                        }
+                    })
                 {
                     if target_owned {
                         vm.heap.release(target_val);
@@ -9488,10 +9698,25 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
             let env_overrides = vm.perl_env_overrides();
             let req = if args.len() > 3 {
-                let rest: Vec<String> = args[3..]
-                    .iter()
-                    .map(|a| a.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                    .collect();
+                let mut rest = Vec::with_capacity(args.len() - 3);
+                for &a in &args[3..] {
+                    let (s, t) = match arg_to_pathname_tainted(vm, a) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            if target_owned {
+                                vm.heap.release(target_val);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if vm.taint_mode != 0 && t {
+                        if target_owned {
+                            vm.heap.release(target_val);
+                        }
+                        return Err(vm.check_taint_op("dependency in piped open").unwrap_err());
+                    }
+                    rest.push(s);
+                }
                 CommandSpawnRequest {
                     program: target.clone(),
                     args: rest,
@@ -9549,6 +9774,13 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             if vm.taint_mode != 0 {
                 if let Err(e) = check_taint_args(vm, &args[1..], "dependency in piped open")
                     .and_then(|()| vm.require_untainted(target_val, "dependency in piped open"))
+                    .and_then(|()| {
+                        if spec_or_mode_tainted {
+                            vm.check_taint_op("dependency in piped open")
+                        } else {
+                            Ok(())
+                        }
+                    })
                 {
                     if target_owned {
                         vm.heap.release(target_val);
@@ -9571,10 +9803,25 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
             let env_overrides = vm.perl_env_overrides();
             let req = if args.len() > 3 {
-                let rest: Vec<String> = args[3..]
-                    .iter()
-                    .map(|a| a.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                    .collect();
+                let mut rest = Vec::with_capacity(args.len() - 3);
+                for &a in &args[3..] {
+                    let (s, t) = match arg_to_pathname_tainted(vm, a) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            if target_owned {
+                                vm.heap.release(target_val);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if vm.taint_mode != 0 && t {
+                        if target_owned {
+                            vm.heap.release(target_val);
+                        }
+                        return Err(vm.check_taint_op("dependency in piped open").unwrap_err());
+                    }
+                    rest.push(s);
+                }
                 CommandSpawnRequest {
                     program: target.clone(),
                     args: rest,
@@ -9632,6 +9879,13 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             if vm.taint_mode != 0 && (base_mode.contains('>') || base_mode == "+<") {
                 if let Err(e) = check_taint_args(vm, &args[1..], "dependency in open")
                     .and_then(|()| vm.require_untainted(target_val, "dependency in open"))
+                    .and_then(|()| {
+                        if spec_or_mode_tainted {
+                            vm.check_taint_op("dependency in open")
+                        } else {
+                            Ok(())
+                        }
+                    })
                 {
                     if target_owned {
                         vm.heap.release(target_val);
@@ -11546,7 +11800,10 @@ fn builtin_chdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         let _ = vm.emit_runtime_warning(w);
         return Ok(Value::FALSE);
     }
-    let path = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let (path, pt) = arg_to_pathname_tainted(vm, arg)?;
+    if vm.taint_mode != 0 && pt {
+        vm.check_taint_op("dependency in chdir")?;
+    }
     if is_unopened_bareword_fh(&path) && !vm.sysops.exists(Path::new(&path)) {
         set_os_errno(vm, 9);
         let w = vm.err_at_cur_parts("chdir() on unopened filehandle ", &path, "");
@@ -11691,25 +11948,43 @@ fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if readonly {
         return Err(vm.err_at("Modification of a read-only value attempted"));
     }
-    let mut s = if let Some(cid) = tied_cid {
+    let (mut s, mut vec_tainted) = if let Some(cid) = tied_cid {
         let fv = vm.read_cell_maybe_tied(cid)?;
-        let st = fv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let (st, st_t) = arg_to_pathname_tainted(vm, fv)?;
         vm.heap.release(fv);
-        st
+        (st, st_t)
     } else {
-        read_scalar_arg(vm, args[0])
-            .to_perl_string(&vm.heap, &vm.interner)
-            .into_owned()
+        let raw0 = read_scalar_arg(vm, args[0]);
+        arg_to_pathname_tainted(vm, raw0)?
     };
+    if vm.taint_mode != 0 && (vm.is_value_tainted(args[1]) || vm.is_value_tainted(args[2])) {
+        vec_tainted = true;
+    }
     if !s.is_ascii() && s.chars().any(|c| (c as u32) > 0xFF) {
         return Err(vm.err_at("Use of strings with code points over 0xFF as arguments to vec is forbidden"));
     }
-    let val = args[3]
-        .as_exact_i128(&vm.heap)
-        .map(|v| v as u64)
-        .unwrap_or_else(|| args[3].to_i64(&vm.heap) as u64);
+    let (val, val_t) = if !vm.overloads.is_empty() && vm.is_overloaded(args[3]) {
+        let (f, t) = arg_to_f64_tainted(vm, args[3])?;
+        (f as i64 as u64, t)
+    } else {
+        let v = args[3]
+            .as_exact_i128(&vm.heap)
+            .map(|v| v as u64)
+            .unwrap_or_else(|| args[3].to_i64(&vm.heap) as u64);
+        (v, vm.taint_mode != 0 && vm.is_value_tainted(args[3]))
+    };
+    vec_tainted |= val_t;
     perl_vec_set(&mut s, off, bits, val);
-    let nv = vm.heap.alloc_str(s);
+    let nv_raw = vm.heap.alloc_str(s);
+    let nv = if vm.taint_mode != 0 && vec_tainted {
+        let tv = vm.taint_value(nv_raw);
+        if nv_raw.is_heap() {
+            vm.heap.release(nv_raw);
+        }
+        tv
+    } else {
+        nv_raw
+    };
     if let Some(cid) = tied_cid {
         vm.write_cell_maybe_tied(cid, nv)?;
     } else {
@@ -11721,7 +11996,16 @@ fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     } else {
         val & ((1u64 << bits) - 1)
     };
-    Ok(Value::from_i128(masked as i128, &mut vm.heap))
+    let out = Value::from_i128(masked as i128, &mut vm.heap);
+    if vm.taint_mode != 0 && vec_tainted {
+        let tv = vm.taint_value(out);
+        if out.is_heap() {
+            vm.heap.release(out);
+        }
+        Ok(tv)
+    } else {
+        Ok(out)
+    }
 }
 
 #[inline]
@@ -19516,14 +19800,30 @@ fn builtin_chown(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if vm.taint_mode != 0 {
         check_taint_args(vm, args, "dependency in chown")?;
     }
-    let uid = args[0].to_i64(&vm.heap) as i32;
-    let gid = args[1].to_i64(&vm.heap) as i32;
+    let (uid_f, uid_t) = arg_to_f64_tainted(vm, args[0])?;
+    let (gid_f, gid_t) = arg_to_f64_tainted(vm, args[1])?;
+    if vm.taint_mode != 0 && (uid_t || gid_t) {
+        vm.check_taint_op("dependency in chown")?;
+    }
+    let uid = if !vm.overloads.is_empty() && vm.is_overloaded(args[0]) {
+        uid_f as i64 as i32
+    } else {
+        args[0].to_i64(&vm.heap) as i32
+    };
+    let gid = if !vm.overloads.is_empty() && vm.is_overloaded(args[1]) {
+        gid_f as i64 as i32
+    } else {
+        args[1].to_i64(&vm.heap) as i32
+    };
     let mut count = 0i64;
     for &p in &args[2..] {
         if is_fh_value(vm, p) {
             return Err(vm.err_at("The fchown function is unimplemented"));
         }
-        let path = arg_to_pathname(vm, p)?;
+        let (path, pt) = arg_to_pathname_tainted(vm, p)?;
+        if vm.taint_mode != 0 && pt {
+            vm.check_taint_op("dependency in chown")?;
+        }
         if check_embedded_nul(vm, "chown", "pathname", &path) {
             continue;
         }
@@ -19619,7 +19919,15 @@ fn builtin_truncate(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if vm.taint_mode != 0 {
         check_taint_args(vm, args, "dependency in truncate")?;
     }
-    let raw_len = args[1].to_i64(&vm.heap);
+    let (raw_len_f, len_t) = arg_to_f64_tainted(vm, args[1])?;
+    if vm.taint_mode != 0 && len_t {
+        vm.check_taint_op("dependency in truncate")?;
+    }
+    let raw_len = if !vm.overloads.is_empty() && vm.is_overloaded(args[1]) {
+        raw_len_f as i64
+    } else {
+        args[1].to_i64(&vm.heap)
+    };
     if raw_len < 0 {
         set_os_errno(vm, 22);
         return Ok(Value::FALSE);
@@ -19661,7 +19969,10 @@ fn builtin_truncate(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 9);
         return Ok(Value::FALSE);
     }
-    let path = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let (path, pt) = arg_to_pathname_tainted(vm, args[0])?;
+    if vm.taint_mode != 0 && pt {
+        vm.check_taint_op("dependency in truncate")?;
+    }
     match vm.sysops.truncate_path(Path::new(&path), len as u64) {
         Ok(()) => Ok(Value::ONE),
         Err(e) => {
@@ -19683,22 +19994,25 @@ fn builtin_utime(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 3 {
         return Ok(Value::ZERO);
     }
-    let atime = if args[0].is_undef() && args[1].is_undef() {
-        None
+    let (atime, mtime) = if args[0].is_undef() && args[1].is_undef() {
+        (None, None)
     } else {
-        Some(args[0].to_f64(&vm.heap))
-    };
-    let mtime = if args[0].is_undef() && args[1].is_undef() {
-        None
-    } else {
-        Some(args[1].to_f64(&vm.heap))
+        let (a, at) = arg_to_f64_tainted(vm, args[0])?;
+        let (m, mt) = arg_to_f64_tainted(vm, args[1])?;
+        if vm.taint_mode != 0 && (at || mt) {
+            vm.check_taint_op("dependency in utime")?;
+        }
+        (Some(a), Some(m))
     };
     let mut count = 0i64;
     for &p in &args[2..] {
         if is_fh_value(vm, p) {
             return Err(vm.err_at("The futimes function is unimplemented"));
         }
-        let path = arg_to_pathname(vm, p)?;
+        let (path, pt) = arg_to_pathname_tainted(vm, p)?;
+        if vm.taint_mode != 0 && pt {
+            vm.check_taint_op("dependency in utime")?;
+        }
         if check_embedded_nul(vm, "utime", "pathname", &path) {
             continue;
         }
@@ -19721,7 +20035,10 @@ fn builtin_readpipe(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value
         check_taint_env(vm)?;
         vm.require_untainted(cmd_v, "dependency in ``")?;
     }
-    let cmd = cmd_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let (cmd, cmd_t) = arg_to_pathname_tainted(vm, cmd_v)?;
+    if vm.taint_mode != 0 && cmd_t {
+        vm.check_taint_op("dependency in ``")?;
+    }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (cmd, ctx);
@@ -21976,11 +22293,22 @@ fn extract_version_components(vm: &mut Vm, val: Value) -> Option<Vec<u64>> {
 }
 
 #[inline(never)]
-fn arg_to_pathname(vm: &mut Vm, val: Value) -> VmResult<String> {
+fn arg_to_pathname_tainted(vm: &mut Vm, val: Value) -> VmResult<(String, bool)> {
     if !vm.overloads.is_empty() && vm.is_overloaded(val) {
-        vm.overload_to_perl_string(val)
+        vm.overload_to_perl_string_tainted_cold(val)
     } else {
-        Ok(val.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        let t = vm.taint_mode != 0 && vm.is_value_tainted(val);
+        Ok((val.to_perl_string(&vm.heap, &vm.interner).into_owned(), t))
+    }
+}
+
+#[inline(never)]
+fn arg_to_f64_tainted(vm: &mut Vm, val: Value) -> VmResult<(f64, bool)> {
+    if !vm.overloads.is_empty() && vm.is_overloaded(val) {
+        vm.overload_to_f64_tainted(val)
+    } else {
+        let t = vm.taint_mode != 0 && vm.is_value_tainted(val);
+        Ok((val.to_f64(&vm.heap), t))
     }
 }
 

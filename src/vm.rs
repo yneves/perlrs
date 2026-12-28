@@ -1480,6 +1480,7 @@ pub struct Vm {
     pub open_out_layer: Option<String>,
     pub taint_latch: bool,
     pub taint_env_seeded: bool,
+    pub overload_taint_seen: bool,
     pub format_ids: HashSet<(GcId, u32)>,
     pub last_read_is_chunk: bool,
     pub next_call_lvalue: bool,
@@ -1741,6 +1742,7 @@ impl Vm {
             open_out_layer: None,
             taint_latch: false,
             taint_env_seeded: false,
+            overload_taint_seen: false,
             format_ids: HashSet::default(),
             last_read_is_chunk: false,
             next_call_lvalue: false,
@@ -6228,6 +6230,13 @@ impl Vm {
         let saved_lw = self.list_written;
         self.list_written = false;
         let out = self.call_overload_handler_inner(obj, handler, args);
+        if self.taint_mode != 0 {
+            if let Ok(rv) = out {
+                if self.is_value_tainted(obj) || self.is_value_tainted(rv) {
+                    self.overload_taint_seen = true;
+                }
+            }
+        }
         for v in self.list_buf.drain(..) {
             self.heap.release(v);
         }
@@ -6340,7 +6349,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn overload_to_perl_string_tainted_cold(&mut self, v: Value) -> VmResult<(String, bool)> {
+    pub fn overload_to_perl_string_tainted_cold(&mut self, v: Value) -> VmResult<(String, bool)> {
         let mut tainted = self.taint_mode != 0 && self.is_value_tainted(v);
         if let Some(res) = self.call_unary_overload(v, "\"\"") {
             let rv = res?;
@@ -6349,37 +6358,60 @@ impl Vm {
             }
             let s = rv.to_perl_string(&self.heap, &self.interner).into_owned();
             self.heap.release(rv);
+            if tainted {
+                self.overload_taint_seen = true;
+            }
             return Ok((s, tainted));
+        }
+        if tainted {
+            self.overload_taint_seen = true;
         }
         Ok((v.to_perl_string(&self.heap, &self.interner).into_owned(), tainted))
     }
 
     #[inline(never)]
     pub fn overload_to_perl_string(&mut self, v: Value) -> VmResult<String> {
-        if let Some(res) = self.call_unary_overload(v, "\"\"") {
+        let (s, _) = self.overload_to_perl_string_tainted_cold(v)?;
+        Ok(s)
+    }
+
+    #[inline(never)]
+    pub fn overload_to_f64_tainted(&mut self, v: Value) -> VmResult<(f64, bool)> {
+        let mut tainted = self.taint_mode != 0 && self.is_value_tainted(v);
+        if let Some(res) = self.call_unary_overload(v, "0+") {
             let rv = res?;
-            let s = rv.to_perl_string(&self.heap, &self.interner).into_owned();
+            if self.taint_mode != 0 && self.is_value_tainted(rv) {
+                tainted = true;
+            }
+            let f = rv.to_f64(&self.heap);
             self.heap.release(rv);
-            return Ok(s);
+            if tainted {
+                self.overload_taint_seen = true;
+            }
+            return Ok((f, tainted));
         }
-        Ok(v.to_perl_string(&self.heap, &self.interner).into_owned())
+        if tainted {
+            self.overload_taint_seen = true;
+        }
+        Ok((v.to_f64(&self.heap), tainted))
     }
 
     #[inline(never)]
     pub fn overload_to_f64(&mut self, v: Value) -> VmResult<f64> {
-        if let Some(res) = self.call_unary_overload(v, "0+") {
-            let rv = res?;
-            let f = rv.to_f64(&self.heap);
-            self.heap.release(rv);
-            return Ok(f);
-        }
-        Ok(v.to_f64(&self.heap))
+        let (f, _) = self.overload_to_f64_tainted(v)?;
+        Ok(f)
     }
 
     #[inline(never)]
     fn overload_is_truthy(&mut self, v: Value) -> VmResult<bool> {
+        if self.taint_mode != 0 && self.is_value_tainted(v) {
+            self.overload_taint_seen = true;
+        }
         if let Some(res) = self.call_unary_overload(v, "bool") {
             let rv = res?;
+            if self.taint_mode != 0 && self.is_value_tainted(rv) {
+                self.overload_taint_seen = true;
+            }
             let b = rv.is_truthy(&self.heap);
             self.heap.release(rv);
             return Ok(b);
@@ -6846,11 +6878,13 @@ impl Vm {
                 v
             }
         };
-        let base_tainted = self.taint_mode != 0 && self.is_value_tainted(base_val);
-        let s = if !self.overloads.is_empty() && self.is_overloaded(base_val) {
-            self.overload_to_perl_string(base_val)?
+        let (s, base_tainted) = if !self.overloads.is_empty() && self.is_overloaded(base_val) {
+            self.overload_to_perl_string_tainted_cold(base_val)?
         } else {
-            base_val.to_perl_string(&self.heap, &self.interner).into_owned()
+            (
+                base_val.to_perl_string(&self.heap, &self.interner).into_owned(),
+                self.taint_mode != 0 && self.is_value_tainted(base_val),
+            )
         };
         self.heap.release(base_val);
         if is_vec {
@@ -7160,12 +7194,14 @@ impl Vm {
                         v
                     }
                 };
-                let mut s = if !self.overloads.is_empty() && self.is_overloaded(base_val) {
-                    self.overload_to_perl_string(base_val)?
+                let (mut s, was_tainted) = if !self.overloads.is_empty() && self.is_overloaded(base_val) {
+                    self.overload_to_perl_string_tainted_cold(base_val)?
                 } else {
-                    base_val.to_perl_string(&self.heap, &self.interner).into_owned()
+                    (
+                        base_val.to_perl_string(&self.heap, &self.interner).into_owned(),
+                        self.taint_mode != 0 && self.is_value_tainted(base_val),
+                    )
                 };
-                let was_tainted = self.taint_mode != 0 && self.is_value_tainted(base_val);
                 self.heap.release(base_val);
                 if is_vec {
                     let bits_i = len.unwrap_or(8);
@@ -7179,21 +7215,37 @@ impl Vm {
                     if offset >= (1i64 << 34) {
                         return Err("Out of memory!\n".to_owned());
                     }
-                    let val = new_val
-                        .as_exact_i128(&self.heap)
-                        .map(|v| v as u64)
-                        .unwrap_or_else(|| new_val.to_i64(&self.heap) as u64);
+                    let (val, val_tainted) = if !self.overloads.is_empty() && self.is_overloaded(new_val) {
+                        let (f, t) = self.overload_to_f64_tainted(new_val)?;
+                        (f as i64 as u64, t)
+                    } else {
+                        let v = new_val
+                            .as_exact_i128(&self.heap)
+                            .map(|v| v as u64)
+                            .unwrap_or_else(|| new_val.to_i64(&self.heap) as u64);
+                        (v, self.taint_mode != 0 && self.is_value_tainted(new_val))
+                    };
                     crate::builtins::perl_vec_set(&mut s, offset as usize, bits, val);
                     let nv = self.heap.alloc_str(s);
+                    let nv = if was_tainted || val_tainted {
+                        let tv = self.taint_value(nv);
+                        if nv.is_heap() { self.heap.release(nv); }
+                        tv
+                    } else {
+                        nv
+                    };
                     let res = self.write_lvalue_target(Value::from_heap(target), nv);
                     self.heap.release(nv);
                     res?;
                     return Ok(());
                 }
-                let repl = if !self.overloads.is_empty() && self.is_overloaded(new_val) {
-                    self.overload_to_perl_string(new_val)?
+                let (repl, repl_tainted) = if !self.overloads.is_empty() && self.is_overloaded(new_val) {
+                    self.overload_to_perl_string_tainted_cold(new_val)?
                 } else {
-                    new_val.to_perl_string(&self.heap, &self.interner).into_owned()
+                    (
+                        new_val.to_perl_string(&self.heap, &self.interner).into_owned(),
+                        self.taint_mode != 0 && self.is_value_tainted(new_val),
+                    )
                 };
                 let chars: Vec<char> = s.chars().collect();
                 let total = chars.len() as i64;
@@ -7231,7 +7283,7 @@ impl Vm {
                 }
                 s.replace_range(byte_start..byte_end, &repl);
                 let nv = self.heap.alloc_str(s);
-                let nv = if was_tainted || (self.taint_mode != 0 && self.is_value_tainted(new_val)) {
+                let nv = if was_tainted || repl_tainted {
                     let tv = self.taint_value(nv);
                     if nv.is_heap() { self.heap.release(nv); }
                     tv
@@ -16388,11 +16440,19 @@ impl Vm {
                 if !va.is_defined(&self.heap) || !vb.is_defined(&self.heap) {
                     self.emit_uninit_op_warning(fidx, "repeat (x)")?;
                 }
-                let rf = vb.to_f64(&self.heap);
+                let mut ov_tainted = false;
+                let (rf, raw_n) = if !self.overloads.is_empty() && self.is_overloaded(vb) {
+                    let (f, tb) = self.overload_to_f64_tainted(vb)?;
+                    if tb {
+                        ov_tainted = true;
+                    }
+                    (f, f as i64)
+                } else {
+                    (vb.to_f64(&self.heap), vb.to_i64(&self.heap))
+                };
                 let n = if !rf.is_finite() {
                     0usize
                 } else {
-                    let raw_n = vb.to_i64(&self.heap);
                     if raw_n < 0 {
                         let fidx = self.frames.len() - 1;
                         let warn_on = (self.frame_at(fidx).warnings_mask & warn_flags::MISC) != 0
@@ -16404,10 +16464,11 @@ impl Vm {
                     }
                     raw_n.max(0) as usize
                 };
-                let mut ov_tainted = false;
                 let sa = if !self.overloads.is_empty() && self.is_overloaded(va) {
                     let (s, ta) = self.overload_to_perl_string_tainted_cold(va)?;
-                    ov_tainted = ta;
+                    if ta {
+                        ov_tainted = true;
+                    }
                     s
                 } else {
                     va.to_perl_string(&self.heap, &self.interner).into_owned()
@@ -23972,7 +24033,11 @@ impl Vm {
             let obj = args[0];
             self.heap.retain(obj);
             let msg = if !self.overloads.is_empty() && self.is_overloaded(obj) {
-                self.overload_to_perl_string(obj)?
+                let (s, ov_t) = self.overload_to_perl_string_tainted_cold(obj)?;
+                if ov_t {
+                    die_tainted = true;
+                }
+                s
             } else {
                 obj.to_perl_string(&self.heap, &self.interner).into_owned()
             };
@@ -24000,7 +24065,11 @@ impl Vm {
                     obj = new_obj;
                 }
                 let msg = if !self.overloads.is_empty() && self.is_overloaded(obj) {
-                    self.overload_to_perl_string(obj)?
+                    let (s, ov_t) = self.overload_to_perl_string_tainted_cold(obj)?;
+                    if ov_t {
+                        die_tainted = true;
+                    }
+                    s
                 } else {
                     obj.to_perl_string(&self.heap, &self.interner).into_owned()
                 };
@@ -24022,7 +24091,15 @@ impl Vm {
         } else {
             let mut m = String::new();
             for a in args.iter() {
-                m.push_str(&a.to_perl_string(&self.heap, &self.interner));
+                if !self.overloads.is_empty() && self.is_overloaded(*a) {
+                    let (s, ov_t) = self.overload_to_perl_string_tainted_cold(*a)?;
+                    if ov_t {
+                        die_tainted = true;
+                    }
+                    m.push_str(&s);
+                } else {
+                    m.push_str(&a.to_perl_string(&self.heap, &self.interner));
+                }
             }
             if m.is_empty() {
                 m.push_str("Died");
@@ -24094,7 +24171,11 @@ impl Vm {
                 ref_arg = Some(obj);
             } else {
                 let s = if !self.overloads.is_empty() && self.is_overloaded(obj) {
-                    self.overload_to_perl_string(obj)?
+                    let (s, ov_t) = self.overload_to_perl_string_tainted_cold(obj)?;
+                    if ov_t {
+                        warn_tainted = true;
+                    }
+                    s
                 } else {
                     obj.to_perl_string(&self.heap, &self.interner).into_owned()
                 };
@@ -24103,7 +24184,11 @@ impl Vm {
         } else {
             for a in args.iter() {
                 let s = if !self.overloads.is_empty() && self.is_overloaded(*a) {
-                    self.overload_to_perl_string(*a)?
+                    let (s, ov_t) = self.overload_to_perl_string_tainted_cold(*a)?;
+                    if ov_t {
+                        warn_tainted = true;
+                    }
+                    s
                 } else {
                     a.to_perl_string(&self.heap, &self.interner).into_owned()
                 };
@@ -30440,24 +30525,34 @@ impl Vm {
                 self.invalidate_pos_cell(cid);
             }
         }
+        let prev_ov_taint = std::mem::replace(&mut self.overload_taint_seen, false);
+        let mut ov_arg_tainted = false;
         if !self.overloads.is_empty() {
             if matches!(bid, BuiltinId::Int | BuiltinId::Abs) {
-                if let Some(rv) = self.try_unary_builtin_overload_cold(bid, &args)? {
-                    for a in args.drain(..) {
-                        if a.is_heap() {
-                            self.heap.release(a);
+                match self.try_unary_builtin_overload_cold(bid, &args) {
+                    Ok(Some(rv)) => {
+                        self.overload_taint_seen = prev_ov_taint;
+                        for a in args.drain(..) {
+                            if a.is_heap() {
+                                self.heap.release(a);
+                            }
                         }
+                        if self.list_buf.is_empty() && args.capacity() > self.list_buf.capacity() {
+                            self.list_buf = args;
+                        }
+                        if eff_ctx == Context::List {
+                            self.heap.retain(rv);
+                            self.list_buf.push(rv);
+                            self.list_written = true;
+                        }
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
                     }
-                    if self.list_buf.is_empty() && args.capacity() > self.list_buf.capacity() {
-                        self.list_buf = args;
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.overload_taint_seen = prev_ov_taint;
+                        return Err(e);
                     }
-                    if eff_ctx == Context::List {
-                        self.heap.retain(rv);
-                        self.list_buf.push(rv);
-                        self.list_written = true;
-                    }
-                    self.set_reg_owned(base, dst, rv);
-                    return Ok(());
                 }
             }
             if matches!(
@@ -30472,14 +30567,29 @@ impl Vm {
             ) {
                 for a in &mut args {
                     if self.is_overloaded(*a) {
-                        let f = self.overload_to_f64(*a)?;
+                        let (f, ov_t) = match self.overload_to_f64_tainted(*a) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.overload_taint_seen = prev_ov_taint;
+                                return Err(e);
+                            }
+                        };
+                        if ov_t {
+                            ov_arg_tainted = true;
+                        }
                         let nv = self.num_to_value(f);
                         self.heap.release(*a);
                         *a = nv;
                     }
                 }
             } else if bid == BuiltinId::Sprintf {
-                self.coerce_sprintf_overload_args(&mut args)?;
+                if let Err(e) = self.coerce_sprintf_overload_args(&mut args) {
+                    self.overload_taint_seen = prev_ov_taint;
+                    return Err(e);
+                }
+                if self.overload_taint_seen {
+                    ov_arg_tainted = true;
+                }
             } else if matches!(
                 bid,
                 BuiltinId::Print
@@ -30495,8 +30605,20 @@ impl Vm {
             ) {
                 for a in &mut args {
                     if self.is_overloaded(*a) {
+                        if self.taint_mode != 0 && self.is_value_tainted(*a) {
+                            ov_arg_tainted = true;
+                        }
                         let (s, is_u) = if let Some(res) = self.call_unary_overload(*a, "\"\"") {
-                            let rv = res?;
+                            let rv = match res {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    self.overload_taint_seen = prev_ov_taint;
+                                    return Err(e);
+                                }
+                            };
+                            if self.taint_mode != 0 && self.is_value_tainted(rv) {
+                                ov_arg_tainted = true;
+                            }
                             let is_u = crate::stdlib::is_utf8_flagged(self, rv);
                             let s = rv.to_perl_string(&self.heap, &self.interner).into_owned();
                             self.heap.release(rv);
@@ -30545,14 +30667,72 @@ impl Vm {
         ) {
             self.ascii_str_cache = None;
         }
+        let is_derived_taint_builtin = matches!(
+            bid,
+            BuiltinId::Join
+                | BuiltinId::Substr
+                | BuiltinId::Split
+                | BuiltinId::Int
+                | BuiltinId::Oct
+                | BuiltinId::Hex
+                | BuiltinId::Abs
+                | BuiltinId::Ord
+                | BuiltinId::Chr
+                | BuiltinId::Length
+                | BuiltinId::Index
+                | BuiltinId::Rindex
+                | BuiltinId::Sqrt
+                | BuiltinId::Sin
+                | BuiltinId::Cos
+                | BuiltinId::Exp
+                | BuiltinId::Log
+                | BuiltinId::Atan2
+                | BuiltinId::Vec
+                | BuiltinId::Lc
+                | BuiltinId::Uc
+                | BuiltinId::Lcfirst
+                | BuiltinId::Ucfirst
+                | BuiltinId::Fc
+                | BuiltinId::Quotemeta
+                | BuiltinId::Reverse
+                | BuiltinId::Sprintf
+                | BuiltinId::Pack
+                | BuiltinId::Unpack
+                | BuiltinId::Crypt
+                | BuiltinId::Chomp
+                | BuiltinId::Chop
+                | BuiltinId::Localtime
+                | BuiltinId::Gmtime
+                | BuiltinId::Stat
+                | BuiltinId::Lstat
+                | BuiltinId::Rand
+                | BuiltinId::Srand
+                | BuiltinId::Getpwnam
+                | BuiltinId::Getpwuid
+                | BuiltinId::Getgrnam
+                | BuiltinId::Getgrgid
+                | BuiltinId::Gethostbyname
+                | BuiltinId::Gethostbyaddr
+                | BuiltinId::Getnetbyname
+                | BuiltinId::Getnetbyaddr
+                | BuiltinId::Getprotobyname
+                | BuiltinId::Getprotobynumber
+                | BuiltinId::Getservbyname
+                | BuiltinId::Getservbyport
+                | BuiltinId::Getpgrp
+                | BuiltinId::Getpriority
+        );
         let mut derived_tainted = false;
         let mut substr_arg0: Option<Value> = None;
         if self.taint_mode != 0 {
             self.seed_taint_env_if_needed();
             if self.named_hashes_dirty || self.caret_capture_dirty {
-                self.sync_underscore_lazy_capture()?;
+                if let Err(e) = self.sync_underscore_lazy_capture() {
+                    self.overload_taint_seen = prev_ov_taint;
+                    return Err(e);
+                }
             }
-            let any_arg_tainted = args.iter().any(|&v| self.is_tainted(v));
+            let any_arg_tainted = ov_arg_tainted || args.iter().any(|&v| self.is_tainted(v));
             let implicit_us_tainted = (args.is_empty()
                 && matches!(
                     bid,
@@ -30586,72 +30766,17 @@ impl Vm {
             if bid == BuiltinId::Join && input_tainted {
                 self.taint_latch = true;
             }
-            if input_tainted
-                && matches!(
-                    bid,
-                    BuiltinId::Join
-                        | BuiltinId::Substr
-                        | BuiltinId::Split
-                        | BuiltinId::Int
-                        | BuiltinId::Oct
-                        | BuiltinId::Hex
-                        | BuiltinId::Abs
-                        | BuiltinId::Ord
-                        | BuiltinId::Chr
-                        | BuiltinId::Length
-                        | BuiltinId::Index
-                        | BuiltinId::Rindex
-                        | BuiltinId::Sqrt
-                        | BuiltinId::Sin
-                        | BuiltinId::Cos
-                        | BuiltinId::Exp
-                        | BuiltinId::Log
-                        | BuiltinId::Atan2
-                        | BuiltinId::Vec
-                        | BuiltinId::Lc
-                        | BuiltinId::Uc
-                        | BuiltinId::Lcfirst
-                        | BuiltinId::Ucfirst
-                        | BuiltinId::Fc
-                        | BuiltinId::Quotemeta
-                        | BuiltinId::Reverse
-                        | BuiltinId::Sprintf
-                        | BuiltinId::Pack
-                        | BuiltinId::Unpack
-                        | BuiltinId::Crypt
-                        | BuiltinId::Chomp
-                        | BuiltinId::Chop
-                        | BuiltinId::Localtime
-                        | BuiltinId::Gmtime
-                        | BuiltinId::Stat
-                        | BuiltinId::Lstat
-                        | BuiltinId::Rand
-                        | BuiltinId::Srand
-                        | BuiltinId::Getpwnam
-                        | BuiltinId::Getpwuid
-                        | BuiltinId::Getgrnam
-                        | BuiltinId::Getgrgid
-                        | BuiltinId::Gethostbyname
-                        | BuiltinId::Gethostbyaddr
-                        | BuiltinId::Getnetbyname
-                        | BuiltinId::Getnetbyaddr
-                        | BuiltinId::Getprotobyname
-                        | BuiltinId::Getprotobynumber
-                        | BuiltinId::Getservbyname
-                        | BuiltinId::Getservbyport
-                        | BuiltinId::Getpgrp
-                        | BuiltinId::Getpriority
-                )
-            {
+            if input_tainted && is_derived_taint_builtin {
                 derived_tainted = true;
             }
-            if bid == BuiltinId::Substr && any_arg_tainted && args.len() >= 4 {
+            if bid == BuiltinId::Substr && args.len() >= 4 && (any_arg_tainted || !self.overloads.is_empty()) {
                 let a0 = args[0];
                 self.heap.retain(a0);
                 substr_arg0 = Some(a0);
             }
             if bid == BuiltinId::Kill && (any_arg_tainted || self.taint_latch) {
                 self.taint_latch = false;
+                self.overload_taint_seen = prev_ov_taint;
                 for a in args.drain(..) {
                     if a.is_heap() {
                         self.heap.release(a);
@@ -30701,6 +30826,7 @@ impl Vm {
             self.preserve_tie_extra_arg_cells_cold(base, &mut args);
         }
         if bid == BuiltinId::Pop && self.next_op_takes_ref_cold(dst) {
+            self.overload_taint_seen = prev_ov_taint;
             let popped = self.exec_pop_preserve_lvalue_cold(&args)?;
             for a in args.drain(..) {
                 if a.is_heap() {
@@ -30714,6 +30840,15 @@ impl Vm {
             return Ok(());
         }
         let res = builtins::call_builtin(self, bid, args.clone(), fh_val, eff_ctx);
+        let call_ov_tainted = std::mem::replace(&mut self.overload_taint_seen, prev_ov_taint);
+        if self.taint_mode != 0 && call_ov_tainted {
+            if bid == BuiltinId::Join {
+                self.taint_latch = true;
+            }
+            if is_derived_taint_builtin {
+                derived_tainted = true;
+            }
+        }
         if res.is_ok() {
             if let Some((aid, delta)) = shift_adj {
                 self.adjust_array_indices_after_shift(aid, delta);
@@ -30750,7 +30885,7 @@ impl Vm {
             self.heap.release(a0);
         }
         if let Some(a0) = substr_arg0 {
-            if res.is_ok() {
+            if res.is_ok() && (derived_tainted || call_ov_tainted) {
                 self.retaint_lvalue_arg(a0);
             }
             self.heap.release(a0);
@@ -31665,12 +31800,19 @@ impl Vm {
             if let Some(bad) = insecure_env {
                 self.check_taint_op(&bad)?;
             }
-            let cmd_val = self.reg_at(base + cmd_reg as usize);
-            if self.is_value_tainted(cmd_val) {
-                self.check_taint_op("dependency in ``")?;
-            }
         }
-        let cmd = self.reg_at(base + cmd_reg as usize).to_perl_string(&self.heap, &self.interner).into_owned();
+        let cmd_val = self.reg_at(base + cmd_reg as usize);
+        let (cmd, cmd_tainted) = if !self.overloads.is_empty() && self.is_overloaded(cmd_val) {
+            self.overload_to_perl_string_tainted_cold(cmd_val)?
+        } else {
+            (
+                cmd_val.to_perl_string(&self.heap, &self.interner).into_owned(),
+                self.taint_mode != 0 && self.is_value_tainted(cmd_val),
+            )
+        };
+        if self.taint_mode != 0 && cmd_tainted {
+            self.check_taint_op("dependency in ``")?;
+        }
         #[cfg(all(unix, not(target_arch = "wasm32")))]
         let output: std::io::Result<(i32, Vec<u8>)> = (|| {
             use std::io::Read;
@@ -32578,10 +32720,17 @@ impl Vm {
         is_bytes: bool,
     ) -> VmResult<()> {
         let src_val = self.reg_at(base + src as usize);
-        if self.taint_mode != 0 && self.is_value_tainted(src_val) {
+        let (mut code, src_tainted) = if !self.overloads.is_empty() && self.is_overloaded(src_val) {
+            self.overload_to_perl_string_tainted_cold(src_val)?
+        } else {
+            (
+                src_val.to_perl_string(&self.heap, &self.interner).into_owned(),
+                self.taint_mode != 0 && self.is_value_tainted(src_val),
+            )
+        };
+        if self.taint_mode != 0 && src_tainted {
             self.check_taint_op("dependency in eval")?;
         }
-        let mut code = src_val.to_perl_string(&self.heap, &self.interner).into_owned();
         if is_bytes {
             if code.chars().any(|c| (c as u32) > 0xFF) {
                 return Err("Wide character in eval \"string\"\n".to_owned());
@@ -37163,24 +37312,33 @@ impl Vm {
             && matches!(self.subs[fid].ops.get(ip), Some(Op::PushList { src }) if *src == dst);
         let eff_ctx = if promoted_list { Context::List } else { ctx };
         let path_val = self.reg_at(base + path_reg as usize);
-        let is_ref = path_val.as_heap().is_some_and(|id| {
-            matches!(
-                self.heap.get(id),
-                Some(
-                    HeapObj::Ref(_)
-                        | HeapObj::Closure { .. }
-                        | HeapObj::Io(_)
-                        | HeapObj::Glob(_)
-                        | HeapObj::Array(_)
-                        | HeapObj::Hash(_)
+        let is_overloaded_path = !self.overloads.is_empty() && self.is_overloaded(path_val);
+        let is_ref = !is_overloaded_path
+            && path_val.as_heap().is_some_and(|id| {
+                matches!(
+                    self.heap.get(id),
+                    Some(
+                        HeapObj::Ref(_)
+                            | HeapObj::Closure { .. }
+                            | HeapObj::Io(_)
+                            | HeapObj::Glob(_)
+                            | HeapObj::Array(_)
+                            | HeapObj::Hash(_)
+                    )
                 )
+            });
+        let (p, path_tainted) = if is_overloaded_path {
+            self.overload_to_perl_string_tainted_cold(path_val)?
+        } else {
+            (
+                path_val.to_perl_string(&self.heap, &self.interner).into_owned(),
+                self.taint_mode != 0 && self.is_value_tainted(path_val),
             )
-        });
-        let p = path_val.to_perl_string(&self.heap, &self.interner).into_owned();
+        };
         if !path_val.is_defined(&self.heap) || p.is_empty() {
             return Err(self.err_at("Missing or undefined argument to do"));
         }
-        if !is_ref && self.taint_mode != 0 && self.is_value_tainted(path_val) {
+        if !is_ref && self.taint_mode != 0 && path_tainted {
             self.check_taint_op("dependency in do")?;
         }
         if p.contains('\0') {
@@ -37360,11 +37518,18 @@ impl Vm {
             self.set_reg_owned(base, dst, Value::ONE);
             return Ok(());
         }
-        let spec = raw_val.to_perl_string(&self.heap, &self.interner).into_owned();
+        let (spec, spec_tainted) = if !is_bareword && !self.overloads.is_empty() && self.is_overloaded(raw_val) {
+            self.overload_to_perl_string_tainted_cold(raw_val)?
+        } else {
+            (
+                raw_val.to_perl_string(&self.heap, &self.interner).into_owned(),
+                self.taint_mode != 0 && self.is_value_tainted(raw_val),
+            )
+        };
         if !is_bareword && spec.is_empty() {
             return Err(self.err_at("Missing or undefined argument to require"));
         }
-        if !is_bareword && self.taint_mode != 0 && self.is_value_tainted(raw_val) {
+        if !is_bareword && self.taint_mode != 0 && spec_tainted {
             self.check_taint_op("dependency in require")?;
         }
         if !is_bareword && spec.contains('\0') {

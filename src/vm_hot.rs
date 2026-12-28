@@ -6787,7 +6787,7 @@ enum PreSlowCtx {
     TaintDst(Reg),
     TaintQr(Reg),
     TaintArrayElems(Reg),
-    TaintOverloadDst { dst: Reg },
+    TaintOverloadDst { dst: Reg, input_tainted: bool, prev_ov: bool },
     EnvStore { key: String, val_reg: Reg },
     LoadCapture { dst: Reg },
     MatchOp {
@@ -7195,10 +7195,56 @@ fn pre_slow_op_cold(
         | Op::ConcatRange { dst, .. }
         | Op::AppendStr { dst, .. }
         | Op::AppendConcatRange { dst, .. }
+        | Op::Add { dst, .. }
+        | Op::AddNoWarnLhs { dst, .. }
+        | Op::Sub { dst, .. }
+        | Op::Mul { dst, .. }
+        | Op::Div { dst, .. }
+        | Op::Mod { dst, .. }
+        | Op::AddInt { dst, .. }
+        | Op::SubInt { dst, .. }
+        | Op::MulInt { dst, .. }
+        | Op::DivInt { dst, .. }
+        | Op::ModInt { dst, .. }
+        | Op::ConcatBytes { dst, .. }
+        | Op::Pow { dst, .. }
+        | Op::Shl { dst, .. }
+        | Op::Shr { dst, .. }
+        | Op::BitAnd { dst, .. }
+        | Op::BitOr { dst, .. }
+        | Op::BitXor { dst, .. }
+        | Op::BitAndInt { dst, .. }
+        | Op::BitOrInt { dst, .. }
+        | Op::BitXorInt { dst, .. }
+        | Op::BitAndNum { dst, .. }
+        | Op::BitOrNum { dst, .. }
+        | Op::BitXorNum { dst, .. }
+        | Op::StrBitAnd { dst, .. }
+        | Op::StrBitOr { dst, .. }
+        | Op::StrBitXor { dst, .. }
+        | Op::AddImm { dst, .. }
+        | Op::ModImm { dst, .. }
+        | Op::Neg { dst, .. }
+        | Op::NegInt { dst, .. }
+        | Op::Pos { dst, .. }
+        | Op::BitNot { dst, .. }
+        | Op::BitNotInt { dst, .. }
+        | Op::BitNotNum { dst, .. }
+        | Op::StrBitNot { dst, .. }
+        | Op::FileTest { dst, .. }
+        | Op::Repeat { dst, .. }
+        | Op::Inc { reg: dst }
+        | Op::Dec { reg: dst }
+        | Op::ForIntStep { idx: dst, .. }
             if !vm.overloads.is_empty() =>
         {
+            let input_tainted = taint_op_dst_if_inputs_tainted_cold(vm, base, op).is_some();
+            let prev_ov = std::mem::replace(&mut vm.overload_taint_seen, false);
             vm.ext_state_mut::<Vec<bool>>(KEY_OVERLOAD_RET_STACK).push(false);
-            return Ok(push_pre_slow_ctx(vm, PreSlowCtx::TaintOverloadDst { dst }));
+            return Ok(push_pre_slow_ctx(
+                vm,
+                PreSlowCtx::TaintOverloadDst { dst, input_tainted, prev_ov },
+            ));
         }
         Op::HashSetConst { target, key_idx, val } => {
             let tv = vm.reg_at(base + target as usize);
@@ -7443,7 +7489,8 @@ fn post_slow_op_err_cold(vm: &mut Vm) {
         return;
     };
     match ctx {
-        PreSlowCtx::TaintOverloadDst { .. } => {
+        PreSlowCtx::TaintOverloadDst { prev_ov, .. } => {
+            vm.overload_taint_seen = prev_ov;
             vm.ext_state_mut::<Vec<bool>>(KEY_OVERLOAD_RET_STACK).pop();
         }
         PreSlowCtx::SubstOp { prev_caps_tainted, pushed_eval, pushed_ov, .. } => {
@@ -7537,12 +7584,13 @@ fn post_slow_op_cold(
                 }
             }
         }
-        PreSlowCtx::TaintOverloadDst { dst } => {
+        PreSlowCtx::TaintOverloadDst { dst, input_tainted, prev_ov } => {
             let ov_tainted = vm
                 .ext_state_mut::<Vec<bool>>(KEY_OVERLOAD_RET_STACK)
                 .pop()
                 .unwrap_or(false);
-            if ov_tainted {
+            let flag_tainted = std::mem::replace(&mut vm.overload_taint_seen, prev_ov);
+            if input_tainted || ov_tainted || flag_tainted {
                 apply_taint_to_reg_cold(vm, base, dst);
             }
         }

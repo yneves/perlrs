@@ -5064,3 +5064,229 @@ fn final_closure_v5_r5_shebang_taint_caret_x_and_inplace_g104_to_g106() {
         );
     }
 }
+
+/// Regression tests closing G107 (overloaded `""`/`0+` objects bypassing `-T` OS sinks
+/// including `open`, `unlink`, `chmod`, `chown`, `utime`, `glob`, `system`, `exec`, `eval`,
+/// `qx`, `readpipe`, `do`, `require`, `rename`, `mkdir`, `rmdir`, `chdir`, `link`, `symlink`,
+/// `truncate`, `sysopen`, `kill`, `umask`) and G108 (overloaded `""`/`0+` objects laundering
+/// `-T` taint through `sprintf`, arithmetic/unary/bitwise/repeat ops, builtins, `pack`/`unpack`,
+/// and `die`/`warn`).
+#[test]
+fn final_closure_v6_r1_overload_taint_sinks_and_laundering_g107_g108() {
+    let ov_preamble = r#"
+package OvPath;
+use overload
+    q{""} => sub { ${$_[0]} },
+    q{0+} => sub { ${$_[0]} + 0 },
+    fallback => 1;
+sub new { bless \(my $x = $_[1]), $_[0] }
+package main;
+$ENV{PATH} = "/usr/bin:/bin";
+my $t0 = substr($ENV{HOME} || "/tmp", 0, 0);
+"#;
+
+    // G107: Every OS/code sink must reject an overloaded object whose `""` or `0+` returns tainted data
+    let tmp_base = std::env::temp_dir()
+        .join(format!("perlrs_g107_{}", std::process::id()))
+        .to_string_lossy()
+        .into_owned();
+    let _ = std::fs::remove_file(&tmp_base);
+    let g107_cases: Vec<(String, &str)> = vec![
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); open(my $fh, ">", $o); print "BYPASSED";"#),
+            "Insecure dependency in open",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . ">{tmp_base}"); open(my $fh, $o); print "BYPASSED";"#),
+            "Insecure dependency in open",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "echo BYPASSED"); open(my $fh, "-|", $o); print "BYPASSED";"#),
+            "Insecure dependency in piped open",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "cat >/dev/null"); open(my $fh, "|-", $o); print "BYPASSED";"#),
+            "Insecure dependency in piped open",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); unlink($o); print "BYPASSED";"#),
+            "Insecure dependency in unlink",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); chmod(0644, $o); print "BYPASSED";"#),
+            "Insecure dependency in chmod",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); chown(-1, -1, $o); print "BYPASSED";"#),
+            "Insecure dependency in chown",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); utime(undef, undef, $o); print "BYPASSED";"#),
+            "Insecure dependency in utime",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "/tmp/*"); my @g = glob($o); print "BYPASSED";"#),
+            "Insecure dependency in glob",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "true"); system($o); print "BYPASSED";"#),
+            "Insecure dependency in system",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "print q(BYPASSED)"); eval $o; print "BYPASSED";"#),
+            "Insecure dependency in eval",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "echo BYPASSED"); my $r = `$o`; print "BYPASSED";"#),
+            "Insecure dependency in ``",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "echo BYPASSED"); my $r = readpipe($o); print "BYPASSED";"#),
+            "Insecure dependency in ``",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); do $o; print "BYPASSED";"#),
+            "Insecure dependency in do",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); require $o; print "BYPASSED";"#),
+            "Insecure dependency in require",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); rename($o, "{tmp_base}.2"); print "BYPASSED";"#),
+            "Insecure dependency in rename",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); mkdir($o); print "BYPASSED";"#),
+            "Insecure dependency in mkdir",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); rmdir($o); print "BYPASSED";"#),
+            "Insecure dependency in rmdir",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "/tmp"); chdir($o); print "BYPASSED";"#),
+            "Insecure dependency in chdir",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); link($o, "{tmp_base}.2"); print "BYPASSED";"#),
+            "Insecure dependency in link",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); symlink($o, "{tmp_base}.2"); print "BYPASSED";"#),
+            "Insecure dependency in symlink",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "{tmp_base}"); truncate($o, 0); print "BYPASSED";"#),
+            "Insecure dependency in truncate",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "18"); umask($o); print "BYPASSED";"#),
+            "Insecure dependency in umask",
+        ),
+        (
+            format!(r#"{ov_preamble} my $o = OvPath->new($t0 . "0"); kill($o, $$); print "BYPASSED";"#),
+            "Insecure dependency in kill",
+        ),
+    ];
+    for (code, expected) in g107_cases {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(
+            run.exit_code, 0,
+            "G107 bypassed for expected '{expected}': stdout={} stderr={}",
+            run.stdout, run.stderr
+        );
+        assert!(
+            run.stderr.contains(expected),
+            "G107 expected '{expected}', got stderr={}",
+            run.stderr
+        );
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+    assert!(
+        !std::path::Path::new(&tmp_base).exists(),
+        "G107 created {tmp_base} despite -T"
+    );
+
+    // G108: Overloaded `""` / `0+` taint must propagate through sprintf, arithmetic/unary/bitwise/repeat,
+    // builtins, pack/unpack, and die/warn — never laundering into untainted scalars.
+    {
+        let code = format!(
+            r#"{ov_preamble}
+use Scalar::Util qw(tainted);
+my $os = OvPath->new($t0 . "hello");
+my $on = OvPath->new($t0 . "42");
+my $buf = "clean";
+substr($buf, 0, 1, $os);
+my $lv_buf = "clean";
+substr($lv_buf, 0, 1) = $os;
+my $vec_buf = "\0\0";
+vec($vec_buf, 0, 8) = $on;
+my $warn_t = 0;
+local $SIG{{__WARN__}} = sub {{ $warn_t = tainted($_[0]) ? 1 : 0 }};
+warn $os, "!\n";
+eval {{ die $os, "!\n" }};
+my $die_t = tainted($@) ? 1 : 0;
+my @checks = (
+    ["sprintf_s", tainted(sprintf("%s", $os)) ? 1 : 0],
+    ["sprintf_d", tainted(sprintf("%d", $on)) ? 1 : 0],
+    ["add", tainted($on + 1) ? 1 : 0],
+    ["sub", tainted($on - 1) ? 1 : 0],
+    ["mul", tainted($on * 2) ? 1 : 0],
+    ["neg", tainted(-$on) ? 1 : 0],
+    ["plus0", tainted($on + 0) ? 1 : 0],
+    ["bit_or", tainted($on | 1) ? 1 : 0],
+    ["int", tainted(int($on)) ? 1 : 0],
+    ["abs", tainted(abs($on)) ? 1 : 0],
+    ["sqrt", tainted(sqrt($on)) ? 1 : 0],
+    ["ord", tainted(ord($os)) ? 1 : 0],
+    ["hex", tainted(hex(OvPath->new($t0 . "1a"))) ? 1 : 0],
+    ["oct", tainted(oct(OvPath->new($t0 . "10"))) ? 1 : 0],
+    ["join", tainted(join(",", $os)) ? 1 : 0],
+    ["quotemeta", tainted(quotemeta($os)) ? 1 : 0],
+    ["index", tainted(index($os, "e")) ? 1 : 0],
+    ["substr", tainted(substr($os, 0, 2)) ? 1 : 0],
+    ["substr4", tainted($buf) ? 1 : 0],
+    ["substr_lv", tainted($lv_buf) ? 1 : 0],
+    ["vec_lv", tainted($vec_buf) ? 1 : 0],
+    ["pack", tainted(pack("A*", $os)) ? 1 : 0],
+    ["unpack", tainted(scalar unpack("A*", $os)) ? 1 : 0],
+    ["rep_s", tainted($os x 2) ? 1 : 0],
+    ["rep_n", tainted("a" x OvPath->new($t0 . "2")) ? 1 : 0],
+    ["die", $die_t],
+    ["warn", $warn_t],
+);
+for my $c (@checks) {{
+    print $c->[0], "=", $c->[1], "\n";
+}}
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G108 probe failed: stderr={}", run.stderr);
+        for line in run.stdout.lines() {
+            assert!(
+                line.ends_with("=1"),
+                "G108 overload taint laundered at '{line}': full stdout={}",
+                run.stdout
+            );
+        }
+        assert_eq!(run.stdout.lines().count(), 27);
+    }
+
+    // End-to-end sink rejection after sprintf/arithmetic on overloaded objects
+    for code in [
+        format!(r#"{ov_preamble} my $os = OvPath->new($t0 . "1"); eval sprintf("%s", $os); print "BYPASSED";"#),
+        format!(r#"{ov_preamble} my $on = OvPath->new($t0 . "41"); eval(($on + 1) . ""); print "BYPASSED";"#),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G108 sink bypassed: stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in eval"), "stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+}
