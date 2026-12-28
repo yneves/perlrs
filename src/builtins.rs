@@ -2526,6 +2526,9 @@ fn call_builtin_rest(
                     vm.heap.release(rv);
                     return Ok(Value::from_i48_unchecked(len));
                 }
+                let s = vm.overload_to_perl_string(v)?;
+                let len = if s.is_ascii() { s.len() as i64 } else { perl_str_char_len(&s) as i64 };
+                return Ok(Value::from_i48_unchecked(len));
             }
             if let Some(sid) = v.as_heap() {
                 if let Some(is_asc) = vm.heap.str_is_ascii(sid) {
@@ -2950,6 +2953,17 @@ fn call_builtin_rest(
             } else {
                 None
             };
+            let pos = if let Some(&pv) = args.get(2) {
+                let raw = if !vm.overloads.is_empty() && vm.is_overloaded(pv) {
+                    let f = vm.overload_to_f64(pv)?;
+                    if f.is_finite() { f.trunc() as i64 } else { 0 }
+                } else {
+                    pv.to_i64(&vm.heap)
+                };
+                raw.max(0) as usize
+            } else {
+                0
+            };
             let hay_ascii = if hay_ov.is_some() {
                 None
             } else {
@@ -2971,7 +2985,6 @@ fn call_builtin_rest(
                     &needle_cow
                 }
             };
-            let pos = args.get(2).map(|v| v.to_i64(&vm.heap).max(0) as usize).unwrap_or(0);
             if hay_ascii.unwrap_or_else(|| hay.is_ascii()) {
                 let byte_pos = pos.min(hay.len());
                 return match hay[byte_pos..].find(needle) {
@@ -3012,6 +3025,17 @@ fn call_builtin_rest(
             } else {
                 None
             };
+            let limit_raw = if let Some(&v) = args.get(2) {
+                let raw = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                    let f = vm.overload_to_f64(v)?;
+                    if f.is_finite() { f.trunc() as i64 } else { 0 }
+                } else {
+                    v.to_i64(&vm.heap)
+                };
+                Some(raw)
+            } else {
+                None
+            };
             let hay_cow;
             let hay: &str = match &hay_ov {
                 Some(s) => s.as_str(),
@@ -3028,8 +3052,7 @@ fn call_builtin_rest(
                     &needle_cow
                 }
             };
-            let limit_chars = if let Some(v) = args.get(2) {
-                let raw = v.to_i64(&vm.heap);
+            let limit_chars = if let Some(raw) = limit_raw {
                 if raw < 0 {
                     return Ok(Value::from_i48_unchecked(if needle.is_empty() { 0 } else { -1 }));
                 }
@@ -3165,8 +3188,13 @@ fn call_builtin_rest(
                     return Ok(Value::from_i48_unchecked(b[0] as i64));
                 }
             }
-            let s = v.to_perl_string(&vm.heap, &vm.interner);
-            if let Some((cp, _)) = parse_ext_utf8_sentinel(&s) {
+            let s_cow = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                std::borrow::Cow::Owned(vm.overload_to_perl_string(v)?)
+            } else {
+                v.to_perl_string(&vm.heap, &vm.interner)
+            };
+            let s = s_cow.as_ref();
+            if let Some((cp, _)) = parse_ext_utf8_sentinel(s) {
                 return Ok(Value::from_i128(cp as i128, &mut vm.heap));
             }
             let code = s
@@ -3178,7 +3206,12 @@ fn call_builtin_rest(
         }
         BuiltinId::Hex => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            let s = v.to_perl_string(&vm.heap, &vm.interner);
+            let s_cow = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                std::borrow::Cow::Owned(vm.overload_to_perl_string(v)?)
+            } else {
+                v.to_perl_string(&vm.heap, &vm.interner)
+            };
+            let s = s_cow.as_ref();
             if s.chars().any(|c| (c as u32) > 0xFF) {
                 return Err("Wide character in hex\n".to_owned());
             }
@@ -3221,7 +3254,12 @@ fn call_builtin_rest(
         }
         BuiltinId::Oct => {
             let v = args.first().copied().unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            let s = v.to_perl_string(&vm.heap, &vm.interner);
+            let s_cow = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                std::borrow::Cow::Owned(vm.overload_to_perl_string(v)?)
+            } else {
+                v.to_perl_string(&vm.heap, &vm.interner)
+            };
+            let s = s_cow.as_ref();
             if s.chars().any(|c| (c as u32) > 0xFF) {
                 return Err("Wide character in oct\n".to_owned());
             }
@@ -4334,7 +4372,12 @@ fn call_builtin_rest(
             let is_utf8 = crate::stdlib::is_utf8_flagged(vm, v);
             let use_unicode = is_utf8 || vm.cur_unicode_strings();
             let in_locale = vm.cur_use_locale();
-            let s = v.to_perl_string(&vm.heap, &vm.interner);
+            let s_cow = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                std::borrow::Cow::Owned(vm.overload_to_perl_string(v)?)
+            } else {
+                v.to_perl_string(&vm.heap, &vm.interner)
+            };
+            let s = s_cow.as_ref();
             let max_str_bytes = vm.budget.max_str_bytes;
             vm.check_str_budget(s.len())?;
             let mut out = String::new();
@@ -5259,18 +5302,35 @@ fn call_builtin_rest(
             out
         }
         BuiltinId::Rand => {
-            let max = args.first().copied().map(|v| v.to_f64(&vm.heap)).unwrap_or(1.0);
+            let max = if let Some(&v) = args.first() {
+                if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                    vm.overload_to_f64(v)?
+                } else {
+                    v.to_f64(&vm.heap)
+                }
+            } else {
+                1.0
+            };
             let max = if max == 0.0 { 1.0 } else { max };
             Ok(Value::from_f64(vm.next_rand() * max))
         }
         BuiltinId::Srand => {
-            let seed = if let Some(arg) = args.first() {
-                let f = arg.to_f64(&vm.heap);
+            let seed = if let Some(&arg) = args.first() {
+                let is_ov = !vm.overloads.is_empty() && vm.is_overloaded(arg);
+                let f = if is_ov {
+                    vm.overload_to_f64(arg)?
+                } else {
+                    arg.to_f64(&vm.heap)
+                };
                 if f.is_finite() && (f >= 18446744073709551616.0 || f < -9223372036854775808.0) {
                     let msg = vm.err_at("Integer overflow in srand");
                     let _ = vm.emit_runtime_warning(msg);
                 }
-                arg.to_i64(&vm.heap) as u64
+                if is_ov {
+                    if f.is_finite() { f.trunc() as i64 as u64 } else { 0 }
+                } else {
+                    arg.to_i64(&vm.heap) as u64
+                }
             } else {
                 crate::platform::unix_time_nanos()
                     ^ ((crate::platform::process_id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
@@ -5438,8 +5498,13 @@ fn call_builtin_rest(
         }
         BuiltinId::Localtime | BuiltinId::Gmtime => {
             let fn_name = if id == BuiltinId::Localtime { "localtime" } else { "gmtime" };
-            let ts = if let Some(v) = args.first() {
-                let f = v.to_f64(&vm.heap);
+            let ts = if let Some(&v) = args.first() {
+                let is_ov = !vm.overloads.is_empty() && vm.is_overloaded(v);
+                let f = if is_ov {
+                    vm.overload_to_f64(v)?
+                } else {
+                    v.to_f64(&vm.heap)
+                };
                 const TIME_LOWER: f64 = -67_768_100_567_755_200.0;
                 const TIME_UPPER: f64 = 67_767_976_233_316_800.0;
                 if !f.is_finite() || f > TIME_UPPER || f < TIME_LOWER {
@@ -5447,6 +5512,8 @@ fn call_builtin_rest(
                     if (wmask & (crate::bytecode::warn_flags::NUMERIC | crate::bytecode::warn_flags::MISC)) != 0 {
                         let fstr = if f.is_finite() {
                             format!("{:.0}", f)
+                        } else if is_ov {
+                            vm.overload_to_perl_string(v)?
                         } else {
                             v.to_perl_string(&vm.heap, &vm.interner).into_owned()
                         };
@@ -5466,7 +5533,7 @@ fn call_builtin_rest(
                     }
                     return Ok(Value::UNDEF);
                 }
-                v.to_i64(&vm.heap)
+                if is_ov { f.trunc() as i64 } else { v.to_i64(&vm.heap) }
             } else {
                 crate::platform::unix_time_secs()
             };
@@ -6298,14 +6365,24 @@ fn call_builtin_ext(
             }
         }
         BuiltinId::Crypt => {
-            let plain = args
-                .first()
-                .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                .unwrap_or_default();
-            let salt = args
-                .get(1)
-                .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                .unwrap_or_default();
+            let plain = if let Some(&v) = args.first() {
+                if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                    vm.overload_to_perl_string(v)?
+                } else {
+                    v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+                }
+            } else {
+                String::new()
+            };
+            let salt = if let Some(&v) = args.get(1) {
+                if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                    vm.overload_to_perl_string(v)?
+                } else {
+                    v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+                }
+            } else {
+                String::new()
+            };
             if plain.chars().any(|c| (c as u32) > 0xFF) || salt.chars().any(|c| (c as u32) > 0xFF) {
                 return Err("Wide character in crypt\n".to_owned());
             }
@@ -11176,6 +11253,17 @@ fn case_convert_builtin(vm: &mut Vm, orig_v: Value, op_name: &'static str, mode:
         if let Some(res) = vm.call_unary_overload(orig_v, "\"\"") {
             eff_v = res?;
             eff_owned = true;
+        } else {
+            let (s, ov_t) = vm.overload_to_perl_string_tainted_cold(orig_v)?;
+            let sv = vm.heap.alloc_str(s);
+            eff_v = if vm.taint_mode != 0 && ov_t {
+                let tv = vm.taint_value(sv);
+                if sv.is_heap() { vm.heap.release(sv); }
+                tv
+            } else {
+                sv
+            };
+            eff_owned = true;
         }
     }
     if !eff_v.is_defined(&vm.heap) {
@@ -11876,7 +11964,12 @@ fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 3 {
         return Ok(Value::ZERO);
     }
-    let bits_i = args[2].to_i64(&vm.heap);
+    let bits_i = if !vm.overloads.is_empty() && vm.is_overloaded(args[2]) {
+        let f = vm.overload_to_f64(args[2])?;
+        if f.is_finite() { f.trunc() as i64 } else { 0 }
+    } else {
+        args[2].to_i64(&vm.heap)
+    };
     let bits = match bits_i {
         1 | 2 | 4 | 8 | 16 | 32 | 64 => bits_i as usize,
         _ => {
@@ -11889,36 +11982,77 @@ fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
     };
     let is_lval = args.len() >= 4;
+    let off_ov_f = if !vm.overloads.is_empty() && vm.is_overloaded(args[1]) {
+        Some(vm.overload_to_f64(args[1])?)
+    } else {
+        None
+    };
     // Parse offset accurately preserving unsigned UV / huge float values (RT #130915)
-    let off_opt: Result<Option<usize>, String> = if let Some(iv) = args[1].as_exact_i128(&vm.heap) {
-        if iv < 0 {
-            if is_lval {
-                Err(vm.err_at("Negative offset to vec in lvalue context"))
+    let off_opt: Result<Option<usize>, String> = if off_ov_f.is_none() {
+        if let Some(iv) = args[1].as_exact_i128(&vm.heap) {
+            if iv < 0 {
+                if is_lval {
+                    Err(vm.err_at("Negative offset to vec in lvalue context"))
+                } else {
+                    Ok(None)
+                }
             } else {
-                Ok(None)
+                let u = iv as u128;
+                let bytes_needed = if bits < 8 {
+                    u.checked_mul(bits as u128).map(|b| b / 8 + 1)
+                } else {
+                    let nb = (bits / 8) as u128;
+                    u.checked_mul(nb).and_then(|b| b.checked_add(nb))
+                };
+                let max_alloc: u128 = vm.budget.max_str_bytes as u128;
+                match bytes_needed {
+                    Some(bn) if bn <= max_alloc && u <= (usize::MAX as u128) => Ok(Some(u as usize)),
+                    _ => {
+                        if is_lval {
+                            Err("Out of memory!\n".to_owned())
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
             }
         } else {
-            let u = iv as u128;
-            let bytes_needed = if bits < 8 {
-                u.checked_mul(bits as u128).map(|b| b / 8 + 1)
+            let fv = args[1].to_f64(&vm.heap);
+            if fv < 0.0 {
+                if is_lval {
+                    Err(vm.err_at("Negative offset to vec in lvalue context"))
+                } else {
+                    Ok(None)
+                }
+            } else if !fv.is_finite() || fv >= (vm.budget.max_str_bytes as f64) * 8.0 {
+                if is_lval {
+                    Err("Out of memory!\n".to_owned())
+                } else {
+                    Ok(None)
+                }
             } else {
-                let nb = (bits / 8) as u128;
-                u.checked_mul(nb).and_then(|b| b.checked_add(nb))
-            };
-            let max_alloc: u128 = vm.budget.max_str_bytes as u128;
-            match bytes_needed {
-                Some(bn) if bn <= max_alloc && u <= (usize::MAX as u128) => Ok(Some(u as usize)),
-                _ => {
-                    if is_lval {
-                        Err("Out of memory!\n".to_owned())
-                    } else {
-                        Ok(None)
+                let u = fv as u128;
+                let bytes_needed = if bits < 8 {
+                    u.checked_mul(bits as u128).map(|b| b / 8 + 1)
+                } else {
+                    let nb = (bits / 8) as u128;
+                    u.checked_mul(nb).and_then(|b| b.checked_add(nb))
+                };
+                let max_alloc: u128 = vm.budget.max_str_bytes as u128;
+                match bytes_needed {
+                    Some(bn) if bn <= max_alloc => Ok(Some(u as usize)),
+                    _ => {
+                        if is_lval {
+                            Err("Out of memory!\n".to_owned())
+                        } else {
+                            Ok(None)
+                        }
                     }
                 }
             }
         }
     } else {
-        let fv = args[1].to_f64(&vm.heap);
+        let fv = off_ov_f.unwrap_or(0.0);
         if fv < 0.0 {
             if is_lval {
                 Err(vm.err_at("Negative offset to vec in lvalue context"))
@@ -11967,11 +12101,20 @@ fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if !is_lval {
         let (s, release_val) = if let Some(cid) = tied_cid {
             let fv = vm.read_cell_maybe_tied(cid)?;
-            let st = fv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let st = if !vm.overloads.is_empty() && vm.is_overloaded(fv) {
+                vm.overload_to_perl_string(fv)?
+            } else {
+                fv.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            };
             (st, Some(fv))
         } else {
             let sv = read_scalar_arg(vm, args[0]);
-            (sv.to_perl_string(&vm.heap, &vm.interner).into_owned(), None)
+            let st = if !vm.overloads.is_empty() && vm.is_overloaded(sv) {
+                vm.overload_to_perl_string(sv)?
+            } else {
+                sv.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            };
+            (st, None)
         };
         if let Some(fv) = release_val {
             vm.heap.release(fv);

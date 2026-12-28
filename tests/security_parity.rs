@@ -5669,3 +5669,238 @@ print "BYPASSED";
         assert!(!run.stdout.contains("BYPASSED"));
     }
 }
+
+#[test]
+fn final_closure_v6_r4_io_file_env_vm_ops_and_builtins_g117_to_g120() {
+    let ov_pre = r#"
+        use Scalar::Util qw(tainted refaddr);
+        my $t0 = substr($ENV{PATH} // '', 0, 0);
+        {
+            package OvS;
+            our %M;
+            use overload '""' => sub { $M{Scalar::Util::refaddr($_[0])} }, fallback => 1;
+            sub new { my ($c, $v) = @_; my $s = bless {}, $c; $M{Scalar::Util::refaddr($s)} = $v; $s }
+        }
+        {
+            package OvN;
+            our %M;
+            use overload '0+' => sub { $M{Scalar::Util::refaddr($_[0])} }, fallback => 1;
+            sub new { my ($c, $v) = @_; my $s = bless {}, $c; $M{Scalar::Util::refaddr($s)} = $v; $s }
+        }
+    "#;
+
+    // G117 (P0): IO::File & FileHandle preserve taint across string & numeric O_* modes.
+    for (label, code) in [
+        (
+            "io_file_new_w",
+            format!(r#"{ov_pre} use IO::File; IO::File->new("/nonexistent_g117_xyz/f", "w" . $t0); print "BYPASSED";"#),
+        ),
+        (
+            "io_file_open_w",
+            format!(r#"{ov_pre} use IO::File; my $fh = IO::File->new(); $fh->open("/nonexistent_g117_xyz/f", "w" . $t0); print "BYPASSED";"#),
+        ),
+        (
+            "io_file_new_ov_w",
+            format!(r#"{ov_pre} use IO::File; IO::File->new("/nonexistent_g117_xyz/f", OvS->new("w" . $t0)); print "BYPASSED";"#),
+        ),
+        (
+            "io_file_new_o_wronly",
+            format!(r#"{ov_pre} use IO::File; use Fcntl qw(O_WRONLY O_CREAT); IO::File->new("/nonexistent_g117_xyz/f", (O_WRONLY|O_CREAT) . $t0); print "BYPASSED";"#),
+        ),
+        (
+            "io_file_open_o_wronly",
+            format!(r#"{ov_pre} use IO::File; use Fcntl qw(O_WRONLY O_CREAT); my $fh = IO::File->new(); $fh->open("/nonexistent_g117_xyz/f", (O_WRONLY|O_CREAT) . $t0); print "BYPASSED";"#),
+        ),
+        (
+            "io_file_new_ov_o_wronly",
+            format!(r#"{ov_pre} use IO::File; use Fcntl qw(O_WRONLY O_CREAT); IO::File->new("/nonexistent_g117_xyz/f", OvS->new((O_WRONLY|O_CREAT) . $t0)); print "BYPASSED";"#),
+        ),
+        (
+            "io_file_new_ovn_o_wronly",
+            format!(r#"{ov_pre} use IO::File; use Fcntl qw(O_WRONLY O_CREAT); IO::File->new("/nonexistent_g117_xyz/f", OvN->new((O_WRONLY|O_CREAT) . $t0)); print "BYPASSED";"#),
+        ),
+        (
+            "filehandle_new_w",
+            format!(r#"{ov_pre} use FileHandle; FileHandle->new("/nonexistent_g117_xyz/f", "w" . $t0); print "BYPASSED";"#),
+        ),
+        (
+            "filehandle_open_w",
+            format!(r#"{ov_pre} use FileHandle; my $fh = FileHandle->new(); $fh->open("/nonexistent_g117_xyz/f", "w" . $t0); print "BYPASSED";"#),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G117[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(
+            run.stderr.contains("Insecure dependency in open")
+                || run.stderr.contains("Insecure dependency in sysopen"),
+            "G117[{label}] err={}",
+            run.stderr
+        );
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G118 (P0): %ENV single, whole-hash, slice, and lvalue assignments coerce overloads & preserve taint.
+    for (label, code) in [
+        (
+            "env_single_bash_env",
+            format!(
+                r#"{ov_pre} $ENV{{PATH}} = '/usr/bin:/bin'; $ENV{{BASH_ENV}} = OvS->new('/tmp/evil' . $t0); my $x = `echo BYPASSED`; print "OUT=$x";"#
+            ),
+        ),
+        (
+            "env_single_ifs",
+            format!(
+                r#"{ov_pre} $ENV{{PATH}} = '/usr/bin:/bin'; $ENV{{IFS}} = OvS->new(' ' . $t0); my $x = `echo BYPASSED`; print "OUT=$x";"#
+            ),
+        ),
+        (
+            "env_whole_hash_bash_env",
+            format!(
+                r#"{ov_pre} %ENV = (PATH => '/usr/bin:/bin', BASH_ENV => OvS->new('/tmp/evil' . $t0)); my $x = `echo BYPASSED`; print "OUT=$x";"#
+            ),
+        ),
+        (
+            "env_slice_bash_env",
+            format!(
+                r#"{ov_pre} @ENV{{'PATH', 'BASH_ENV'}} = ('/usr/bin:/bin', OvS->new('/tmp/evil' . $t0)); my $x = `echo BYPASSED`; print "OUT=$x";"#
+            ),
+        ),
+        (
+            "env_lvalue_alias_bash_env",
+            format!(
+                r#"{ov_pre} $ENV{{PATH}} = '/usr/bin:/bin'; for ($ENV{{BASH_ENV}}) {{ $_ = OvS->new('/tmp/evil' . $t0); }} my $x = `echo BYPASSED`; print "OUT=$x";"#
+            ),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G118[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure $ENV{"), "G118[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G119 (P1): Core VM arithmetic, bitwise, `use integer`, and range opcodes preserve overload taint.
+    {
+        let code = format!(
+            r#"{ov_pre}
+my $on = OvN->new(42 . $t0);
+my $os = OvS->new("hello" . $t0);
+my $mod_imm = $on % 7;
+my $d = 7;
+my $mod_dyn = $on % $d;
+my $xm = 50; $xm %= $on;
+my $shl = $on << 1;
+my $shr = $on >> 1;
+my $xs = 100; $xs <<= OvN->new(1 . $t0);
+my $xr = 100; $xr >>= OvN->new(1 . $t0);
+my ($i_add, $i_sub, $i_mul, $i_div, $i_mod, $i_neg, $i_cmp, $i_band, $i_bnot);
+{{
+    use integer;
+    $i_add = $on + 1;
+    $i_sub = $on - 1;
+    $i_mul = $on * 2;
+    $i_div = $on / 2;
+    $i_mod = $on % 7;
+    $i_neg = -$on;
+    $i_cmp = $on <=> 10;
+    $i_band = $on & 15;
+    $i_bnot = ~$on;
+}}
+my ($bn_and, $bn_or, $bn_xor, $bn_not, $bs_and, $bs_or, $bs_xor, $bs_not);
+{{
+    use feature 'bitwise';
+    my $x1 = 0xff; $x1 &= $on; $bn_and = $x1;
+    my $x2 = 0; $x2 |= $on; $bn_or = $x2;
+    my $x3 = 0xff; $x3 ^= $on; $bn_xor = $x3;
+    $bn_not = ~$on;
+    $bs_and = $os &. 'zzzzz';
+    $bs_or  = $os |. '     ';
+    $bs_xor = $os ^. '     ';
+    $bs_not = ~.$os;
+}}
+my @rn = (1 .. OvN->new(3 . $t0));
+my @rs = ('aa' .. OvS->new('ac' . $t0));
+my @flags = map {{ tainted($_) ? 1 : 0 }} (
+    $mod_imm, $mod_dyn, $xm, $shl, $shr, $xs, $xr,
+    $i_add, $i_sub, $i_mul, $i_div, $i_mod, $i_neg, $i_cmp, $i_band, $i_bnot,
+    $bn_and, $bn_or, $bn_xor, $bn_not, $bs_and, $bs_or, $bs_xor, $bs_not,
+    $rn[0], $rn[2], $rs[0], $rs[2]
+);
+print "G119=", join('', @flags), " rn=", join(',', @rn), " rs=", join(',', @rs), "\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G119 failed: err={}", run.stderr);
+        assert_eq!(run.stdout, format!("G119={} rn=1,2,3 rs=aa,ab,ac\n", "1".repeat(28)));
+    }
+
+    // G120 (P1): Core builtins and native stdlib helpers coerce overloads & preserve taint.
+    {
+        let code = format!(
+            r#"{ov_pre}
+use File::Basename qw(basename dirname);
+use File::Spec;
+use POSIX qw(floor ceil WEXITSTATUS);
+use List::Util qw(sum sum0);
+use Encode qw(encode decode);
+use JSON::PP qw(decode_json);
+use Fcntl qw(S_IMODE);
+my $os = OvS->new("hello" . $t0);
+my $os_ab = OvS->new("ab" . $t0);
+my $os_p = OvS->new("/tmp/foo/bar.txt" . $t0);
+my $on = OvN->new(42 . $t0);
+my $on_f = OvN->new(42.7 . $t0);
+my $c1 = crypt($os, 'ab');
+my $c2 = crypt('hello', $os_ab);
+my $v1 = vec($os, 0, 8);
+my $lt_s = scalar localtime($on);
+my $gt_s = scalar gmtime($on);
+my @lt_l = localtime($on);
+my $bn = basename($os_p);
+my $dn = dirname($os_p);
+my $cf = File::Spec->catfile('/tmp', $os);
+my $cp = File::Spec->canonpath($os_p);
+my $fl = floor($on_f);
+my $cl = ceil($on_f);
+my $we = WEXITSTATUS(OvN->new(512 . $t0));
+my $sm = sum(1, $on);
+my $sm0 = sum0(1, $on);
+my $im = S_IMODE(OvN->new(0100644 . $t0));
+my $ord_v = ord($os);
+my $hex_v = hex(OvS->new("ff" . $t0));
+my $oct_v = oct(OvS->new("77" . $t0));
+my $qm_v = quotemeta(OvS->new("a.b" . $t0));
+my $enc_v = encode('UTF-8', $os);
+my $dec_v = decode('UTF-8', $os);
+my $j_v = decode_json(OvS->new('{{"k":"v"}}' . $t0))->{{"k"}};
+my ($b_sub, $b_len, $b_ord);
+{{
+    use bytes;
+    $b_sub = bytes::substr($os, 0, 3);
+    $b_len = bytes::length($os);
+    $b_ord = bytes::ord($os);
+}}
+my @flags = map {{ tainted($_) ? 1 : 0 }} (
+    $c1, $c2, $v1, $lt_s, $gt_s, $lt_l[0], $lt_l[5],
+    $bn, $dn, $cf, $cp, $fl, $cl, $we, $sm, $sm0, $im,
+    $ord_v, $hex_v, $oct_v, $qm_v, $enc_v, $dec_v, $j_v,
+    $b_sub, $b_len, $b_ord
+);
+print "G120=", join('', @flags), " bn=$bn dn=$dn fl=$fl cl=$cl sm=$sm b_sub=$b_sub b_len=$b_len\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G120 failed: err={}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            format!("G120={} bn=bar.txt dn=/tmp/foo fl=42 cl=43 sm=43 b_sub=hel b_len=5\n", "1".repeat(27))
+        );
+    }
+}

@@ -7117,7 +7117,16 @@ impl Vm {
                         }
                         return Ok(());
                     }
-                    let ks = key.to_perl_string(&self.heap, &self.interner).into_owned();
+                    let ks = if !self.overloads.is_empty() && self.is_overloaded(key) {
+                        self.overload_to_perl_string(key)?
+                    } else {
+                        key.to_perl_string(&self.heap, &self.interner).into_owned()
+                    };
+                    if container == self.env_hash_id {
+                        let stored = self.store_env_entry(container, &ks, new_val)?;
+                        self.heap.release(stored);
+                        return Ok(());
+                    }
                     if !self.readonly_hash_keys.is_empty()
                         && self.readonly_hash_keys.contains(&(container, self.heap.gen_of(container), ks.clone()))
                     {
@@ -11045,6 +11054,7 @@ impl Vm {
                     }
                     let is_sig = id == self.sig_hash_id;
                     let sig_key = if is_sig { Some(key.clone()) } else { None };
+                    let env_key = if id == self.env_hash_id { Some(key.clone()) } else { None };
                     let remove_utf8_key = if old.is_none()
                         && self.hash_utf8_keys.as_ref().is_some_and(|m| !m.is_empty())
                     {
@@ -11068,6 +11078,20 @@ impl Vm {
                     }
                     if let Some(sk) = sig_key {
                         let _ = self.sync_sig_entry(&sk, old.unwrap_or(Value::UNDEF));
+                    }
+                    if let Some(ek) = env_key {
+                        if let Some(ov) = old {
+                            if ov.is_defined(&self.heap) {
+                                let es = ov.to_perl_string(&self.heap, &self.interner).into_owned();
+                                if !ek.is_empty() && !ek.contains('\0') && !ek.contains('=') && !es.contains('\0') {
+                                    let _ = self.sysops.set_env_var(&ek, Some(&es));
+                                }
+                            } else {
+                                let _ = self.sysops.set_env_var(&ek, None);
+                            }
+                        } else {
+                            let _ = self.sysops.set_env_var(&ek, None);
+                        }
                     }
                     self.heap.release_id(id);
                 }
@@ -14152,6 +14176,10 @@ impl Vm {
                         self.set_reg_owned(base, dst, rv);
                         return Ok(());
                     }
+                    let ia = self.val_to_i64_wrapping_ov(va)?;
+                    let r = Value::from_i64(perl_mod_i64(ia, imm as i64), &mut self.heap);
+                    self.set_reg_owned(base, dst, r);
+                    return Ok(());
                 }
                 if let Some(ia) = va.as_inline_int() {
                     self.set_reg_owned(base, dst, Value::from_i48_unchecked(perl_mod_i64(ia, imm as i64)));
@@ -14848,6 +14876,15 @@ impl Vm {
                             }
                             i += 2;
                         }
+                        return Ok(());
+                    }
+                    if id == self.env_hash_id {
+                        let items: Vec<Value> = if f < self.list_buf.len() {
+                            self.list_buf[f..].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        self.replace_env_hash(id, &items)?;
                         return Ok(());
                     }
                     let old_buckets = if f < self.list_buf.len() {
@@ -15617,8 +15654,10 @@ impl Vm {
                         }
                     }
                 }
-                let fa = va_val.to_f64(&self.heap);
-                let fb = vb_val.to_f64(&self.heap);
+                let va_ov = !self.overloads.is_empty() && self.is_overloaded(va_val);
+                let vb_ov = !self.overloads.is_empty() && self.is_overloaded(vb_val);
+                let fa = if va_ov { self.overload_to_f64(va_val)? } else { va_val.to_f64(&self.heap) };
+                let fb = if vb_ov { self.overload_to_f64(vb_val)? } else { vb_val.to_f64(&self.heap) };
                 if !fa.is_finite()
                     || !fb.is_finite()
                     || fa < -I64_BOUND
@@ -15641,8 +15680,8 @@ impl Vm {
                     let rv = self.num_to_value(r);
                     self.set_reg_owned(base, dst, rv);
                 } else {
-                    let va = va_val.to_i64(&self.heap);
-                    let vb = vb_val.to_i64(&self.heap);
+                    let va = if va_ov { fa.trunc() as i64 } else { va_val.to_i64(&self.heap) };
+                    let vb = if vb_ov { fb.trunc() as i64 } else { vb_val.to_i64(&self.heap) };
                     if vb == 0 {
                         return Err(self.err_at("Illegal modulus zero"));
                     }
@@ -15651,36 +15690,68 @@ impl Vm {
                 }
             }
             Op::AddInt { dst, a, b } => {
-                let va = self.val_to_i64_wrapping(self.reg_at(base + a as usize));
-                let vb = self.val_to_i64_wrapping(self.reg_at(base + b as usize));
+                let va_v = self.reg_at(base + a as usize);
+                let vb_v = self.reg_at(base + b as usize);
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va_v, vb_v, "+") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
+                let va = self.val_to_i64_wrapping_ov(va_v)?;
+                let vb = self.val_to_i64_wrapping_ov(vb_v)?;
                 let r = Value::from_i64(va.wrapping_add(vb), &mut self.heap);
                 self.set_reg_owned(base, dst, r);
             }
             Op::SubInt { dst, a, b } => {
-                let va = self.val_to_i64_wrapping(self.reg_at(base + a as usize));
-                let vb = self.val_to_i64_wrapping(self.reg_at(base + b as usize));
+                let va_v = self.reg_at(base + a as usize);
+                let vb_v = self.reg_at(base + b as usize);
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va_v, vb_v, "-") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
+                let va = self.val_to_i64_wrapping_ov(va_v)?;
+                let vb = self.val_to_i64_wrapping_ov(vb_v)?;
                 let r = Value::from_i64(va.wrapping_sub(vb), &mut self.heap);
                 self.set_reg_owned(base, dst, r);
             }
             Op::MulInt { dst, a, b } => {
                 let va_v = self.reg_at(base + a as usize);
                 let vb_v = self.reg_at(base + b as usize);
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va_v, vb_v, "*") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
                 if !va_v.is_defined(&self.heap) || !vb_v.is_defined(&self.heap) {
                     self.emit_uninit_op_warning(fidx, "integer multiplication (*)")?;
                 }
-                let va = self.val_to_i64_wrapping(va_v);
-                let vb = self.val_to_i64_wrapping(vb_v);
+                let va = self.val_to_i64_wrapping_ov(va_v)?;
+                let vb = self.val_to_i64_wrapping_ov(vb_v)?;
                 let r = Value::from_i64(va.wrapping_mul(vb), &mut self.heap);
                 self.set_reg_owned(base, dst, r);
             }
             Op::DivInt { dst, a, b } => {
                 let va_v = self.reg_at(base + a as usize);
                 let vb_v = self.reg_at(base + b as usize);
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va_v, vb_v, "/") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
                 if !va_v.is_defined(&self.heap) || !vb_v.is_defined(&self.heap) {
                     self.emit_uninit_op_warning(fidx, "integer division (/)")?;
                 }
-                let va = self.val_to_i64_wrapping(va_v);
-                let vb = self.val_to_i64_wrapping(vb_v);
+                let va = self.val_to_i64_wrapping_ov(va_v)?;
+                let vb = self.val_to_i64_wrapping_ov(vb_v)?;
                 if vb == 0 {
                     return Err(self.err_at("Illegal division by zero"));
                 }
@@ -15688,8 +15759,17 @@ impl Vm {
                 self.set_reg_owned(base, dst, r);
             }
             Op::ModInt { dst, a, b } => {
-                let va = self.val_to_i64_wrapping(self.reg_at(base + a as usize));
-                let vb = self.val_to_i64_wrapping(self.reg_at(base + b as usize));
+                let va_v = self.reg_at(base + a as usize);
+                let vb_v = self.reg_at(base + b as usize);
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va_v, vb_v, "%") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
+                let va = self.val_to_i64_wrapping_ov(va_v)?;
+                let vb = self.val_to_i64_wrapping_ov(vb_v)?;
                 if vb == 0 {
                     return Err(self.err_at("Illegal modulus zero"));
                 }
@@ -15697,10 +15777,10 @@ impl Vm {
                 self.set_reg_owned(base, dst, r);
             }
             Op::NegInt { dst, src } => {
-                self.exec_neg_int_op(base, dst, src);
+                self.exec_neg_int_op(base, dst, src)?;
             }
             Op::IntCmp { dst, a, b, kind } => {
-                self.exec_int_cmp_op(base, dst, a, b, kind);
+                self.exec_int_cmp_op(base, dst, a, b, kind)?;
             }
             Op::Pow { dst, a, b } => {
                 let va_v = self.reg_at(base + a as usize);
@@ -17161,66 +17241,118 @@ impl Vm {
             }
             Op::BitNotInt { dst, src } => {
                 let vs = self.reg_at(base + src as usize);
-                let r = Value::from_i128((!vs.to_i64(&self.heap)) as i128, &mut self.heap);
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_unary_overload(vs, "~") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
+                let i = self.val_to_i64_wrapping_ov(vs)?;
+                let r = Value::from_i128((!i) as i128, &mut self.heap);
                 self.set_reg_owned(base, dst, r);
             }
             Op::BitAndInt { dst, a, b } => {
                 let va = self.reg_at(base + a as usize);
                 let vb = self.reg_at(base + b as usize);
-                let r = Value::from_i128(
-                    (va.to_i64(&self.heap) & vb.to_i64(&self.heap)) as i128,
-                    &mut self.heap,
-                );
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va, vb, "&") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
+                let ia = self.val_to_i64_wrapping_ov(va)?;
+                let ib = self.val_to_i64_wrapping_ov(vb)?;
+                let r = Value::from_i128((ia & ib) as i128, &mut self.heap);
                 self.set_reg_owned(base, dst, r);
             }
             Op::BitOrInt { dst, a, b } => {
                 let va = self.reg_at(base + a as usize);
                 let vb = self.reg_at(base + b as usize);
-                let r = Value::from_i128(
-                    (va.to_i64(&self.heap) | vb.to_i64(&self.heap)) as i128,
-                    &mut self.heap,
-                );
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va, vb, "|") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
+                let ia = self.val_to_i64_wrapping_ov(va)?;
+                let ib = self.val_to_i64_wrapping_ov(vb)?;
+                let r = Value::from_i128((ia | ib) as i128, &mut self.heap);
                 self.set_reg_owned(base, dst, r);
             }
             Op::BitXorInt { dst, a, b } => {
                 let va = self.reg_at(base + a as usize);
                 let vb = self.reg_at(base + b as usize);
-                let r = Value::from_i128(
-                    (va.to_i64(&self.heap) ^ vb.to_i64(&self.heap)) as i128,
-                    &mut self.heap,
-                );
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va, vb, "^") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
+                let ia = self.val_to_i64_wrapping_ov(va)?;
+                let ib = self.val_to_i64_wrapping_ov(vb)?;
+                let r = Value::from_i128((ia ^ ib) as i128, &mut self.heap);
                 self.set_reg_owned(base, dst, r);
             }
             Op::BitAndNum { dst, a, b } => {
                 let va = self.reg_at(base + a as usize);
                 let vb = self.reg_at(base + b as usize);
-                let r = Value::from_i128(
-                    ((va.to_i64(&self.heap) as u64) & (vb.to_i64(&self.heap) as u64)) as i128,
-                    &mut self.heap,
-                );
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va, vb, "&") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
+                let ua = self.val_to_u64_ov(va)?;
+                let ub = self.val_to_u64_ov(vb)?;
+                let r = Value::from_i128((ua & ub) as i128, &mut self.heap);
                 self.set_reg_owned(base, dst, r);
             }
             Op::BitOrNum { dst, a, b } => {
                 let va = self.reg_at(base + a as usize);
                 let vb = self.reg_at(base + b as usize);
-                let r = Value::from_i128(
-                    ((va.to_i64(&self.heap) as u64) | (vb.to_i64(&self.heap) as u64)) as i128,
-                    &mut self.heap,
-                );
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va, vb, "|") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
+                let ua = self.val_to_u64_ov(va)?;
+                let ub = self.val_to_u64_ov(vb)?;
+                let r = Value::from_i128((ua | ub) as i128, &mut self.heap);
                 self.set_reg_owned(base, dst, r);
             }
             Op::BitXorNum { dst, a, b } => {
                 let va = self.reg_at(base + a as usize);
                 let vb = self.reg_at(base + b as usize);
-                let r = Value::from_i128(
-                    ((va.to_i64(&self.heap) as u64) ^ (vb.to_i64(&self.heap) as u64)) as i128,
-                    &mut self.heap,
-                );
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va, vb, "^") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
+                let ua = self.val_to_u64_ov(va)?;
+                let ub = self.val_to_u64_ov(vb)?;
+                let r = Value::from_i128((ua ^ ub) as i128, &mut self.heap);
                 self.set_reg_owned(base, dst, r);
             }
             Op::BitNotNum { dst, src } => {
                 let vs = self.reg_at(base + src as usize);
-                let r = Value::from_i128((!(vs.to_i64(&self.heap) as u64)) as i128, &mut self.heap);
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_unary_overload(vs, "~") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
+                let us = self.val_to_u64_ov(vs)?;
+                let r = Value::from_i128((!us) as i128, &mut self.heap);
                 self.set_reg_owned(base, dst, r);
             }
             Op::StrBitAnd { dst, a, b } => {
@@ -17272,11 +17404,22 @@ impl Vm {
             Op::Shl { dst, a, b } => {
                 let va = self.reg_at(base + a as usize);
                 let vb = self.reg_at(base + b as usize);
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va, vb, "<<") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
                 if !va.is_defined(&self.heap) || !vb.is_defined(&self.heap) {
                     self.emit_uninit_op_warning(fidx, "left bitshift (<<)")?;
                 }
-                let u = va.to_i64(&self.heap) as u64;
-                let sh = vb.to_f64(&self.heap);
+                let u = self.val_to_u64_ov(va)?;
+                let sh = if !self.overloads.is_empty() && self.is_overloaded(vb) {
+                    self.overload_to_f64(vb)?
+                } else {
+                    vb.to_f64(&self.heap)
+                };
                 let res = if !sh.is_finite() || sh >= 64.0 || sh <= -64.0 {
                     0u64
                 } else {
@@ -17293,11 +17436,22 @@ impl Vm {
             Op::Shr { dst, a, b } => {
                 let va = self.reg_at(base + a as usize);
                 let vb = self.reg_at(base + b as usize);
+                if !self.overloads.is_empty() {
+                    if let Some(res) = self.call_binop_overload(va, vb, ">>") {
+                        let rv = res?;
+                        self.set_reg_owned(base, dst, rv);
+                        return Ok(());
+                    }
+                }
                 if !va.is_defined(&self.heap) || !vb.is_defined(&self.heap) {
                     self.emit_uninit_op_warning(fidx, "right bitshift (>>)")?;
                 }
-                let u = va.to_i64(&self.heap) as u64;
-                let sh = vb.to_f64(&self.heap);
+                let u = self.val_to_u64_ov(va)?;
+                let sh = if !self.overloads.is_empty() && self.is_overloaded(vb) {
+                    self.overload_to_f64(vb)?
+                } else {
+                    vb.to_f64(&self.heap)
+                };
                 let res = if !sh.is_finite() || sh >= 64.0 || sh <= -64.0 {
                     0u64
                 } else {
@@ -18950,7 +19104,7 @@ impl Vm {
                 self.set_reg_owned(base, dst, rv);
                 return Ok(());
             }
-            if !is_str_op && (self.is_overloaded(va) || self.is_overloaded(vb)) {
+            if self.is_overloaded(va) || self.is_overloaded(vb) {
                 let fb = if self.is_overloaded(va) {
                     self.overload_fallback(va)
                 } else {
@@ -18969,7 +19123,7 @@ impl Vm {
                 } else {
                     vb.to_perl_string(&self.heap, &self.interner).into_owned()
                 };
-                let res = crate::value::perl_str_bitwise_checked(op, false, &sa, &sb)
+                let res = crate::value::perl_str_bitwise_checked(op, is_str_op, &sa, &sb)
                     .map_err(|m| self.err_at(m))?;
                 let rv = self.heap.alloc_str_val(&res);
                 self.set_reg_owned(base, dst, rv);
@@ -19042,12 +19196,12 @@ impl Vm {
                 self.set_reg_owned(base, dst, rv);
                 return Ok(());
             }
-            if !is_str_op && self.is_overloaded(vs) {
+            if self.is_overloaded(vs) {
                 if self.overload_fallback(vs) != Some(true) {
-                    return Err(self.err_at("Operation \"~\": no method found"));
+                    return Err(self.err_at(&format!("Operation \"{}\": no method found", op_str)));
                 }
                 let sa = self.overload_to_perl_string(vs)?;
-                let res = crate::value::perl_str_bitwise_checked(3, false, &sa, "")
+                let res = crate::value::perl_str_bitwise_checked(3, is_str_op, &sa, "")
                     .map_err(|m| self.err_at(m))?;
                 let rv = self.heap.alloc_str_val(&res);
                 self.set_reg_owned(base, dst, rv);
@@ -21806,9 +21960,18 @@ impl Vm {
                         }
                         return Err(self.err_at("Not a HASH reference"));
                     }
-                    let k = kv.to_perl_string(&self.heap, &self.interner).into_owned();
+                    let k = if !self.overloads.is_empty() && self.is_overloaded(kv) {
+                        self.overload_to_perl_string(kv)?
+                    } else {
+                        kv.to_perl_string(&self.heap, &self.interner).into_owned()
+                    };
                     if let Some(stash_pkg) = self.stash_hash_pkg(id) {
                         self.write_stash_hash_entry(stash_pkg, &k, vv);
+                        continue;
+                    }
+                    if id == self.env_hash_id {
+                        let stored = self.store_env_entry(id, &k, vv)?;
+                        self.heap.release(stored);
                         continue;
                     }
                     let mut sig_qualified = false;
@@ -22029,6 +22192,9 @@ impl Vm {
                         self.remove_hash_utf8_key(id, &k);
                         if id == self.sig_hash_id {
                             let _ = self.sync_sig_entry(&k, Value::UNDEF);
+                        }
+                        if id == self.env_hash_id {
+                            let _ = self.sysops.set_env_var(&k, None);
                         }
                         if let Some(HeapObj::Hash(m)) = self.heap.get_mut(id) {
                             m.remove(&k).unwrap_or(Value::UNDEF)
@@ -22858,6 +23024,10 @@ impl Vm {
                 } else {
                     false
                 };
+                if id == self.env_hash_id {
+                    self.replace_env_hash(id, &[])?;
+                    return Ok(());
+                }
                 if !is_stash && id != self.sig_hash_id {
                     let needs_destroy_drain = self.heap.has_any_destroy
                         && matches!(self.heap.get(id), Some(HeapObj::Hash(m)) if m.has_any_heap_value());
@@ -22929,6 +23099,13 @@ impl Vm {
                 Vec::new()
             };
             let mut i = 0;
+            if id == self.env_hash_id {
+                let res = self.replace_env_hash(id, &items);
+                for it in items {
+                    self.heap.release(it);
+                }
+                return res;
+            }
             while i < items.len() {
                 let kv = items[i];
                 let key_len = kv.to_perl_string(&self.heap, &self.interner).len();
@@ -24540,6 +24717,9 @@ impl Vm {
                     };
                     if id == self.sig_hash_id {
                         let _ = self.sync_sig_entry(k_ref, Value::UNDEF);
+                    }
+                    if id == self.env_hash_id {
+                        let _ = self.sysops.set_env_var(k_ref, None);
                     }
                     let mut saved_detached: Option<Vec<(String, SymId, GcId)>> = None;
                     if !self.readonly_hash_keys.is_empty() {
@@ -29530,7 +29710,12 @@ impl Vm {
                     sig_qualified = self.sync_sig_entry(k_ref, vv)?;
                 }
                 if id == self.env_hash_id {
-                    let stored = self.store_env_entry(id, k_ref, vv)?;
+                    let stored = if !self.overloads.is_empty() && self.is_overloaded(kv) {
+                        let ov_k = self.overload_to_perl_string(kv)?;
+                        self.store_env_entry(id, &ov_k, vv)?
+                    } else {
+                        self.store_env_entry(id, k_ref, vv)?
+                    };
                     self.set_reg_owned(base, val, stored);
                     if let Some(ov) = ov_opt { self.heap.release(ov); }
                     return Ok(());
@@ -34364,6 +34549,79 @@ impl Vm {
         }
     }
 
+    #[inline]
+    fn val_to_i64_wrapping_ov(&mut self, v: Value) -> VmResult<i64> {
+        if !self.overloads.is_empty() && self.is_overloaded(v) {
+            let f = self.overload_to_f64(v)?;
+            return Ok(if !f.is_finite() {
+                0
+            } else if f >= (i64::MAX as f64) {
+                i64::MAX
+            } else if f <= (i64::MIN as f64) {
+                i64::MIN
+            } else {
+                f.trunc() as i64
+            });
+        }
+        Ok(self.val_to_i64_wrapping(v))
+    }
+
+    #[inline]
+    fn val_to_u64_ov(&mut self, v: Value) -> VmResult<u64> {
+        if !self.overloads.is_empty() && self.is_overloaded(v) {
+            let f = self.overload_to_f64(v)?;
+            return Ok(if !f.is_finite() {
+                0
+            } else if f < 0.0 {
+                (f.trunc() as i64) as u64
+            } else if f >= (u64::MAX as f64) {
+                u64::MAX
+            } else {
+                f.trunc() as u64
+            });
+        }
+        Ok(v.to_u64(&self.heap))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn replace_env_hash(&mut self, env_id: GcId, items: &[Value]) -> VmResult<()> {
+        let old_keys: Vec<String> = match self.heap.get(env_id) {
+            Some(HeapObj::Hash(m)) => m.keys_vec(),
+            _ => Vec::new(),
+        };
+        for ok in &old_keys {
+            let _ = self.sysops.set_env_var(ok, None);
+        }
+        let old_map = match self.heap.get_mut(env_id) {
+            Some(HeapObj::Hash(m)) => std::mem::replace(m.as_mut(), PerlHash::new()),
+            _ => PerlHash::new(),
+        };
+        self.clear_hash_utf8_keys(env_id);
+        if !self.each_iters.is_empty() {
+            self.each_iters.remove(&env_id.0);
+        }
+        for ov in old_map.into_values_vec() {
+            if ov.is_heap() {
+                self.heap.release(ov);
+            }
+        }
+        let mut i = 0;
+        while i < items.len() {
+            let kv = items[i];
+            let ks = if !self.overloads.is_empty() && self.is_overloaded(kv) {
+                self.overload_to_perl_string(kv)?
+            } else {
+                kv.to_perl_string(&self.heap, &self.interner).into_owned()
+            };
+            let vv = items.get(i + 1).copied().unwrap_or(Value::UNDEF);
+            let stored = self.store_env_entry(env_id, &ks, vv)?;
+            self.heap.release(stored);
+            i += 2;
+        }
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     fn store_env_entry(&mut self, env_id: GcId, key_raw: &str, vv: Value) -> VmResult<Value> {
@@ -34373,10 +34631,19 @@ impl Vm {
             self.emit_runtime_warning(msg)?;
             eff_key = eff_key.as_bytes().iter().map(|&b| b as char).collect();
         }
+        let mut val_tainted = self.taint_mode != 0 && self.is_value_tainted(vv);
         let (mut store_val, eff_val_str) = if !vv.is_defined(&self.heap) {
             (self.heap.alloc_str(String::new()), String::new())
         } else {
-            let s = vv.to_perl_string(&self.heap, &self.interner).into_owned();
+            let s = if !self.overloads.is_empty() && self.is_overloaded(vv) {
+                let (ov_s, ov_t) = self.overload_to_perl_string_tainted_cold(vv)?;
+                if self.taint_mode != 0 && ov_t {
+                    val_tainted = true;
+                }
+                ov_s
+            } else {
+                vv.to_perl_string(&self.heap, &self.interner).into_owned()
+            };
             if s.chars().any(|c| (c as u32) > 0xFF) {
                 let msg = self.err_at("Wide character in setenv");
                 self.emit_runtime_warning(msg)?;
@@ -34389,7 +34656,7 @@ impl Vm {
                 (sv, s)
             }
         };
-        if self.taint_mode != 0 && self.is_value_tainted(vv) {
+        if self.taint_mode != 0 && val_tainted {
             let tv = self.taint_value(store_val);
             if store_val.is_heap() {
                 self.heap.release(store_val);
@@ -37874,9 +38141,18 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn exec_int_cmp_op(&mut self, base: usize, dst: Reg, a: Reg, b: Reg, kind: u8) {
-        let ia = self.val_to_i64_wrapping(self.reg_at(base + a as usize));
-        let ib = self.val_to_i64_wrapping(self.reg_at(base + b as usize));
+    fn exec_int_cmp_op(&mut self, base: usize, dst: Reg, a: Reg, b: Reg, kind: u8) -> VmResult<()> {
+        let va = self.reg_at(base + a as usize);
+        let vb = self.reg_at(base + b as usize);
+        if !self.overloads.is_empty() && kind == 6 {
+            if let Some(res) = self.call_binop_overload(va, vb, "<=>") {
+                let rv = res?;
+                self.set_reg_owned(base, dst, rv);
+                return Ok(());
+            }
+        }
+        let ia = self.val_to_i64_wrapping_ov(va)?;
+        let ib = self.val_to_i64_wrapping_ov(vb)?;
         let out = match kind {
             0 => if ia == ib { Value::ONE } else { Value::FALSE },
             1 => if ia != ib { Value::ONE } else { Value::FALSE },
@@ -37887,12 +38163,20 @@ impl Vm {
             _ => Value::from_i48_unchecked(ia.cmp(&ib) as i64),
         };
         self.set_reg_owned(base, dst, out);
+        Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn exec_neg_int_op(&mut self, base: usize, dst: Reg, src: Reg) {
+    fn exec_neg_int_op(&mut self, base: usize, dst: Reg, src: Reg) -> VmResult<()> {
         let v = self.reg_at(base + src as usize);
+        if !self.overloads.is_empty() {
+            if let Some(res) = self.call_unary_overload(v, "neg") {
+                let rv = res?;
+                self.set_reg_owned(base, dst, rv);
+                return Ok(());
+            }
+        }
         if (v.is_small_str() || matches!(v.as_heap().and_then(|id| self.heap.get(id)), Some(HeapObj::Str(_))))
             && !v.looks_like_number(&self.heap)
         {
@@ -37913,12 +38197,13 @@ impl Vm {
             if let Some(ns) = neg_str {
                 let nv = self.heap.alloc_str(ns);
                 self.set_reg_owned(base, dst, nv);
-                return;
+                return Ok(());
             }
         }
-        let i = self.val_to_i64_wrapping(v);
+        let i = self.val_to_i64_wrapping_ov(v)?;
         let r = Value::from_i64(0i64.wrapping_sub(i), &mut self.heap);
         self.set_reg_owned(base, dst, r);
+        Ok(())
     }
 
     #[inline(never)]
@@ -38824,13 +39109,44 @@ impl Vm {
     }
 
     #[inline(never)]
+    fn coerce_range_bound_ov(&mut self, v: Value) -> VmResult<(Value, bool, bool)> {
+        if !self.overloads.is_empty() && self.is_overloaded(v) {
+            if self.find_overload(v, "0+").is_some() && self.find_overload(v, "\"\"").is_none() {
+                let (f, t) = self.overload_to_f64_tainted(v)?;
+                let nv = self.num_to_value(f);
+                return Ok((nv, true, t));
+            }
+            let (s, t) = self.overload_to_perl_string_tainted_cold(v)?;
+            let sv = self.heap.alloc_str(s);
+            return Ok((sv, true, t));
+        }
+        Ok((v, false, false))
+    }
+
+    #[inline(never)]
     fn exec_build_range_list_op(&mut self, fid: usize, ip: usize, base: usize, lhs: Reg, rhs: Reg) -> VmResult<()> {
         let is_foreach = matches!(
             self.subs[fid].ops.get(ip),
             Some(Op::NewArrayFromList { .. })
         );
-        let a = self.reg_at(base + lhs as usize);
-        let b = self.reg_at(base + rhs as usize);
+        let raw_a = self.reg_at(base + lhs as usize);
+        let raw_b = self.reg_at(base + rhs as usize);
+        let (a, a_owned, a_ov_tainted) = self.coerce_range_bound_ov(raw_a)?;
+        let (b, b_owned, b_ov_tainted) = match self.coerce_range_bound_ov(raw_b) {
+            Ok(v) => v,
+            Err(e) => {
+                if a_owned && a.is_heap() { self.heap.release(a); }
+                return Err(e);
+            }
+        };
+        let res = self.exec_build_range_list_inner(is_foreach, a, b, a_ov_tainted || b_ov_tainted);
+        if a_owned && a.is_heap() { self.heap.release(a); }
+        if b_owned && b.is_heap() { self.heap.release(b); }
+        res
+    }
+
+    #[inline(never)]
+    fn exec_build_range_list_inner(&mut self, is_foreach: bool, a: Value, b: Value, ov_tainted: bool) -> VmResult<()> {
         if (a.is_float() && !a.to_f64(&self.heap).is_finite())
             || (b.is_float() && !b.to_f64(&self.heap).is_finite())
         {
@@ -38863,7 +39179,7 @@ impl Vm {
             }
             v.looks_like_number(&self.heap)
         };
-        let range_tainted = self.taint_mode != 0 && (self.is_tainted(a) || self.is_tainted(b));
+        let range_tainted = self.taint_mode != 0 && (ov_tainted || self.is_tainted(a) || self.is_tainted(b));
         let a_num = str_is_num(a);
         let b_num = str_is_num(b);
         let use_numeric = (a_num && b_num) || (a.is_undef() && b_num) || (a_num && b.is_undef());

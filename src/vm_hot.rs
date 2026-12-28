@@ -7235,6 +7235,7 @@ fn pre_slow_op_cold(
         | Op::Repeat { dst, .. }
         | Op::StrCmp { dst, .. }
         | Op::NumCmp { dst, .. }
+        | Op::IntCmp { dst, kind: 6, .. }
         | Op::Inc { reg: dst }
         | Op::Dec { reg: dst }
         | Op::ForIntStep { idx: dst, .. }

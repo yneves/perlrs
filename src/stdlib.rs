@@ -2774,44 +2774,56 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
                 sub opened { my ($fh) = @_; defined fileno($fh) }
                 package IO::File;
                 our @ISA = ('IO::Handle');
+                sub _is_numeric_mode {
+                    my $m = shift;
+                    return 0 unless defined $m;
+                    my $s = "$m";
+                    return $s =~ /^\d+$/;
+                }
                 sub _norm_mode {
                     my $m = shift;
                     return '<' unless defined $m;
+                    my $s = "$m";
+                    my $t = substr($s, 0, 0);
                     my %cm = (
                         'r' => '<', 'rb' => '<', 'w' => '>', 'wb' => '>',
                         'a' => '>>', 'ab' => '>>', 'r+' => '+<', 'r+b' => '+<', 'rb+' => '+<',
                         'w+' => '+>', 'w+b' => '+>', 'wb+' => '+>', 'a+' => '+>>', 'a+b' => '+>>', 'ab+' => '+>>',
                     );
-                    return $cm{$m} if exists $cm{$m};
-                    if ($m =~ /^\d+$/) {
-                        my $acc = $m & 3;
-                        my $o_app = __O_APPEND__;
-                        my $o_trn = __O_TRUNC__;
-                        if ($acc == 0) { return '<'; }
-                        if ($acc == 1) { return ($m & $o_app) ? '>>' : '>'; }
-                        return ($m & $o_app) ? '+>>' : (($m & $o_trn) ? '+>' : '+<');
-                    }
-                    return $m;
+                    return $cm{$s} . $t if exists $cm{$s};
+                    return $s;
                 }
                 sub new {
                     my $c = shift;
                     my $fh;
-                    if (@_ >= 2) { my $m = _norm_mode($_[1]); open($fh, $m, $_[0]) or return undef; }
+                    if (@_ >= 2) {
+                        if (_is_numeric_mode($_[1])) {
+                            (@_ >= 3 ? sysopen($fh, $_[0], $_[1], $_[2]) : sysopen($fh, $_[0], $_[1])) or return undef;
+                        } else {
+                            my $m = _norm_mode($_[1]);
+                            open($fh, $m, $_[0]) or return undef;
+                        }
+                    }
                     elsif (@_ == 1) { open($fh, $_[0]) or return undef; }
                     else { return $c->SUPER::new(); }
                     return bless $fh, $c;
                 }
                 sub open {
                     my $self = shift;
-                    if (@_ >= 2) { my $m = _norm_mode($_[1]); return open($self, $m, $_[0]); }
+                    if (@_ >= 2) {
+                        if (_is_numeric_mode($_[1])) {
+                            return @_ >= 3 ? sysopen($self, $_[0], $_[1], $_[2]) : sysopen($self, $_[0], $_[1]);
+                        }
+                        my $m = _norm_mode($_[1]);
+                        return open($self, $m, $_[0]);
+                    }
                     return open($self, $_[0]);
                 }
                 package FileHandle;
                 our @ISA = ('IO::File');
                 1;
                 "#
-                .replace("__O_APPEND__", &crate::platform::O_APPEND.to_string())
-                .replace("__O_TRUNC__", &crate::platform::O_TRUNC.to_string()),
+                ,
                 "<IO/File.pm>",
                 SymId::MAIN,
             );
@@ -3847,13 +3859,52 @@ fn su_looks_like_number(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
     Ok(if ok { Value::ONE } else { vm.heap.alloc_str(String::new()) })
 }
 
+#[inline]
+fn stdlib_val_to_string(vm: &mut Vm, v: Value) -> VmResult<String> {
+    if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+        vm.overload_to_perl_string(v)
+    } else {
+        Ok(v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+    }
+}
+
+#[inline]
+fn stdlib_val_to_f64(vm: &mut Vm, v: Value) -> VmResult<f64> {
+    if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+        vm.overload_to_f64(v)
+    } else {
+        Ok(v.to_f64(&vm.heap))
+    }
+}
+
+#[inline]
+fn stdlib_val_to_i64(vm: &mut Vm, v: Value) -> VmResult<i64> {
+    if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+        let f = vm.overload_to_f64(v)?;
+        Ok(if !f.is_finite() { 0 } else { f.trunc() as i64 })
+    } else {
+        Ok(v.to_i64(&vm.heap))
+    }
+}
+
 fn su_dualvar(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let num = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0);
-    let iv = args.first().and_then(|v| v.as_exact_int(&vm.heap));
-    let str_val = args
-        .get(1)
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
+    let num = if let Some(&v) = args.first() {
+        stdlib_val_to_f64(vm, v)?
+    } else {
+        0.0
+    };
+    let iv = args.first().and_then(|v| {
+        if !vm.overloads.is_empty() && vm.is_overloaded(*v) {
+            None
+        } else {
+            v.as_exact_int(&vm.heap)
+        }
+    });
+    let str_val = if let Some(&v) = args.get(1) {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        String::new()
+    };
     let id = vm.heap.alloc(HeapObj::DualVar(Box::new(crate::gc::DualVarData { num, iv, str_val })));
     Ok(Value::from_heap(id))
 }
@@ -3976,9 +4027,9 @@ fn su_isvstring(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 fn lu_min(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some((&first, rest)) = args.split_first() else { return Ok(Value::UNDEF); };
     let mut best = first;
-    let mut best_n = first.to_f64(&vm.heap);
+    let mut best_n = stdlib_val_to_f64(vm, first)?;
     for &v in rest {
-        let n = v.to_f64(&vm.heap);
+        let n = stdlib_val_to_f64(vm, v)?;
         if n < best_n { best = v; best_n = n; }
     }
     vm.heap.retain(best);
@@ -3988,9 +4039,9 @@ fn lu_min(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 fn lu_max(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some((&first, rest)) = args.split_first() else { return Ok(Value::UNDEF); };
     let mut best = first;
-    let mut best_n = first.to_f64(&vm.heap);
+    let mut best_n = stdlib_val_to_f64(vm, first)?;
     for &v in rest {
-        let n = v.to_f64(&vm.heap);
+        let n = stdlib_val_to_f64(vm, v)?;
         if n > best_n { best = v; best_n = n; }
     }
     vm.heap.retain(best);
@@ -4000,9 +4051,9 @@ fn lu_max(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 fn lu_minstr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some((&first, rest)) = args.split_first() else { return Ok(Value::UNDEF); };
     let mut best = first;
-    let mut best_s = first.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let mut best_s = stdlib_val_to_string(vm, first)?;
     for &v in rest {
-        let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let s = stdlib_val_to_string(vm, v)?;
         if s < best_s { best = v; best_s = s; }
     }
     vm.heap.retain(best);
@@ -4012,9 +4063,9 @@ fn lu_minstr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 fn lu_maxstr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some((&first, rest)) = args.split_first() else { return Ok(Value::UNDEF); };
     let mut best = first;
-    let mut best_s = first.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let mut best_s = stdlib_val_to_string(vm, first)?;
     for &v in rest {
-        let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let s = stdlib_val_to_string(vm, v)?;
         if s > best_s { best = v; best_s = s; }
     }
     vm.heap.retain(best);
@@ -4024,13 +4075,13 @@ fn lu_maxstr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 fn lu_sum(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.is_empty() { return Ok(Value::UNDEF); }
     let mut s = 0.0;
-    for v in args { s += v.to_f64(&vm.heap); }
+    for v in args { s += stdlib_val_to_f64(vm, v)?; }
     Ok(vm.num_to_value(s))
 }
 
 fn lu_sum0(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut s = 0.0;
-    for v in args { s += v.to_f64(&vm.heap); }
+    for v in args { s += stdlib_val_to_f64(vm, v)?; }
     Ok(vm.num_to_value(s))
 }
 
@@ -4091,7 +4142,7 @@ fn lu_uniq(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for v in args {
-        let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let s = stdlib_val_to_string(vm, v)?;
         if seen.insert(s) {
             vm.heap.retain(v);
             out.push(v);
@@ -4110,7 +4161,7 @@ fn lu_uniqnum(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for v in args {
-        let bits = v.to_f64(&vm.heap).to_bits();
+        let bits = stdlib_val_to_f64(vm, v)?.to_bits();
         if seen.insert(bits) {
             vm.heap.retain(v);
             out.push(v);
@@ -4204,20 +4255,29 @@ fn hr_sleep(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 }
 
 fn fcntl_s_imode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let mode = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let mode = if let Some(&v) = args.first() {
+        stdlib_val_to_i64(vm, v)?
+    } else {
+        0
+    };
     Ok(Value::from_i48_unchecked(mode & 0o7777))
 }
 
 fn fcntl_s_ifmt(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    if let Some(v) = args.first() {
-        Ok(Value::from_i48_unchecked(v.to_i64(&vm.heap) & 0o170000))
+    if let Some(&v) = args.first() {
+        let mode = stdlib_val_to_i64(vm, v)?;
+        Ok(Value::from_i48_unchecked(mode & 0o170000))
     } else {
         Ok(Value::from_i48_unchecked(0o170000))
     }
 }
 
 fn hr_usleep(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let us = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0);
+    let us = if let Some(&v) = args.first() {
+        stdlib_val_to_f64(vm, v)?
+    } else {
+        0.0
+    };
     if us > 0.0 {
         vm.sysops
             .sleep(us / 1_000_000.0)
@@ -4227,12 +4287,20 @@ fn hr_usleep(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 }
 
 fn posix_floor(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let n = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0).floor();
+    let n = if let Some(&v) = args.first() {
+        stdlib_val_to_f64(vm, v)?.floor()
+    } else {
+        0.0
+    };
     Ok(vm.num_to_value(n))
 }
 
 fn posix_ceil(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let n = args.first().map(|v| v.to_f64(&vm.heap)).unwrap_or(0.0).ceil();
+    let n = if let Some(&v) = args.first() {
+        stdlib_val_to_f64(vm, v)?.ceil()
+    } else {
+        0.0
+    };
     Ok(vm.num_to_value(n))
 }
 
@@ -4596,13 +4664,21 @@ fn write_json_str(s: &str, out: &mut String, max_str_bytes: usize) -> VmResult<(
 }
 
 fn json_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let s = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let s = if let Some(&v) = args.first() {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        String::new()
+    };
     let mut p = JsonParser { bytes: s.as_bytes(), pos: 0, depth: 0 };
     p.parse_value(vm)
 }
 
 fn json_obj_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let s = args.get(1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let s = if let Some(&v) = args.get(1) {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        String::new()
+    };
     let mut p = JsonParser { bytes: s.as_bytes(), pos: 0, depth: 0 };
     p.parse_value(vm)
 }
@@ -4869,7 +4945,11 @@ fn carp_die(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 }
 
 fn fb_basename(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let p = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let p = if let Some(&v) = args.first() {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        String::new()
+    };
     let base = Path::new(&p)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -4878,7 +4958,11 @@ fn fb_basename(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 }
 
 fn fb_dirname(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let p = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let p = if let Some(&v) = args.first() {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        String::new()
+    };
     let dir = Path::new(&p)
         .parent()
         .filter(|x| !x.as_os_str().is_empty())
@@ -4889,13 +4973,13 @@ fn fb_dirname(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 
 fn fs_catfile(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut pb = std::path::PathBuf::new();
-    for (i, a) in args.iter().enumerate() {
+    for (i, &a) in args.iter().enumerate() {
         if i == 0 {
-            let s = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let s = stdlib_val_to_string(vm, a)?;
             if s == "File::Spec" { continue; }
             pb.push(s);
         } else {
-            pb.push(a.to_perl_string(&vm.heap, &vm.interner).into_owned());
+            pb.push(stdlib_val_to_string(vm, a)?);
         }
     }
     Ok(vm.heap.alloc_str(pb.to_string_lossy().into_owned()))
@@ -4926,10 +5010,11 @@ fn fs_is_abs(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     } else {
         0
     };
-    let s = args
-        .get(idx)
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
+    let s = if let Some(&v) = args.get(idx) {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        String::new()
+    };
     Ok(if std::path::Path::new(&s).is_absolute() {
         Value::ONE
     } else {
@@ -4946,10 +5031,11 @@ fn fs_splitpath(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> 
     } else {
         0
     };
-    let s = args
-        .get(idx)
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
+    let s = if let Some(&v) = args.get(idx) {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        String::new()
+    };
     let no_file = args.get(idx + 1).is_some_and(|v| v.is_truthy(&vm.heap));
     let (vol, rest) = if cfg!(windows)
         && s.len() >= 2
@@ -4993,9 +5079,9 @@ fn fs_catpath(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     } else {
         0
     };
-    let vol = args.get(idx).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
-    let dir = args.get(idx + 1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
-    let file = args.get(idx + 2).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
+    let vol = if let Some(&v) = args.get(idx) { stdlib_val_to_string(vm, v)? } else { String::new() };
+    let dir = if let Some(&v) = args.get(idx + 1) { stdlib_val_to_string(vm, v)? } else { String::new() };
+    let file = if let Some(&v) = args.get(idx + 2) { stdlib_val_to_string(vm, v)? } else { String::new() };
     let mut out = String::new();
     out.push_str(&vol);
     out.push_str(&dir);
@@ -5027,10 +5113,11 @@ fn fs_splitdir(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
     } else {
         0
     };
-    let s = args
-        .get(idx)
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
+    let s = if let Some(&v) = args.get(idx) {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        String::new()
+    };
     let parts: Vec<&str> = if s.is_empty() { Vec::new() } else { s.split('/').collect() };
     if ctx == Context::List {
         vm.list_buf.clear();
@@ -5052,10 +5139,11 @@ fn fs_canonpath(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     } else {
         0
     };
-    let s = args
-        .get(idx)
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
+    let s = if let Some(&v) = args.get(idx) {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        String::new()
+    };
     if s.is_empty() {
         return Ok(vm.heap.alloc_str(String::new()));
     }
@@ -5087,15 +5175,16 @@ fn fs_rel2abs(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     } else {
         0
     };
-    let path = args
-        .get(idx)
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
+    let path = if let Some(&v) = args.get(idx) {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        String::new()
+    };
     if path.starts_with('/') {
         return Ok(vm.heap.alloc_str(path));
     }
     let mut used_cwd = false;
-    let base = if let Some(b) = args.get(idx + 1) {
+    let base = if let Some(&b) = args.get(idx + 1) {
         if b.is_undef() {
             used_cwd = true;
             vm.sysops
@@ -5103,7 +5192,7 @@ fn fs_rel2abs(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| ".".to_owned())
         } else {
-            b.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            stdlib_val_to_string(vm, b)?
         }
     } else {
         used_cwd = true;
@@ -5135,12 +5224,13 @@ fn fs_abs2rel(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     } else {
         0
     };
-    let path = args
-        .get(idx)
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
+    let path = if let Some(&v) = args.get(idx) {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        String::new()
+    };
     let mut used_cwd = false;
-    let base = if let Some(b) = args.get(idx + 1) {
+    let base = if let Some(&b) = args.get(idx + 1) {
         if b.is_undef() {
             used_cwd = true;
             vm.sysops
@@ -5148,7 +5238,7 @@ fn fs_abs2rel(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| ".".to_owned())
         } else {
-            b.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            stdlib_val_to_string(vm, b)?
         }
     } else {
         used_cwd = true;
@@ -5219,7 +5309,11 @@ fn cwd_getcwd(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 }
 
 fn cwd_abs_path(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let p = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_else(|| ".".to_owned());
+    let p = if let Some(&v) = args.first() {
+        stdlib_val_to_string(vm, v)?
+    } else {
+        ".".to_owned()
+    };
     match vm.sysops.canonicalize(Path::new(&p)) {
         Ok(c) => {
             let s = c.to_string_lossy().into_owned();
@@ -6301,10 +6395,14 @@ fn mro_is_universal(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
 }
 
 #[inline(never)]
-fn val_bytes_for_bytes_pragma(vm: &Vm, v: Value) -> Vec<u8> {
+fn val_bytes_for_bytes_pragma(vm: &mut Vm, v: Value) -> VmResult<Vec<u8>> {
+    if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+        let s = vm.overload_to_perl_string(v)?;
+        return Ok(perl_str_to_raw_bytes(&s, false));
+    }
     let u = is_utf8_flagged(vm, v);
     let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-    perl_str_to_raw_bytes(&s, u)
+    Ok(perl_str_to_raw_bytes(&s, u))
 }
 
 #[inline(never)]
@@ -6316,7 +6414,7 @@ fn bytes_length(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     if !v.is_defined(&vm.heap) {
         return Ok(Value::UNDEF);
     }
-    let len = val_bytes_for_bytes_pragma(vm, v).len() as i64;
+    let len = val_bytes_for_bytes_pragma(vm, v)?.len() as i64;
     Ok(Value::from_i48_unchecked(len))
 }
 
@@ -6325,15 +6423,15 @@ fn bytes_substr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     if args.len() < 2 {
         return Ok(Value::UNDEF);
     }
-    let mut raw = val_bytes_for_bytes_pragma(vm, args[0]);
+    let mut raw = val_bytes_for_bytes_pragma(vm, args[0])?;
     let total = raw.len() as i64;
-    let mut off = args[1].to_i64(&vm.heap);
+    let mut off = stdlib_val_to_i64(vm, args[1])?;
     if off < 0 {
         off = (total + off).max(0);
     }
     let start = (off as usize).min(raw.len());
     let end = if args.len() >= 3 && args[2].is_defined(&vm.heap) {
-        let len = args[2].to_i64(&vm.heap);
+        let len = stdlib_val_to_i64(vm, args[2])?;
         if len < 0 {
             (total + len).max(start as i64) as usize
         } else {
@@ -6344,7 +6442,7 @@ fn bytes_substr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     };
     let slice = raw[start..end.max(start)].to_vec();
     if args.len() >= 4 {
-        let repl_bytes = val_bytes_for_bytes_pragma(vm, args[3]);
+        let repl_bytes = val_bytes_for_bytes_pragma(vm, args[3])?;
         raw.splice(start..end.max(start), repl_bytes);
         let new_s = raw_bytes_to_perl_str(&raw);
         if let Some(id) = args[0].as_heap() {
@@ -6367,11 +6465,11 @@ fn bytes_substr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 }
 
 fn bytes_chr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let code = args
+    let v = args
         .first()
         .copied()
-        .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE))
-        .to_i64(&vm.heap);
+        .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+    let code = stdlib_val_to_i64(vm, v)?;
     let b = (code & 0xFF) as u8;
     Ok(vm.heap.alloc_str((b as char).to_string()))
 }
@@ -6384,7 +6482,7 @@ fn bytes_ord(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if !v.is_defined(&vm.heap) {
         return Ok(Value::UNDEF);
     }
-    let raw = val_bytes_for_bytes_pragma(vm, v);
+    let raw = val_bytes_for_bytes_pragma(vm, v)?;
     Ok(Value::from_i48_unchecked(raw.first().copied().unwrap_or(0) as i64))
 }
 
@@ -6393,13 +6491,13 @@ fn bytes_index(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     if args.len() < 2 {
         return Ok(Value::from_i48_unchecked(-1));
     }
-    let hay = val_bytes_for_bytes_pragma(vm, args[0]);
-    let needle = val_bytes_for_bytes_pragma(vm, args[1]);
-    let pos = args
-        .get(2)
-        .map(|v| v.to_i64(&vm.heap).max(0) as usize)
-        .unwrap_or(0)
-        .min(hay.len());
+    let hay = val_bytes_for_bytes_pragma(vm, args[0])?;
+    let needle = val_bytes_for_bytes_pragma(vm, args[1])?;
+    let pos = if let Some(&pv) = args.get(2) {
+        (stdlib_val_to_i64(vm, pv)?.max(0) as usize).min(hay.len())
+    } else {
+        0
+    };
     if needle.is_empty() {
         return Ok(Value::from_i48_unchecked(pos as i64));
     }
@@ -6413,9 +6511,13 @@ fn bytes_rindex(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     if args.len() < 2 {
         return Ok(Value::from_i48_unchecked(-1));
     }
-    let hay = val_bytes_for_bytes_pragma(vm, args[0]);
-    let needle = val_bytes_for_bytes_pragma(vm, args[1]);
-    let limit = args.get(2).map(|v| v.to_i64(&vm.heap).max(0) as usize);
+    let hay = val_bytes_for_bytes_pragma(vm, args[0])?;
+    let needle = val_bytes_for_bytes_pragma(vm, args[1])?;
+    let limit = if let Some(&lv) = args.get(2) {
+        Some(stdlib_val_to_i64(vm, lv)?.max(0) as usize)
+    } else {
+        None
+    };
     if needle.is_empty() {
         let p = limit.unwrap_or(hay.len()).min(hay.len());
         return Ok(Value::from_i48_unchecked(p as i64));
@@ -6546,33 +6648,33 @@ fn sym_qualify(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 }
 
 fn posix_wifexited(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let st = if let Some(&v) = args.first() { stdlib_val_to_i64(vm, v)? } else { 0 };
     Ok(if (st & 0x7f) == 0 { Value::ONE } else { Value::ZERO })
 }
 
 fn posix_wexitstatus(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let st = if let Some(&v) = args.first() { stdlib_val_to_i64(vm, v)? } else { 0 };
     Ok(Value::from_i48_unchecked((st >> 8) & 0xff))
 }
 
 fn posix_wifsignaled(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let st = if let Some(&v) = args.first() { stdlib_val_to_i64(vm, v)? } else { 0 };
     let sig = st & 0x7f;
     Ok(if sig != 0 && sig != 0x7f { Value::ONE } else { Value::ZERO })
 }
 
 fn posix_wtermsig(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let st = if let Some(&v) = args.first() { stdlib_val_to_i64(vm, v)? } else { 0 };
     Ok(Value::from_i48_unchecked(st & 0x7f))
 }
 
 fn posix_wifstopped(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let st = if let Some(&v) = args.first() { stdlib_val_to_i64(vm, v)? } else { 0 };
     Ok(if (st & 0xff) == 0x7f { Value::ONE } else { Value::ZERO })
 }
 
 fn posix_wstopsig(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let st = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let st = if let Some(&v) = args.first() { stdlib_val_to_i64(vm, v)? } else { 0 };
     Ok(Value::from_i48_unchecked((st >> 8) & 0xff))
 }
 
@@ -7700,17 +7802,18 @@ fn tm_eq_set(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 #[cold]
 #[inline(never)]
 fn encode_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let enc = args
-        .first()
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).to_ascii_lowercase())
-        .unwrap_or_default();
+    let enc = if let Some(&v) = args.first() {
+        stdlib_val_to_string(vm, v)?.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
     let Some(&val) = args.get(1) else {
         return Ok(Value::UNDEF);
     };
     if !val.is_defined(&vm.heap) {
         return Ok(Value::UNDEF);
     }
-    let s = val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let s = stdlib_val_to_string(vm, val)?;
     let out = if enc == "utf-8" || enc == "utf8" || enc == "utf-8-strict" {
         if s.chars().all(|c| (c as u32) <= 0xFF) {
             let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
@@ -7733,17 +7836,18 @@ fn encode_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
 #[cold]
 #[inline(never)]
 fn encode_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let enc = args
-        .first()
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).to_ascii_lowercase())
-        .unwrap_or_default();
+    let enc = if let Some(&v) = args.first() {
+        stdlib_val_to_string(vm, v)?.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
     let Some(&val) = args.get(1) else {
         return Ok(Value::UNDEF);
     };
     if !val.is_defined(&vm.heap) {
         return Ok(Value::UNDEF);
     }
-    let s = val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let s = stdlib_val_to_string(vm, val)?;
     let out = if enc == "utf-8" || enc == "utf8" || enc == "utf-8-strict" {
         s.as_bytes().iter().map(|&b| b as char).collect()
     } else {
