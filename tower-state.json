@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T19:41:10.913Z",
-  "seq": 913,
-  "clearances": [
-    {
-      "id": "clr-d12d7c948096",
-      "flightId": "fix-v10-r2-test",
-      "flightName": "fix-v10-r2-test",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T19:41:10.913Z",
-      "initialAcquiredAtMs": 1798486870913,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T19:46:10.913Z",
-      "expiresAtMs": 1798487170913,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T19:41:34.280Z",
+  "seq": 914,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
