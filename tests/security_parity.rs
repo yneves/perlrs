@@ -9289,3 +9289,276 @@ print "V10_R1_CORE_OK\n";
     assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "V10_R1_CORE_OK", "stderr={}", res.stderr);
 }
+
+#[test]
+fn final_closure_v10_r2_g16_to_g21_eval_h_autoload_regmark_argv_ro_preserve_tied_pragmas_symref_match() {
+    let script = r#"
+use strict;
+use warnings;
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    $got  = '<undef>' unless defined $got;
+    $want = '<undef>' unless defined $want;
+    if ("$got" ne "$want") {
+        warn "FAIL $name: got=[$got] want=[$want]\n";
+        $fail++;
+    }
+}
+
+# G16: eval string must NOT strip SvREADONLY from $^H
+{
+    require re;
+    Internals::SvREADONLY($^H, 1);
+    my $r = eval "1+1";
+    ok_eq("g16_eval_ok", $r, 2);
+    ok_eq("g16_eval_ro_preserved", Internals::SvREADONLY($^H) ? 1 : 0, 1);
+    eval { $^H = 123 };
+    ok_eq("g16_eval_write_denied", $@ ? 1 : 0, 1);
+    eval { re->import("eval") };
+    ok_eq("g16_eval_re_import_denied", $@ ? 1 : 0, 1);
+    Internals::SvREADONLY($^H, 0);
+}
+
+# G17 (1): $Pkg::AUTOLOAD must respect SvREADONLY on sub & method dispatch
+{
+    package FooV10Sub;
+    our $AUTOLOAD = "keep_sub";
+    Internals::SvREADONLY($AUTOLOAD, 1);
+    sub AUTOLOAD { "called:$AUTOLOAD" }
+
+    package FooV10Meth;
+    our $AUTOLOAD = "keep_meth";
+    Internals::SvREADONLY($AUTOLOAD, 1);
+    sub AUTOLOAD { "called:$AUTOLOAD" }
+
+    package main;
+    my $r1 = eval { FooV10Sub::bar() };
+    ok_eq("g17_autoload_sub_died", $@ ? 1 : 0, 1);
+    ok_eq("g17_autoload_sub_val", $FooV10Sub::AUTOLOAD, "keep_sub");
+    ok_eq("g17_autoload_sub_ro", Internals::SvREADONLY($FooV10Sub::AUTOLOAD) ? 1 : 0, 1);
+
+    my $r2 = eval { FooV10Meth->bar() };
+    ok_eq("g17_autoload_meth_died", $@ ? 1 : 0, 1);
+    ok_eq("g17_autoload_meth_val", $FooV10Meth::AUTOLOAD, "keep_meth");
+    ok_eq("g17_autoload_meth_ro", Internals::SvREADONLY($FooV10Meth::AUTOLOAD) ? 1 : 0, 1);
+}
+
+# G17 (2): $REGMARK / $REGERROR must respect SvREADONLY
+{
+    our $REGMARK = "keep_rm";
+    Internals::SvREADONLY($REGMARK, 1);
+    eval { "ab" =~ /a(*PRUNE)b/ };
+    ok_eq("g17_regmark_died", $@ ? 1 : 0, 1);
+    ok_eq("g17_regmark_val", $REGMARK, "keep_rm");
+    ok_eq("g17_regmark_ro", Internals::SvREADONLY($REGMARK) ? 1 : 0, 1);
+    Internals::SvREADONLY($REGMARK, 0);
+
+    our $REGERROR = "keep_re";
+    Internals::SvREADONLY($REGERROR, 1);
+    eval { "ab" =~ /a(*MARK:M1)(?{1})(*FAIL)/ };
+    ok_eq("g17_regerror_died", $@ ? 1 : 0, 1);
+    ok_eq("g17_regerror_val", $REGERROR, "keep_re");
+    ok_eq("g17_regerror_ro", Internals::SvREADONLY($REGERROR) ? 1 : 0, 1);
+    Internals::SvREADONLY($REGERROR, 0);
+}
+
+# G17 (3): $ARGV during <> must respect SvREADONLY
+{
+    local @ARGV = ("/dev/null");
+    $ARGV = "keep_argv";
+    Internals::SvREADONLY($ARGV, 1);
+    eval { my $line = <> };
+    ok_eq("g17_argv_died", $@ ? 1 : 0, 1);
+    ok_eq("g17_argv_val", $ARGV, "keep_argv");
+    ok_eq("g17_argv_ro", Internals::SvREADONLY($ARGV) ? 1 : 0, 1);
+    Internals::SvREADONLY($ARGV, 0);
+}
+
+# G18 (1): @INC coderef must preserve SvREADONLY($_, 1)
+{
+    $_ = "keep_topic";
+    Internals::SvREADONLY($_, 1);
+    local @INC = (sub { my ($self, $f) = @_; return unless $f eq "V10FakeInc.pm"; sub { $_ = "1;"; 0 } }, @INC);
+    eval { require V10FakeInc };
+    ok_eq("g18_inc_topic_ro", Internals::SvREADONLY($_) ? 1 : 0, 1);
+    ok_eq("g18_inc_topic_val", $_, "keep_topic");
+    eval { $_ = "pwn" };
+    ok_eq("g18_inc_topic_write_denied", $@ ? 1 : 0, 1);
+    Internals::SvREADONLY($_, 0);
+}
+
+# G18 (2): readline $., local $., formline $^A, and select $~ preserve SvREADONLY
+{
+    my $buf = "line1\nline2\n";
+    open my $fh, '<', \$buf or die $!;
+    Internals::SvREADONLY($., 1);
+    my $l = <$fh>;
+    ok_eq("g18_dot_line", $l, "line1\n");
+    ok_eq("g18_dot_ro_after_read", Internals::SvREADONLY($.) ? 1 : 0, 1);
+    eval { $. = 99 };
+    ok_eq("g18_dot_write_denied", $@ ? 1 : 0, 1);
+    eval { local $. = 10 };
+    ok_eq("g18_local_dot_denied", $@ ? 1 : 0, 1);
+    ok_eq("g18_local_dot_ro_preserved", Internals::SvREADONLY($.) ? 1 : 0, 1);
+    Internals::SvREADONLY($., 0);
+    close $fh;
+
+    Internals::SvREADONLY($^A, 1);
+    formline("@<<<", "ab");
+    ok_eq("g18_formline_ro_preserved", Internals::SvREADONLY($^A) ? 1 : 0, 1);
+    eval { $^A = "pwn" };
+    ok_eq("g18_formline_write_denied", $@ ? 1 : 0, 1);
+    Internals::SvREADONLY($^A, 0);
+
+    my $out = "";
+    open my $ofh, '>', \$out or die $!;
+    Internals::SvREADONLY($~, 1);
+    my $old = select($ofh);
+    select($old);
+    ok_eq("g18_select_tilde_ro_preserved", Internals::SvREADONLY($~) ? 1 : 0, 1);
+    eval { $~ = "PWN" };
+    ok_eq("g18_select_tilde_write_denied", $@ ? 1 : 0, 1);
+    Internals::SvREADONLY($~, 0);
+    close $ofh;
+}
+
+# G19: use lib / use parent / use fields must dispatch to tied @INC / @ISA / %FIELDS
+{
+    package V10RoArr;
+    sub TIEARRAY  { bless [], shift }
+    sub FETCHSIZE { 0 }
+    sub FETCH     { undef }
+    sub UNSHIFT   { die "RO_UNSHIFT\n" }
+    sub PUSH      { die "RO_PUSH\n" }
+
+    package V10RoHash;
+    sub TIEHASH   { bless {}, shift }
+    sub EXISTS    { 0 }
+    sub FETCH     { undef }
+    sub STORE     { die "RO_STORE\n" }
+
+    package V10TiedParentTest;
+    our @ISA;
+    tie @ISA, 'V10RoArr';
+
+    package V10TiedFieldsTest;
+    our %FIELDS;
+    tie %FIELDS, 'V10RoHash';
+
+    package main;
+    {
+        my @saved_inc = @INC;
+        tie @INC, 'V10RoArr';
+        eval 'use lib "/evil_v10_injected"';
+        my $err = $@;
+        untie @INC;
+        my $has_evil = grep { defined $_ && $_ eq "/evil_v10_injected" } @INC;
+        @INC = @saved_inc;
+        ok_eq("g19_use_lib_tied_died", $err =~ /RO_UNSHIFT/ ? 1 : 0, 1);
+        ok_eq("g19_use_lib_no_bypass", $has_evil, 0);
+    }
+    {
+        eval 'package V10TiedParentTest; use parent -norequire, "V10EvilParent";';
+        my $err = $@;
+        untie @V10TiedParentTest::ISA;
+        ok_eq("g19_use_parent_tied_died", $err =~ /RO_PUSH/ ? 1 : 0, 1);
+        ok_eq("g19_use_parent_no_bypass", scalar(@V10TiedParentTest::ISA), 0);
+    }
+    {
+        eval 'package V10TiedFieldsTest; use fields "evil_field";';
+        my $err = $@;
+        untie %V10TiedFieldsTest::FIELDS;
+        ok_eq("g19_use_fields_tied_died", $err =~ /RO_STORE/ ? 1 : 0, 1);
+        ok_eq("g19_use_fields_no_bypass", exists($V10TiedFieldsTest::FIELDS{evil_field}) ? 1 : 0, 0);
+    }
+}
+
+# G20: symref writes to readonly match vars and ${^TAINT} must die while reads work
+{
+    "hello world" =~ /(hello) (world)/;
+    no strict 'refs';
+    ok_eq("g20_symref_read_1", ${"1"}, "hello");
+    ok_eq("g20_symref_read_plus", ${"+"}, "world");
+    ok_eq("g20_symref_read_amp", ${"&"}, "hello world");
+    ok_eq("g20_symref_read_taint", ${"\x14AINT"}, 0);
+
+    eval { ${"+"} = "PWND" };
+    ok_eq("g20_symref_write_plus_died", $@ ? 1 : 0, 1);
+    ok_eq("g20_plus_intact", $+, "world");
+
+    eval { ${"1"} = "PWN1" };
+    ok_eq("g20_symref_write_1_died", $@ ? 1 : 0, 1);
+    ok_eq("g20_1_intact", $1, "hello");
+
+    eval { ${"main::1"} = "PWNM1" };
+    ok_eq("g20_symref_write_main1_died", $@ ? 1 : 0, 1);
+
+    eval { ${"::+"} = "PWNCP" };
+    ok_eq("g20_symref_write_colonplus_died", $@ ? 1 : 0, 1);
+
+    eval { my $r = \${"+"}; $$r = "PWNREF" };
+    ok_eq("g20_plus_still_intact", $+, "world");
+
+    "foo bar" =~ /(foo) (bar)/;
+    ok_eq("g20_symref_1_fresh_after_match", ${"1"}, "foo");
+    ok_eq("g20_symref_plus_fresh_after_match", ${"+"}, "bar");
+
+    eval { ${"\x14AINT"} = 1 };
+    ok_eq("g20_symref_write_taint_died", $@ ? 1 : 0, 1);
+    ok_eq("g20_taint_intact", ${^TAINT}, 0);
+}
+
+# G21: re->import('debug') must NOT partially mutate %^H{'re/debug'} when tied $^H::STORE dies
+{
+    require re;
+    package V10RoHint;
+    sub TIESCALAR { my $v = $_[1]; bless \$v, $_[0] }
+    sub FETCH     { ${$_[0]} }
+    sub STORE     { die "RO_HINT_STORE\n" }
+
+    package main;
+    my $orig_h = $^H;
+    tie $^H, 'V10RoHint', $orig_h;
+    eval { re->import("debug") };
+    my $err = $@;
+    untie $^H;
+    ok_eq("g21_re_import_tied_h_died", $err =~ /RO_HINT_STORE/ ? 1 : 0, 1);
+    ok_eq("g21_re_debug_not_mutated", defined($^H{'re/debug'}) ? 1 : 0, 0);
+    ok_eq("g21_re_debug_mode_not_mutated", defined($^H{'re/debug_mode'}) ? 1 : 0, 0);
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "V10_R2_ALL_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "V10_R2_ALL_OK", "stderr={}", res.stderr);
+
+    // G18 (2) under -W: local $^W = 0 must die AND preserve SvREADONLY($^W, 1)
+    let w_script = r#"
+Internals::SvREADONLY($^W, 1);
+my $ok = eval { local $^W = 0; 1 } ? 1 : 0;
+my $ro = Internals::SvREADONLY($^W) ? 1 : 0;
+my $w  = eval { $^W = 0; 1 } ? 1 : 0;
+print "ok=$ok ro=$ro w=$w W=$^W\n";
+"#;
+    let mut cfg = RunConfig::default().with_eval(w_script);
+    cfg.warnings = true;
+    cfg.warnings_all = true;
+    let wres = execute_captured_with_config(cfg, b"", Some(4096));
+    assert_eq!(wres.exit_code, 0, "stderr={}", wres.stderr);
+    assert_eq!(wres.stdout.trim(), "ok=0 ro=1 w=0 W=1", "stderr={}", wres.stderr);
+
+    // G20 under -T: symref write to ${"\x14AINT"} must die and keep ${^TAINT} == 1
+    let t_script = r#"
+no strict 'refs';
+my $ok = eval { ${"\x14AINT"} = 0; 1 } ? 1 : 0;
+print "ok=$ok taint=${^TAINT}\n";
+"#;
+    let mut tcfg = RunConfig::default().with_eval(t_script);
+    tcfg.taint_mode = 1;
+    let tres = execute_captured_with_config(tcfg, b"", Some(4096));
+    assert_eq!(tres.exit_code, 0, "stderr={}", tres.stderr);
+    assert_eq!(tres.stdout.trim(), "ok=0 taint=1", "stderr={}", tres.stderr);
+}

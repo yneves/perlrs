@@ -5907,6 +5907,30 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
+    pub fn localize_global_scalar_for_scope(
+        &mut self,
+        pkg: SymId,
+        name: SymId,
+        init_val: Value,
+    ) -> (GcId, Value, bool) {
+        let saved = self.save_global_scalar_for_scope(pkg, name);
+        let gid = self.get_or_create_glob(pkg, name);
+        let fresh_cid = self.heap.alloc_cell(init_val);
+        let old = if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
+            g.scalar.replace(fresh_cid)
+        } else {
+            self.heap.release_id(fresh_cid);
+            return saved;
+        };
+        if let Some(oc) = old {
+            self.heap.release_id(oc);
+        }
+        self.sync_cached_global_scalar_cell_cold(pkg, name, fresh_cid);
+        saved
+    }
+
+    #[cold]
+    #[inline(never)]
     pub fn restore_global_scalar_for_scope(
         &mut self,
         pkg: SymId,
@@ -5957,6 +5981,7 @@ impl Vm {
             if self.is_readonly(cell_id) {
                 if !(pkg == SymId::MAIN && name == SymId::OS_ERR) {
                     let new_cell = self.heap.alloc_cell(val);
+                    self.set_readonly(new_cell, true);
                     if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
                         g.scalar = Some(new_cell);
                     }
@@ -5985,6 +6010,7 @@ impl Vm {
             if let Some(cid) = ncell {
                 if self.is_readonly(cid) {
                     let new_cid = self.heap.alloc_cell(val);
+                    self.set_readonly(new_cid, true);
                     if let Some(HeapObj::Glob(g)) = self.heap.get_mut(ngid) {
                         g.scalar = Some(new_cid);
                     }
@@ -7263,7 +7289,7 @@ impl Vm {
         let msym = self.interner.intern(&mname);
         let tid = obj.as_blessable_or_target(&self.heap);
         let pkg = tid.and_then(|id| self.heap.blessed(id)).unwrap_or(SymId::MAIN);
-        if let Some((entry, _, _)) = self.lookup_method(pkg, msym, false) {
+        if let Some((entry, _, _)) = self.lookup_method(pkg, msym, false)? {
             match entry {
                 SubEntry::Perl { func_id, upvalues } => {
                     for &u in &upvalues {
@@ -9131,14 +9157,38 @@ impl Vm {
             name_str
         };
         let (pkg, short) = if let Some(pos) = name_str.rfind("::") {
-            let p = &name_str[..pos];
+            let p = normalize_symref_pkg(&name_str[..pos]);
             let s = &name_str[pos + 2..];
-            let psym = if p.is_empty() { SymId::MAIN } else { self.intern_checked(p)? };
+            let psym = if p == "main" { SymId::MAIN } else { self.intern_checked(p)? };
             (psym, self.intern_checked(s)?)
         } else {
             (SymId::MAIN, self.intern_checked(name_str)?)
         };
         self.check_stash_new_glob_allowed(pkg, short)?;
+        if self.is_readonly_match_scalar_name(pkg, short) {
+            if self.pending_match_vars.is_some() {
+                self.flush_pending_match_vars();
+            }
+            let s_name = self.interner.resolve(short);
+            if s_name == "^TAINT" {
+                let tv = Value::from_i48_unchecked(self.taint_mode as i64);
+                self.set_global_scalar(pkg, short, tv);
+            } else if !s_name.is_empty()
+                && s_name != "0"
+                && s_name.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(cap_n) = s_name.parse::<usize>() {
+                    let cv = self.get_capture_val_cold(cap_n);
+                    self.set_global_scalar(pkg, short, cv);
+                    if cv.is_heap() {
+                        self.heap.release(cv);
+                    }
+                }
+            }
+            let cid = self.ensure_global_scalar_cell(pkg, short);
+            self.set_readonly(cid, true);
+            return Ok(cid);
+        }
         Ok(self.ensure_global_scalar_cell(pkg, short))
     }
 
@@ -10715,7 +10765,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn lookup_method(&mut self, pkg: SymId, method: SymId, skip_self: bool) -> Option<(SubEntry, bool, SymId)> {
+    fn lookup_method(&mut self, pkg: SymId, method: SymId, skip_self: bool) -> VmResult<Option<(SubEntry, bool, SymId)>> {
         if !self.universal_loaded
             && (pkg == SymId::UNIVERSAL
                 || method == SymId::ISA_METHOD
@@ -10737,7 +10787,7 @@ impl Vm {
                     } else {
                         Vec::new()
                     };
-                    return Some((SubEntry::Perl { func_id: cfid, upvalues }, false, owner_pkg));
+                    return Ok(Some((SubEntry::Perl { func_id: cfid, upvalues }, false, owner_pkg)));
                 }
             }
             if let Some(cached) = self.rare_state.as_deref().and_then(|r| r.method_ic.get(&(pkg, method))) {
@@ -10747,7 +10797,7 @@ impl Vm {
                     if let SubEntry::Perl { func_id, .. } = res.0 {
                         self.record_method_ic16(pkg, method, func_id, res.2, cid);
                     }
-                    return Some(res);
+                    return Ok(Some(res));
                 }
             }
         }
@@ -10757,10 +10807,12 @@ impl Vm {
                 .find_sub_in_pkg(pkg, method)
                 .or_else(|| self.maybe_autovivify_core_sub(pkg, method))
             {
-                if let Some((al_entry, al_pkg)) = self.try_stub_autoload(code_val, pkg, method) {
-                    return Some((al_entry, false, al_pkg));
+                if let Some((al_entry, al_pkg)) = self.try_stub_autoload(code_val, pkg, method)? {
+                    return Ok(Some((al_entry, false, al_pkg)));
                 }
-                let entry = self.sub_entry_from_value(code_val)?;
+                let Some(entry) = self.sub_entry_from_value(code_val) else {
+                    return Ok(None);
+                };
                 if let SubEntry::Perl { func_id: fid_c, ref upvalues } = entry {
                     let cid = if upvalues.is_empty() {
                         GcId(0)
@@ -10784,7 +10836,7 @@ impl Vm {
                         },
                     );
                 }
-                return Some((entry, false, pkg));
+                return Ok(Some((entry, false, pkg)));
             }
         }
 
@@ -10799,10 +10851,12 @@ impl Vm {
                 .find_sub_in_pkg(cls, method)
                 .or_else(|| self.maybe_autovivify_core_sub(cls, method))
             {
-                if let Some((al_entry, al_pkg)) = self.try_stub_autoload(code_val, cls, method) {
-                    return Some((al_entry, false, al_pkg));
+                if let Some((al_entry, al_pkg)) = self.try_stub_autoload(code_val, cls, method)? {
+                    return Ok(Some((al_entry, false, al_pkg)));
                 }
-                let entry = self.sub_entry_from_value(code_val)?;
+                let Some(entry) = self.sub_entry_from_value(code_val) else {
+                    return Ok(None);
+                };
                 if !skip_self {
                     if let SubEntry::Perl { func_id: fid_c, ref upvalues } = entry {
                         let cid = if upvalues.is_empty() {
@@ -10849,18 +10903,20 @@ impl Vm {
                         );
                     }
                 }
-                return Some((entry, false, cls));
+                return Ok(Some((entry, false, cls)));
             }
         }
 
         // Fall back to AUTOLOAD
         for &cls in &mro[start.min(mro.len())..] {
             if let Some(code_val) = self.find_sub_in_pkg(cls, SymId::AUTOLOAD) {
-                let entry = self.sub_entry_from_value(code_val)?;
-                return Some((entry, true, cls));
+                let Some(entry) = self.sub_entry_from_value(code_val) else {
+                    return Ok(None);
+                };
+                return Ok(Some((entry, true, cls)));
             }
         }
-        None
+        Ok(None)
     }
 
     #[inline(never)]
@@ -11238,8 +11294,14 @@ impl Vm {
         if let Some(al) = self.find_sub_in_pkg(pkg, SymId::AUTOLOAD) {
             let full = format!("{}::{}", self.interner.resolve(pkg), self.interner.resolve(name));
             let sv = self.heap.alloc_str(full);
-            self.set_global_scalar(pkg, SymId::AUTOLOAD, sv);
+            let set_res = self.set_global_scalar_checked(pkg, SymId::AUTOLOAD, sv);
             self.heap.release(sv);
+            if let Err(e) = set_res {
+                for a in args {
+                    self.heap.release(a);
+                }
+                return Err(e);
+            }
             return self.call_value(al, args, ctx);
         }
         // Perl 5.28+: inherited AUTOLOAD for non-method calls is a fatal error
@@ -11264,11 +11326,13 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn try_stub_autoload(&mut self, code_val: Value, found_pkg: SymId, method: SymId) -> Option<(SubEntry, SymId)> {
-        let cid = code_val.as_heap()?;
+    fn try_stub_autoload(&mut self, code_val: Value, found_pkg: SymId, method: SymId) -> VmResult<Option<(SubEntry, SymId)>> {
+        let Some(cid) = code_val.as_heap() else {
+            return Ok(None);
+        };
         let stub_pkg = match self.heap.get(cid) {
             Some(HeapObj::Closure { func_id: u32::MAX, package, .. }) => *package,
-            _ => return None,
+            _ => return Ok(None),
         };
         let is_lex_stub = self.interner.resolve(stub_pkg).starts_with("__perlrs_lexsub_")
             || self
@@ -11301,18 +11365,19 @@ impl Vm {
                         self.interner.resolve(method)
                     );
                     let sv = self.heap.alloc_str(full);
-                    self.set_global_scalar(al_var_pkg, SymId::AUTOLOAD, sv);
+                    let set_res = self.set_global_scalar_checked(al_var_pkg, SymId::AUTOLOAD, sv);
                     self.heap.release(sv);
-                    return Some((al_entry, al_pkg));
+                    set_res?;
+                    return Ok(Some((al_entry, al_pkg)));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     #[cold]
     #[inline(never)]
-    fn find_stub_glob_and_autoload(&mut self, stub_id: GcId, fallback_pkg: SymId) -> Option<(Value, SymId, SymId)> {
+    fn find_stub_glob_and_autoload(&mut self, stub_id: GcId, fallback_pkg: SymId) -> VmResult<Option<(Value, SymId, SymId)>> {
         let mut found: Option<(SymId, SymId)> = None;
         for (&(gpkg, gname), &gid) in &self.stashes {
             if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
@@ -11329,7 +11394,9 @@ impl Vm {
                 }
             }
         }
-        let (spkg, sname) = found?;
+        let Some((spkg, sname)) = found else {
+            return Ok(None);
+        };
         let eff_pkg = if fallback_pkg != SymId::EMPTY
             && !self.interner.resolve(fallback_pkg).starts_with("__perlrs_lexsub_")
         {
@@ -11337,14 +11404,17 @@ impl Vm {
         } else {
             spkg
         };
-        let al_val = self.find_sub_in_pkg(eff_pkg, SymId::AUTOLOAD)
-            .or_else(|| if eff_pkg != spkg { self.find_sub_in_pkg(spkg, SymId::AUTOLOAD) } else { None })?;
+        let Some(al_val) = self.find_sub_in_pkg(eff_pkg, SymId::AUTOLOAD)
+            .or_else(|| if eff_pkg != spkg { self.find_sub_in_pkg(spkg, SymId::AUTOLOAD) } else { None }) else {
+            return Ok(None);
+        };
         let al_pkg = if self.find_sub_in_pkg(eff_pkg, SymId::AUTOLOAD).is_some() { eff_pkg } else { spkg };
         let full = format!("{}::{}", self.interner.resolve(eff_pkg), self.interner.resolve(sname));
         let sv = self.heap.alloc_str(full);
-        self.set_global_scalar(al_pkg, SymId::AUTOLOAD, sv);
+        let set_res = self.set_global_scalar_checked(al_pkg, SymId::AUTOLOAD, sv);
         self.heap.release(sv);
-        Some((al_val, eff_pkg, sname))
+        set_res?;
+        Ok(Some((al_val, eff_pkg, sname)))
     }
 
     #[inline(never)]
@@ -11364,8 +11434,14 @@ impl Vm {
                 if let Some(al) = self.find_sub_in_pkg(gp, SymId::AUTOLOAD) {
                     let full = format!("{}::{}", self.interner.resolve(gp), self.interner.resolve(gn));
                     let sv = self.heap.alloc_str(full);
-                    self.set_global_scalar(gp, SymId::AUTOLOAD, sv);
+                    let set_res = self.set_global_scalar_checked(gp, SymId::AUTOLOAD, sv);
                     self.heap.release(sv);
+                    if let Err(e) = set_res {
+                        for a in args {
+                            self.heap.release(a);
+                        }
+                        return Err(e);
+                    }
                     return self.call_value(al, args, ctx);
                 }
                 return Err(self.err_undef_sub(gp, gn));
@@ -11410,8 +11486,14 @@ impl Vm {
                                 self.interner.resolve(gsym)
                             );
                             let sv = self.heap.alloc_str(full);
-                            self.set_global_scalar(gpkg, SymId::AUTOLOAD, sv);
+                            let set_res = self.set_global_scalar_checked(gpkg, SymId::AUTOLOAD, sv);
                             self.heap.release(sv);
+                            if let Err(e) = set_res {
+                                for a in args {
+                                    self.heap.release(a);
+                                }
+                                return Err(e);
+                            }
                             return self.call_value(al, args, ctx);
                         }
                         return Err(self.err_undef_sub(gpkg, gsym));
@@ -11425,7 +11507,7 @@ impl Vm {
         };
         if func_id == u32::MAX {
             if let Some(cid) = callee.as_heap() {
-                if let Some((al_val, _, _)) = self.find_stub_glob_and_autoload(cid, stub_pkg) {
+                if let Some((al_val, _, _)) = self.find_stub_glob_and_autoload(cid, stub_pkg)? {
                     return self.call_value(al_val, args, ctx);
                 }
                 if let Some((spkg, sname)) = self.lookup_stub_sub_name(cid) {
@@ -11631,12 +11713,23 @@ impl Vm {
                             let found_al = mro.iter().find_map(|&cls| {
                                 self.find_sub_in_pkg(cls, SymId::AUTOLOAD).map(|cv| (cls, cv))
                             });
-                            found_al.map(|(owner_pkg, al)| {
+                            found_al.and_then(|(owner_pkg, al)| {
                                 let full = format!("{}::DESTROY", self.interner.resolve(pkg));
                                 let sv = self.heap.alloc_str(full);
-                                self.set_global_scalar(owner_pkg, SymId::AUTOLOAD, sv);
+                                let set_res = self.set_global_scalar_checked(owner_pkg, SymId::AUTOLOAD, sv);
                                 self.heap.release(sv);
-                                DestroyCallee::Value(al)
+                                match set_res {
+                                    Ok(()) => Some(DestroyCallee::Value(al)),
+                                    Err(err) => {
+                                        let msg = if err.ends_with('\n') {
+                                            format!("\t(in cleanup) {}", err)
+                                        } else {
+                                            format!("\t(in cleanup) {}\n", err)
+                                        };
+                                        let _ = self.emit_runtime_warning(msg);
+                                        None
+                                    }
+                                }
                             })
                         }
                     };
@@ -19700,9 +19793,9 @@ impl Vm {
                     }
                     if matched {
                         self.last_successful_regex = Some(Rc::clone(&rx));
-                        self.maybe_set_unnamed_verb_regmark(&rx);
+                        self.maybe_set_unnamed_verb_regmark(&rx)?;
                     } else {
-                        self.update_failed_match_regerror();
+                        self.update_failed_match_regerror()?;
                     }
                     if matched ^ negated {
                         Value::ONE
@@ -21313,7 +21406,7 @@ impl Vm {
                 }
                 self.last_match_pos = 0;
             }
-            self.update_failed_match_regerror();
+            self.update_failed_match_regerror()?;
             if ctx == Context::List {
                 for old in self.list_buf.drain(..) {
                     self.heap.release(old);
@@ -22885,7 +22978,7 @@ impl Vm {
             self.sync_caret_capture_array();
         }
         self.apply_named_captures(info.named);
-        self.update_match_caret_n_and_regmark();
+        self.update_match_caret_n_and_regmark()?;
         if self.heap.max_heap_bytes != 0 {
             self.check_heap_budget_add(0)?;
         }
@@ -22919,7 +23012,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn set_reg_verb_pair(&mut self, set_name: &str, clear_name: &str, val: &str) {
+    fn set_reg_verb_pair(&mut self, set_name: &str, clear_name: &str, val: &str) -> VmResult<()> {
         let pkg = self.current_package();
         let set_sym = self.interner.intern(set_name);
         let clear_sym = self.interner.intern(clear_name);
@@ -22928,19 +23021,21 @@ impl Vm {
         } else {
             self.heap.alloc_str_val(val)
         };
-        self.set_global_scalar(pkg, set_sym, sv);
+        let r1 = self.set_global_scalar_checked(pkg, set_sym, sv);
         if sv.is_heap() {
             self.heap.release(sv);
         }
+        r1?;
         let empty = self.heap.alloc_str_val("");
-        self.set_global_scalar(pkg, clear_sym, empty);
+        let r2 = self.set_global_scalar_checked(pkg, clear_sym, empty);
         if empty.is_heap() {
             self.heap.release(empty);
         }
+        r2
     }
 
     #[inline(never)]
-    fn maybe_set_unnamed_verb_regmark(&mut self, rx: &CompiledRegex) {
+    fn maybe_set_unnamed_verb_regmark(&mut self, rx: &CompiledRegex) -> VmResult<()> {
         if rx.pattern.len() >= 8
             && rx.pattern.contains("(*")
             && (rx.pattern.contains("(*PRUNE)")
@@ -22948,12 +23043,13 @@ impl Vm {
                 || rx.pattern.contains("(*COMMIT)"))
         {
             // Workaround until regex_vm records regmark=Some("") for unnamed verbs.
-            self.set_reg_verb_pair("REGMARK", "REGERROR", "");
+            self.set_reg_verb_pair("REGMARK", "REGERROR", "")?;
         }
+        Ok(())
     }
 
     #[inline(never)]
-    fn update_match_caret_n_and_regmark(&mut self) {
+    fn update_match_caret_n_and_regmark(&mut self) -> VmResult<()> {
         let closed_slot = self
             .fast_dot_closed_capture
             .take()
@@ -22981,7 +23077,7 @@ impl Vm {
             self.heap.release(n_val);
         }
         if let Some(mk) = crate::regex_engine::last_match_regmark() {
-            self.set_reg_verb_pair("REGMARK", "REGERROR", &mk);
+            self.set_reg_verb_pair("REGMARK", "REGERROR", &mk)?;
         } else if self.last_successful_regex.as_ref().is_some_and(|rx| {
             rx.pattern.len() >= 8
                 && rx.pattern.contains("(*")
@@ -22989,15 +23085,17 @@ impl Vm {
                     || rx.pattern.contains("(*SKIP)")
                     || rx.pattern.contains("(*COMMIT)"))
         }) {
-            self.set_reg_verb_pair("REGMARK", "REGERROR", "");
+            self.set_reg_verb_pair("REGMARK", "REGERROR", "")?;
         }
+        Ok(())
     }
 
     #[inline(never)]
-    fn update_failed_match_regerror(&mut self) {
+    fn update_failed_match_regerror(&mut self) -> VmResult<()> {
         if let Some(err) = crate::regex_engine::last_failed_regerror() {
-            self.set_reg_verb_pair("REGERROR", "REGMARK", &err);
+            self.set_reg_verb_pair("REGERROR", "REGMARK", &err)?;
         }
+        Ok(())
     }
 
     fn record_match(&mut self, text: &str, m: &crate::regex_engine::MatchResult, preserve_match: bool) -> VmResult<()> {
@@ -23054,7 +23152,7 @@ impl Vm {
             self.sync_caret_capture_array();
         }
         self.apply_named_captures(m.named.clone());
-        self.update_match_caret_n_and_regmark();
+        self.update_match_caret_n_and_regmark()?;
         if self.heap.max_heap_bytes != 0 {
             self.check_heap_budget_add(0)?;
         }
@@ -25576,7 +25674,7 @@ impl Vm {
                             Some(HeapObj::Glob(g))
                                 if g.package != SymId::MAIN
                                     || g.name != gsym
-                                    || (cap_n > 0 && g.scalar.is_some()) =>
+                                    || (cap_n > 0 && g.scalar.is_some_and(|c| !self.is_readonly(c))) =>
                             {
                                 Some(g.scalar)
                             }
@@ -28551,7 +28649,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn lookup_method_autoload_mod_cold(&mut self, lookup_pkg: SymId, eff_method: SymId) -> Option<(SubEntry, bool, SymId)> {
+    fn lookup_method_autoload_mod_cold(&mut self, lookup_pkg: SymId, eff_method: SymId) -> VmResult<Option<(SubEntry, bool, SymId)>> {
         let lp = self.interner.resolve(lookup_pkg);
         if lp == "PerlIO::Layer" {
             let saved_list = std::mem::take(&mut self.list_buf);
@@ -28584,7 +28682,7 @@ impl Vm {
                 return self.lookup_method(lookup_pkg, eff_method, false);
             }
         }
-        None
+        Ok(None)
     }
 
     #[inline(never)]
@@ -28682,7 +28780,7 @@ impl Vm {
         eff_super: bool,
         qualified: bool,
         taint_src: Option<Value>,
-    ) {
+    ) -> VmResult<()> {
         let al_var_pkg = match entry {
             SubEntry::Perl { func_id, .. } => {
                 let dp = self.subs[*func_id as usize].package;
@@ -28715,8 +28813,9 @@ impl Vm {
             if sv.is_heap() { self.heap.release(sv); }
             sv = tsv;
         }
-        self.set_global_scalar(al_var_pkg, SymId::AUTOLOAD, sv);
+        let res = self.set_global_scalar_checked(al_var_pkg, SymId::AUTOLOAD, sv);
         self.heap.release(sv);
+        res
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_boot,regular,pure_instructions")]
@@ -29052,13 +29151,31 @@ impl Vm {
         } else {
             (pkg, method, false)
         };
-        let found = self.lookup_method(lookup_pkg, eff_method, eff_super).or_else(|| {
-            if !eff_super {
-                self.lookup_method_autoload_mod_cold(lookup_pkg, eff_method)
-            } else {
-                None
+        let found = match self.lookup_method(lookup_pkg, eff_method, eff_super) {
+            Ok(Some(f)) => Some(f),
+            Ok(None) if !eff_super => match self.lookup_method_autoload_mod_cold(lookup_pkg, eff_method) {
+                Ok(f) => f,
+                Err(e) => {
+                    if let Some(gr) = bare_glob_ref {
+                        self.heap.release(gr);
+                    }
+                    for v in self.list_buf.drain(..) {
+                        self.heap.release(v);
+                    }
+                    return Err(e);
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                if let Some(gr) = bare_glob_ref {
+                    self.heap.release(gr);
+                }
+                for v in self.list_buf.drain(..) {
+                    self.heap.release(v);
+                }
+                return Err(e);
             }
-        });
+        };
         let Some((entry, is_autoload, owner_pkg)) = found else {
             if let Some(gr) = bare_glob_ref {
                 self.heap.release(gr);
@@ -29078,7 +29195,7 @@ impl Vm {
             return Err(self.format_missing_method_err(lookup_pkg, eff_method));
         };
         if is_autoload {
-            self.set_method_autoload_var_cold(
+            if let Err(e) = self.set_method_autoload_var_cold(
                 &entry,
                 owner_pkg,
                 pkg,
@@ -29087,7 +29204,15 @@ impl Vm {
                 eff_super,
                 qualified_parts.is_some(),
                 None,
-            );
+            ) {
+                if let Some(gr) = bare_glob_ref {
+                    self.heap.release(gr);
+                }
+                for v in self.list_buf.drain(..) {
+                    self.heap.release(v);
+                }
+                return Err(e);
+            }
         }
         self.list_written = false;
         match entry {
@@ -29280,13 +29405,31 @@ impl Vm {
         } else {
             (pkg, method, false)
         };
-        let found_dyn = self.lookup_method(lookup_pkg, eff_method, eff_super).or_else(|| {
-            if !eff_super {
-                self.lookup_method_autoload_mod_cold(lookup_pkg, eff_method)
-            } else {
-                None
+        let found_dyn = match self.lookup_method(lookup_pkg, eff_method, eff_super) {
+            Ok(Some(f)) => Some(f),
+            Ok(None) if !eff_super => match self.lookup_method_autoload_mod_cold(lookup_pkg, eff_method) {
+                Ok(f) => f,
+                Err(e) => {
+                    if let Some(gr) = str_fh_ref {
+                        self.heap.release(gr);
+                    }
+                    for v in self.list_buf.drain(..) {
+                        self.heap.release(v);
+                    }
+                    return Err(e);
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                if let Some(gr) = str_fh_ref {
+                    self.heap.release(gr);
+                }
+                for v in self.list_buf.drain(..) {
+                    self.heap.release(v);
+                }
+                return Err(e);
             }
-        });
+        };
         let Some((entry, is_autoload, owner_pkg)) = found_dyn else {
             if let Some(gr) = str_fh_ref {
                 self.heap.release(gr);
@@ -29305,7 +29448,7 @@ impl Vm {
             return Err(self.format_missing_method_err(lookup_pkg, eff_method));
         };
         if is_autoload {
-            self.set_method_autoload_var_cold(
+            if let Err(e) = self.set_method_autoload_var_cold(
                 &entry,
                 owner_pkg,
                 pkg,
@@ -29314,7 +29457,15 @@ impl Vm {
                 eff_super,
                 qualified_parts.is_some(),
                 Some(mval),
-            );
+            ) {
+                if let Some(gr) = str_fh_ref {
+                    self.heap.release(gr);
+                }
+                for v in self.list_buf.drain(..) {
+                    self.heap.release(v);
+                }
+                return Err(e);
+            }
         }
         let mut args = std::mem::take(&mut self.list_buf);
         self.heap.retain(eff_inv);
@@ -29408,7 +29559,7 @@ impl Vm {
         let mut entry_opt = if let Some(cid) = tv.as_heap() {
             if let Some(HeapObj::Closure { func_id: u32::MAX, package, .. }) = self.heap.get(cid) {
                 let spkg = *package;
-                if let Some((al_val, _, _)) = self.find_stub_glob_and_autoload(cid, spkg) {
+                if let Some((al_val, _, _)) = self.find_stub_glob_and_autoload(cid, spkg)? {
                     self.sub_entry_from_value(al_val)
                 } else {
                     None
@@ -29519,8 +29670,9 @@ impl Vm {
                             let full = format!("{}::{}", self.interner.resolve(pkg), self.interner.resolve(name));
                             let sv = self.heap.alloc_str(full);
                             let al_pkg = if self.find_sub_in_pkg(pkg, SymId::AUTOLOAD).is_some() { pkg } else { SymId::MAIN };
-                            self.set_global_scalar(al_pkg, SymId::AUTOLOAD, sv);
+                            let set_res = self.set_global_scalar_checked(al_pkg, SymId::AUTOLOAD, sv);
                             self.heap.release(sv);
+                            set_res?;
                             entry_opt = self.sub_entry_from_value(al);
                         }
                     }
@@ -29545,7 +29697,7 @@ impl Vm {
                     if let Some(cid) = cv.as_heap() {
                         if let Some(HeapObj::Closure { func_id: u32::MAX, package, .. }) = self.heap.get(cid) {
                             let stpkg = *package;
-                            if let Some((al_val, _, _)) = self.find_stub_glob_and_autoload(cid, stpkg) {
+                            if let Some((al_val, _, _)) = self.find_stub_glob_and_autoload(cid, stpkg)? {
                                 entry_opt = self.sub_entry_from_value(al_val);
                             }
                         } else {
@@ -29562,8 +29714,9 @@ impl Vm {
                     if !is_self_autoload {
                         let full = format!("{}::{}", self.interner.resolve(spkg), self.interner.resolve(ssym));
                         let sv = self.heap.alloc_str(full);
-                        self.set_global_scalar(spkg, SymId::AUTOLOAD, sv);
+                        let set_res = self.set_global_scalar_checked(spkg, SymId::AUTOLOAD, sv);
                         self.heap.release(sv);
+                        set_res?;
                         entry_opt = al_entry;
                     }
                 }
@@ -30005,9 +30158,9 @@ impl Vm {
             }
             if matched {
                 self.last_successful_regex = Some(Rc::clone(&rx));
-                self.maybe_set_unnamed_verb_regmark(&rx);
+                self.maybe_set_unnamed_verb_regmark(&rx)?;
             } else {
-                self.update_failed_match_regerror();
+                self.update_failed_match_regerror()?;
             }
             if matched ^ negated {
                 Value::ONE
@@ -33805,8 +33958,17 @@ impl Vm {
                 if let Some((spkg, _sname)) = target_pn {
                     if let Some(al) = self.find_sub_in_pkg(spkg, SymId::AUTOLOAD) {
                         let sv = self.heap.alloc_str(disp);
-                        self.set_global_scalar(spkg, SymId::AUTOLOAD, sv);
+                        let set_res = self.set_global_scalar_checked(spkg, SymId::AUTOLOAD, sv);
                         self.heap.release(sv);
+                        if let Err(e) = set_res {
+                            for v in items {
+                                self.heap.release(v);
+                            }
+                            if let Some(owned) = raw_cb_owned {
+                                self.heap.release(owned);
+                            }
+                            return Err(e);
+                        }
                         al
                     } else {
                         for v in items {
@@ -33836,8 +33998,17 @@ impl Vm {
                         } else if let Some(al) = self.find_sub_in_pkg(gp, SymId::AUTOLOAD) {
                             let full = format!("{}::{}", self.interner.resolve(gp), self.interner.resolve(gn));
                             let sv = self.heap.alloc_str(full);
-                            self.set_global_scalar(gp, SymId::AUTOLOAD, sv);
+                            let set_res = self.set_global_scalar_checked(gp, SymId::AUTOLOAD, sv);
                             self.heap.release(sv);
+                            if let Err(e) = set_res {
+                                for v in items {
+                                    self.heap.release(v);
+                                }
+                                if let Some(owned) = raw_cb_owned {
+                                    self.heap.release(owned);
+                                }
+                                return Err(e);
+                            }
                             al
                         } else {
                             let full = format!("{}::{}", self.interner.resolve(gp), self.interner.resolve(gn));
@@ -33867,8 +34038,17 @@ impl Vm {
                         } else if let Some(al) = self.find_sub_in_pkg(spkg, SymId::AUTOLOAD) {
                             let full = format!("{}::{}", self.interner.resolve(spkg), self.interner.resolve(ssym));
                             let sv = self.heap.alloc_str(full);
-                            self.set_global_scalar(spkg, SymId::AUTOLOAD, sv);
+                            let set_res = self.set_global_scalar_checked(spkg, SymId::AUTOLOAD, sv);
                             self.heap.release(sv);
+                            if let Err(e) = set_res {
+                                for v in items {
+                                    self.heap.release(v);
+                                }
+                                if let Some(owned) = raw_cb_owned {
+                                    self.heap.release(owned);
+                                }
+                                return Err(e);
+                            }
                             al
                         } else {
                             for v in items {
@@ -33899,8 +34079,17 @@ impl Vm {
                 } else if let Some(al) = self.find_sub_in_pkg(spkg, SymId::AUTOLOAD) {
                     let full = format!("{}::{}", self.interner.resolve(spkg), self.interner.resolve(ssym));
                     let sv = self.heap.alloc_str(full);
-                    self.set_global_scalar(spkg, SymId::AUTOLOAD, sv);
+                    let set_res = self.set_global_scalar_checked(spkg, SymId::AUTOLOAD, sv);
                     self.heap.release(sv);
+                    if let Err(e) = set_res {
+                        for v in items {
+                            self.heap.release(v);
+                        }
+                        if let Some(owned) = raw_cb_owned {
+                            self.heap.release(owned);
+                        }
+                        return Err(e);
+                    }
                     al
                 } else {
                     for v in items {
@@ -33923,8 +34112,17 @@ impl Vm {
             if let Some(cid) = cb.as_heap() {
                 if let Some(HeapObj::Closure { func_id: u32::MAX, package, .. }) = self.heap.get(cid) {
                     let spkg = *package;
-                    if let Some((al_val, _, _)) = self.find_stub_glob_and_autoload(cid, spkg) {
-                        cb = al_val;
+                    match self.find_stub_glob_and_autoload(cid, spkg) {
+                        Ok(Some((al_val, _, _))) => {
+                            cb = al_val;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            for v in items {
+                                self.heap.release(v);
+                            }
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -40578,7 +40776,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    pub fn check_argv_eof(&mut self) -> bool {
+    pub fn check_argv_eof(&mut self) -> VmResult<bool> {
         let mut just_closed_eof = false;
         let mut carry_lineno = 0u64;
         loop {
@@ -40590,7 +40788,7 @@ impl Vm {
                     _ => (true, 0),
                 };
                 if !at_eof {
-                    return false;
+                    return Ok(false);
                 }
                 carry_lineno = ln;
                 let argvout_sym = self.interner.intern("ARGVOUT");
@@ -40618,17 +40816,18 @@ impl Vm {
             });
             let Some(pv_raw) = next_val else {
                 if just_closed_eof {
-                    return true;
+                    return Ok(true);
                 }
                 if let Some(stdin_id) = self.get_std_io(SymId::STDIN) {
                     let dash = self.heap.alloc_str("-".to_owned());
-                    self.set_global_scalar(SymId::MAIN, SymId::ARGV, dash);
+                    let res = self.set_global_scalar_checked(SymId::MAIN, SymId::ARGV, dash);
                     self.heap.release(dash);
+                    res?;
                     self.set_glob_io(SymId::MAIN, SymId::ARGV, stdin_id);
                     self.sync_argv_io_cache(Some(stdin_id));
                     continue;
                 }
-                return true;
+                return Ok(true);
             };
             let pv_tainted = self.taint_mode != 0 && self.is_tainted(pv_raw);
             let path = pv_raw.to_perl_string(&self.heap, &self.interner).into_owned();
@@ -40638,8 +40837,9 @@ impl Vm {
             } else {
                 self.heap.alloc_str(path.clone())
             };
-            self.set_global_scalar(SymId::MAIN, SymId::ARGV, pv);
+            let set_res = self.set_global_scalar_checked(SymId::MAIN, SymId::ARGV, pv);
             self.heap.release(pv);
+            set_res?;
             if path == "-" {
                 if let Some(stdin_id) = self.get_std_io(SymId::STDIN) {
                     if carry_lineno > 0 {
@@ -41008,8 +41208,9 @@ impl Vm {
                 }
                 if let Some(stdin_id) = self.get_std_io(SymId::STDIN) {
                     let dash = self.heap.alloc_str("-".to_owned());
-                    self.set_global_scalar(SymId::MAIN, SymId::ARGV, dash);
+                    let res = self.set_global_scalar_checked(SymId::MAIN, SymId::ARGV, dash);
                     self.heap.release(dash);
+                    res?;
                     self.set_glob_io(SymId::MAIN, SymId::ARGV, stdin_id);
                     self.sync_argv_io_cache(Some(stdin_id));
                     continue;
@@ -41025,8 +41226,9 @@ impl Vm {
             } else {
                 self.heap.alloc_str(path.clone())
             };
-            self.set_global_scalar(SymId::MAIN, SymId::ARGV, pv);
+            let set_res = self.set_global_scalar_checked(SymId::MAIN, SymId::ARGV, pv);
             self.heap.release(pv);
+            set_res?;
 
             if !double_diamond && path == "-" {
                 if let Some(stdin_id) = self.get_std_io(SymId::STDIN) {
@@ -47063,7 +47265,7 @@ impl Vm {
                     rx.exec_mini_with_eval_ctx(text, start, &mut hook, &mut mctx)?
                 };
                 if let Some(mk) = fail_mark {
-                    hook.vm.set_reg_verb_pair("REGERROR", "REGMARK", &mk);
+                    hook.vm.set_reg_verb_pair("REGERROR", "REGMARK", &mk)?;
                 }
                 let Some(mm) = m_opt else {
                     break;
@@ -47072,7 +47274,7 @@ impl Vm {
                 last_reg_val_id = mm.last_reg_val;
                 last_end = mm.full_span.1;
                 if let Some(ref mk) = mm.regmark {
-                    hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
+                    hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk)?;
                 }
                 if is_global_list {
                     if !mm.captures.is_empty() {
@@ -47771,7 +47973,7 @@ impl Vm {
                     break;
                 }
                 if let Some(ref mk) = mm.regmark {
-                    hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
+                    hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk)?;
                 }
                 let max_str_bytes = hook.vm.budget.max_str_bytes;
                 subst_try_push_str(&mut out, &text[copy_from..s], max_str_bytes)?;
@@ -47902,7 +48104,7 @@ impl Vm {
                     break;
                 }
                 if let Some(ref mk) = mm.regmark {
-                    hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
+                    hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk)?;
                 }
                 let max_str_bytes = hook.vm.budget.max_str_bytes;
                 subst_try_push_str(&mut out, &text[copy_from..s], max_str_bytes)?;
@@ -48891,7 +49093,7 @@ impl<'a> VmReEvalHook<'a> {
         match_start: usize,
         captures: &[Option<(usize, usize)>],
         regmark: Option<&str>,
-    ) {
+    ) -> VmResult<()> {
         self.vm.last_captures.set_len(captures.len());
         let mut last_valid: Option<&str> = None;
         for (i, span) in captures.iter().enumerate() {
@@ -48993,7 +49195,7 @@ impl<'a> VmReEvalHook<'a> {
             self.vm.set_global_scalar(SymId::MAIN, caret_n_sym, Value::UNDEF);
         }
         if let Some(mk) = regmark {
-            self.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk);
+            self.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk)?;
         }
         if !self.named_groups.is_empty() {
             let named: Vec<(String, usize)> = self
@@ -49003,6 +49205,7 @@ impl<'a> VmReEvalHook<'a> {
                 .collect();
             self.vm.apply_named_captures(named);
         }
+        Ok(())
     }
     #[cold]
     #[inline(never)]
@@ -49108,7 +49311,10 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
             prev_reg_r,
             prev_reg_r_stack_len: self.reg_r_stack.len(),
         });
-        self.set_temp_match_vars(text, cur_pos, match_start, captures, regmark);
+        if let Err(e) = self.set_temp_match_vars(text, cur_pos, match_start, captures, regmark) {
+            self.unwind_to(undo_mark);
+            return Err(e);
+        }
         let cid = match self.get_or_compile_closure(idx as usize, is_postponed, is_cond) {
             Ok(c) => c,
             Err(e) => {

@@ -2278,7 +2278,7 @@ fn call_builtin_rest(
                             }
                         }
                     }
-                    return Ok(Value::from_bool(vm.check_argv_eof()));
+                    return Ok(Value::from_bool(vm.check_argv_eof()?));
                 }
                 let Some(io_id) = resolve_io_id_ext(vm, fh) else {
                     return Ok(Value::ONE);
@@ -7379,8 +7379,14 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             vm.interner.resolve(method_sym)
         );
         let sv = vm.heap.alloc_str(full);
-        vm.set_global_scalar(owner_pkg, SymId::AUTOLOAD, sv);
+        let set_res = vm.set_global_scalar_checked(owner_pkg, SymId::AUTOLOAD, sv);
         vm.heap.release(sv);
+        if let Err(e) = set_res {
+            for a in margs {
+                vm.heap.release(a);
+            }
+            return Err(e);
+        }
         let lv = is_lvalue_tie_ctor(vm, al);
         let prev_lv = vm.next_call_lvalue;
         vm.next_call_lvalue = lv;
@@ -21524,7 +21530,7 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
     });
     let caller_strict_refs = (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::STRICT_REFS) != 0;
     let mut prefix = String::new();
-    let mut saved_hints: Option<(Value, crate::gc::PerlHash)> = None;
+    let mut saved_hints: Option<((GcId, Value, bool), crate::gc::PerlHash)> = None;
     let snap_bits = caller_hint_snap.as_ref().map(|(b, _)| *b).unwrap_or(0);
     {
         let mut strict_parts: Vec<&'static str> = Vec::new();
@@ -21548,8 +21554,7 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
     }
     if let Some((bits, h_entries)) = caller_hint_snap {
         let h_sym = vm.interner.intern("^H");
-        let old_h_scalar = vm.get_global_scalar(SymId::MAIN, h_sym);
-        vm.heap.retain(old_h_scalar);
+        let saved_h_scalar = vm.save_global_scalar_for_scope(SymId::MAIN, h_sym);
         let hh_id = vm.get_global_hash(SymId::MAIN, h_sym);
         let old_hh_map = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hh_id) {
             std::mem::take(m.as_mut())
@@ -21567,7 +21572,7 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
         let bits_v = Value::from_i64(bits, &mut vm.heap);
         vm.set_global_scalar(SymId::MAIN, h_sym, bits_v);
         vm.heap.release(bits_v);
-        saved_hints = Some((old_h_scalar, old_hh_map));
+        saved_hints = Some((saved_h_scalar, old_hh_map));
     }
     let eff_code = if prefix.is_empty() {
         code
@@ -21575,10 +21580,9 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
         format!("{}{}", prefix, code)
     };
     let val = vm.eval_str_standalone(&eff_code, ctx);
-    if let Some((old_h_scalar, old_hh_map)) = saved_hints {
+    if let Some((saved_h_scalar, old_hh_map)) = saved_hints {
         let h_sym = vm.interner.intern("^H");
-        vm.set_global_scalar(SymId::MAIN, h_sym, old_h_scalar);
-        vm.heap.release(old_h_scalar);
+        vm.restore_global_scalar_for_scope(SymId::MAIN, h_sym, saved_h_scalar);
         let hh_id = vm.get_global_hash(SymId::MAIN, h_sym);
         let cur_vals: Vec<Value> = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hh_id) {
             let cur_map = std::mem::replace(m.as_mut(), old_hh_map);

@@ -692,8 +692,18 @@ fn load_module_slow(
         match mod_name {
             "lib" => {
                 let inc_id = vm.get_global_array(SymId::MAIN, SymId::INC);
+                if !import_args.is_empty() {
+                    if let Some(tie_obj) = vm.tied_arrays.get_live(inc_id, &vm.heap) {
+                        if let Some(rv) = call_tied_inc_method(vm, tie_obj, "UNSHIFT", &import_args)? {
+                            vm.heap.release(rv);
+                        }
+                        return Ok(());
+                    }
+                }
                 if !import_args.is_empty()
-                    && (vm.is_readonly(inc_id) || vm.is_readonly_match_array(inc_id))
+                    && (vm.is_readonly(inc_id)
+                        || vm.is_readonly_match_array(inc_id)
+                        || shared_is_readonly(vm, inc_id))
                 {
                     return Err(vm.err_at("Modification of a read-only value attempted"));
                 }
@@ -731,7 +741,19 @@ fn load_module_slow(
                             return Err(e);
                         }
                     }
-                    if vm.is_readonly(isa_id) || vm.is_readonly_match_array(isa_id) {
+                    if let Some(tie_obj) = vm.tied_arrays.get_live(isa_id, &vm.heap) {
+                        let sv = vm.heap.alloc_str(s);
+                        let res = call_tied_inc_method(vm, tie_obj, "PUSH", &[sv]);
+                        vm.heap.release(sv);
+                        if let Some(rv) = res? {
+                            vm.heap.release(rv);
+                        }
+                        continue;
+                    }
+                    if vm.is_readonly(isa_id)
+                        || vm.is_readonly_match_array(isa_id)
+                        || shared_is_readonly(vm, isa_id)
+                    {
                         return Err(vm.err_at("Modification of a read-only value attempted"));
                     }
                     let sv = vm.heap.alloc_str(s);
@@ -799,6 +821,36 @@ fn load_module_slow(
                 };
                 for arg in import_args {
                     let fname = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    if let Some(tie_obj) = vm.tied_hashes.get_live(hid, &vm.heap) {
+                        let kv = vm.heap.alloc_str(fname);
+                        let ex_res = call_tied_inc_method(vm, tie_obj, "EXISTS", &[kv]);
+                        let already = match ex_res {
+                            Ok(Some(rv)) => {
+                                let t = rv.is_truthy(&vm.heap);
+                                vm.heap.release(rv);
+                                t
+                            }
+                            Ok(None) => false,
+                            Err(e) => {
+                                vm.heap.release(kv);
+                                return Err(e);
+                            }
+                        };
+                        if !already {
+                            if let Some(tie_obj2) = vm.tied_hashes.get_live(hid, &vm.heap) {
+                                let val = Value::from_i48_unchecked(next_idx);
+                                let st_res = call_tied_inc_method(vm, tie_obj2, "STORE", &[kv, val]);
+                                vm.heap.release(kv);
+                                if let Some(rv) = st_res? {
+                                    vm.heap.release(rv);
+                                }
+                                next_idx += 1;
+                                continue;
+                            }
+                        }
+                        vm.heap.release(kv);
+                        continue;
+                    }
                     let already = matches!(
                         vm.heap.get(hid),
                         Some(HeapObj::Hash(m)) if m.get_str(&fname).is_some()
@@ -2262,8 +2314,7 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
         if is_code {
             let topic_sym = vm.interner.intern("_");
             let state_opt = ret_items.get(idx + 1).copied();
-            let saved_topic = vm.get_global_scalar(SymId::MAIN, topic_sym);
-            vm.heap.retain(saved_topic);
+            let saved_topic = vm.localize_global_scalar_for_scope(SymId::MAIN, topic_sym, Value::UNDEF);
             if let Some(lines) = fh_lines.take() {
                 // Filter coderef: called once per line with line in `$_`
                 for line in lines {
@@ -2280,8 +2331,7 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
                     let rv = match res {
                         Ok(v) => v,
                         Err(e) => {
-                            vm.set_global_scalar(SymId::MAIN, topic_sym, saved_topic);
-                            vm.heap.release(saved_topic);
+                            vm.restore_global_scalar_for_scope(SymId::MAIN, topic_sym, saved_topic);
                             return Err(e);
                         }
                     };
@@ -2297,8 +2347,7 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
                                 .and_then(|()| vm.check_heap_budget_add(next_len))
                             {
                                 drop(s);
-                                vm.set_global_scalar(SymId::MAIN, topic_sym, saved_topic);
-                                vm.heap.release(saved_topic);
+                                vm.restore_global_scalar_for_scope(SymId::MAIN, topic_sym, saved_topic);
                                 return Err(e);
                             }
                             out.push_str(&s);
@@ -2323,8 +2372,7 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
                     let rv = match res {
                         Ok(v) => v,
                         Err(e) => {
-                            vm.set_global_scalar(SymId::MAIN, topic_sym, saved_topic);
-                            vm.heap.release(saved_topic);
+                            vm.restore_global_scalar_for_scope(SymId::MAIN, topic_sym, saved_topic);
                             return Err(e);
                         }
                     };
@@ -2342,16 +2390,14 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
                             .and_then(|()| vm.check_heap_budget_add(next_len))
                         {
                             drop(s);
-                            vm.set_global_scalar(SymId::MAIN, topic_sym, saved_topic);
-                            vm.heap.release(saved_topic);
+                            vm.restore_global_scalar_for_scope(SymId::MAIN, topic_sym, saved_topic);
                             return Err(e);
                         }
                         out.push_str(&s);
                     }
                 }
             }
-            vm.set_global_scalar(SymId::MAIN, topic_sym, saved_topic);
-            vm.heap.release(saved_topic);
+            vm.restore_global_scalar_for_scope(SymId::MAIN, topic_sym, saved_topic);
             return Ok(out);
         }
     }
@@ -9308,7 +9354,19 @@ fn base_or_parent_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
                 return Err(e);
             }
         }
-        if vm.is_readonly(isa_id) || vm.is_readonly_match_array(isa_id) {
+        if let Some(tie_obj) = vm.tied_arrays.get_live(isa_id, &vm.heap) {
+            let sv = vm.heap.alloc_str(s);
+            let res = call_tied_inc_method(vm, tie_obj, "PUSH", &[sv]);
+            vm.heap.release(sv);
+            if let Some(rv) = res? {
+                vm.heap.release(rv);
+            }
+            continue;
+        }
+        if vm.is_readonly(isa_id)
+            || vm.is_readonly_match_array(isa_id)
+            || shared_is_readonly(vm, isa_id)
+        {
             return Err(vm.err_at("Modification of a read-only value attempted"));
         }
         let sv = vm.heap.alloc_str(s);
@@ -10324,10 +10382,8 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
         match action {
             BaseAction::Done(got) => return Ok(got),
             BaseAction::RunIncFilter { line, code, state } => {
-                let saved_topic = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
-                vm.heap.retain(saved_topic);
                 let lv = vm.heap.alloc_str(line);
-                vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, lv);
+                let saved_topic = vm.localize_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, lv);
                 vm.heap.release(lv);
                 let mut call_args = vec![Value::ZERO];
                 if let Some(st) = state {
@@ -10340,8 +10396,7 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
                 let rv = match res {
                     Ok(v) => v,
                     Err(e) => {
-                        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
-                        vm.heap.release(saved_topic);
+                        vm.restore_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
                         return Err(e);
                     }
                 };
@@ -10357,8 +10412,7 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
                 } else {
                     None
                 };
-                vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
-                vm.heap.release(saved_topic);
+                vm.restore_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
 
                 let has_data = {
                     let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
@@ -10385,10 +10439,8 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
                 }
             }
             BaseAction::RunIncGen { code, state } => {
-                let saved_topic = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
-                vm.heap.retain(saved_topic);
                 let empty = Value::from_small_str("").unwrap_or(Value::UNDEF);
-                vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, empty);
+                let saved_topic = vm.localize_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, empty);
                 let mut call_args = vec![Value::ZERO];
                 if let Some(st) = state {
                     vm.heap.retain(st);
@@ -10400,8 +10452,7 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
                 let rv = match res {
                     Ok(v) => v,
                     Err(e) => {
-                        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
-                        vm.heap.release(saved_topic);
+                        vm.restore_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
                         return Err(e);
                     }
                 };
@@ -10417,8 +10468,7 @@ fn filter_refill_base(vm: &mut Vm) -> VmResult<bool> {
                 } else {
                     None
                 };
-                vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
-                vm.heap.release(saved_topic);
+                vm.restore_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
 
                 let has_data = {
                     let stack = vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS);
@@ -10645,10 +10695,8 @@ fn filter_read_at_depth(
             }
         };
 
-        let saved_topic = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
-        vm.heap.retain(saved_topic);
         let empty = Value::from_small_str("").unwrap_or(Value::UNDEF);
-        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, empty);
+        let saved_topic = vm.localize_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, empty);
 
         let call_res = filter_invoke_callback(vm, cb);
 
@@ -10660,8 +10708,7 @@ fn filter_read_at_depth(
                 String::new()
             }
         };
-        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
-        vm.heap.release(saved_topic);
+        vm.restore_global_scalar_for_scope(SymId::MAIN, SymId::UNDERSCORE, saved_topic);
 
         // Restore `active_depth` even on error
         if let Some(stream) = vm
@@ -18575,6 +18622,9 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut h_bits = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
     let mut h_changed = false;
     let mut exports: Vec<Value> = Vec::new();
+    let mut hint_ops: Vec<(&'static str, Option<String>)> = Vec::new();
+    let mut new_re_debug: Option<bool> = None;
+    let mut pending_re_flags: Option<String> = None;
 
     let mut args_iter = args.iter().skip(1).peekable();
     while let Some(&arg) = args_iter.next() {
@@ -18584,9 +18634,9 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
                 if vm.is_readonly(h_cid) {
                     return Err(vm.err_at("Modification of a read-only value attempted"));
                 }
-                vm.set_live_hint_str_checked("re/debug", Some("1"))?;
-                vm.set_live_hint_str_checked("re/debug_mode", Some("ALL"))?;
-                vm.re_debug = true;
+                hint_ops.push(("re/debug", Some("1".to_owned())));
+                hint_ops.push(("re/debug_mode", Some("ALL".to_owned())));
+                new_re_debug = Some(true);
                 h_bits |= 0x0002_0000;
                 h_changed = true;
             }
@@ -18605,9 +18655,9 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
                 if mode.is_empty() {
                     mode.push_str("ALL");
                 }
-                vm.set_live_hint_str_checked("re/debug", Some("1"))?;
-                vm.set_live_hint_str_checked("re/debug_mode", Some(&mode))?;
-                vm.re_debug = true;
+                hint_ops.push(("re/debug", Some("1".to_owned())));
+                hint_ops.push(("re/debug_mode", Some(mode)));
+                new_re_debug = Some(true);
                 h_bits |= 0x0002_0000;
                 h_changed = true;
                 break;
@@ -18630,7 +18680,7 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
                 if vm.is_readonly(h_cid) {
                     return Err(vm.err_at("Modification of a read-only value attempted"));
                 }
-                vm.set_live_hint_str_checked("re/strict", Some("1"))?;
+                hint_ops.push(("re/strict", Some("1".to_owned())));
                 h_bits |= 0x0002_0000;
                 h_changed = true;
             }
@@ -18638,15 +18688,18 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
                 if vm.is_readonly(h_cid) {
                     return Err(vm.err_at("Modification of a read-only value attempted"));
                 }
-                let cur = vm.get_live_hint_str("re/flags").unwrap_or_default();
+                let cur = pending_re_flags
+                    .clone()
+                    .unwrap_or_else(|| vm.get_live_hint_str("re/flags").unwrap_or_default());
                 let merged = re_merge_flags(&cur, &f[1..], false);
+                pending_re_flags = Some(merged.clone());
                 if merged.is_empty() {
-                    vm.set_live_hint_str_checked("re/flags", None)?;
-                    vm.set_live_hint_str_checked("reflags", None)?;
+                    hint_ops.push(("re/flags", None));
+                    hint_ops.push(("reflags", None));
                     h_bits &= !0x0200_0000;
                 } else {
-                    vm.set_live_hint_str_checked("re/flags", Some(&merged))?;
-                    vm.set_live_hint_str_checked("reflags", Some(&merged))?;
+                    hint_ops.push(("re/flags", Some(merged.clone())));
+                    hint_ops.push(("reflags", Some(merged)));
                     h_bits |= 0x0202_0000;
                 }
                 h_changed = true;
@@ -18668,6 +18721,12 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         vm.heap.release(nv);
         res?;
     }
+    for (k, v) in hint_ops {
+        vm.set_live_hint_str_checked(k, v.as_deref())?;
+    }
+    if let Some(d) = new_re_debug {
+        vm.re_debug = d;
+    }
     if !exports.is_empty() {
         export_symbols(vm, re_pkg, to_pkg, &exports)?;
     }
@@ -18681,17 +18740,20 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     let h_cid = vm.ensure_global_scalar_cell(SymId::MAIN, h_sym);
     let mut h_bits = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
     let mut h_changed = false;
+    let mut hint_ops: Vec<(&'static str, Option<String>)> = Vec::new();
+    let mut new_re_debug: Option<bool> = None;
+    let mut pending_re_flags: Option<String> = None;
 
     if args.len() <= 1 {
         if vm.is_readonly(h_cid) {
             return Err(vm.err_at("Modification of a read-only value attempted"));
         }
-        vm.set_live_hint_str_checked("re/debug", None)?;
-        vm.set_live_hint_str_checked("re/debug_mode", None)?;
-        vm.set_live_hint_str_checked("re/strict", None)?;
-        vm.set_live_hint_str_checked("re/flags", None)?;
-        vm.set_live_hint_str_checked("reflags", None)?;
-        vm.re_debug = false;
+        hint_ops.push(("re/debug", None));
+        hint_ops.push(("re/debug_mode", None));
+        hint_ops.push(("re/strict", None));
+        hint_ops.push(("re/flags", None));
+        hint_ops.push(("reflags", None));
+        new_re_debug = Some(false);
         h_bits &= !(0x0020_0000 | 0x0010_0000 | 0x0200_0000);
         h_changed = true;
     } else {
@@ -18699,9 +18761,9 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
             let s = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
             match s.as_str() {
                 "debug" | "Debug" | "debugcolor" | "Debugcolor" | "DEBUG" | "DEBUGCOLOR" => {
-                    vm.set_live_hint_str_checked("re/debug", None)?;
-                    vm.set_live_hint_str_checked("re/debug_mode", None)?;
-                    vm.re_debug = false;
+                    hint_ops.push(("re/debug", None));
+                    hint_ops.push(("re/debug_mode", None));
+                    new_re_debug = Some(false);
                 }
                 "eval" => {
                     if vm.is_readonly(h_cid) {
@@ -18718,25 +18780,28 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                     h_changed = true;
                 }
                 "strict" => {
-                    vm.set_live_hint_str_checked("re/strict", None)?;
+                    hint_ops.push(("re/strict", None));
                 }
                 f if f.starts_with('/') => {
                     if vm.is_readonly(h_cid) {
                         return Err(vm.err_at("Modification of a read-only value attempted"));
                     }
-                    let cur = vm.get_live_hint_str("re/flags").unwrap_or_default();
+                    let cur = pending_re_flags
+                        .clone()
+                        .unwrap_or_else(|| vm.get_live_hint_str("re/flags").unwrap_or_default());
                     let merged = if f.len() == 1 {
                         String::new()
                     } else {
                         re_merge_flags(&cur, &f[1..], true)
                     };
+                    pending_re_flags = Some(merged.clone());
                     if merged.is_empty() {
-                        vm.set_live_hint_str_checked("re/flags", None)?;
-                        vm.set_live_hint_str_checked("reflags", None)?;
+                        hint_ops.push(("re/flags", None));
+                        hint_ops.push(("reflags", None));
                         h_bits &= !0x0200_0000;
                     } else {
-                        vm.set_live_hint_str_checked("re/flags", Some(&merged))?;
-                        vm.set_live_hint_str_checked("reflags", Some(&merged))?;
+                        hint_ops.push(("re/flags", Some(merged.clone())));
+                        hint_ops.push(("reflags", Some(merged)));
                     }
                     h_changed = true;
                 }
@@ -18750,6 +18815,12 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         let res = vm.set_global_scalar_checked(SymId::MAIN, h_sym, nv);
         vm.heap.release(nv);
         res?;
+    }
+    for (k, v) in hint_ops {
+        vm.set_live_hint_str_checked(k, v.as_deref())?;
+    }
+    if let Some(d) = new_re_debug {
+        vm.re_debug = d;
     }
     Ok(Value::ONE)
 }
