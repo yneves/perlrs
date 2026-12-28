@@ -2164,12 +2164,28 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
             match vm.heap.get(tid) {
                 Some(HeapObj::ScalarCell(_)) => {
                     let v = vm.read_cell_maybe_tied(tid)?;
-                    out.push_str(&v.to_perl_string(&vm.heap, &vm.interner));
+                    let s = v.to_perl_string(&vm.heap, &vm.interner);
+                    let next_len = out.len().saturating_add(s.len());
+                    if let Err(e) = vm
+                        .check_str_budget(next_len)
+                        .and_then(|()| vm.check_heap_budget_add(next_len))
+                    {
+                        drop(s);
+                        vm.heap.release(v);
+                        return Err(e);
+                    }
+                    out.push_str(&s);
+                    drop(s);
                     vm.heap.release(v);
                     idx += 1;
                 }
                 Some(HeapObj::Str(s)) => {
-                    out.push_str(s);
+                    let next_len = out.len().saturating_add(s.len());
+                    vm.check_str_budget(next_len)?;
+                    vm.check_heap_budget_add(next_len)?;
+                    if let Some(HeapObj::Str(s)) = vm.heap.get(tid) {
+                        out.push_str(s);
+                    }
                     idx += 1;
                 }
                 _ => {}
@@ -2179,6 +2195,7 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
 
     // 2. Optional filehandle (`IoObj`, `Glob` with `io`, or ref to `Glob`/`IoObj`)
     let mut fh_lines: Option<Vec<String>> = None;
+    let mut fh_lines_bytes: usize = 0;
     if let Some(&item) = ret_items.get(idx) {
         let io_id_opt = item.as_heap().and_then(|id| match vm.heap.get(id) {
             Some(HeapObj::Io(_)) => Some(id),
@@ -2193,12 +2210,24 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
         if let Some(io_id) = io_id_opt {
             let mut lines = Vec::new();
             loop {
+                let live_so_far = out.capacity().saturating_add(fh_lines_bytes);
+                vm.check_in_memory_read_budget_extra(
+                    io_id,
+                    None,
+                    false,
+                    Some(b"\n"),
+                    live_so_far,
+                )?;
                 let mut line = String::new();
                 let got = match vm.heap.get_mut(io_id) {
                     Some(HeapObj::Io(io)) => io.read_line_into(&mut line).unwrap_or(false),
                     _ => false,
                 };
                 if got {
+                    fh_lines_bytes = fh_lines_bytes.saturating_add(line.capacity());
+                    let total_so_far = out.len().saturating_add(fh_lines_bytes);
+                    vm.check_str_budget(total_so_far)?;
+                    vm.check_heap_budget_add(out.capacity().saturating_add(fh_lines_bytes))?;
                     lines.push(line);
                 } else {
                     break;
@@ -2246,7 +2275,18 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
                     if keep {
                         let cur = vm.get_global_scalar(SymId::MAIN, topic_sym);
                         if cur.is_defined(&vm.heap) {
-                            out.push_str(&cur.to_perl_string(&vm.heap, &vm.interner));
+                            let s = cur.to_perl_string(&vm.heap, &vm.interner);
+                            let next_len = out.len().saturating_add(s.len());
+                            if let Err(e) = vm
+                                .check_str_budget(next_len)
+                                .and_then(|()| vm.check_heap_budget_add(next_len))
+                            {
+                                drop(s);
+                                vm.set_global_scalar(SymId::MAIN, topic_sym, saved_topic);
+                                vm.heap.release(saved_topic);
+                                return Err(e);
+                            }
+                            out.push_str(&s);
                         }
                     } else {
                         break;
@@ -2280,7 +2320,18 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
                     }
                     let cur = vm.get_global_scalar(SymId::MAIN, topic_sym);
                     if cur.is_defined(&vm.heap) {
-                        out.push_str(&cur.to_perl_string(&vm.heap, &vm.interner));
+                        let s = cur.to_perl_string(&vm.heap, &vm.interner);
+                        let next_len = out.len().saturating_add(s.len());
+                        if let Err(e) = vm
+                            .check_str_budget(next_len)
+                            .and_then(|()| vm.check_heap_budget_add(next_len))
+                        {
+                            drop(s);
+                            vm.set_global_scalar(SymId::MAIN, topic_sym, saved_topic);
+                            vm.heap.release(saved_topic);
+                            return Err(e);
+                        }
+                        out.push_str(&s);
                     }
                 }
             }
@@ -2291,13 +2342,27 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
     }
 
     if let Some(lines) = fh_lines {
-        for l in lines {
-            out.push_str(&l);
+        if out.is_empty() && lines.len() == 1 {
+            out = lines.into_iter().next().unwrap();
+        } else {
+            for l in lines {
+                let next_len = out.len().saturating_add(l.len());
+                vm.check_str_budget(next_len)?;
+                vm.check_heap_budget_add(
+                    out.capacity()
+                        .max(next_len)
+                        .saturating_add(fh_lines_bytes),
+                )?;
+                out.push_str(&l);
+            }
         }
     } else if out.is_empty() && idx < ret_items.len() {
         // Fallback: plain string source
         if ret_items[idx].is_defined(&vm.heap) {
-            out.push_str(&ret_items[idx].to_perl_string(&vm.heap, &vm.interner));
+            let s = ret_items[idx].to_perl_string(&vm.heap, &vm.interner);
+            vm.check_str_budget(s.len())?;
+            vm.check_heap_budget_add(s.len())?;
+            out.push_str(&s);
         }
     }
     Ok(out)

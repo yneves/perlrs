@@ -1906,35 +1906,44 @@ impl<'a> Parser<'a> {
             line,
         };
 
-        // Trailing statement modifiers
-        loop {
-            let mod_kind = if self.eat_word("if") {
-                Some(ModifierKind::If)
-            } else if self.eat_word("unless") {
-                Some(ModifierKind::Unless)
-            } else if self.eat_word("while") {
-                Some(ModifierKind::While)
-            } else if self.eat_word("until") {
-                Some(ModifierKind::Until)
-            } else if self.eat_word("for") || self.eat_word("foreach") {
-                Some(ModifierKind::For)
-            } else if self.eat_word("when") {
-                Some(ModifierKind::When)
-            } else {
-                None
+        // Trailing statement modifier (Classic Perl 5 permits at most one modifier per statement)
+        let mod_kind = if self.eat_word("if") {
+            Some(ModifierKind::If)
+        } else if self.eat_word("unless") {
+            Some(ModifierKind::Unless)
+        } else if self.eat_word("while") {
+            Some(ModifierKind::While)
+        } else if self.eat_word("until") {
+            Some(ModifierKind::Until)
+        } else if self.eat_word("for") || self.eat_word("foreach") {
+            Some(ModifierKind::For)
+        } else if self.eat_word("when") {
+            Some(ModifierKind::When)
+        } else {
+            None
+        };
+        if let Some(mk) = mod_kind {
+            let cond = self.parse_expr(0)?;
+            stmt = Stmt {
+                kind: StmtKind::Modifier {
+                    stmt: Box::new(stmt),
+                    kind: mk,
+                    expr: Box::new(cond),
+                },
+                line,
             };
-            if let Some(mk) = mod_kind {
-                let cond = self.parse_expr(0)?;
-                stmt = Stmt {
-                    kind: StmtKind::Modifier {
-                        stmt: Box::new(stmt),
-                        kind: mk,
-                        expr: Box::new(cond),
-                    },
-                    line,
-                };
-            } else {
-                break;
+            if let TokenKind::Ident(w) = &self.peek().kind {
+                if matches!(
+                    w.as_str(),
+                    "if" | "unless" | "while" | "until" | "for" | "foreach" | "when"
+                ) {
+                    return Err(format!(
+                        "syntax error at {} line {}, near \"{}\"\n",
+                        self.current_file,
+                        self.line(),
+                        w
+                    ));
+                }
             }
         }
 
@@ -6719,8 +6728,13 @@ impl<'a> Parser<'a> {
                 | TokenKind::Star
         ) {
             let mut target = self.parse_primary()?;
+            let mut chain_depth = 0usize;
             loop {
                 if self.at(&TokenKind::LBracket) {
+                    chain_depth += 1;
+                    if self.expr_depth + chain_depth > 200 {
+                        return Err(self.expr_depth_overflow_err());
+                    }
                     self.bump();
                     let idx = self.parse_expr(0)?;
                     self.expect_token(&TokenKind::RBracket, "']'")?;
@@ -6734,6 +6748,10 @@ impl<'a> Parser<'a> {
                         line,
                     };
                 } else if self.at(&TokenKind::LBrace) {
+                    chain_depth += 1;
+                    if self.expr_depth + chain_depth > 200 {
+                        return Err(self.expr_depth_overflow_err());
+                    }
                     self.bump();
                     let idx = self.parse_hash_key_expr()?;
                     self.expect_token(&TokenKind::RBrace, "'}'")?;
@@ -6748,6 +6766,10 @@ impl<'a> Parser<'a> {
                     };
                 } else if self.eat(&TokenKind::Arrow) {
                     if self.at(&TokenKind::LBracket) {
+                        chain_depth += 1;
+                        if self.expr_depth + chain_depth > 200 {
+                            return Err(self.expr_depth_overflow_err());
+                        }
                         self.bump();
                         let idx = self.parse_expr(0)?;
                         self.expect_token(&TokenKind::RBracket, "']'")?;
@@ -6761,6 +6783,10 @@ impl<'a> Parser<'a> {
                             line,
                         };
                     } else if self.at(&TokenKind::LBrace) {
+                        chain_depth += 1;
+                        if self.expr_depth + chain_depth > 200 {
+                            return Err(self.expr_depth_overflow_err());
+                        }
                         self.bump();
                         let idx = self.parse_hash_key_expr()?;
                         self.expect_token(&TokenKind::RBrace, "'}'")?;
@@ -6996,6 +7022,9 @@ impl<'a> Parser<'a> {
         let mut ref_count = 0usize;
         while self.eat(&TokenKind::Backslash) {
             ref_count += 1;
+            if self.expr_depth + ref_count > 200 {
+                return Err(self.expr_depth_overflow_err());
+            }
         }
         // Preserve single-element parenthesized lists like `my ($a) = @_;` so RHS compiles in List context!
         let target = if self.at(&TokenKind::LParen) {
@@ -7070,8 +7099,13 @@ impl<'a> Parser<'a> {
         };
         // Handle subscripting right after `local $h{k}`, `local $a[0]`, `local @a[1,2]`, or `local %a[1,2]`
         let mut t = target;
+        let mut chain_depth = 0usize;
         loop {
             if self.at(&TokenKind::LBracket) {
+                chain_depth += 1;
+                if self.expr_depth + chain_depth > 200 {
+                    return Err(self.expr_depth_overflow_err());
+                }
                 self.bump();
                 let idx = self.parse_expr(0)?;
                 self.expect_token(&TokenKind::RBracket, "']'")?;
@@ -7108,6 +7142,10 @@ impl<'a> Parser<'a> {
                     }
                 };
             } else if self.at(&TokenKind::LBrace) {
+                chain_depth += 1;
+                if self.expr_depth + chain_depth > 200 {
+                    return Err(self.expr_depth_overflow_err());
+                }
                 self.bump();
                 let is_slice = matches!(
                     t.kind,
@@ -7149,6 +7187,10 @@ impl<'a> Parser<'a> {
             } else if self.at(&TokenKind::Arrow)
                 && matches!(self.peek_at(1).kind, TokenKind::LBracket | TokenKind::LBrace)
             {
+                chain_depth += 1;
+                if self.expr_depth + chain_depth > 200 {
+                    return Err(self.expr_depth_overflow_err());
+                }
                 self.bump();
                 if self.at(&TokenKind::LBracket) {
                     self.bump();
@@ -7232,6 +7274,13 @@ impl<'a> Parser<'a> {
             );
         }
         if is_decl_ref {
+            if ref_count > 1 {
+                if let ExprKind::List(items) = &t.kind {
+                    if (ref_count - 1).saturating_mul(items.len()) > 2048 {
+                        return Err(self.expr_depth_overflow_err());
+                    }
+                }
+            }
             return Ok(build_declared_ref_expr(
                 kind,
                 t,

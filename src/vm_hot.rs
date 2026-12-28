@@ -9422,6 +9422,9 @@ fn fast_readline_argv_op(
     if heap.cell_get(irs_cell) != nl_val {
         return None;
     }
+    if heap.max_heap_bytes != 0 {
+        return None;
+    }
     if matches!(heap.get(io_id), Some(HeapObj::Io(io)) if io.utf8_layer || io.last_bad_utf8_byte.is_some()) {
         return None;
     }

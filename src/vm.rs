@@ -1947,6 +1947,30 @@ impl Vm {
     }
 
     #[inline]
+    pub fn check_in_memory_read_budget_extra(
+        &self,
+        io_id: GcId,
+        max_bytes: Option<usize>,
+        is_char_limit: bool,
+        irs: Option<&[u8]>,
+        extra_live: usize,
+    ) -> VmResult<()> {
+        if let Some((raw_len, dec_len)) = self.heap.get(io_id).and_then(|o| match o {
+            HeapObj::Io(io) => io.in_memory_peek_read_cost(max_bytes, is_char_limit, irs),
+            _ => None,
+        }) {
+            self.check_str_budget(dec_len)?;
+            let alloc_need = if dec_len == raw_len {
+                raw_len
+            } else {
+                raw_len.saturating_add(dec_len)
+            };
+            self.check_heap_budget_add(extra_live.saturating_add(alloc_need))?;
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub fn intern_checked(&mut self, s: &str) -> VmResult<SymId> {
         let add = self.interner.estimated_intern_growth(s);
         if add > 0 {
@@ -26094,7 +26118,7 @@ impl Vm {
                 if let Some(HeapObj::Str(ref mut s)) = self.heap.get_mut(sid) {
                     std::mem::swap(s, &mut tmp);
                 }
-                if got {
+                if got? {
                     return Ok(());
                 } else {
                     if self.heap.cell_get(self.lineno_cell).is_undef() {
@@ -26105,7 +26129,7 @@ impl Vm {
                 }
             }
             let mut line = self.heap.take_scratch_str();
-            let v = if self.read_argv_line_into(&mut line) {
+            let v = if self.read_argv_line_into(&mut line)? {
                 self.heap.alloc_str(line)
             } else {
                 if self.heap.cell_get(self.lineno_cell).is_undef() {
@@ -26153,7 +26177,33 @@ impl Vm {
             let double_diamond = fh_reg == u16::MAX - 1;
             if ctx == Context::List {
                 let mut lines = Vec::new();
-                while let Some(l) = self.read_argv_record_mode(irs.as_deref(), double_diamond) {
+                loop {
+                    let next_l = match self.read_argv_record_mode(irs.as_deref(), double_diamond) {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            for lv in lines {
+                                self.heap.release(lv);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let Some(l) = next_l else {
+                        break;
+                    };
+                    if let Err(e) = self.check_arr_and_heap_budget(
+                        lines.len().saturating_add(1),
+                        lines
+                            .len()
+                            .saturating_add(1)
+                            .saturating_mul(std::mem::size_of::<Value>())
+                            .saturating_add(l.capacity()),
+                    ) {
+                        drop(l);
+                        for lv in lines {
+                            self.heap.release(lv);
+                        }
+                        return Err(e);
+                    }
                     lines.push(self.heap.alloc_str(l));
                 }
                 let n = lines.len() as i64;
@@ -26173,7 +26223,7 @@ impl Vm {
                         if let Some(HeapObj::Str(ref mut s)) = self.heap.get_mut(sid) {
                             std::mem::swap(s, &mut tmp);
                         }
-                        if got {
+                        if got? {
                             return Ok(());
                         } else {
                             self.set_reg_owned(base, dst, Value::UNDEF);
@@ -26181,7 +26231,7 @@ impl Vm {
                         }
                     }
                     let mut line = String::with_capacity(64);
-                    let v = if self.read_argv_line_into(&mut line) {
+                    let v = if self.read_argv_line_into(&mut line)? {
                         self.heap.alloc_str(line)
                     } else {
                         Value::UNDEF
@@ -26189,7 +26239,7 @@ impl Vm {
                     self.set_reg_owned(base, dst, v);
                     return Ok(());
                 }
-                let v = match self.read_argv_record_mode(irs.as_deref(), double_diamond) {
+                let v = match self.read_argv_record_mode(irs.as_deref(), double_diamond)? {
                     Some(l) => self.heap.alloc_str(l),
                     None => Value::UNDEF,
                 };
@@ -34698,12 +34748,29 @@ impl Vm {
                 match self.heap.get(tid) {
                     Some(HeapObj::ScalarCell(_)) => {
                         let v = self.read_cell_maybe_tied(tid)?;
-                        out.push_str(&v.to_perl_string(&self.heap, &self.interner));
+                        let s = v.to_perl_string(&self.heap, &self.interner);
+                        let next_len = out.len().saturating_add(s.len());
+                        if let Err(e) = self
+                            .check_str_budget(next_len)
+                            .and_then(|()| self.check_heap_budget_add(next_len))
+                        {
+                            drop(s);
+                            self.heap.release(v);
+                            return Err(e);
+                        }
+                        out.push_str(&s);
+                        drop(s);
                         self.heap.release(v);
                         idx += 1;
                     }
                     Some(HeapObj::Str(s)) => {
-                        out.push_str(s);
+                        let s_len = s.len();
+                        let next_len = out.len().saturating_add(s_len);
+                        self.check_str_budget(next_len)?;
+                        self.check_heap_budget_add(next_len)?;
+                        if let Some(HeapObj::Str(s)) = self.heap.get(tid) {
+                            out.push_str(s);
+                        }
                         idx += 1;
                     }
                     _ => {}
@@ -34712,6 +34779,7 @@ impl Vm {
         }
 
         let mut fh_lines: Option<Vec<String>> = None;
+        let mut fh_lines_bytes: usize = 0;
         if let Some(&item) = ret_items.get(idx) {
             let io_id_opt = item.as_heap().and_then(|id| match self.heap.get(id) {
                 Some(HeapObj::Io(_)) => Some(id),
@@ -34726,12 +34794,24 @@ impl Vm {
             if let Some(io_id) = io_id_opt {
                 let mut lines = Vec::new();
                 loop {
+                    let live_so_far = out.capacity().saturating_add(fh_lines_bytes);
+                    self.check_in_memory_read_budget_extra(
+                        io_id,
+                        None,
+                        false,
+                        Some(b"\n"),
+                        live_so_far,
+                    )?;
                     let mut line = String::new();
                     let got = match self.heap.get_mut(io_id) {
                         Some(HeapObj::Io(io)) => io.read_line_into(&mut line).unwrap_or(false),
                         _ => false,
                     };
                     if got {
+                        fh_lines_bytes = fh_lines_bytes.saturating_add(line.capacity());
+                        let total_so_far = out.len().saturating_add(fh_lines_bytes);
+                        self.check_str_budget(total_so_far)?;
+                        self.check_heap_budget_add(out.capacity().saturating_add(fh_lines_bytes))?;
                         lines.push(line);
                     } else {
                         break;
@@ -34817,7 +34897,18 @@ impl Vm {
                                 }
                             };
                             if cur.is_defined(&self.heap) {
-                                out.push_str(&cur.to_perl_string(&self.heap, &self.interner));
+                                let s = cur.to_perl_string(&self.heap, &self.interner);
+                                let next_len = out.len().saturating_add(s.len());
+                                if let Err(e) = self
+                                    .check_str_budget(next_len)
+                                    .and_then(|()| self.check_heap_budget_add(next_len))
+                                {
+                                    drop(s);
+                                    self.heap.release(cur);
+                                    restore_u(self, saved_u_cid);
+                                    return Err(e);
+                                }
+                                out.push_str(&s);
                             }
                             self.heap.release(cur);
                         } else {
@@ -34868,7 +34959,18 @@ impl Vm {
                             }
                         };
                         if cur.is_defined(&self.heap) {
-                            out.push_str(&cur.to_perl_string(&self.heap, &self.interner));
+                            let s = cur.to_perl_string(&self.heap, &self.interner);
+                            let next_len = out.len().saturating_add(s.len());
+                            if let Err(e) = self
+                                .check_str_budget(next_len)
+                                .and_then(|()| self.check_heap_budget_add(next_len))
+                            {
+                                drop(s);
+                                self.heap.release(cur);
+                                restore_u(self, saved_u_cid);
+                                return Err(e);
+                            }
+                            out.push_str(&s);
                         }
                         self.heap.release(cur);
                     }
@@ -34877,8 +34979,19 @@ impl Vm {
             }
         }
         if let Some(lines) = fh_lines {
-            for line in lines {
-                out.push_str(&line);
+            if out.is_empty() && lines.len() == 1 {
+                out = lines.into_iter().next().unwrap();
+            } else {
+                for line in lines {
+                    let next_len = out.len().saturating_add(line.len());
+                    self.check_str_budget(next_len)?;
+                    self.check_heap_budget_add(
+                        out.capacity()
+                            .max(next_len)
+                            .saturating_add(fh_lines_bytes),
+                    )?;
+                    out.push_str(&line);
+                }
             }
         }
         Ok(out)
@@ -35499,12 +35612,13 @@ impl Vm {
     }
 
     /// Fast `$/ = "\n"` reader for `<>` writing directly into a caller-reused `String`.
-    fn read_argv_line_into(&mut self, dst: &mut String) -> bool {
+    fn read_argv_line_into(&mut self, dst: &mut String) -> VmResult<bool> {
         let mut just_closed_eof = false;
         let mut carry_lineno: u64 = 0;
         if let Some(io_id) = self.get_std_io(SymId::ARGV).filter(|&id| {
             !matches!(self.heap.get(id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed))
         }) {
+            self.check_in_memory_read_budget_extra(io_id, None, false, Some(b"\n"), 0)?;
             let res = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
                 let ok = io.read_line_into(dst).unwrap_or(false);
                 let ln = io.lineno;
@@ -35513,9 +35627,11 @@ impl Vm {
                 (false, 0)
             };
             if res.0 {
+                self.check_str_budget(dst.len())?;
+                self.check_heap_budget_add(dst.capacity())?;
                 self.sync_argv_io_cache(Some(io_id));
                 self.heap.cell_set(self.lineno_cell, Value::from_i48_unchecked(res.1 as i64));
-                return true;
+                return Ok(true);
             }
             carry_lineno = res.1;
             if let Some(argvout_sym) = self.interner.get("ARGVOUT") {
@@ -35531,17 +35647,17 @@ impl Vm {
             self.sync_argv_io_cache(None);
             just_closed_eof = true;
         }
-        if let Some(s) = self.read_argv_record_inner(Some("\n"), just_closed_eof, carry_lineno, false) {
+        if let Some(s) = self.read_argv_record_inner(Some("\n"), just_closed_eof, carry_lineno, false)? {
             *dst = s;
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     /// Read next record from `<>` or `<<>>` (reads files shifted from `@ARGV`, or `STDIN` if `@ARGV` is empty).
     #[cold]
     #[inline(never)]
-    fn read_argv_record_mode(&mut self, irs: Option<&str>, double_diamond: bool) -> Option<String> {
+    fn read_argv_record_mode(&mut self, irs: Option<&str>, double_diamond: bool) -> VmResult<Option<String>> {
         self.read_argv_record_inner(irs, false, 0, double_diamond)
     }
 
@@ -35895,11 +36011,18 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn read_argv_record_inner(&mut self, irs: Option<&str>, mut just_closed_eof: bool, mut carry_lineno: u64, double_diamond: bool) -> Option<String> {
+    fn read_argv_record_inner(&mut self, irs: Option<&str>, mut just_closed_eof: bool, mut carry_lineno: u64, double_diamond: bool) -> VmResult<Option<String>> {
         loop {
             if let Some(io_id) = self.get_std_io(SymId::ARGV).filter(|&id| {
                 !matches!(self.heap.get(id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed))
             }) {
+                self.check_in_memory_read_budget_extra(
+                    io_id,
+                    None,
+                    false,
+                    irs.map(|s| s.as_bytes()),
+                    0,
+                )?;
                 let res = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
                     let r = if irs == Some("\n") {
                         let mut line = String::new();
@@ -35917,10 +36040,12 @@ impl Vm {
                     (None, 0)
                 };
                 if let Some(line) = res.0 {
+                    self.check_str_budget(line.len())?;
+                    self.check_heap_budget_add(line.capacity())?;
                     self.sync_argv_io_cache(Some(io_id));
                     let lno = Value::from_i64(res.1 as i64, &mut self.heap);
                     self.set_global_scalar(SymId::MAIN, SymId::INPUT_LINE_NO, lno);
-                    return Some(line);
+                    return Ok(Some(line));
                 }
                 carry_lineno = res.1;
                 if let Some(argvout_sym) = self.interner.get("ARGVOUT") {
@@ -35952,7 +36077,7 @@ impl Vm {
 
             let Some(pv_raw) = next_val else {
                 if just_closed_eof {
-                    return None;
+                    return Ok(None);
                 }
                 if let Some(stdin_id) = self.get_std_io(SymId::STDIN) {
                     let dash = self.heap.alloc_str("-".to_owned());
@@ -35962,7 +36087,7 @@ impl Vm {
                     self.sync_argv_io_cache(Some(stdin_id));
                     continue;
                 }
-                return None;
+                return Ok(None);
             };
 
             let path = pv_raw.to_perl_string(&self.heap, &self.interner).into_owned();

@@ -2742,3 +2742,113 @@ fn final_closure_v2_r4_stacked_filetest_regex_step_propagation_and_inmem_read_g3
         );
     }
 }
+
+#[test]
+fn final_closure_v2_r5_modifier_depth_declared_refs_and_all_readline_paths_g42_to_g44() {
+    // G42 (P0): Stacked trailing statement modifiers are a syntax error (matching Perl 5),
+    // preventing SIGABRT stack overflow in both eval and top-level parsing.
+    {
+        let code = r#"eval("1" . (" if 1" x 20000)); print "OK:", ($@ =~ /syntax error/ ? 1 : 0), "\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G42 eval stacked modifiers failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OK:1\n");
+
+        let top = format!("1{}", " if 1".repeat(40000));
+        let run_top = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&top),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_top.exit_code, 0, "G42 top-level stacked modifiers should fail");
+        assert!(
+            run_top.stderr.contains("syntax error"),
+            "G42 top-level unexpected stderr={}",
+            run_top.stderr
+        );
+    }
+
+    // Sibling parser depth bounds: deep undef/local subscript chains never stack overflow.
+    for (label, code) in [
+        ("undef_subscript_chain", format!("my $a; undef $a{};", "[0]".repeat(500))),
+        ("local_subscript_chain", format!("local $a{};", "[0]".repeat(500))),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "sibling {label} should reject depth overflow");
+        assert!(
+            run.stderr.contains("Expression nested too deeply"),
+            "sibling {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G43 (P0): declared_refs backslash count & list expansion bounded cleanly before AST blowup.
+    for (label, code) in [
+        (
+            "declared_refs_15k_eval",
+            r#"eval("use feature 'declared_refs'; my " . (chr(92) x 15000) . "(" . ('$a,' x 150) . '$a);'); print "OK:", ($@ =~ /Expression nested too deeply/ ? 1 : 0), "\n";"#,
+        ),
+        (
+            "declared_refs_199x200_eval",
+            r#"eval("use feature 'declared_refs'; my " . (chr(92) x 199) . "(" . ('$a,' x 200) . '$a);'); print "OK:", ($@ =~ /Expression nested too deeply/ ? 1 : 0), "\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G43 {label} failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OK:1\n", "G43 {label} unexpected stdout={}", run.stdout);
+    }
+
+    // G44: CORE::readline, <> / ARGV (cold & hot), and @INC coderef filehandle source filter
+    // all enforce pre-allocation string and heap budgets cleanly.
+    let setup_fh = r#"my $b = ""; open my $fh, "+>", \$b or die $!; binmode $fh; my $c = "\x80" x (1024*1024); for (1..15) { syswrite($fh, $c); } seek($fh, 0, 0);"#;
+    let setup_argv = r#"my $b = ""; open ARGV, "+>", \$b or die $!; binmode ARGV; my $c = "\x80" x (1024*1024); for (1..15) { syswrite(ARGV, $c); } seek(ARGV, 0, 0);"#;
+    for (label, code) in [
+        (
+            "core_readline_scalar",
+            format!(r#"{setup_fh} my $f = \&CORE::readline; local $/; my $o = $f->($fh); die "DONE\n";"#),
+        ),
+        (
+            "core_readline_list",
+            format!(r#"{setup_fh} my $f = \&CORE::readline; local $/; my @o = $f->($fh); die "DONE\n";"#),
+        ),
+        (
+            "argv_diamond_slurp",
+            format!(r#"{setup_argv} local $/; my $o = <>; die "DONE\n";"#),
+        ),
+        (
+            "argv_diamond_default_nl",
+            format!(r#"{setup_argv} my $o = <>; die "DONE\n";"#),
+        ),
+        (
+            "argv_diamond_while_hot",
+            format!(r#"{setup_argv} while (<>) {{}} die "DONE\n";"#),
+        ),
+        (
+            "inc_coderef_fh_require",
+            format!(r#"{setup_fh} local @INC = (sub {{ return $fh; }}); eval {{ require Foo }}; die "DONE:$@\n";"#),
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G44 {label} bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G44 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+}

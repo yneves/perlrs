@@ -19938,14 +19938,35 @@ fn core_sub_readline(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Valu
     let is_utf8 = matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if io.utf8_layer);
     if ctx == Context::List {
         let mut lines = Vec::new();
+        let mut total_bytes: usize = 0;
         loop {
+            vm.check_in_memory_read_budget_extra(
+                io_id,
+                None,
+                false,
+                irs_opt.as_deref().map(|s| s.as_bytes()),
+                total_bytes,
+            )?;
             let rec = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
                 io.read_record(irs_opt.as_deref()).ok().flatten()
             } else {
                 None
             };
             match rec {
-                Some(line) => lines.push(line),
+                Some(line) => {
+                    vm.check_str_budget(line.len())?;
+                    total_bytes = total_bytes.saturating_add(line.capacity());
+                    vm.check_arr_and_heap_budget(
+                        lines.len().saturating_add(1),
+                        total_bytes.saturating_add(
+                            lines
+                                .len()
+                                .saturating_add(1)
+                                .saturating_mul(std::mem::size_of::<Value>()),
+                        ),
+                    )?;
+                    lines.push(line);
+                }
                 None => break,
             }
         }
@@ -19964,6 +19985,13 @@ fn core_sub_readline(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Valu
         vm.list_written = true;
         Ok(Value::from_i48_unchecked(n))
     } else {
+        vm.check_in_memory_read_budget_extra(
+            io_id,
+            None,
+            false,
+            irs_opt.as_deref().map(|s| s.as_bytes()),
+            0,
+        )?;
         let rec = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
             io.read_record(irs_opt.as_deref()).ok().flatten()
         } else {
@@ -19971,6 +19999,8 @@ fn core_sub_readline(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Valu
         };
         match rec {
             Some(line) => {
+                vm.check_str_budget(line.len())?;
+                vm.check_heap_budget_add(line.capacity())?;
                 let sv = vm.heap.alloc_str(line);
                 if is_utf8 {
                     crate::stdlib::mark_utf8_str_val(vm, sv);
