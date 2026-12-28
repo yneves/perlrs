@@ -1,34 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T05:53:45.699Z",
-  "seq": 657,
-  "clearances": [
-    {
-      "id": "clr-0207f7c0a722",
-      "flightId": "land-final-v4-r5-g80",
-      "flightName": "land-final-v4-r5-g80",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T05:53:45.699Z",
-      "initialAcquiredAtMs": 1798437225699,
-      "renewCount": 0,
-      "ownerPid": 61361,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T05:58:45.699Z",
-      "expiresAtMs": 1798437525699,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T05:53:56.428Z",
+  "seq": 658,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -1317,6 +1292,21 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-final-v4-r4-g79-g80 landed 932029ff touching zones [src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-902da49116",
+      "ts": "2026-12-28T05:53:56.428Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v4-r5-g80",
+      "headSha": "f8d6d544fdfd96a8033899d50237c43330872862",
+      "zones": [
+        "src/builtins.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-final-v4-r5-g80 landed f8d6d544 touching zones [src/builtins.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
