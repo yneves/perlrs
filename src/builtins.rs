@@ -23405,23 +23405,22 @@ fn eval_hint_pragma_at_callsite(
 
 #[inline(never)]
 fn is_cur_bytes_mode(vm: &Vm) -> bool {
-    let (func_id, _) = vm.current_callsite_key();
+    let (func_id, ip_op) = vm.current_callsite_key();
     let Some(sub) = vm.subs.get(func_id as usize) else {
         return false;
     };
     if !sub.uses_bytes {
         return false;
     }
-    eval_hint_pragma_at_callsite(vm, true, |b| {
-        for op in &b.ops {
-            if let crate::bytecode::Op::UseModule { negated, mod_sym, .. } = *op {
-                if mod_sym == SymId::BYTES {
-                    return Some(!negated);
-                }
+    if !sub.hint_ranges.is_empty() {
+        let ip_u32 = ip_op as u32;
+        if let Some(&(_, slot)) = sub.hint_ranges.iter().rev().find(|&&(pc, _)| pc <= ip_u32) {
+            if let Some(&(h_bits, _)) = vm.hint_snapshots.get(slot as usize) {
+                return (h_bits & 0x0008) != 0;
             }
         }
-        None
-    })
+    }
+    false
 }
 
 #[cold]

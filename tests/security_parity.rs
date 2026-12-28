@@ -9448,6 +9448,7 @@ sub ok_eq {
 
     package main;
     {
+        require lib;
         my @saved_inc = @INC;
         tie @INC, 'V10RoArr';
         eval 'use lib "/evil_v10_injected"';
@@ -10622,10 +10623,10 @@ sub ok_eq {
     ok_eq("g40_locked_posix_inc", exists($INC{"POSIX.pm"}) ? 1 : 0, 0);
 }
 
-# (3) Single declining coderef @INC falls back to native module
+# (3) Declining coderef @INC ahead of core @INC falls back to native module
 {
     my $called = 0;
-    local @INC = (sub { $called++; return; });
+    local @INC = (sub { $called++; return; }, @INC);
     eval { require JSON::PP };
     ok_eq("g40_declining_hook", ($@ ? "D" : "O") . ":$called:" . (defined(&JSON::PP::encode_json) ? 1 : 0), "O:1:1");
 }
@@ -10946,4 +10947,243 @@ $x = 1;
     let res = execute_captured_with_config(RunConfig::default().with_eval(g45_vars_noop), b"", Some(4096));
     assert_ne!(res.exit_code, 0, "g45 vars noop should fail strict vars");
     assert!(res.stderr.contains("Global symbol \"$x\""), "stderr={}", res.stderr);
+}
+
+#[test]
+fn final_closure_v11_r4_g46_to_g49_strict_inc_lazy_tied_export_and_pragma_parity() {
+    // G46: Empty @INC, -T empty @INC, tied empty @INC, allowlist hook @INC, and @INC = ('.')
+    // must NEVER fall back to built-in/native modules, Errno, or Config_heavy.pl.
+    let g46_script = r#"
+package EmptyINC;
+sub TIEARRAY { bless [], shift }
+sub FETCHSIZE { 0 }
+sub FETCH { undef }
+package main;
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    local @INC = ();
+    for my $m (qw(strict warnings utf8 integer feature overload POSIX)) {
+        delete $INC{"$m.pm"};
+        eval "require $m; 1";
+        ok_eq("g46_empty_$m", $@ ? "E" : "B", "E");
+    }
+    eval { require 'Config_heavy.pl' };
+    ok_eq("g46_empty_cfg_heavy", $@ ? "E" : "B", "E");
+    eval q{ my $x = $!{ENOENT}; 1 };
+    ok_eq("g46_empty_errno", $@ ? "E" : "B", "E");
+}
+{
+    local @INC;
+    tie @INC, 'EmptyINC';
+    for my $m (qw(strict POSIX)) {
+        delete $INC{"$m.pm"};
+        eval "require $m; 1";
+        ok_eq("g46_tied_empty_$m", $@ ? "E" : "B", "E");
+    }
+    eval { require 'Config_heavy.pl' };
+    ok_eq("g46_tied_empty_cfg_heavy", $@ ? "E" : "B", "E");
+}
+{
+    local @INC = (sub { return () });
+    for my $m (qw(strict POSIX)) {
+        delete $INC{"$m.pm"};
+        eval "require $m; 1";
+        ok_eq("g46_allowlist_$m", $@ ? "E" : "B", "E");
+    }
+}
+{
+    local @INC = ('.');
+    for my $m (qw(strict warnings utf8 integer feature overload)) {
+        delete $INC{"$m.pm"};
+        eval "require $m; 1";
+        ok_eq("g46_dot_only_$m", $@ ? "E" : "B", "E");
+    }
+}
+die "FAILURES=$fail\n" if $fail;
+print "G46_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g46_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g46 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G46_OK", "g46 stdout={}", res.stdout);
+
+    let g46_taint_script = r#"
+BEGIN { @INC = (); }
+my $fail = 0;
+for my $code (
+    'use strict; 1', 'no strict; 1', 'use POSIX; 1', 'no POSIX; 1',
+    'use overload; 1', 'use warnings; 1', 'require strict; 1', 'require POSIX; 1',
+    "require 'Config_heavy.pl'; 1"
+) {
+    eval $code;
+    $fail++ unless $@;
+}
+die "FAILURES=$fail\n" if $fail;
+print "G46_TAINT_OK\n";
+"#;
+    let res = execute_captured_with_config(
+        RunConfig::default().with_taint_mode(1).with_eval(g46_taint_script),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(res.exit_code, 0, "g46 taint stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G46_TAINT_OK");
+
+    // G47: Huge tied @INC FETCHSIZE must not SIGABRT, and tied @INC traversal must be lazy.
+    let g47_script = r#"
+package HugeINC;
+sub TIEARRAY { bless [], shift }
+sub FETCHSIZE { 1000000000000000 }
+sub FETCH { die "STOP_AT_0\n" }
+package LazyINC;
+sub TIEARRAY { bless [], shift }
+sub FETCHSIZE { 2 }
+sub FETCH {
+    my ($self, $i) = @_;
+    if ($i == 0) {
+        return sub {
+            my ($s, $f) = @_;
+            return undef unless $f eq 'G47LazyMod.pm';
+            my $src = "package G47LazyMod; sub ok { 47 } 1;\n";
+            return \$src;
+        };
+    }
+    die "FETCH1_CALLED\n";
+}
+package main;
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    local @INC;
+    tie @INC, 'HugeINC';
+    eval { require FooHuge };
+    ok_eq("g47_huge_req", $@ =~ /FETCHSIZE returned a negative value/ ? "OK" : "BAD:$@", "OK");
+    eval { do 'FooHuge' };
+    ok_eq("g47_huge_do", $@ =~ /FETCHSIZE returned a negative value/ ? "OK" : "BAD:$@", "OK");
+}
+{
+    local @INC;
+    tie @INC, 'LazyINC';
+    eval { require G47LazyMod };
+    ok_eq("g47_lazy_req", ($@ ? "ERR:$@" : "OK") . ":" . G47LazyMod::ok(), "OK:47");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G47_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g47_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g47 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G47_OK", "g47 stdout={}", res.stdout);
+
+    // G48: (1) Tied @EXPORT on native modules (Cwd, Fcntl) must dispatch PUSH and propagate errors;
+    // (2) Pre-load @INC hook / -T taint failures in `use <Mod> ()` must NOT poison $INC{key} = undef.
+    let g48_script = r#"
+package DenyArr;
+sub TIEARRAY { bless [], shift }
+sub FETCHSIZE { 0 }
+sub PUSH { die "TIED_EXPORT_DENY\n" }
+package main;
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    tie @Cwd::EXPORT, 'DenyArr';
+    eval { require Cwd };
+    ok_eq("g48_cwd_export", $@ =~ /TIED_EXPORT_DENY/ ? "D" : "B:$@", "D");
+    ok_eq("g48_cwd_inc", exists($INC{"Cwd.pm"}) ? 1 : 0, 0);
+}
+{
+    tie @Fcntl::EXPORT, 'DenyArr';
+    eval { require Fcntl };
+    ok_eq("g48_fcntl_export", $@ =~ /TIED_EXPORT_DENY/ ? "D" : "B:$@", "D");
+    ok_eq("g48_fcntl_inc", exists($INC{"Fcntl.pm"}) ? 1 : 0, 0);
+}
+{
+    delete $INC{"strict.pm"};
+    { local @INC = (sub { die "TEMP_DENY\n" }); eval 'use strict ()'; }
+    ok_eq("g48_hook_no_poison", exists($INC{"strict.pm"}) ? 1 : 0, 0);
+    eval 'require strict; 1';
+    ok_eq("g48_hook_retry_ok", $@ ? "ERR:$@" : "OK", "OK");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G48_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g48_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g48 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G48_OK", "g48 stdout={}", res.stdout);
+
+    let g48_taint_script = r#"
+{ local @INC = ("/tmp" . substr($ENV{PATH} // '', 0, 0)); eval 'use strict ()'; }
+my $poison = exists($INC{"strict.pm"}) ? 1 : 0;
+eval 'require strict; 1';
+print "TAINT_RETRY=$poison:", ($@ ? "ERR:$@" : "OK"), "\n";
+"#;
+    let res = execute_captured_with_config(
+        RunConfig::default().with_taint_mode(1).with_eval(g48_taint_script),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(res.exit_code, 0, "g48 taint stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "TAINT_RETRY=0:OK");
+
+    // G49: (1) `use base '-norequire', 'SomeClass'` must NOT honor -norequire;
+    // (2) lexical-capturing `use FooMod ($x)` inside a sub must run ONCE at BEGIN, not on every call;
+    // (3) `use integer` and `use bytes` with no-op import hooks must not take effect.
+    let g49_base = r#"
+eval q{ package G49BaseFail; use base '-norequire', 'G49NoSuchClass'; 1 };
+print $@ ? "BASE_ERR\n" : "BASE_BYPASS\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g49_base), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g49 base stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "BASE_ERR");
+
+    let g49_sub_once = r#"
+our $c;
+BEGIN { $c = 0; *CORE::GLOBAL::require = sub { $c++; 1 }; }
+sub f { my $x = 1; use FooMod ($x); }
+f(); f();
+print "CNT=$c\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g49_sub_once), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g49 sub once stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "CNT=1");
+
+    let g49_int_bytes = r#"
+BEGIN {
+    $INC{"integer.pm"} = 1; *integer::import = sub {};
+    $INC{"bytes.pm"} = 1;   *bytes::import = sub {};
+}
+use integer;
+use bytes;
+my $d = 1 / 2;
+my $l = length("\x{100}");
+print "INT_BYTES=$d:$l\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g49_int_bytes), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g49 int/bytes stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "INT_BYTES=0.5:1");
+
+    // Explicit `bytes::length(...)` inside a sub that also contains `use bytes; no bytes;`
+    // must NOT be rewritten to character `length(...)`.
+    let g49_explicit_bytes = r#"
+sub f {
+    use bytes;
+    my $a = length("\x{100}");
+    no bytes;
+    my $b = length("\x{100}");
+    my $c = bytes::length("\x{100}");
+    return "$a:$b:$c";
+}
+print f(), "\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g49_explicit_bytes), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g49 explicit bytes stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "2:1:2");
 }

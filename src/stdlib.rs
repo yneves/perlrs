@@ -356,9 +356,7 @@ fn load_module_inner(
                     }
                 };
                 match vm.heap.get(id) {
-                    Some(HeapObj::Array(a)) if a.len() == 1 => {
-                        is_str(a[0], "<perlrs-core>") || is_str(a[0], ".")
-                    }
+                    Some(HeapObj::Array(a)) if a.len() == 1 => is_str(a[0], "<perlrs-core>"),
                     Some(HeapObj::Array(a)) if a.len() == 2 => {
                         is_str(a[0], "<perlrs-core>") && is_str(a[1], ".")
                     }
@@ -536,15 +534,87 @@ fn load_module_slow(
         let is_non_searchable = inc_key.starts_with('/')
             || inc_key.starts_with("./")
             || inc_key.starts_with("../");
-        let inc_entries = read_inc_array(vm)?;
+        let Some(inc_id) = vm.get_global_array_opt(SymId::MAIN, SymId::INC) else {
+            return Err(format_cant_locate_error_mut(vm, &inc_key));
+        };
+        let (mut tied_state, mut plain_raw): (Option<(Value, usize)>, Vec<Value>) =
+            if let Some(tie_obj) = vm.tied_arrays.get_live(inc_id, &vm.heap) {
+                vm.heap.retain(tie_obj);
+                let sz = match call_tied_inc_method(vm, tie_obj, "FETCHSIZE", &[]) {
+                    Ok(Some(v)) => {
+                        let raw_sz = v.to_i64(&vm.heap);
+                        vm.heap.release(v);
+                        if raw_sz < 0 || raw_sz > i32::MAX as i64 {
+                            vm.heap.release(tie_obj);
+                            return Err(vm.err_at("FETCHSIZE returned a negative value"));
+                        }
+                        raw_sz as usize
+                    }
+                    Ok(None) => 0,
+                    Err(e) => {
+                        vm.heap.release(tie_obj);
+                        return Err(e);
+                    }
+                };
+                (Some((tie_obj, sz)), Vec::new())
+            } else {
+                let raw: Vec<Value> = match vm.heap.get(inc_id) {
+                    Some(HeapObj::Array(arr)) => arr.clone(),
+                    _ => Vec::new(),
+                };
+                for &v in &raw {
+                    vm.heap.retain(v);
+                }
+                (None, raw)
+            };
+        let total = match tied_state {
+            Some((_, sz)) => sz,
+            None => plain_raw.len(),
+        };
+        let cleanup_inc = |vm: &mut Vm, tied: &mut Option<(Value, usize)>, raw: &mut Vec<Value>| {
+            if let Some((to, _)) = tied.take() {
+                vm.heap.release(to);
+            }
+            for v in raw.drain(..) {
+                vm.heap.release(v);
+            }
+        };
         let mut loaded = false;
-        for &entry in &inc_entries {
+        for i in 0..total {
+            let entry = if let Some((tie_obj, _)) = tied_state {
+                let idx_v = Value::from_i48_unchecked(i as i64);
+                match call_tied_inc_method(vm, tie_obj, "FETCH", &[idx_v]) {
+                    Ok(Some(val)) => val,
+                    Ok(None) => Value::UNDEF,
+                    Err(e) => {
+                        cleanup_inc(vm, &mut tied_state, &mut plain_raw);
+                        return Err(e);
+                    }
+                }
+            } else {
+                let v = plain_raw[i];
+                if let Some(cid) = v.as_heap() {
+                    if matches!(vm.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
+                        match vm.read_cell_maybe_tied(cid) {
+                            Ok(rv) => rv,
+                            Err(e) => {
+                                cleanup_inc(vm, &mut tied_state, &mut plain_raw);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        vm.heap.retain(v);
+                        v
+                    }
+                } else {
+                    v
+                }
+            };
             let hook_call_opt = match resolve_inc_hook(vm, entry, &inc_key, do_import) {
                 Ok(h) => h,
                 Err(e) => {
-                    for &v in &inc_entries {
-                        vm.heap.release(v);
-                    }
+                    vm.heap.release(entry);
+                    cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                     return Err(e);
                 }
             };
@@ -568,9 +638,8 @@ fn load_module_slow(
                         for it in ret_items {
                             vm.heap.release(it);
                         }
-                        for &v in &inc_entries {
-                            vm.heap.release(v);
-                        }
+                        vm.heap.release(entry);
+                        cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                         return Err(e);
                     }
                 };
@@ -588,38 +657,33 @@ fn load_module_slow(
                     let src = match src_res {
                         Ok(s) => s,
                         Err(e) => {
-                            for &v in &inc_entries {
-                                vm.heap.release(v);
-                            }
+                            vm.heap.release(entry);
+                            cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                             return Err(e);
                         }
                     };
                     let has_inc_already = match vm.has_inc_checked(&inc_key) {
                         Ok(b) => b,
                         Err(e) => {
-                            for &v in &inc_entries {
-                                vm.heap.release(v);
-                            }
+                            vm.heap.release(entry);
+                            cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                             return Err(e);
                         }
                     };
                     if !has_inc_already {
-                        vm.heap.retain(entry);
                         let set_res = vm.set_inc_checked(&inc_key, entry);
                         vm.heap.release(entry);
                         if let Err(e) = set_res {
-                            for &v in &inc_entries {
-                                vm.heap.release(v);
-                            }
+                            cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                             return Err(e);
                         }
+                    } else {
+                        vm.heap.release(entry);
                     }
                     let saved_hints = vm.save_and_clear_live_hints();
                     let run_res = vm.run_source_in_file(&src, &inc_key, SymId::MAIN);
                     vm.restore_and_release_live_hints(saved_hints);
-                    for &v in &inc_entries {
-                        vm.heap.release(v);
-                    }
+                    cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                     let mod_ret = run_res?;
                     let truthy = mod_ret.is_truthy(&vm.heap);
                     vm.heap.release(mod_ret);
@@ -633,34 +697,32 @@ fn load_module_slow(
                 for it in ret_items {
                     vm.heap.release(it);
                 }
+                vm.heap.release(entry);
                 continue;
             }
             if !is_non_searchable && entry.is_defined(&vm.heap) && vm.taint_mode != 0 {
                 if let Err(e) = vm.require_untainted(entry, "dependency in require") {
-                    for &v in &inc_entries {
-                        vm.heap.release(v);
-                    }
+                    vm.heap.release(entry);
+                    cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                     return Err(e);
                 }
             }
             if is_non_searchable || !entry.is_defined(&vm.heap) {
+                vm.heap.release(entry);
                 continue;
             }
             let dir = entry.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            vm.heap.release(entry);
             if dir == "<perlrs-core>" {
                 match try_load_builtin_or_native_module(vm, mod_name, &inc_key) {
                     Ok(true) => {
-                        for &v in &inc_entries {
-                            vm.heap.release(v);
-                        }
+                        cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                         loaded = true;
                         break;
                     }
                     Ok(false) => continue,
                     Err(e) => {
-                        for &v in &inc_entries {
-                            vm.heap.release(v);
-                        }
+                        cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                         return Err(e);
                     }
                 }
@@ -684,9 +746,7 @@ fn load_module_slow(
                     let code = match vm.sysops.read_file(Path::new(&path)) {
                         Ok(b) => vm.decode_require_source_bytes(&b),
                         Err(e) => {
-                            for &v in &inc_entries {
-                                vm.heap.release(v);
-                            }
+                            cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                             let display_path = path.strip_prefix("./").unwrap_or(&path);
                             let raw_msg = e.to_string();
                             let clean_msg = raw_msg.split(" (os error").next().unwrap_or(&raw_msg);
@@ -701,18 +761,14 @@ fn load_module_slow(
                     let set_res = vm.set_inc_checked(&inc_key, pv);
                     vm.heap.release(pv);
                     if let Err(e) = set_res {
-                        for &v in &inc_entries {
-                            vm.heap.release(v);
-                        }
+                        cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                         return Err(e);
                     }
                     // Perl 5 clears compile-time `$^H` / `%^H` across `require` file boundaries
                     let saved_hints = vm.save_and_clear_live_hints();
                     let run_res = vm.run_source_in_file(&code, &path, SymId::MAIN);
                     vm.restore_and_release_live_hints(saved_hints);
-                    for &v in &inc_entries {
-                        vm.heap.release(v);
-                    }
+                    cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                     let rv = run_res?;
                     let truthy = rv.is_truthy(&vm.heap);
                     vm.heap.release(rv);
@@ -726,15 +782,8 @@ fn load_module_slow(
             }
         }
         if !loaded {
-            for &v in &inc_entries {
-                vm.heap.release(v);
-            }
-            if !is_non_searchable && try_load_builtin_or_native_module(vm, mod_name, &inc_key)? {
-                loaded = true;
-            }
-            if !loaded {
-                return Err(format_cant_locate_error_mut(vm, &inc_key));
-            }
+            cleanup_inc(vm, &mut tied_state, &mut plain_raw);
+            return Err(format_cant_locate_error_mut(vm, &inc_key));
         }
     }
 
@@ -963,6 +1012,43 @@ fn export_symbols_inner(
     Ok(())
 }
 
+fn push_default_export(vm: &mut Vm, pkg: SymId, name: &str) {
+    if vm.module_reg_err.is_some() {
+        return;
+    }
+    if let Err(e) = vm.check_stash_write_allowed(pkg, "EXPORT") {
+        vm.module_reg_err = Some(e);
+        return;
+    }
+    let arr_id = vm.get_global_array(pkg, SymId::EXPORT);
+    if vm.is_readonly(arr_id)
+        || vm.is_readonly_match_array(arr_id)
+        || shared_is_readonly(vm, arr_id)
+    {
+        vm.module_reg_err = Some(vm.err_at("Modification of a read-only value attempted"));
+        return;
+    }
+    if let Some(tie_obj) = vm.tied_arrays.get_live(arr_id, &vm.heap) {
+        vm.heap.retain(tie_obj);
+        let sv = vm.heap.alloc_str(name.to_owned());
+        let res = call_tied_inc_method(vm, tie_obj, "PUSH", &[sv]);
+        vm.heap.release(sv);
+        vm.heap.release(tie_obj);
+        match res {
+            Ok(Some(rv)) => vm.heap.release(rv),
+            Ok(None) => {}
+            Err(e) => vm.module_reg_err = Some(e),
+        }
+        return;
+    }
+    let sv = vm.heap.alloc_str(name.to_owned());
+    if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(arr_id) {
+        arr.push(sv);
+    } else {
+        vm.heap.release(sv);
+    }
+}
+
 fn register_native(vm: &mut Vm, pkg: SymId, name: &str, f: NativeFn, default_export: bool) {
     if vm.module_reg_err.is_some() {
         return;
@@ -972,28 +1058,13 @@ fn register_native(vm: &mut Vm, pkg: SymId, name: &str, f: NativeFn, default_exp
         return;
     }
     if default_export {
-        if let Err(e) = vm.check_stash_write_allowed(pkg, "EXPORT") {
-            vm.module_reg_err = Some(e);
-            return;
-        }
-        let arr_id = vm.get_global_array(pkg, SymId::EXPORT);
-        if vm.is_readonly(arr_id)
-            || vm.is_readonly_match_array(arr_id)
-            || shared_is_readonly(vm, arr_id)
-        {
-            vm.module_reg_err = Some(vm.err_at("Modification of a read-only value attempted"));
+        push_default_export(vm, pkg, name);
+        if vm.module_reg_err.is_some() {
             return;
         }
     }
     let sym = vm.interner.intern(name);
     vm.register_native_sub(pkg, sym, f);
-    if default_export {
-        let arr_id = vm.get_global_array(pkg, SymId::EXPORT);
-        let sv = vm.heap.alloc_str(name.to_owned());
-        if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(arr_id) {
-            arr.push(sv);
-        }
-    }
 }
 
 fn register_const(vm: &mut Vm, pkg: SymId, name: &str, val: Value, default_export: bool) {
@@ -1007,31 +1078,15 @@ fn register_const(vm: &mut Vm, pkg: SymId, name: &str, val: Value, default_expor
         return;
     }
     if default_export {
-        if let Err(e) = vm.check_stash_write_allowed(pkg, "EXPORT") {
+        push_default_export(vm, pkg, name);
+        if vm.module_reg_err.is_some() {
             vm.heap.release(val);
-            vm.module_reg_err = Some(e);
-            return;
-        }
-        let arr_id = vm.get_global_array(pkg, SymId::EXPORT);
-        if vm.is_readonly(arr_id)
-            || vm.is_readonly_match_array(arr_id)
-            || shared_is_readonly(vm, arr_id)
-        {
-            vm.heap.release(val);
-            vm.module_reg_err = Some(vm.err_at("Modification of a read-only value attempted"));
             return;
         }
     }
     let sym = vm.interner.intern(name);
     vm.register_constant_sub(pkg, sym, val);
     vm.heap.release(val);
-    if default_export {
-        let arr_id = vm.get_global_array(pkg, SymId::EXPORT);
-        let sv = vm.heap.alloc_str(name.to_owned());
-        if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(arr_id) {
-            arr.push(sv);
-        }
-    }
 }
 
 #[cold]
@@ -10318,9 +10373,13 @@ fn read_inc_array(vm: &mut Vm) -> VmResult<Vec<Value>> {
         let sz_res = call_tied_inc_method(vm, tie_obj, "FETCHSIZE", &[]);
         let sz = match sz_res {
             Ok(Some(v)) => {
-                let n = v.to_i64(&vm.heap).max(0) as usize;
+                let raw_sz = v.to_i64(&vm.heap);
                 vm.heap.release(v);
-                n
+                if raw_sz < 0 || raw_sz > i32::MAX as i64 {
+                    vm.heap.release(tie_obj);
+                    return Err(vm.err_at("FETCHSIZE returned a negative value"));
+                }
+                raw_sz as usize
             }
             Ok(None) => 0,
             Err(e) => {
@@ -10328,8 +10387,15 @@ fn read_inc_array(vm: &mut Vm) -> VmResult<Vec<Value>> {
                 return Err(e);
             }
         };
-        let mut out = Vec::with_capacity(sz);
+        let mut out = Vec::new();
         for i in 0..sz {
+            if let Err(e) = vm.check_heap_budget_add(std::mem::size_of::<Value>()) {
+                for v in out {
+                    vm.heap.release(v);
+                }
+                vm.heap.release(tie_obj);
+                return Err(e);
+            }
             let idx_v = Value::from_i48_unchecked(i as i64);
             match call_tied_inc_method(vm, tie_obj, "FETCH", &[idx_v]) {
                 Ok(Some(val)) => out.push(val),
@@ -10531,7 +10597,7 @@ fn apply_base_or_parent(
     let mut norequire = false;
     for &a in class_args {
         let s = vm.require_untainted_str(a, "dependency in require")?;
-        if s == "-norequire" {
+        if !is_base && s == "-norequire" {
             norequire = true;
             continue;
         }

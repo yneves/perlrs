@@ -5395,18 +5395,23 @@ impl Vm {
                             }
                         };
                         if !skip_undef_stub_begin {
-                            let begin_upvals: Vec<GcId> = if self.rare_state.as_deref().is_some_and(|r| !r.eval_begin_upvals.is_empty())
-                                && !self.sub_at(begin_fid as usize).upvalues.is_empty()
-                            {
-                                self.subs[begin_fid as usize]
-                                    .upvalues
-                                    .iter()
-                                    .filter_map(|d| {
-                                        let uid = self.rare_state.as_deref().and_then(|r| r.eval_begin_upvals.get(d.index as usize).copied())?;
-                                        self.heap.retain_id(uid);
-                                        Some(uid)
-                                    })
-                                    .collect()
+                            let begin_upvals: Vec<GcId> = if !self.sub_at(begin_fid as usize).upvalues.is_empty() {
+                                if self.rare_state.as_deref().is_some_and(|r| !r.eval_begin_upvals.is_empty()) {
+                                    self.subs[begin_fid as usize]
+                                        .upvalues
+                                        .iter()
+                                        .filter_map(|d| {
+                                            let uid = self.rare_state.as_deref().and_then(|r| r.eval_begin_upvals.get(d.index as usize).copied())?;
+                                            self.heap.retain_id(uid);
+                                            Some(uid)
+                                        })
+                                        .collect()
+                                } else {
+                                    let count = self.sub_at(begin_fid as usize).upvalues.len();
+                                    (0..count)
+                                        .map(|_| self.heap.alloc(HeapObj::ScalarCell(Value::UNDEF)))
+                                        .collect()
+                                }
                             } else {
                                 Vec::new()
                             };
@@ -5463,10 +5468,10 @@ impl Vm {
                                             | "feature_all"
                                     )
                                 });
-                                self.release_hint_snapshot(snap_now);
                                 if !has_bw {
                                     last_begin_noop_bitwise = true;
                                 }
+                                self.release_hint_snapshot(snap_now);
                             }
                             if wb_cleared {
                                 self.clear_compile_warnings_after_begin(offset, begin_fid, begin_line);
@@ -5543,6 +5548,11 @@ impl Vm {
                     return Err(active_errs);
                 }
             }
+            let pragma_bytes_pcs: std::collections::HashSet<(u32, u32)> = compiled
+                .pragma_bytes_call_pcs
+                .iter()
+                .map(|&(sid, pc)| (sid + offset, pc))
+                .collect();
             for sub in &mut self.subs[offset as usize..] {
                 if sub.hint_ranges.is_empty() {
                     continue;
@@ -5558,12 +5568,14 @@ impl Vm {
                     let Some(s) = slot else {
                         continue;
                     };
+                    let h_bits = self
+                        .hint_snapshots
+                        .get(s as usize)
+                        .map_or(0, |(b, _)| *b);
+                    let no_int = (h_bits & 0x0001) == 0;
+                    let no_bytes = (h_bits & 0x0008) == 0;
                     match op {
                         Op::SetWarnings { mask } => {
-                            let h_bits = self
-                                .hint_snapshots
-                                .get(s as usize)
-                                .map_or(0, |(b, _)| *b);
                             if (*mask & crate::bytecode::warn_flags::STRICT_REFS) != 0
                                 && (h_bits & 0x0002) == 0
                             {
@@ -5586,6 +5598,71 @@ impl Vm {
                         }
                         Op::BitXorNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
                             *op = Op::BitXor { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::AddInt { dst, a, b } if no_int => {
+                            *op = Op::Add { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::SubInt { dst, a, b } if no_int => {
+                            *op = Op::Sub { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::MulInt { dst, a, b } if no_int => {
+                            *op = Op::Mul { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::DivInt { dst, a, b } if no_int => {
+                            *op = Op::Div { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::ModInt { dst, a, b } if no_int => {
+                            *op = Op::Mod { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::IntCmp { dst, a, b, kind } if no_int => {
+                            *op = match *kind {
+                                0 => Op::NumEq { dst: *dst, a: *a, b: *b },
+                                1 => Op::NumNe { dst: *dst, a: *a, b: *b },
+                                2 => Op::NumLt { dst: *dst, a: *a, b: *b },
+                                3 => Op::NumLe { dst: *dst, a: *a, b: *b },
+                                4 => Op::NumGt { dst: *dst, a: *a, b: *b },
+                                5 => Op::NumGe { dst: *dst, a: *a, b: *b },
+                                _ => Op::NumCmp { dst: *dst, a: *a, b: *b },
+                            };
+                        }
+                        Op::BitAndInt { dst, a, b } if no_int => {
+                            *op = Op::BitAnd { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::BitOrInt { dst, a, b } if no_int => {
+                            *op = Op::BitOr { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::BitXorInt { dst, a, b } if no_int => {
+                            *op = Op::BitXor { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::ConcatBytes { dst, a, b } if no_bytes => {
+                            *op = Op::Concat { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::StrEqBytes { dst, a, b } if no_bytes => {
+                            *op = Op::StrEq { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::CallNamed { dst, name, pkg, ctx }
+                            if sub.uses_bytes
+                                && *pkg == SymId::BYTES
+                                && no_bytes
+                                && pragma_bytes_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            let bid_opt = match self.interner.resolve(*name) {
+                                "length" => Some(crate::bytecode::BuiltinId::Length),
+                                "substr" => Some(crate::bytecode::BuiltinId::Substr),
+                                "index" => Some(crate::bytecode::BuiltinId::Index),
+                                "rindex" => Some(crate::bytecode::BuiltinId::Rindex),
+                                "chr" => Some(crate::bytecode::BuiltinId::Chr),
+                                "ord" => Some(crate::bytecode::BuiltinId::Ord),
+                                _ => None,
+                            };
+                            if let Some(bid) = bid_opt {
+                                *op = Op::CallBuiltin {
+                                    dst: *dst,
+                                    id: bid as u16,
+                                    fh_reg: u16::MAX,
+                                    ctx: *ctx,
+                                };
+                            }
                         }
                         _ => {}
                     }
@@ -40162,72 +40239,6 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn read_inc_array_for_do(&mut self) -> VmResult<Vec<Value>> {
-        let Some(inc_id) = self.get_global_array_opt(SymId::MAIN, SymId::INC) else {
-            return Ok(Vec::new());
-        };
-        if let Some(tie_obj) = self.tied_arrays.get_live(inc_id, &self.heap) {
-            self.heap.retain(tie_obj);
-            let sz = match self.call_tied_container_method(tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
-                Some(Ok(v)) => {
-                    let n = v.to_i64(&self.heap).max(0) as usize;
-                    self.heap.release(v);
-                    n
-                }
-                Some(Err(e)) => {
-                    self.heap.release(tie_obj);
-                    return Err(e);
-                }
-                None => 0,
-            };
-            let mut out = Vec::with_capacity(sz);
-            for i in 0..sz {
-                let idx_v = Value::from_i48_unchecked(i as i64);
-                match self.call_tied_container_method(tie_obj, SymId::FETCH, &[idx_v], Context::Scalar) {
-                    Some(Ok(val)) => out.push(val),
-                    Some(Err(e)) => {
-                        for v in out {
-                            self.heap.release(v);
-                        }
-                        self.heap.release(tie_obj);
-                        return Err(e);
-                    }
-                    None => out.push(Value::UNDEF),
-                }
-            }
-            self.heap.release(tie_obj);
-            return Ok(out);
-        }
-        let raw: Vec<Value> = match self.heap.get(inc_id) {
-            Some(HeapObj::Array(arr)) => arr.clone(),
-            _ => return Ok(Vec::new()),
-        };
-        let mut out = Vec::with_capacity(raw.len());
-        for v in raw {
-            if let Some(cid) = v.as_heap() {
-                if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
-                    match self.read_cell_maybe_tied(cid) {
-                        Ok(rv) => {
-                            out.push(rv);
-                            continue;
-                        }
-                        Err(e) => {
-                            for ov in out {
-                                self.heap.release(ov);
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            self.heap.retain(v);
-            out.push(v);
-        }
-        Ok(out)
-    }
-
-    #[cold]
-    #[inline(never)]
     fn resolve_inc_hook_callee(&mut self, entry: Value) -> VmResult<Option<Value>> {
         let Some(id) = entry.as_heap() else {
             return Ok(None);
@@ -40569,16 +40580,98 @@ impl Vm {
         set_in_hook: bool,
         taint_op: &str,
     ) -> VmResult<Result<(String, String, Option<Value>), i32>> {
-        let inc_entries = self.read_inc_array_for_do()?;
+        let Some(inc_id) = self.get_global_array_opt(SymId::MAIN, SymId::INC) else {
+            return Ok(Err(2));
+        };
+        let (tied_state, plain_raw): (Option<(Value, usize)>, Vec<Value>) =
+            if let Some(tie_obj) = self.tied_arrays.get_live(inc_id, &self.heap) {
+                self.heap.retain(tie_obj);
+                let sz = match self.call_tied_container_method(
+                    tie_obj,
+                    SymId::FETCHSIZE,
+                    &[],
+                    Context::Scalar,
+                ) {
+                    Some(Ok(v)) => {
+                        let raw_sz = v.to_i64(&self.heap);
+                        self.heap.release(v);
+                        if raw_sz < 0 || raw_sz > i32::MAX as i64 {
+                            self.heap.release(tie_obj);
+                            return Err(self.err_at("FETCHSIZE returned a negative value"));
+                        }
+                        raw_sz as usize
+                    }
+                    Some(Err(e)) => {
+                        self.heap.release(tie_obj);
+                        return Err(e);
+                    }
+                    None => 0,
+                };
+                (Some((tie_obj, sz)), Vec::new())
+            } else {
+                let raw: Vec<Value> = match self.heap.get(inc_id) {
+                    Some(HeapObj::Array(arr)) => arr.clone(),
+                    _ => Vec::new(),
+                };
+                for &v in &raw {
+                    self.heap.retain(v);
+                }
+                (None, raw)
+            };
+        let total = match tied_state {
+            Some((_, sz)) => sz,
+            None => plain_raw.len(),
+        };
+        let cleanup = |vm: &mut Vm, tied: Option<(Value, usize)>, raw: Vec<Value>| {
+            if let Some((to, _)) = tied {
+                vm.heap.release(to);
+            }
+            for v in raw {
+                vm.heap.release(v);
+            }
+        };
         let mut last_errno: Option<i32> = None;
-        for &entry in &inc_entries {
+        for i in 0..total {
+            let entry = if let Some((tie_obj, _)) = tied_state {
+                let idx_v = Value::from_i48_unchecked(i as i64);
+                match self.call_tied_container_method(
+                    tie_obj,
+                    SymId::FETCH,
+                    &[idx_v],
+                    Context::Scalar,
+                ) {
+                    Some(Ok(val)) => val,
+                    Some(Err(e)) => {
+                        cleanup(self, tied_state, plain_raw);
+                        return Err(e);
+                    }
+                    None => Value::UNDEF,
+                }
+            } else {
+                let v = plain_raw[i];
+                if let Some(cid) = v.as_heap() {
+                    if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
+                        match self.read_cell_maybe_tied(cid) {
+                            Ok(rv) => rv,
+                            Err(e) => {
+                                cleanup(self, tied_state, plain_raw);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        self.heap.retain(v);
+                        v
+                    }
+                } else {
+                    v
+                }
+            };
             let callee_res = self.resolve_inc_hook_callee(entry);
             let callee_opt = match callee_res {
                 Ok(c) => c,
                 Err(e) => {
-                    for &v in &inc_entries {
-                        self.heap.release(v);
-                    }
+                    self.heap.release(entry);
+                    cleanup(self, tied_state, plain_raw);
                     return Err(e);
                 }
             };
@@ -40605,9 +40698,8 @@ impl Vm {
                         for it in ret_items {
                             self.heap.release(it);
                         }
-                        for &v in &inc_entries {
-                            self.heap.release(v);
-                        }
+                        self.heap.release(entry);
+                        cleanup(self, tied_state, plain_raw);
                         return Err(e);
                     }
                 };
@@ -40624,41 +40716,57 @@ impl Vm {
                     let src = match src_res {
                         Ok(s) => s,
                         Err(e) => {
-                            for &v in &inc_entries {
-                                self.heap.release(v);
-                            }
+                            self.heap.release(entry);
+                            cleanup(self, tied_state, plain_raw);
                             return Err(e);
                         }
                     };
-                    self.heap.retain(entry);
-                    for &v in &inc_entries {
-                        self.heap.release(v);
-                    }
+                    cleanup(self, tied_state, plain_raw);
                     return Ok(Ok((src, p.to_owned(), Some(entry))));
                 }
                 for it in ret_items {
                     self.heap.release(it);
                 }
+                self.heap.release(entry);
                 continue;
             }
             if !search_dirs || !entry.is_defined(&self.heap) {
+                self.heap.release(entry);
                 continue;
             }
             if self.taint_mode != 0 {
                 if let Err(e) = self.require_untainted(entry, taint_op) {
-                    for &v in &inc_entries {
-                        self.heap.release(v);
-                    }
+                    self.heap.release(entry);
+                    cleanup(self, tied_state, plain_raw);
                     return Err(e);
                 }
             }
             let dir = entry.to_perl_string(&self.heap, &self.interner).into_owned();
+            self.heap.release(entry);
+            if dir == "<perlrs-core>" {
+                if set_in_hook && p == "Config_heavy.pl" {
+                    if let Err(e) = stdlib::require_module(self, "Config") {
+                        cleanup(self, tied_state, plain_raw);
+                        return Err(e);
+                    }
+                    cleanup(self, tied_state, plain_raw);
+                    return Ok(Ok((
+                        "1;\n".to_owned(),
+                        "<native:Config_heavy.pl>".to_owned(),
+                        None,
+                    )));
+                }
+                continue;
+            }
             if dir.is_empty() {
                 continue;
             }
             if dir.contains('\0') {
                 if set_in_hook {
-                    self.emit_nul_pathname_warning("@INC entry for require", &dir)?;
+                    if let Err(e) = self.emit_nul_pathname_warning("@INC entry for require", &dir) {
+                        cleanup(self, tied_state, plain_raw);
+                        return Err(e);
+                    }
                 }
                 continue;
             }
@@ -40675,9 +40783,7 @@ impl Vm {
             }
             match self.sysops.read_file(full_path) {
                 Ok(bytes) => {
-                    for &v in &inc_entries {
-                        self.heap.release(v);
-                    }
+                    cleanup(self, tied_state, plain_raw);
                     let reported_name = if d == "." && !p.starts_with("./") && !p.starts_with('/') {
                         p.to_owned()
                     } else {
@@ -40693,9 +40799,7 @@ impl Vm {
                 }
             }
         }
-        for &v in &inc_entries {
-            self.heap.release(v);
-        }
+        cleanup(self, tied_state, plain_raw);
         Ok(Err(last_errno.unwrap_or(2)))
     }
 
@@ -40762,37 +40866,15 @@ impl Vm {
                     Ok(bytes) => Ok((decode_perl_source_bytes(&bytes), p.clone(), None)),
                     Err(e) => {
                         let direct_eno = e.errno();
-                        match self.search_inc_for_file(path_val, &p, false, false, "dependency in do") {
-                            Ok(Ok(hit)) => Ok(hit),
-                            Ok(Err(_)) => Err(direct_eno),
-                            Err(hook_err) => {
-                                if hook_err.starts_with("Insecure ") {
-                                    return Err(hook_err);
-                                }
-                                let ev = self.heap.alloc_str(hook_err);
-                                self.set_global_scalar(SymId::MAIN, SymId::EVAL_ERR, ev);
-                                self.heap.release(ev);
-                                self.set_reg_owned(base, dst, Value::UNDEF);
-                                return Ok(());
-                            }
+                        match self.search_inc_for_file(path_val, &p, false, false, "dependency in do")? {
+                            Ok(hit) => Ok(hit),
+                            Err(_) => Err(direct_eno),
                         }
                     }
                 }
             }
         } else {
-            match self.search_inc_for_file(path_val, &p, !is_ref, false, "dependency in do") {
-                Ok(res) => res,
-                Err(hook_err) => {
-                    if hook_err.starts_with("Insecure ") {
-                        return Err(hook_err);
-                    }
-                    let ev = self.heap.alloc_str(hook_err);
-                    self.set_global_scalar(SymId::MAIN, SymId::EVAL_ERR, ev);
-                    self.heap.release(ev);
-                    self.set_reg_owned(base, dst, Value::UNDEF);
-                    return Ok(());
-                }
-            }
+            self.search_inc_for_file(path_val, &p, !is_ref, false, "dependency in do")?
         };
         match found {
             Ok((src, file_name, hook_entry)) => {
@@ -41111,19 +41193,7 @@ impl Vm {
                         self.set_reg_owned(base, dst, v);
                     }
                     Err(eno) => {
-                        if spec == "Config_heavy.pl" {
-                            let pv = self.heap.alloc_str("<native:Config_heavy.pl>".to_owned());
-                            let set_res = self.set_inc_checked(&spec, pv);
-                            self.heap.release(pv);
-                            set_res?;
-                            if let Err(e) = stdlib::require_module(self, "Config") {
-                                let _ = self.remove_inc_checked(&spec);
-                                return Err(e);
-                            }
-                            self.set_reg_owned(base, dst, Value::ONE);
-                        } else {
-                            return Err(self.format_require_cant_locate_error(&spec, eno));
-                        }
+                        return Err(self.format_require_cant_locate_error(&spec, eno));
                     }
                 }
             }
@@ -41138,9 +41208,6 @@ impl Vm {
                         self.current_file(),
                         self.current_line()
                     ));
-                }
-                if !e.starts_with("Can't locate ") && !e.contains("did not return a true value") {
-                    let _ = self.set_inc_checked(&failed_key, Value::UNDEF);
                 }
                 return Err(e);
             }
@@ -50284,6 +50351,7 @@ mod re_eval_lane4_tests {
             num_hint_slots: 0,
             has_svreadonly: false,
             deferred_strict_errors: Vec::new(),
+            pragma_bytes_call_pcs: Vec::new(),
         };
         let (off, _) = vm
             .install_compiled_program(prog, SymId::MAIN, "-e", None, false, false)

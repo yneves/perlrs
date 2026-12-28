@@ -668,6 +668,7 @@ pub struct CompiledProgram {
     pub num_hint_slots: u32,
     pub has_svreadonly: bool,
     pub deferred_strict_errors: Vec<(u32, i64, Option<(SymId, u8, SymId)>, String)>,
+    pub pragma_bytes_call_pcs: Vec<(u32, u32)>,
 }
 
 pub struct Compiler<'a> {
@@ -731,6 +732,7 @@ pub struct Compiler<'a> {
     vars_declared: HashSet<(SymId, VarSigil, String)>,
     use_vars_declared: HashSet<(SymId, VarSigil, String)>,
     deferred_strict_errors: Vec<(u32, i64, Option<(SymId, u8, SymId)>, String)>,
+    pragma_bytes_call_pcs: Vec<(u32, u32)>,
     compile_fatal_errors: Vec<String>,
     pub compile_warnings: Vec<String>,
     pub emit_debug_lines: bool,
@@ -814,6 +816,7 @@ impl<'a> Compiler<'a> {
             vars_declared: HashSet::new(),
             use_vars_declared: HashSet::new(),
             deferred_strict_errors: Vec::new(),
+            pragma_bytes_call_pcs: Vec::new(),
             compile_fatal_errors: Vec::new(),
             compile_warnings: Vec::new(),
             begin_require_resolver: None,
@@ -1577,6 +1580,7 @@ impl<'a> Compiler<'a> {
             num_hint_slots: self.next_hint_slot,
             has_svreadonly: self.program_has_svreadonly,
             deferred_strict_errors: self.deferred_strict_errors,
+            pragma_bytes_call_pcs: self.pragma_bytes_call_pcs,
         })
     }
 
@@ -1782,6 +1786,7 @@ impl<'a> Compiler<'a> {
             num_hint_slots: self.next_hint_slot,
             has_svreadonly: self.program_has_svreadonly,
             deferred_strict_errors: self.deferred_strict_errors,
+            pragma_bytes_call_pcs: self.pragma_bytes_call_pcs,
         })
     }
 
@@ -3846,7 +3851,7 @@ impl<'a> Compiler<'a> {
                     line,
                 );
                 let mut fc = self.pop_func()?;
-                if fc.sub.upvalues.is_empty() {
+                if fc.sub.upvalues.is_empty() || module != "overload" {
                     fc.patch_gotos();
                     shrink_compiled_sub(&mut fc.sub);
                     self.subs[fid as usize] = fc.sub;
@@ -16374,6 +16379,9 @@ impl<'a> Compiler<'a> {
             let bytes_pkg = self.interner.intern("bytes");
             let sym = self.interner.intern(w);
             self.cur().sub.emit(Op::ClearList, line);
+            let call_pc = self.cur().sub.ops.len() as u32;
+            let cur_sid = self.cur().sub.id;
+            self.pragma_bytes_call_pcs.push((cur_sid, call_pc));
             self.cur().sub.emit(
                 Op::CallNamed {
                     dst,
@@ -25328,6 +25336,9 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.compile_list_args(args, line)?;
                 }
+                let call_pc = self.cur().sub.ops.len() as u32;
+                let cur_sid = self.cur().sub.id;
+                self.pragma_bytes_call_pcs.push((cur_sid, call_pc));
                 self.cur().sub.emit(
                     Op::CallNamed {
                         dst,
