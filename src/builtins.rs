@@ -593,6 +593,7 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) -> V
     if let Some((b, l)) = fh_arg.as_small_str() {
         let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
         let (pkg, sym) = split_pkg_sym_checked(vm, name)?;
+        vm.check_stash_new_glob_allowed(pkg, sym)?;
         vm.set_glob_io(pkg, sym, io_id);
         return Ok(());
     }
@@ -618,6 +619,7 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) -> V
                 };
                 if let Some(name) = sym_name {
                     let (pkg, sym) = split_pkg_sym_checked(vm, &name)?;
+                    vm.check_stash_new_glob_allowed(pkg, sym)?;
                     vm.set_glob_io(pkg, sym, io_id);
                 } else {
                     if vm.is_readonly(id) {
@@ -651,6 +653,7 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) -> V
                         };
                         if let Some(name) = sym_name {
                             let (pkg, sym) = split_pkg_sym_checked(vm, &name)?;
+                            vm.check_stash_new_glob_allowed(pkg, sym)?;
                             vm.set_glob_io(pkg, sym, io_id);
                         } else {
                             if vm.is_readonly(tid) {
@@ -669,6 +672,7 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) -> V
                     }
                     Some(HeapObj::Glob(g)) => {
                         let (p, n) = (g.package, g.name);
+                        vm.check_stash_new_glob_allowed(p, n)?;
                         vm.set_glob_io(p, n, io_id);
                     }
                     _ => {}
@@ -682,11 +686,13 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) -> V
             }
             Some(HeapObj::Glob(g)) => {
                 let (p, n) = (g.package, g.name);
+                vm.check_stash_new_glob_allowed(p, n)?;
                 vm.set_glob_io(p, n, io_id);
             }
             Some(HeapObj::Str(name)) => {
                 let name = name.clone();
                 let (pkg, sym) = split_pkg_sym_checked(vm, &name)?;
+                vm.check_stash_new_glob_allowed(pkg, sym)?;
                 vm.set_glob_io(pkg, sym, io_id);
             }
             _ => {}
@@ -1677,6 +1683,7 @@ fn builtin_bless_slow(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         } else {
             vm.intern_checked(&ps)?
         };
+        vm.check_stash_ancestors_allowed(sym)?;
         vm.un_anonymize_stash(sym);
         let _ = vm.get_or_create_glob(sym, SymId::EMPTY);
         sym
@@ -2225,7 +2232,7 @@ fn call_builtin_rest(
                         }
                     }
                 } else {
-                    vivify_unopened_tell_fh(vm, fh);
+                    vivify_unopened_tell_fh(vm, fh)?;
                 }
                 resolved
             } else {
@@ -2376,7 +2383,15 @@ fn call_builtin_rest(
             } else {
                 None
             };
-            let out = vm.exec_select1(arg0);
+            let out = match vm.exec_select1(arg0) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(rv) = autoviv_owned {
+                        vm.heap.release(rv);
+                    }
+                    return Err(e);
+                }
+            };
             if let Some(rv) = autoviv_owned {
                 vm.heap.release(rv);
             }
@@ -6970,6 +6985,8 @@ fn call_builtin_ext(
             if args.len() >= 2 {
                 let fname = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
                 let (pkg, sym) = split_pkg_sym(vm, &fname);
+                let sks = vm.interner.resolve(sym).to_owned();
+                vm.check_stash_write_allowed(pkg, &sks)?;
                 let closure = args[1];
                 vm.heap.retain(closure);
                 if let Some(old) = vm.formats.insert((pkg, sym), closure) {
@@ -7128,82 +7145,93 @@ enum TieTarget {
 }
 
 #[inline(never)]
-fn resolve_tie_target(vm: &mut Vm, v: Value, create_handle_io: bool) -> Option<TieTarget> {
+fn resolve_tie_target(vm: &mut Vm, v: Value, create_handle_io: bool) -> VmResult<Option<TieTarget>> {
     if let Some((b, l)) = v.as_small_str() {
         let name = unsafe { std::str::from_utf8_unchecked(&b[..l]) };
         if let Some(io_id) = vm.resolve_io_id(v) {
-            return Some(TieTarget::Handle(io_id));
+            return Ok(Some(TieTarget::Handle(io_id)));
         }
         if create_handle_io {
             let (pkg, sym) = split_pkg_sym(vm, name);
+            vm.check_stash_new_glob_allowed(pkg, sym)?;
             let io_id = vm.heap.alloc_io(IoObj::from_in_memory_read(Vec::new()));
             vm.set_glob_io(pkg, sym, io_id);
             vm.heap.release_id(io_id);
-            return Some(TieTarget::Handle(io_id));
+            return Ok(Some(TieTarget::Handle(io_id)));
         }
-        return None;
+        return Ok(None);
     }
-    let raw_id = v.as_heap()?;
-    let id = match vm.heap.get(raw_id)? {
-        HeapObj::ScalarCell(_) => raw_id,
-        HeapObj::Ref(tid) => *tid,
-        HeapObj::WeakRef(tid, gen) if vm.heap.is_alive_gen(*tid, *gen) => *tid,
-        _ => raw_id,
+    let Some(raw_id) = v.as_heap() else {
+        return Ok(None);
     };
-    match vm.heap.get(id)? {
+    let id = match vm.heap.get(raw_id) {
+        Some(HeapObj::ScalarCell(_)) => raw_id,
+        Some(HeapObj::Ref(tid)) => *tid,
+        Some(HeapObj::WeakRef(tid, gen)) if vm.heap.is_alive_gen(*tid, *gen) => *tid,
+        Some(_) => raw_id,
+        None => return Ok(None),
+    };
+    let Some(obj) = vm.heap.get(id) else {
+        return Ok(None);
+    };
+    match obj {
         HeapObj::ScalarCell(inner) => {
             let inner = *inner;
             if let Some(iid) = inner.as_heap() {
                 if matches!(vm.heap.get(iid), Some(HeapObj::Io(_))) {
-                    return Some(TieTarget::Handle(iid));
+                    return Ok(Some(TieTarget::Handle(iid)));
                 }
             }
-            Some(TieTarget::Scalar(id))
+            Ok(Some(TieTarget::Scalar(id)))
         }
         HeapObj::LvalueElem { .. } => {
             let elem = vm.deref_lvalue_elem(Value::from_heap(id));
             if let Some(cid) = elem.as_heap() {
                 if matches!(vm.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
-                    return Some(TieTarget::Scalar(cid));
+                    return Ok(Some(TieTarget::Scalar(cid)));
                 }
             }
-            None
+            Ok(None)
         }
-        HeapObj::Array(_) => Some(TieTarget::Array(id)),
-        HeapObj::Hash(_) => Some(TieTarget::Hash(id)),
-        HeapObj::Io(_) => Some(TieTarget::Handle(id)),
+        HeapObj::Array(_) => Ok(Some(TieTarget::Array(id))),
+        HeapObj::Hash(_) => Ok(Some(TieTarget::Hash(id))),
+        HeapObj::Io(_) => Ok(Some(TieTarget::Handle(id))),
         HeapObj::Glob(g) => {
             if let Some(io_id) = g.io {
-                Some(TieTarget::Handle(io_id))
+                Ok(Some(TieTarget::Handle(io_id)))
             } else if create_handle_io {
                 let (pkg, sym) = (g.package, g.name);
-                let io_id = vm.heap.alloc_io(IoObj::from_in_memory_read(Vec::new()));
                 if vm.stashes.get(&(pkg, sym)) == Some(&id) {
+                    let io_id = vm.heap.alloc_io(IoObj::from_in_memory_read(Vec::new()));
                     vm.set_glob_io(pkg, sym, io_id);
+                    vm.heap.release_id(io_id);
+                    Ok(Some(TieTarget::Handle(io_id)))
                 } else {
+                    let io_id = vm.heap.alloc_io(IoObj::from_in_memory_read(Vec::new()));
                     set_glob_obj_io(vm, id, io_id);
+                    vm.heap.release_id(io_id);
+                    Ok(Some(TieTarget::Handle(io_id)))
                 }
-                vm.heap.release_id(io_id);
-                Some(TieTarget::Handle(io_id))
             } else {
-                None
+                Ok(None)
             }
         }
         HeapObj::Str(name) => {
             let name = name.clone();
             if let Some(io_id) = vm.resolve_io_id(v) {
-                return Some(TieTarget::Handle(io_id));
+                return Ok(Some(TieTarget::Handle(io_id)));
             }
             if create_handle_io {
                 let (pkg, sym) = split_pkg_sym(vm, &name);
+                vm.check_stash_new_glob_allowed(pkg, sym)?;
                 let io_id = vm.heap.alloc_io(IoObj::from_in_memory_read(Vec::new()));
                 vm.set_glob_io(pkg, sym, io_id);
                 vm.heap.release_id(io_id);
-                return Some(TieTarget::Handle(io_id));
+                return Ok(Some(TieTarget::Handle(io_id)));
             }
-            None
+            Ok(None)
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -7248,7 +7276,7 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
     }
-    let Some(target) = resolve_tie_target(vm, args[0], true) else {
+    let Some(target) = resolve_tie_target(vm, args[0], true)? else {
         return Ok(Value::UNDEF);
     };
     match target {
@@ -7488,7 +7516,7 @@ fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
-    let Some(target) = resolve_tie_target(vm, v, false) else {
+    let Some(target) = resolve_tie_target(vm, v, false)? else {
         return Ok(Value::UNDEF);
     };
     let untie_sym = vm.interner.intern("UNTIE");
@@ -7564,7 +7592,7 @@ fn builtin_tied(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
-    let Some(target) = resolve_tie_target(vm, v, false) else {
+    let Some(target) = resolve_tie_target(vm, v, false)? else {
         return Ok(Value::UNDEF);
     };
     let obj_opt = match target {
@@ -10541,7 +10569,7 @@ fn warn_wide_char_in_print(vm: &mut Vm, fh_val: Option<Value>, text: &str) {
 
 #[cold]
 #[inline(never)]
-fn vivify_unopened_tell_fh(vm: &mut Vm, fh: Value) {
+fn vivify_unopened_tell_fh(vm: &mut Vm, fh: Value) -> VmResult<()> {
     let target = if let Some(id) = fh.as_heap() {
         match vm.heap.get(id) {
             Some(HeapObj::Glob(g)) => Some((g.package, g.name, vm.interner.resolve(g.name).to_owned())),
@@ -10559,12 +10587,13 @@ fn vivify_unopened_tell_fh(vm: &mut Vm, fh: Value) {
     } else {
         let s = fh.to_perl_string(&vm.heap, &vm.interner).into_owned();
         if s.is_empty() {
-            return;
+            return Ok(());
         }
         let (p, n) = split_pkg_sym(vm, &s);
         let d = vm.interner.resolve(n).to_owned();
         (p, n, d)
     };
+    vm.check_stash_new_glob_allowed(pkg, sym)?;
     let mut closed_io = IoObj::from_in_memory_read(Vec::new());
     let _ = closed_io.close_io();
     let io_id = vm.heap.alloc_io(closed_io);
@@ -10580,6 +10609,7 @@ fn vivify_unopened_tell_fh(vm: &mut Vm, fh: Value) {
         vm.list_buf = saved_list;
         vm.list_written = saved_lw;
     }
+    Ok(())
 }
 
 #[inline(never)]
@@ -20225,7 +20255,7 @@ fn builtin_dbmopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         check_taint_args(vm, &args[1..], "dependency in dbmopen")?;
     }
     vm.ensure_dbm_tie_registered();
-    let Some(TieTarget::Hash(hid)) = resolve_tie_target(vm, args[0], false) else {
+    let Some(TieTarget::Hash(hid)) = resolve_tie_target(vm, args[0], false)? else {
         set_os_errno(vm, 22);
         return Ok(Value::FALSE);
     };

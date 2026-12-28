@@ -8811,3 +8811,121 @@ print "V9_R3_ALL_OK\n";
     assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "V9_R3_ALL_OK", "stderr={}", res.stderr);
 }
+
+#[test]
+fn final_closure_v9_r4_g3_wasm32_and_g8_complete_locked_stashes() {
+    let script = r#"
+use strict;
+use warnings;
+use threads;
+use Hash::Util qw(lock_hash);
+use Symbol qw(qualify_to_ref);
+
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    $got = defined($got) ? "$got" : "<undef>";
+    $want = defined($want) ? "$want" : "<undef>";
+    if ($got ne $want) {
+        print STDERR "FAIL $name: got=[$got] want=[$want]\n";
+        $fail++;
+    }
+}
+sub ok_die {
+    my ($name, $code) = @_;
+    eval { $code->() };
+    if (!$@) {
+        print STDERR "FAIL $name: expected DIE, got OK\n";
+        $fail++;
+    }
+}
+
+# G3: _snapshot_state, _restore_state, _run_self, _drain_pending are never registered in threads::
+{
+    ok_eq("g3_no_snapshot_sym", exists($threads::{_snapshot_state}) ? 1 : 0, 0);
+    ok_eq("g3_no_restore_sym", exists($threads::{_restore_state}) ? 1 : 0, 0);
+    ok_eq("g3_no_run_self_sym", exists($threads::{_run_self}) ? 1 : 0, 0);
+    ok_eq("g3_no_drain_pending_sym", exists($threads::{_drain_pending}) ? 1 : 0, 0);
+    my $t = threads->create(sub {
+        package threads;
+        my $e1 = do { eval { threads::_snapshot_state() }; $@ ? 1 : 0 };
+        my $e2 = do { eval { threads::_restore_state() }; $@ ? 1 : 0 };
+        return "$e1:$e2";
+    });
+    ok_eq("g3_in_thread_blocked", $t->join(), "1:1");
+}
+
+# G8: Locked package stashes (both lock_hash and SvREADONLY) reject sub hijacking & all new globs/subpackages
+{
+    {
+        package G8LS;
+        our $x = 1;
+        sub existing { "SAFE" }
+    }
+    lock_hash(%G8LS::);
+
+    # (1) Subroutine hijacking via eval in locked stash
+    eval q{ package G8LS; no warnings 'redefine'; sub existing { 'HIJACKED' }; 1 };
+    ok_eq("g8_redef_locked_died", $@ ? 1 : 0, 1);
+    ok_eq("g8_existing_safe", G8LS::existing(), "SAFE");
+
+    # Same under Internals::SvREADONLY(%G8LSR::, 1)
+    {
+        package G8LSR;
+        sub ok { "SAFE_R" }
+    }
+    Internals::SvREADONLY(%G8LSR::, 1);
+    eval q{ package G8LSR; no warnings 'redefine'; sub ok { 'PWN' }; 1 };
+    ok_eq("g8_redef_svro_died", $@ ? 1 : 0, 1);
+    ok_eq("g8_svro_safe", G8LSR::ok(), "SAFE_R");
+
+    # (2) All new glob / container / local / open / subpackage / symref / qualify_to_ref / bless / format paths
+    for my $case (
+        ["our_arr",     q{ package G8LS; our @new_a = (1); 1 }],
+        ["our_hash",    q{ package G8LS; our %new_h = (a => 1); 1 }],
+        ["push_arr",    q{ push @G8LS::dir_a, 1; 1 }],
+        ["hash_elem",   q{ $G8LS::dir_h{k} = 1; 1 }],
+        ["asgn_arr",    q{ @G8LS::asgn_ar = (1, 2); 1 }],
+        ["asgn_hash",   q{ %G8LS::asgn_ha = (a => 1); 1 }],
+        ["ref_arr",     q{ my $r = \@G8LS::new_ar; 1 }],
+        ["ref_hash",    q{ my $r = \%G8LS::new_ha; 1 }],
+        ["ref_glob",    q{ my $r = \*G8LS::new_gl; 1 }],
+        ["ref_code",    q{ my $r = \&G8LS::new_co; 1 }],
+        ["loc_sc",      q{ local $G8LS::loc_sc = 1; 1 }],
+        ["loc_ar",      q{ local @G8LS::loc_ar = (1); 1 }],
+        ["loc_ha",      q{ local %G8LS::loc_ha = (a => 1); 1 }],
+        ["open_fh",     q{ package G8LS; my $s = "hi"; open NEW_FH, "<", \$s; 1 }],
+        ["subpkg",      q{ package G8LS::SubPkg; sub x { 1 }; 1 }],
+        ["sr_code",     q{ no strict 'refs'; my $r = \&{"G8LS::sr_co"}; 1 }],
+        ["sr_arr",      q{ no strict 'refs'; my @x = @{"G8LS::sr_rar"}; 1 }],
+        ["sr_hash",     q{ no strict 'refs'; my %x = %{"G8LS::sr_rha"}; 1 }],
+        ["bless_sub",   q{ bless {}, "G8LS::BlessedSub"; 1 }],
+        ["format_new",  "package G8LS; format NEW_FMT =\nhi\n.\n1"],
+    ) {
+        my ($label, $code) = @$case;
+        eval $code;
+        ok_eq("g8_${label}_died", $@ ? 1 : 0, 1);
+    }
+    ok_die("g8_qualify_to_ref_died", sub { qualify_to_ref("qref_new", "G8LS") });
+    for my $sym (qw(new_a new_h dir_a dir_h asgn_ar asgn_ha new_ar new_ha new_gl new_co loc_sc loc_ar loc_ha NEW_FH SubPkg:: sr_co sr_rar sr_rha BlessedSub:: NEW_FMT qref_new)) {
+        ok_eq("g8_absent_$sym", exists($G8LS::{$sym}) ? 1 : 0, 0);
+    }
+
+    # (3) `eval 'package G8LS7; use Config; 1'` targets G8LS7 (dies on locked %G8LS7::, does not leak into main::)
+    {
+        package G8LS7;
+        our $k = 1;
+    }
+    lock_hash(%G8LS7::);
+    eval q{ package G8LS7; use Config; 1 };
+    ok_eq("g8_use_config_locked_died", $@ ? 1 : 0, 1);
+    ok_eq("g8_use_config_absent", exists($G8LS7::{Config}) ? 1 : 0, 0);
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "V9_R4_ALL_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "V9_R4_ALL_OK", "stderr={}", res.stderr);
+}

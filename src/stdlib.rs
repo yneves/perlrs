@@ -96,7 +96,6 @@ const EXT_KEY_THREAD_TID_STACK: &str = "stdlib.thread_tid_stack";
 const EXT_KEY_THREADS_INTERNAL_GLOBS: &str = "stdlib.threads_internal_globs";
 const EXT_KEY_FILTER_UTIL_STREAMS: &str = "stdlib.filter_util_streams";
 const EXT_KEY_THREAD_RUNTIME: &str = "stdlib.thread_runtime";
-const EXT_KEY_WASM_THREAD_INTERNAL_DEPTH: &str = "stdlib.wasm_thread_internal_depth";
 
 pub fn mark_utf8_str_val(vm: &Vm, v: Value) {
     if let Some(id) = v.as_heap() {
@@ -1409,11 +1408,6 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
         }
         "threads" => {
             let thr_pkg = vm.interner.intern("threads");
-            #[cfg(target_arch = "wasm32")]
-            {
-                register_native(vm, thr_pkg, "_snapshot_state", threads_snapshot_state, false);
-                register_native(vm, thr_pkg, "_restore_state", threads_restore_state, false);
-            }
             register_native(vm, thr_pkg, "_use_os_threads", threads_use_os_threads_native, false);
             register_native(vm, thr_pkg, "_current_tid", threads_current_tid_native, false);
             register_native(vm, thr_pkg, "_os_is_running", threads_os_is_running_native, false);
@@ -1523,75 +1517,10 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     $self->{args} = \@args;
                     $self->{saved_curr} = $saved_curr;
                     $self->{pending} = 1;
-                    $self->_run_self(0);
                     return $self;
                 }
 
                 our @PENDING;
-                sub _drain_pending {
-                    return if $_DRAINING;
-                    local $_DRAINING = 1;
-                    my @batch = splice(@PENDING, 0);
-                    for my $t (@batch) {
-                        $t->_run_self(1) if $t->{pending};
-                    }
-                }
-
-                sub _run_self {
-                    my ($self, $resumed) = @_;
-                    return unless $self->{pending};
-                    $self->{pending} = 0;
-                    my $tid = $self->{tid};
-                    my $ctx = $self->{ctx};
-                    my $code = delete $self->{code};
-                    my $args_ref = delete $self->{args};
-                    my @args = $args_ref ? @$args_ref : ();
-                    my $saved_curr = delete $self->{saved_curr};
-                    my $prev_tid = $CUR_TID;
-                    $CUR_TID = $tid;
-                    local $_IN_RESUMED = $resumed ? 1 : 0;
-                    threads::_snapshot_state($code, $self, \@args, $tid);
-                    my $err;
-                    if (!defined $code) {
-                        $err = "Not a CODE reference\n";
-                    } else {
-                        local $@;
-                        if ($ctx eq 'list') {
-                            my @r = eval { $code->(@args) };
-                            $err = $@ if defined($@) && $@ ne '';
-                            $self->{res} = \@r;
-                        } elsif ($ctx eq 'scalar') {
-                            my $r = eval { $code->(@args) };
-                            $err = $@ if defined($@) && $@ ne '';
-                            $self->{res} = [ $r ];
-                        } else {
-                            eval { $code->(@args) };
-                            $err = $@ if defined($@) && $@ ne '';
-                            $self->{res} = [ undef ];
-                        }
-                    }
-                    threads::_restore_state();
-                    $CUR_TID = $prev_tid;
-                    main::curr_test($saved_curr) if defined $saved_curr;
-
-                    if (defined $err && $err ne '') {
-                        if ($err =~ /\A__THREADS_DEFER__/) {
-                            $self->{code} = $code;
-                            $self->{args} = \@args;
-                            $self->{saved_curr} = $saved_curr;
-                            $self->{pending} = 1;
-                            $self->{state} = 'running';
-                            push @PENDING, $self;
-                            return;
-                        } elsif ($err =~ /\A__THREADS_EXIT__/) {
-                            $self->{err} = undef;
-                        } else {
-                            $self->{err} = $err;
-                            warn "Thread $tid terminated abnormally: $err";
-                        }
-                    }
-                    $self->{state} = 'joinable';
-                }
 
                 sub async (&;@) {
                     unshift @_, 'threads';
@@ -1600,7 +1529,6 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
 
                 sub _join_impl {
                     my $self = shift;
-                    $self->_run_self(1) if $self->{pending};
                     die "Thread already joined\n" if $self->{joined};
                     die "Cannot join a detached thread\n" if $self->{detached};
                     $self->{joined} = 1;
@@ -1617,7 +1545,6 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
 
                 sub _detach_impl {
                     my $self = shift;
-                    $self->_run_self(1) if $self->{pending};
                     $self->{detached} = 1;
                     $self->{state} = 'detached';
                     delete $THREADS{$self->{tid}};
@@ -1626,11 +1553,11 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
 
                 sub tid {
                     my $self = shift;
-                    return ref($self) ? $self->{tid} : (threads::_use_os_threads() ? threads::_current_tid() : $CUR_TID);
+                    return ref($self) ? $self->{tid} : threads::_current_tid();
                 }
 
                 sub self {
-                    my $t = threads::_use_os_threads() ? threads::_current_tid() : $CUR_TID;
+                    my $t = threads::_current_tid();
                     return $MAIN_THR if $t == 0;
                     return $THREADS{$t} if defined $THREADS{$t};
                     return bless {
@@ -1665,7 +1592,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 sub exit {
                     my ($self, $status) = @_;
                     my $mode = ref($self) ? ($self->{exit} // $EXIT_MODE) : $EXIT_MODE;
-                    my $ct = threads::_use_os_threads() ? threads::_current_tid() : $CUR_TID;
+                    my $ct = threads::_current_tid();
                     if ($ct != 0 || (defined $status && $status eq 'threads_only') || $mode eq 'threads_only') {
                         die "__THREADS_EXIT__\n";
                     }
@@ -1679,17 +1606,19 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
 
                 sub wantarray {
                     my $self = shift;
+                    my $ct = threads::_current_tid();
                     my $c = ref($self) ? $self->{ctx}
-                          : threads::_use_os_threads() ? threads::_os_ctx(threads::_current_tid())
-                          : ($THREADS{$CUR_TID} ? $THREADS{$CUR_TID}{ctx} : 'scalar');
+                          : threads::_use_os_threads() ? threads::_os_ctx($ct)
+                          : ($THREADS{$ct} ? $THREADS{$ct}{ctx} : 'scalar');
                     return $c eq 'list' ? 1 : $c eq 'scalar' ? '' : undef;
                 }
 
                 sub context {
                     my $self = shift;
+                    my $ct = threads::_current_tid();
                     return ref($self) ? $self->{ctx}
-                         : threads::_use_os_threads() ? threads::_os_ctx(threads::_current_tid())
-                         : ($THREADS{$CUR_TID} ? $THREADS{$CUR_TID}{ctx} : 'scalar');
+                         : threads::_use_os_threads() ? threads::_os_ctx($ct)
+                         : ($THREADS{$ct} ? $THREADS{$ct}{ctx} : 'scalar');
                 }
 
                 sub is_running  { return 0 unless ref($_[0]); return threads::_use_os_threads() ? threads::_os_is_running($_[0]->{tid}) : ($_[0]->{state} eq 'running' ? 1 : 0); }
@@ -5932,7 +5861,12 @@ fn utf8_valid(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 
 fn config_import(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let from_pkg = vm.interner.intern("Config");
-    let to_pkg = vm.caller_package();
+    let cur_pkg = vm.current_package();
+    let to_pkg = if cur_pkg == from_pkg {
+        vm.caller_package()
+    } else {
+        cur_pkg
+    };
     if to_pkg == from_pkg {
         return Ok(Value::ONE);
     }
@@ -6435,7 +6369,13 @@ fn warnings_warnif(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Valu
 
 #[inline(never)]
 fn mro_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let caller = vm.caller_package();
+    let mro_pkg = vm.interner.intern("mro");
+    let cur_pkg = vm.current_package();
+    let caller = if cur_pkg == mro_pkg {
+        vm.caller_package()
+    } else {
+        cur_pkg
+    };
     for a in args.into_iter().skip(1) {
         let s = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
         if s == "c3" {
@@ -6882,11 +6822,21 @@ fn sym_qualify_to_ref(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
         let pkg = args
             .get(1)
             .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-            .unwrap_or_else(|| vm.interner.resolve(vm.caller_package()).to_owned());
+            .unwrap_or_else(|| {
+                let sym_pkg = vm.interner.intern("Symbol");
+                let cur_pkg = vm.current_package();
+                let target = if cur_pkg == sym_pkg {
+                    vm.caller_package()
+                } else {
+                    cur_pkg
+                };
+                vm.interner.resolve(target).to_owned()
+            });
         (pkg, name)
     };
     let pkg_sym = vm.interner.intern(&pkg_name);
     let sym = vm.interner.intern(&sym_name);
+    vm.check_stash_new_glob_allowed(pkg_sym, sym)?;
     let gid = vm.get_or_create_glob(pkg_sym, sym);
     Ok(vm.heap.alloc_ref(gid))
 }
@@ -6961,7 +6911,16 @@ fn sym_qualify(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         let pkg = args
             .get(1)
             .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-            .unwrap_or_else(|| vm.interner.resolve(vm.caller_package()).to_owned());
+            .unwrap_or_else(|| {
+                let sym_pkg = vm.interner.intern("Symbol");
+                let cur_pkg = vm.current_package();
+                let target = if cur_pkg == sym_pkg {
+                    vm.caller_package()
+                } else {
+                    cur_pkg
+                };
+                vm.interner.resolve(target).to_owned()
+            });
         Ok(vm.heap.alloc_str(format!("{}::{}", pkg, name)))
     }
 }
@@ -9263,7 +9222,14 @@ fn format_cant_locate_error_mut(vm: &mut Vm, inc_key: &str) -> String {
 #[cold]
 #[inline(never)]
 fn base_or_parent_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let caller_pkg = vm.caller_package();
+    let base_pkg = vm.interner.intern("base");
+    let parent_pkg = vm.interner.intern("parent");
+    let cur_pkg = vm.current_package();
+    let caller_pkg = if cur_pkg == base_pkg || cur_pkg == parent_pkg {
+        vm.caller_package()
+    } else {
+        cur_pkg
+    };
     vm.check_stash_new_glob_allowed(caller_pkg, SymId::ISA)?;
     let isa_id = vm.get_global_array(caller_pkg, SymId::ISA);
     for a in args.into_iter().skip(1) {
@@ -11214,6 +11180,7 @@ static NEXT_LOCK_OWNER_UID: PortableAtomicU64 = PortableAtomicU64::new(1);
 #[derive(Clone)]
 struct VmThreadRuntime {
     group_id: u64,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     current_os_tid: i64,
     lock_owner_uid: u64,
     held_shared_locks: Vec<SharedId>,
@@ -16264,15 +16231,28 @@ fn threads_use_os_threads_native(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context)
 #[cold]
 #[inline(never)]
 fn threads_current_tid_native(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    #[cfg(not(target_arch = "wasm32"))]
     let tid = vm_thread_runtime(vm).current_os_tid;
+    #[cfg(target_arch = "wasm32")]
+    let tid = vm
+        .ext_state::<Vec<i64>>(EXT_KEY_THREAD_TID_STACK)
+        .and_then(|s| s.last().copied())
+        .unwrap_or(0);
     Ok(Value::from_i48_unchecked(tid))
 }
 
 #[cold]
 #[inline(never)]
-fn threads_yield_native(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+fn threads_yield_native(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     #[cfg(not(target_arch = "wasm32"))]
-    std::thread::yield_now();
+    {
+        let _ = vm;
+        std::thread::yield_now();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        threads_wasm_drain_pending(vm)?;
+    }
     Ok(Value::UNDEF)
 }
 
@@ -16426,6 +16406,226 @@ fn threads_os_list_tids_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> V
 }
 
 #[cfg(target_arch = "wasm32")]
+#[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
+fn threads_wasm_run_self(vm: &mut Vm, self_val: Value, resumed: bool) -> VmResult<()> {
+    let Some(hid) = self_val.as_ref_target(&vm.heap) else {
+        return Ok(());
+    };
+    let pending = match vm.heap.get(hid) {
+        Some(HeapObj::Hash(m)) => m.get_str("pending").is_some_and(|v| v.is_truthy(&vm.heap)),
+        _ => false,
+    };
+    if !pending {
+        return Ok(());
+    }
+    let (tid, ctx_str) = match vm.heap.get(hid) {
+        Some(HeapObj::Hash(m)) => {
+            let t = m.get_str("tid").map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+            let c = m
+                .get_str("ctx")
+                .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                .unwrap_or_else(|| String::from("scalar"));
+            (t, c)
+        }
+        _ => (0, String::from("scalar")),
+    };
+    let (old_pend, code_val, args_ref, saved_curr) = {
+        let mut old_pend = None;
+        let mut code_val = Value::UNDEF;
+        let mut args_ref = Value::UNDEF;
+        let mut saved_curr = Value::UNDEF;
+        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+            old_pend = m.insert("pending".to_owned(), Value::ZERO);
+            if let Some(c) = m.remove("code") {
+                code_val = c;
+            }
+            if let Some(a) = m.remove("args") {
+                args_ref = a;
+            }
+            if let Some(sc) = m.remove("saved_curr") {
+                saved_curr = sc;
+            }
+        }
+        (old_pend, code_val, args_ref, saved_curr)
+    };
+    if let Some(old) = old_pend {
+        vm.heap.release(old);
+    }
+    let mut call_args: Vec<Value> = Vec::new();
+    if let Some(aid) = args_ref.as_ref_target(&vm.heap) {
+        if let Some(HeapObj::Array(elems)) = vm.heap.get(aid) {
+            call_args = elems.clone();
+            for &v in &call_args {
+                vm.heap.retain(v);
+            }
+        }
+    }
+    let thr_pkg = vm.interner.intern("threads");
+    let in_res_sym = vm.interner.intern("_IN_RESUMED");
+    let prev_in_res = vm.get_global_scalar(thr_pkg, in_res_sym);
+    vm.heap.retain(prev_in_res);
+    vm.set_global_scalar(thr_pkg, in_res_sym, if resumed { Value::ONE } else { Value::ZERO });
+
+    threads_snapshot_state_internal(vm, Some(code_val), Some(self_val), Some(args_ref), tid);
+
+    let mut err_opt: Option<String> = None;
+    let mut res_vals: Vec<Value> = Vec::new();
+    if !code_val.is_defined(&vm.heap) {
+        err_opt = Some("Not a CODE reference\n".to_owned());
+    } else {
+        let call_ctx = match ctx_str.as_str() {
+            "list" => Context::List,
+            "scalar" => Context::Scalar,
+            _ => Context::Void,
+        };
+        vm.list_buf.clear();
+        vm.list_written = false;
+        match vm.call_value(code_val, call_args, call_ctx) {
+            Ok(rv) => match call_ctx {
+                Context::List => {
+                    if vm.list_written {
+                        res_vals = std::mem::take(&mut vm.list_buf);
+                        vm.heap.release(rv);
+                    } else {
+                        res_vals.push(rv);
+                    }
+                }
+                Context::Scalar => res_vals.push(rv),
+                Context::Void => {
+                    vm.heap.release(rv);
+                    res_vals.push(Value::UNDEF);
+                }
+            },
+            Err(e) => {
+                err_opt = Some(e);
+            }
+        }
+    }
+
+    threads_restore_state_internal(vm);
+    vm.set_global_scalar(thr_pkg, in_res_sym, prev_in_res);
+    vm.heap.release(prev_in_res);
+    if saved_curr.is_defined(&vm.heap) {
+        let ct_sym = vm.interner.intern("curr_test");
+        if let Some(ct_sub) = vm.find_sub_in_pkg(SymId::MAIN, ct_sym) {
+            vm.heap.retain(ct_sub);
+            vm.heap.retain(saved_curr);
+            let _ = vm.call_value(ct_sub, vec![saved_curr], Context::Void);
+            vm.heap.release(ct_sub);
+        }
+    }
+
+    let res_ref = vm.heap.alloc_array_ref(res_vals);
+    let old_res = match vm.heap.get_mut(hid) {
+        Some(HeapObj::Hash(m)) => m.insert("res".to_owned(), res_ref),
+        _ => Some(res_ref),
+    };
+    if let Some(old) = old_res {
+        vm.heap.release(old);
+    }
+
+    if let Some(err) = err_opt {
+        if err.starts_with("__THREADS_DEFER__") {
+            let st_v = vm.heap.alloc_str_val("running");
+            let mut to_release: Vec<Value> = Vec::new();
+            if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                if let Some(old) = m.insert("code".to_owned(), code_val) {
+                    to_release.push(old);
+                }
+                if let Some(old) = m.insert("args".to_owned(), args_ref) {
+                    to_release.push(old);
+                }
+                if let Some(old) = m.insert("saved_curr".to_owned(), saved_curr) {
+                    to_release.push(old);
+                }
+                if let Some(old) = m.insert("pending".to_owned(), Value::ONE) {
+                    to_release.push(old);
+                }
+                if let Some(old) = m.insert("state".to_owned(), st_v) {
+                    to_release.push(old);
+                }
+            } else {
+                to_release.push(code_val);
+                to_release.push(args_ref);
+                to_release.push(saved_curr);
+                to_release.push(st_v);
+            }
+            for old in to_release {
+                vm.heap.release(old);
+            }
+            let pend_sym = vm.interner.intern("PENDING");
+            let pend_aid = vm.get_global_array(thr_pkg, pend_sym);
+            vm.heap.retain(self_val);
+            if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(pend_aid) {
+                arr.push(self_val);
+            } else {
+                vm.heap.release(self_val);
+            }
+            return Ok(());
+        } else if err.starts_with("__THREADS_EXIT__") {
+            let old_err = match vm.heap.get_mut(hid) {
+                Some(HeapObj::Hash(m)) => m.insert("err".to_owned(), Value::UNDEF),
+                _ => None,
+            };
+            if let Some(old) = old_err {
+                vm.heap.release(old);
+            }
+        } else {
+            let ev = vm.heap.alloc_str(err.clone());
+            let old_err = match vm.heap.get_mut(hid) {
+                Some(HeapObj::Hash(m)) => m.insert("err".to_owned(), ev),
+                _ => Some(ev),
+            };
+            if let Some(old) = old_err {
+                vm.heap.release(old);
+            }
+            let _ = vm.emit_runtime_warning(format!("Thread {} terminated abnormally: {}", tid, err));
+        }
+    }
+    vm.heap.release(code_val);
+    vm.heap.release(args_ref);
+    vm.heap.release(saved_curr);
+    let jv = vm.heap.alloc_str_val("joinable");
+    let old_st = match vm.heap.get_mut(hid) {
+        Some(HeapObj::Hash(m)) => m.insert("state".to_owned(), jv),
+        _ => Some(jv),
+    };
+    if let Some(old) = old_st {
+        vm.heap.release(old);
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
+fn threads_wasm_drain_pending(vm: &mut Vm) -> VmResult<()> {
+    let thr_pkg = vm.interner.intern("threads");
+    let draining_sym = vm.interner.intern("_DRAINING");
+    if vm.get_global_scalar(thr_pkg, draining_sym).is_truthy(&vm.heap) {
+        return Ok(());
+    }
+    vm.set_global_scalar(thr_pkg, draining_sym, Value::ONE);
+    let pend_sym = vm.interner.intern("PENDING");
+    let pend_aid = vm.get_global_array(thr_pkg, pend_sym);
+    let batch: Vec<Value> = match vm.heap.get_mut(pend_aid) {
+        Some(HeapObj::Array(arr)) => std::mem::take(arr),
+        _ => Vec::new(),
+    };
+    let mut res = Ok(());
+    for t in batch {
+        if res.is_ok() {
+            res = threads_wasm_run_self(vm, t, true);
+        }
+        vm.heap.release(t);
+    }
+    vm.set_global_scalar(thr_pkg, draining_sym, Value::ZERO);
+    res
+}
+
+#[cfg(target_arch = "wasm32")]
 #[cold]
 #[inline(never)]
 fn threads_call_impl_wasm(
@@ -16435,6 +16635,11 @@ fn threads_call_impl_wasm(
     ctx: Context,
     set_caller_pkg: bool,
 ) -> VmResult<Value> {
+    if matches!(impl_name, "_join_impl" | "_detach_impl") {
+        if let Some(&self_val) = args.first() {
+            threads_wasm_run_self(vm, self_val, true)?;
+        }
+    }
     let thr_pkg = vm.interner.intern("threads");
     if set_caller_pkg {
         let caller_str = vm.interner.resolve(vm.current_package()).to_owned();
@@ -16451,11 +16656,16 @@ fn threads_call_impl_wasm(
         vm.heap.retain(a);
     }
     vm.heap.retain(callee);
-    *vm.ext_state_mut::<usize>(EXT_KEY_WASM_THREAD_INTERNAL_DEPTH) += 1;
     let res = vm.call_value(callee, args, ctx);
-    let depth_slot = vm.ext_state_mut::<usize>(EXT_KEY_WASM_THREAD_INTERNAL_DEPTH);
-    *depth_slot = depth_slot.saturating_sub(1);
     vm.heap.release(callee);
+    if impl_name == "_create_impl" {
+        if let Ok(self_val) = res {
+            if let Err(e) = threads_wasm_run_self(vm, self_val, false) {
+                vm.heap.release(self_val);
+                return Err(e);
+            }
+        }
+    }
     if res.is_ok() && ctx == Context::List && impl_name == "_join_impl" {
         vm.list_written = true;
     }
@@ -17177,19 +17387,13 @@ fn collect_threads_internal_excludes(vm: &Vm, self_val: Option<Value>, args_ref:
 #[allow(dead_code)]
 #[cold]
 #[inline(never)]
-fn threads_snapshot_state(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let in_wasm_thread = vm
-        .ext_state::<usize>(EXT_KEY_WASM_THREAD_INTERNAL_DEPTH)
-        .copied()
-        .unwrap_or(0)
-        > 0;
-    if !in_wasm_thread || vm.caller_package() != vm.interner.intern("threads") {
-        return Err(vm.err_at("Undefined subroutine &threads::_snapshot_state called"));
-    }
-    let code_val = args.first().copied();
-    let self_val = args.get(1).copied();
-    let args_ref = args.get(2).copied();
-    let cur_tid = args.get(3).copied().map(|v| v.to_i64(&vm.heap)).unwrap_or(1);
+fn threads_snapshot_state_internal(
+    vm: &mut Vm,
+    code_val: Option<Value>,
+    self_val: Option<Value>,
+    args_ref: Option<Value>,
+    cur_tid: i64,
+) {
 
     vm.ext_state_mut::<Vec<i64>>(EXT_KEY_THREAD_TID_STACK)
         .push(cur_tid);
@@ -17385,21 +17589,12 @@ fn threads_snapshot_state(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
             arrays,
             hashes,
         });
-    Ok(Value::ONE)
 }
 
 #[allow(dead_code)]
 #[cold]
 #[inline(never)]
-fn threads_restore_state(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let in_wasm_thread = vm
-        .ext_state::<usize>(EXT_KEY_WASM_THREAD_INTERNAL_DEPTH)
-        .copied()
-        .unwrap_or(0)
-        > 0;
-    if !in_wasm_thread || vm.caller_package() != vm.interner.intern("threads") {
-        return Err(vm.err_at("Undefined subroutine &threads::_restore_state called"));
-    }
+fn threads_restore_state_internal(vm: &mut Vm) {
     let _ = vm.ext_state_mut::<Vec<i64>>(EXT_KEY_THREAD_TID_STACK).pop();
     let _ = vm
         .ext_state_mut::<Vec<Vec<(u32, u32)>>>(EXT_KEY_THREAD_LOCK_STACK)
@@ -17411,7 +17606,7 @@ fn threads_restore_state(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmRes
         .ext_state_mut::<Vec<ThreadSnapshot>>(EXT_KEY_THREAD_SNAPS)
         .pop();
     let Some(snap) = snap else {
-        return Ok(Value::ONE);
+        return;
     };
 
     for (io_id, gen, pos) in snap.dir_positions {
@@ -17524,8 +17719,6 @@ fn threads_restore_state(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmRes
             }
         }
     }
-
-    Ok(Value::ONE)
 }
 
 // =========================================================================

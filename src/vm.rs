@@ -2499,14 +2499,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    pub fn check_stash_write_allowed(&self, pkg: SymId, key: &str) -> VmResult<()> {
-        if self.restricted_hashes.is_empty()
-            && self.readonly_hash_keys.is_empty()
-            && self.readonly_ids.is_empty()
-            && self.tied_hashes.is_empty()
-        {
-            return Ok(());
-        }
+    fn check_stash_write_direct(&self, pkg: SymId, key: &str) -> VmResult<()> {
         if let Some(hid) = self.get_global_hash_opt(pkg, SymId::EMPTY) {
             self.check_hash_write_allowed(hid, key)?;
         }
@@ -2520,6 +2513,76 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
+    pub fn check_stash_ancestors_allowed(&self, pkg: SymId) -> VmResult<()> {
+        if self.restricted_hashes.is_empty()
+            && self.readonly_hash_keys.is_empty()
+            && self.readonly_ids.is_empty()
+            && self.tied_hashes.is_empty()
+        {
+            return Ok(());
+        }
+        if pkg == SymId::MAIN {
+            return Ok(());
+        }
+        let full = self.interner.resolve(pkg).to_owned();
+        let mut cur: &str = &full;
+        while let Some(pos) = cur.rfind("::") {
+            let parent_str = if pos == 0 { "main" } else { &cur[..pos] };
+            let child_part = &cur[pos + 2..];
+            if !child_part.is_empty() {
+                if let Some(parent_sym) = self.interner.get(parent_str) {
+                    let child_key = format!("{}::", child_part);
+                    let child_exists = self
+                        .interner
+                        .get(cur)
+                        .is_some_and(|cs| self.stashes.contains_key(&(cs, SymId::EMPTY)))
+                        || self
+                            .interner
+                            .get(&child_key)
+                            .is_some_and(|cs| self.stashes.contains_key(&(parent_sym, cs)));
+                    if !child_exists {
+                        self.check_stash_write_direct(parent_sym, &child_key)?;
+                    }
+                }
+            }
+            if pos == 0 {
+                break;
+            }
+            cur = &cur[..pos];
+        }
+        if !cur.is_empty() && cur != "main" {
+            let child_key = format!("{}::", cur);
+            let child_exists = self
+                .interner
+                .get(cur)
+                .is_some_and(|cs| self.stashes.contains_key(&(cs, SymId::EMPTY)))
+                || self
+                    .interner
+                    .get(&child_key)
+                    .is_some_and(|cs| self.stashes.contains_key(&(SymId::MAIN, cs)));
+            if !child_exists {
+                self.check_stash_write_direct(SymId::MAIN, &child_key)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn check_stash_write_allowed(&self, pkg: SymId, key: &str) -> VmResult<()> {
+        if self.restricted_hashes.is_empty()
+            && self.readonly_hash_keys.is_empty()
+            && self.readonly_ids.is_empty()
+            && self.tied_hashes.is_empty()
+        {
+            return Ok(());
+        }
+        self.check_stash_ancestors_allowed(pkg)?;
+        self.check_stash_write_direct(pkg, key)
+    }
+
+    #[cold]
+    #[inline(never)]
     pub fn check_stash_new_glob_allowed(&self, pkg: SymId, name: SymId) -> VmResult<()> {
         if self.restricted_hashes.is_empty()
             && self.readonly_hash_keys.is_empty()
@@ -2528,11 +2591,12 @@ impl Vm {
         {
             return Ok(());
         }
+        self.check_stash_ancestors_allowed(pkg)?;
         if name == SymId::EMPTY || self.stashes.contains_key(&(pkg, name)) {
             return Ok(());
         }
         let ks = self.interner.resolve(name).to_owned();
-        self.check_stash_write_allowed(pkg, &ks)
+        self.check_stash_write_direct(pkg, &ks)
     }
 
     #[cold]
@@ -5002,7 +5066,8 @@ impl Vm {
                 }
             }
             for &(spkg, sname, fid, _, sline) in &compiled.named_subs {
-                self.check_stash_new_glob_allowed(spkg, sname)?;
+                let sks = self.interner.resolve(sname).to_owned();
+                self.check_stash_write_allowed(spkg, &sks)?;
                 if fid == u32::MAX {
                     self.declare_perl_sub_stub(spkg, sname);
                 } else {
@@ -5014,10 +5079,12 @@ impl Vm {
                     for (gpkg, gname) in compiled.mentioned_globals {
                         if gpkg != SymId::MAIN {
                             if gname == SymId::EMPTY {
+                                self.check_stash_ancestors_allowed(gpkg)?;
                                 self.get_or_create_glob(gpkg, gname);
                             } else {
                                 let s = self.interner.resolve(gname);
                                 if !s.is_empty() && !s.starts_with("__perlrs_") {
+                                    self.check_stash_new_glob_allowed(gpkg, gname)?;
                                     self.get_or_create_glob(gpkg, gname);
                                 }
                             }
@@ -5026,6 +5093,7 @@ impl Vm {
                 } else {
                     for (gpkg, gname) in compiled.mentioned_globals {
                         if gpkg != SymId::MAIN && gname == SymId::EMPTY {
+                            self.check_stash_ancestors_allowed(gpkg)?;
                             self.get_or_create_glob(gpkg, gname);
                         }
                     }
@@ -5074,7 +5142,8 @@ impl Vm {
         let named_subs = compiled.named_subs;
         for &(spkg, sname, fid, bidx, sline) in &named_subs {
             if bidx == 0 {
-                self.check_stash_new_glob_allowed(spkg, sname)?;
+                let sks = self.interner.resolve(sname).to_owned();
+                self.check_stash_write_allowed(spkg, &sks)?;
                 if fid == u32::MAX {
                     self.declare_perl_sub_stub(spkg, sname);
                 } else {
@@ -5274,7 +5343,8 @@ impl Vm {
                         }
                         for &(spkg, sname, fid, bidx, sline) in &named_subs {
                             if bidx == i + 1 {
-                                self.check_stash_new_glob_allowed(spkg, sname)?;
+                                let sks = self.interner.resolve(sname).to_owned();
+                                self.check_stash_write_allowed(spkg, &sks)?;
                                 if fid == u32::MAX {
                                     self.declare_perl_sub_stub(spkg, sname);
                                 } else {
@@ -5315,7 +5385,8 @@ impl Vm {
         }
         for &(spkg, sname, fid, bidx, sline) in &named_subs {
             if bidx > num_begins {
-                self.check_stash_new_glob_allowed(spkg, sname)?;
+                let sks = self.interner.resolve(sname).to_owned();
+                self.check_stash_write_allowed(spkg, &sks)?;
                 if fid == u32::MAX {
                     self.declare_perl_sub_stub(spkg, sname);
                 } else {
@@ -5347,7 +5418,11 @@ impl Vm {
             for (gpkg, gname) in compiled.mentioned_globals {
                 if gpkg != SymId::MAIN {
                     let s = self.interner.resolve(gname);
-                    if gname == SymId::EMPTY || (!s.is_empty() && !s.starts_with("__perlrs_")) {
+                    if gname == SymId::EMPTY {
+                        self.check_stash_ancestors_allowed(gpkg)?;
+                        self.get_or_create_glob(gpkg, gname);
+                    } else if !s.is_empty() && !s.starts_with("__perlrs_") {
+                        self.check_stash_new_glob_allowed(gpkg, gname)?;
                         self.get_or_create_glob(gpkg, gname);
                     }
                 }
@@ -5366,6 +5441,7 @@ impl Vm {
         } else {
             for (gpkg, gname) in compiled.mentioned_globals {
                 if gpkg != SymId::MAIN && gname == SymId::EMPTY {
+                    self.check_stash_ancestors_allowed(gpkg)?;
                     self.get_or_create_glob(gpkg, gname);
                 }
             }
@@ -6405,7 +6481,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    pub fn exec_select1(&mut self, arg: Option<Value>) -> Value {
+    pub fn exec_select1(&mut self, arg: Option<Value>) -> VmResult<Value> {
         let prev_ret = self.selected_fh_ret;
         let out = match prev_ret {
             None => self.heap.alloc_str_slice("main::STDOUT"),
@@ -6455,6 +6531,10 @@ impl Vm {
                             } else {
                                 (self.current_package(), self.interner.intern(&s))
                             };
+                            if let Err(e) = self.check_stash_new_glob_allowed(pkg, sym) {
+                                self.heap.release(out);
+                                return Err(e);
+                            }
                             let gid = self.get_or_create_glob(pkg, sym);
                             if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
                                 if g.io.is_none() {
@@ -6488,6 +6568,10 @@ impl Vm {
                     } else {
                         (self.current_package(), self.interner.intern(&s))
                     };
+                    if let Err(e) = self.check_stash_new_glob_allowed(pkg, sym) {
+                        self.heap.release(out);
+                        return Err(e);
+                    }
                     let gid = self.get_or_create_glob(pkg, sym);
                     self.heap.retain_id(gid);
                     Some(Value::from_heap(gid))
@@ -6519,7 +6603,7 @@ impl Vm {
             }
             self.selected_fh_ret = new_ret;
         }
-        out
+        Ok(out)
     }
 
     pub fn get_std_io(&self, name: SymId) -> Option<GcId> {
@@ -14618,8 +14702,14 @@ impl Vm {
                     }
                 } else {
                     let v = match sigil {
-                        GlobalSigil::Array => Value::from_heap(self.get_global_array(pkg, name)),
-                        GlobalSigil::Hash => Value::from_heap(self.get_global_hash(pkg, name)),
+                        GlobalSigil::Array => {
+                            self.check_stash_new_glob_allowed(pkg, name)?;
+                            Value::from_heap(self.get_global_array(pkg, name))
+                        }
+                        GlobalSigil::Hash => {
+                            self.check_stash_new_glob_allowed(pkg, name)?;
+                            Value::from_heap(self.get_global_hash(pkg, name))
+                        }
                         GlobalSigil::Code => {
                             if let Some(bad_ty) = self.get_stash_bad_ref_cold(pkg, name) {
                                 return Err(self.err_at(&format!(
@@ -14653,6 +14743,7 @@ impl Vm {
                             if pkg == SymId::MAIN && name == SymId::OS_ERR {
                                 let _ = self.get_global_hash(SymId::MAIN, SymId::OS_ERR);
                             }
+                            self.check_stash_new_glob_allowed(pkg, name)?;
                             Value::from_heap(self.get_or_create_glob(pkg, name))
                         }
                         GlobalSigil::Scalar => unreachable!(),
@@ -14708,6 +14799,7 @@ impl Vm {
                             self.set_reg_owned(base, dst, Value::from_heap(tmp_aid));
                             return Ok(());
                         }
+                        self.check_stash_new_glob_allowed(pkg, name)?;
                         let aid = self.get_global_array(pkg, name);
                         if !(pkg == SymId::MAIN
                             && (matches!(name, SymId::MINUS | SymId::PLUS)
@@ -14718,6 +14810,7 @@ impl Vm {
                         aid
                     }
                     GlobalSigil::Hash => {
+                        self.check_stash_new_glob_allowed(pkg, name)?;
                         let hid = self.get_global_hash(pkg, name);
                         self.record_container_ic4(sigil, pkg, name, hid);
                         hid
@@ -14733,6 +14826,7 @@ impl Vm {
                         if pkg == SymId::CORE {
                             let _ = self.maybe_autovivify_core_sub(pkg, name);
                         }
+                        self.check_stash_new_glob_allowed(pkg, name)?;
                         let gid = self.get_or_create_glob(pkg, name);
                         let existing_cv = match self.heap.get(gid) {
                             Some(HeapObj::Glob(g)) => g.code,
@@ -14769,12 +14863,14 @@ impl Vm {
                         if pkg == SymId::MAIN && name == SymId::OS_ERR {
                             let _ = self.get_global_hash(SymId::MAIN, SymId::OS_ERR);
                         }
+                        self.check_stash_new_glob_allowed(pkg, name)?;
                         self.get_or_create_glob(pkg, name)
                     }
                 };
                 self.set_reg(base, dst, Value::from_heap(id));
             }
             Op::SaveLocalGlobal { sigil, pkg, name } => {
+                self.check_stash_new_glob_allowed(pkg, name)?;
                 match sigil {
                     GlobalSigil::Scalar => {
                         if pkg == SymId::MAIN && name == SymId::INPUT_LINE_NO {
@@ -14836,6 +14932,8 @@ impl Vm {
                         }
                     }
                     GlobalSigil::Glob => {
+                        let ks = self.interner.resolve(name).to_owned();
+                        self.check_stash_write_allowed(pkg, &ks)?;
                         for e in &mut self.container_ic4 { e.1 = SymId::EMPTY; }
                         for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
                         let fresh_gid = self.heap.alloc(HeapObj::Glob(Box::new(GlobObj {
@@ -18961,6 +19059,7 @@ impl Vm {
                             let next_op = self.subs[fid].ops.get(ip).copied();
                             if let Some(Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg, name, src }) = next_op {
                                 if src == item_dst {
+                                    self.check_stash_new_glob_allowed(pkg, name)?;
                                     let unwrapped = self.deref_lvalue_owned(it)?;
                                     self.set_reg_owned(base, item_dst, unwrapped);
                                     let gid = self.get_or_create_glob(pkg, name);
@@ -23957,6 +24056,7 @@ impl Vm {
                 2 => GlobalSigil::Array,
                 _ => GlobalSigil::Hash,
             };
+            self.check_stash_new_glob_allowed(pkg, name)?;
             match gsig {
                 GlobalSigil::Scalar => {
                     for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
@@ -24012,6 +24112,8 @@ impl Vm {
             if let Some(id) = tv.as_ref_target(&self.heap).or_else(|| tv.as_heap()) {
                 if let Some(HeapObj::Glob(g)) = self.heap.get(id) {
                     let (pkg, name) = (g.package, g.name);
+                    let ks = self.interner.resolve(name).to_owned();
+                    self.check_stash_write_allowed(pkg, &ks)?;
                     for e in &mut self.container_ic4 { e.1 = SymId::EMPTY; }
                     for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
                     let fresh_gid = self.heap.alloc(HeapObj::Glob(Box::new(GlobObj {
@@ -24248,14 +24350,23 @@ impl Vm {
         }
         let tv = self.reg_at(base + dst as usize);
         let raw_id = tv.as_ref_target(&self.heap).or_else(|| tv.as_heap());
-        let resolved_id = raw_id.map(|id| {
-            if let Some(HeapObj::Glob(g)) = self.heap.get(id) {
-                let (gp, gn) = (g.package, g.name);
-                self.get_global_array(gp, gn)
-            } else {
-                id
+        let resolved_id = match raw_id {
+            Some(id) => {
+                if let Some(HeapObj::Glob(g)) = self.heap.get(id) {
+                    let (gp, gn) = (g.package, g.name);
+                    if let Err(e) = self.check_stash_new_glob_allowed(gp, gn) {
+                        for ov in items {
+                            self.heap.release(ov);
+                        }
+                        return Err(e);
+                    }
+                    Some(self.get_global_array(gp, gn))
+                } else {
+                    Some(id)
+                }
             }
-        });
+            None => None,
+        };
         if let Some(id) = resolved_id {
             if self.is_readonly(id)
                 || self.is_readonly_match_array(id)
@@ -24393,14 +24504,23 @@ impl Vm {
         }
         let tv = self.reg_at(base + dst as usize);
         let raw_id = tv.as_ref_target(&self.heap).or_else(|| tv.as_heap());
-        let resolved_id = raw_id.map(|id| {
-            if let Some(HeapObj::Glob(g)) = self.heap.get(id) {
-                let (gp, gn) = (g.package, g.name);
-                self.get_global_hash(gp, gn)
-            } else {
-                id
+        let resolved_id = match raw_id {
+            Some(id) => {
+                if let Some(HeapObj::Glob(g)) = self.heap.get(id) {
+                    let (gp, gn) = (g.package, g.name);
+                    if let Err(e) = self.check_stash_new_glob_allowed(gp, gn) {
+                        for ov in items {
+                            self.heap.release(ov);
+                        }
+                        return Err(e);
+                    }
+                    Some(self.get_global_hash(gp, gn))
+                } else {
+                    Some(id)
+                }
             }
-        });
+            None => None,
+        };
         if let Some(id) = resolved_id {
             if self.is_named_capture_hash(id) {
                 for v in items {
@@ -25449,11 +25569,13 @@ impl Vm {
                     } else if gpkg == SymId::CORE || next_is_defined {
                         Value::UNDEF
                     } else {
+                        self.check_stash_new_glob_allowed(gpkg, gsym)?;
                         self.declare_perl_sub_stub(gpkg, gsym);
                         self.find_sub_in_pkg(gpkg, gsym).unwrap_or(Value::UNDEF)
                     }
                 }
                 GlobalSigil::Glob => {
+                    self.check_stash_new_glob_allowed(gpkg, gsym)?;
                     self.materialized_gvs.insert((gpkg, gsym));
                     Value::from_heap(self.get_or_create_glob(gpkg, gsym))
                 }
@@ -30780,6 +30902,12 @@ impl Vm {
                 } else {
                     (cur_pkg, self.interner.intern(&normalized))
                 };
+                if let Err(e) = self.check_stash_new_glob_allowed(gpkg, gsym) {
+                    if let Some(ov) = ov_opt {
+                        self.heap.release(ov);
+                    }
+                    return Err(e);
+                }
                 Some(if sigil == GlobalSigil::Array {
                     self.get_global_array(gpkg, gsym)
                 } else {
@@ -32444,7 +32572,7 @@ impl Vm {
         };
         let mut args = std::mem::take(&mut self.list_buf);
         if bid == BuiltinId::Select && args.is_empty() {
-            let out = self.exec_select1(None);
+            let out = self.exec_select1(None)?;
             for a in args.drain(..) {
                 if a.is_heap() {
                     self.heap.release(a);
@@ -35147,6 +35275,12 @@ impl Vm {
                             _ => crate::ast::VarSigil::Hash,
                         };
                         let gid_opt = if let Some((gpkg, gsym)) = d.global_alias {
+                            if let Err(e) = self.check_stash_new_glob_allowed(gpkg, gsym) {
+                                for gid in env_upvals {
+                                    self.heap.release_id(gid);
+                                }
+                                return Err(e);
+                            }
                             Some(match d.sigil {
                                 0 => self.ensure_global_scalar_cell(gpkg, gsym),
                                 1 => self.get_global_array(gpkg, gsym),
