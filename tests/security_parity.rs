@@ -6117,3 +6117,241 @@ print "G123=", join('', @flags),
         );
     }
 }
+
+#[test]
+fn final_closure_v7_r1_env_startup_alias_tied_fcntl_formline_chomp_chop_nomethod_g121_g124_to_g126() {
+    // G121 (P0): *ENV aliasing / undef / delete BEFORE any prior builtin touches %ENV!
+    // Deliberately ZERO prelude before *ENV mutation so orig_env_id startup init is exercised.
+    for (label, code) in [
+        ("alias_hashref_system_cold", r#"my %c = (PATH => '/usr/bin:/bin'); *ENV = \%c; system('echo BYPASSED');"#),
+        ("alias_hashref_qx_cold", r#"my %c = (PATH => '/usr/bin:/bin'); *ENV = \%c; my $x = `echo BYPASSED`; print $x;"#),
+        ("local_alias_hashref_system_cold", r#"my %c = (PATH => '/usr/bin:/bin'); local *ENV = \%c; system('echo BYPASSED');"#),
+        ("local_glob_env_system_cold", r#"local *ENV; system('echo BYPASSED');"#),
+        ("local_glob_env_qx_cold", r#"local *ENV; my $x = `echo BYPASSED`; print $x;"#),
+        ("undef_glob_env_system_cold", r#"undef *ENV; system('echo BYPASSED');"#),
+        ("undef_glob_env_qx_cold", r#"undef *ENV; my $x = `echo BYPASSED`; print $x;"#),
+        ("delete_main_env_system_cold", r#"delete $main::{ENV}; system('echo BYPASSED');"#),
+        ("delete_main_env_qx_cold", r#"delete $main::{ENV}; my $x = `echo BYPASSED`; print $x;"#),
+        ("after_local_env_alias_cold", r#"{ local %ENV = (PATH => '/usr/bin:/bin'); } my %c = (PATH => '/usr/bin:/bin'); *ENV = \%c; system('echo BYPASSED');"#),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G121-cold[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(
+            run.stderr.contains("%ENV is aliased") || run.stderr.contains("Insecure $ENV"),
+            "G121-cold[{label}] err={}",
+            run.stderr
+        );
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    let ov_pre = r#"
+        use Scalar::Util qw(tainted refaddr);
+        my $t0 = substr($ENV{PATH} // '', 0, 0);
+        {
+            package OvS;
+            our %M;
+            use overload '""' => sub { $M{Scalar::Util::refaddr($_[0])} }, fallback => 1;
+            sub new { my ($c, $v) = @_; my $s = bless {}, $c; $M{Scalar::Util::refaddr($s)} = $v; $s }
+        }
+        {
+            package OvN;
+            our %M;
+            use overload '0+' => sub { $M{Scalar::Util::refaddr($_[0])} }, fallback => 1;
+            sub new { my ($c, $v) = @_; my $s = bless {}, $c; $M{Scalar::Util::refaddr($s)} = $v; $s }
+        }
+        {
+            package OvNoM;
+            our %M;
+            use overload nomethod => sub { $M{Scalar::Util::refaddr($_[0])} };
+            sub new { my ($c, $v) = @_; my $s = bless {}, $c; $M{Scalar::Util::refaddr($s)} = $v; $s }
+        }
+        {
+            package TS;
+            sub TIESCALAR { my ($c, $v) = @_; bless \$v, $c }
+            sub FETCH { ${$_[0]} }
+            sub STORE { ${$_[0]} = $_[1] }
+        }
+        {
+            package TH;
+            sub TIEHASH { my ($c, $v) = @_; bless { v => $v }, $c }
+            sub FETCH { $_[0]->{v} }
+            sub STORE { $_[0]->{v} = $_[2] }
+        }
+        {
+            package TA;
+            sub TIEARRAY { my ($c, $v) = @_; bless [$v], $c }
+            sub FETCH { $_[0]->[0] }
+            sub STORE { $_[0]->[0] = $_[2] }
+            sub FETCHSIZE { 1 }
+        }
+    "#;
+
+    // G124 (P0): fcntl & ioctl 3rd-arg tied scalar/hash/array/lvalue-sub FETCH & -T enforcement.
+    for (label, expect_err, code) in [
+        (
+            "fcntl_tied_scalar",
+            "Insecure dependency in fcntl",
+            format!(r#"{ov_pre} use Fcntl qw(F_SETFL O_NONBLOCK); open(my $fh,'<','/dev/null'); tie my $v, 'TS', O_NONBLOCK() . $t0; fcntl($fh, F_SETFL, $v); print "BYPASSED";"#),
+        ),
+        (
+            "ioctl_tied_scalar",
+            "Insecure dependency in ioctl",
+            format!(r#"{ov_pre} open(my $fh,'<','/dev/null'); tie my $v, 'TS', '0' . $t0; ioctl($fh, 0x541B, $v); print "BYPASSED";"#),
+        ),
+        (
+            "fcntl_tied_hash",
+            "Insecure dependency in fcntl",
+            format!(r#"{ov_pre} use Fcntl qw(F_SETFL O_NONBLOCK); open(my $fh,'<','/dev/null'); tie my %h, 'TH', O_NONBLOCK() . $t0; fcntl($fh, F_SETFL, $h{{k}}); print "BYPASSED";"#),
+        ),
+        (
+            "ioctl_tied_hash",
+            "Insecure dependency in ioctl",
+            format!(r#"{ov_pre} open(my $fh,'<','/dev/null'); tie my %h, 'TH', '0' . $t0; ioctl($fh, 0x541B, $h{{k}}); print "BYPASSED";"#),
+        ),
+        (
+            "fcntl_tied_array",
+            "Insecure dependency in fcntl",
+            format!(r#"{ov_pre} use Fcntl qw(F_SETFL O_NONBLOCK); open(my $fh,'<','/dev/null'); tie my @a, 'TA', O_NONBLOCK() . $t0; fcntl($fh, F_SETFL, $a[0]); print "BYPASSED";"#),
+        ),
+        (
+            "ioctl_tied_array",
+            "Insecure dependency in ioctl",
+            format!(r#"{ov_pre} open(my $fh,'<','/dev/null'); tie my @a, 'TA', '0' . $t0; ioctl($fh, 0x541B, $a[0]); print "BYPASSED";"#),
+        ),
+        (
+            "fcntl_lv_sub_tied",
+            "Insecure dependency in fcntl",
+            format!(r#"{ov_pre} use Fcntl qw(F_SETFL O_NONBLOCK); open(my $fh,'<','/dev/null'); tie my $v, 'TS', O_NONBLOCK() . $t0; sub lv :lvalue {{ $v }} fcntl($fh, F_SETFL, lv()); print "BYPASSED";"#),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G124[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(expect_err), "G124[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G125 (P0): formline fill-field remainder, formline overload format, and chomp/chop overload in-place taint.
+    for (label, code) in [
+        (
+            "formline_fill_rce",
+            format!(r#"{ov_pre} $ENV{{PATH}}='/usr/bin:/bin'; my $x = 'a echo BYPASSED' . $t0; formline('^<', $x); system($x);"#),
+        ),
+        (
+            "chomp_ov_scalar_rce",
+            format!(r#"{ov_pre} $ENV{{PATH}}='/usr/bin:/bin'; my $x = OvS->new("echo BYPASSED\n" . $t0); chomp($x); system($x);"#),
+        ),
+        (
+            "chop_ov_scalar_rce",
+            format!(r#"{ov_pre} $ENV{{PATH}}='/usr/bin:/bin'; my $x = OvS->new("echo BYPASSED!" . $t0); chop($x); system($x);"#),
+        ),
+        (
+            "chomp_ov_array_rce",
+            format!(r#"{ov_pre} $ENV{{PATH}}='/usr/bin:/bin'; my @a = (OvS->new("echo BYPASSED\n" . $t0)); chomp(@a); system($a[0]);"#),
+        ),
+        (
+            "chop_ov_array_rce",
+            format!(r#"{ov_pre} $ENV{{PATH}}='/usr/bin:/bin'; my @a = (OvS->new("echo BYPASSED!" . $t0)); chop(@a); system($a[0]);"#),
+        ),
+        (
+            "chomp_ov_hash_rce",
+            format!(r#"{ov_pre} $ENV{{PATH}}='/usr/bin:/bin'; my %h = (k => OvS->new("echo BYPASSED\n" . $t0)); chomp(%h); system($h{{k}});"#),
+        ),
+        (
+            "chop_ov_hash_rce",
+            format!(r#"{ov_pre} $ENV{{PATH}}='/usr/bin:/bin'; my %h = (k => OvS->new("echo BYPASSED!" . $t0)); chop(%h); system($h{{k}});"#),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G125[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in system"), "G125[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+    {
+        let code = format!(
+            r#"{ov_pre}
+formline(OvS->new('@<<<' . $t0), 'abc');
+my $acc_t = tainted($^A) ? 1 : 0;
+print "ACC_T=$acc_t\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G125 formline ov fmt failed: err={}", run.stderr);
+        assert_eq!(run.stdout, "ACC_T=1\n");
+    }
+
+    // G126 (P1): nomethod unary overload dispatch + readlink/opendir/split limit overload coercion.
+    for (label, expect_err, code) in [
+        (
+            "nomethod_unlink",
+            "Insecure dependency in unlink",
+            format!(r#"{ov_pre} unlink(OvNoM->new('/nonexistent_g126_xyz' . $t0)); print "BYPASSED";"#),
+        ),
+        (
+            "nomethod_eval",
+            "Insecure dependency in eval",
+            format!(r#"{ov_pre} eval(OvNoM->new('1+1' . $t0)); die $@ if $@; print "BYPASSED";"#),
+        ),
+        (
+            "nomethod_system",
+            "Insecure dependency in system",
+            format!(r#"{ov_pre} $ENV{{PATH}}='/usr/bin:/bin'; system(OvNoM->new('echo BYPASSED' . $t0));"#),
+        ),
+        (
+            "nomethod_open_write",
+            "Insecure dependency in open",
+            format!(r#"{ov_pre} open(my $fh, '>', OvNoM->new('/tmp/perlrs_g126_nomethod.tmp' . $t0)); print "BYPASSED";"#),
+        ),
+        (
+            "nomethod_glob",
+            "Insecure dependency in glob",
+            format!(r#"{ov_pre} my @g = glob(OvNoM->new('/tmp/*' . $t0)); print "BYPASSED";"#),
+        ),
+        (
+            "nomethod_qx",
+            "Insecure dependency in ``",
+            format!(r#"{ov_pre} $ENV{{PATH}}='/usr/bin:/bin'; my $x = readpipe(OvNoM->new('echo BYPASSED' . $t0)); print $x;"#),
+        ),
+        (
+            "nomethod_inc_require",
+            "Insecure dependency in require",
+            format!(r#"{ov_pre} unshift @INC, OvNoM->new('/tmp' . $t0); require NonExistentG126Mod; print "BYPASSED";"#),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G126[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(expect_err), "G126[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+    {
+        let code = format!(
+            r#"{ov_pre}
+my $sp = sprintf('%s', OvNoM->new('hello' . $t0));
+my $sp_t = tainted($sp) ? 1 : 0;
+my $rl = readlink(OvS->new('/etc' . $t0));
+my $rl_def = defined($rl) ? 1 : 0;
+my $rl_t = (defined($rl) && tainted($rl)) ? 1 : 0;
+my $od = opendir(my $dh, OvS->new('/tmp' . $t0)) ? 1 : 0;
+closedir($dh) if $od;
+my @sp_lim = split(/,/, 'a,b,c', OvN->new(2 . $t0));
+my $sp_lim_t = tainted($sp_lim[0]) ? 1 : 0;
+print "sp=$sp/$sp_t rl=$rl_def/$rl_t od=$od lim=", scalar(@sp_lim), "/$sp_lim_t\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G126 builtins failed: err={}", run.stderr);
+        let expected_rl_def = if std::fs::read_link("/etc").is_ok() { "1/1" } else { "0/0" };
+        assert_eq!(run.stdout, format!("sp=hello/1 rl={expected_rl_def} od=1 lim=2/1\n"));
+    }
+}

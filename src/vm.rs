@@ -2541,6 +2541,11 @@ impl Vm {
             if t {
                 self.check_taint_op(what)?;
             }
+        } else if self.find_overload(v, "nomethod").is_some() {
+            let (_, t) = self.overload_to_perl_string_tainted_cold(v)?;
+            if t {
+                self.check_taint_op(what)?;
+            }
         }
         Ok(())
     }
@@ -5174,6 +5179,9 @@ impl Vm {
         if pkg == SymId::MAIN && name == SymId::ENV && !self.env_loaded {
             self.env_loaded = true;
             self.env_hash_id = hid;
+            if self.orig_env_id.is_none() {
+                self.orig_env_id = Some(hid);
+            }
             for (k, v) in self.sysops.env_vars().unwrap_or_default() {
                 let sv = self.heap.alloc_str(v);
                 if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
@@ -6404,6 +6412,11 @@ impl Vm {
                 }
             }
             _ => {}
+        }
+        if let Some(h) = self.find_overload(v, "nomethod") {
+            self.heap.retain(v);
+            let ops_v = self.heap.alloc_str(op.to_owned());
+            return Some(self.call_overload_handler(v, h, vec![v, Value::UNDEF, Value::FALSE, ops_v]));
         }
         None
     }
@@ -19836,6 +19849,9 @@ impl Vm {
         }
         self.taint_env_seeded = true;
         let env_id = self.get_global_hash(SymId::MAIN, SymId::ENV);
+        if self.orig_env_id.is_none() {
+            self.orig_env_id = Some(env_id);
+        }
         let pairs: Vec<(String, Value)> = match self.heap.get(env_id) {
             Some(HeapObj::Hash(m)) => m.entries_vec(),
             _ => Vec::new(),

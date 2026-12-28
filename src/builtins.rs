@@ -814,6 +814,42 @@ fn store_lvalue_arg_maybe_tied(vm: &mut Vm, dst: Value, val: Value) -> VmResult<
     Ok(())
 }
 
+#[inline(never)]
+fn read_lvalue_slot_maybe_tied(vm: &mut Vm, arg: Value) -> VmResult<(Value, bool)> {
+    if let Some(id) = arg.as_heap() {
+        if vm.heap.blessed(id).is_none() {
+            if let Some(HeapObj::Ref(tid)) = vm.heap.get(id) {
+                let tid = *tid;
+                if matches!(
+                    vm.heap.get(tid),
+                    Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+                ) {
+                    return read_lvalue_arg_maybe_tied(vm, Value::from_heap(tid));
+                }
+            }
+        }
+    }
+    read_lvalue_arg_maybe_tied(vm, arg)
+}
+
+#[inline(never)]
+fn write_lvalue_slot_maybe_tied(vm: &mut Vm, dst: Value, val: Value) -> VmResult<()> {
+    if let Some(id) = dst.as_heap() {
+        if vm.heap.blessed(id).is_none() {
+            if let Some(HeapObj::Ref(tid)) = vm.heap.get(id) {
+                let tid = *tid;
+                if matches!(
+                    vm.heap.get(tid),
+                    Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+                ) {
+                    return store_lvalue_arg_maybe_tied(vm, Value::from_heap(tid), val);
+                }
+            }
+        }
+    }
+    store_lvalue_arg_maybe_tied(vm, dst, val)
+}
+
 #[cold]
 #[inline(never)]
 fn infer_uninit_print_arg_name(vm: &Vm, arg_idx: usize) -> Option<String> {
@@ -3652,14 +3688,27 @@ fn call_builtin_rest(
                 .get(1)
                 .copied()
                 .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-            let limit = args.get(2).map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
-            let split_tainted = vm.taint_mode != 0
+            let (limit, limit_tainted) = if let Some(&lv) = args.get(2) {
+                let lt = vm.taint_mode != 0 && vm.is_value_tainted(lv);
+                if !vm.overloads.is_empty() && vm.is_overloaded(lv) {
+                    let (f, ot) = arg_to_f64_tainted(vm, lv)?;
+                    let n = if f.is_finite() { f.trunc() as i64 } else { 0 };
+                    (n, lt || ot)
+                } else {
+                    (lv.to_i64(&vm.heap), lt)
+                }
+            } else {
+                (0, false)
+            };
+            let mut split_tainted = vm.taint_mode != 0
                 && (vm.is_value_tainted(str_val)
                     || pat_val.is_some_and(|p| vm.is_value_tainted(p))
-                    || !vm.overloads.is_empty());
+                    || limit_tainted);
+            let has_ov_arg = !vm.overloads.is_empty()
+                && (vm.is_overloaded(str_val) || pat_val.is_some_and(|p| vm.is_overloaded(p)));
 
             // Zero-intermediate-Vec fast path for `split('', $s)` / `split(//, $s)` and `split(' ', $_)`!
-            if !split_tainted {
+            if !split_tainted && !has_ov_arg {
             if let Some(pv) = pat_val {
                 let is_empty_pat = pv
                     .as_small_str()
@@ -3939,7 +3988,9 @@ fn call_builtin_rest(
             }
 
             let (text, text_ov_tainted) = arg_to_pathname_tainted(vm, str_val)?;
-            let _ = text_ov_tainted;
+            if vm.taint_mode != 0 && text_ov_tainted {
+                split_tainted = true;
+            }
             let (split_max_parts, split_max_str_bytes) = if ctx == Context::List {
                 if vm.heap.max_heap_bytes != 0 {
                     let used = vm
@@ -4191,6 +4242,9 @@ fn call_builtin_rest(
                         }
                     } else {
                         let (ps, ps_tainted) = arg_to_pathname_tainted(vm, pv)?;
+                        if vm.taint_mode != 0 && ps_tainted {
+                            split_tainted = true;
+                        }
                         let prev_dyn_t = vm.last_dyn_regex_tainted;
                         if ps_tainted {
                             vm.last_dyn_regex_tainted = true;
@@ -5956,7 +6010,7 @@ fn call_builtin_rest(
                 return Ok(Value::FALSE);
             }
             check_opendir_handle_conflict(vm, args[0])?;
-            let dir = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (dir, _) = arg_to_pathname_tainted(vm, args[1])?;
             let mut entries = vec![".".to_owned(), "..".to_owned()];
             let rd = match vm.sysops.read_dir(Path::new(&dir)) {
                 Ok(r) => r,
@@ -6862,13 +6916,11 @@ fn call_builtin_ext(
             }
         }
         BuiltinId::Readlink => {
-            let path = if let Some(a) = args.first() {
-                a.to_perl_string(&vm.heap, &vm.interner).into_owned()
-            } else {
-                vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE)
-                    .to_perl_string(&vm.heap, &vm.interner)
-                    .into_owned()
-            };
+            let path_v = args
+                .first()
+                .copied()
+                .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+            let (path, _) = arg_to_pathname_tainted(vm, path_v)?;
             match vm.sysops.read_link(Path::new(&path)) {
                 Ok(target) => {
                     let sv = vm.heap.alloc_str(target.to_string_lossy().into_owned());
@@ -10536,8 +10588,7 @@ fn pop_perl_char_cold(s: &mut String) -> Option<String> {
 #[inline(never)]
 fn chomp_one_slot_cold(vm: &mut Vm, slot: Value, irs: &str, any_tainted: &mut bool) -> VmResult<i64> {
     let (inner, owned) = read_lvalue_arg_maybe_tied(vm, slot)?;
-    let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(inner);
-    *any_tainted |= was_tainted;
+    let mut was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(inner);
     let mut was_utf8 = crate::stdlib::is_utf8_flagged(vm, inner);
     let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(inner) {
         if let Some(res) = vm.call_unary_overload(inner, "\"\"") {
@@ -10550,6 +10601,7 @@ fn chomp_one_slot_cold(vm: &mut Vm, slot: Value, irs: &str, any_tainted: &mut bo
                     return Err(e);
                 }
             };
+            was_tainted |= vm.taint_mode != 0 && vm.is_value_tainted(rv);
             was_utf8 = crate::stdlib::is_utf8_flagged(vm, rv);
             let out = rv.to_perl_string(&vm.heap, &vm.interner).into_owned();
             vm.heap.release(rv);
@@ -10560,6 +10612,7 @@ fn chomp_one_slot_cold(vm: &mut Vm, slot: Value, irs: &str, any_tainted: &mut bo
     } else {
         inner.to_perl_string(&vm.heap, &vm.interner).into_owned()
     };
+    *any_tainted |= was_tainted;
     if owned {
         vm.heap.release(inner);
     }
@@ -10603,13 +10656,13 @@ fn chomp_array_cold(vm: &mut Vm, id: GcId, irs: &str, any_tainted: &mut bool) ->
             let el = call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[iv], Context::Scalar)
                 .transpose()?
                 .unwrap_or(Value::UNDEF);
-            let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(el) {
-                vm.overload_to_perl_string(el)?
+            let (mut s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(el) {
+                vm.overload_to_perl_string_tainted_cold(el)?
             } else {
-                el.to_perl_string(&vm.heap, &vm.interner).into_owned()
+                (el.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
             };
             let was_utf8 = crate::stdlib::is_utf8_flagged(vm, el);
-            let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(el);
+            let was_tainted = (vm.taint_mode != 0 && vm.is_value_tainted(el)) || ov_tainted;
             *any_tainted |= was_tainted;
             vm.heap.release(el);
             let r = chomp_string_in_place(&mut s, irs);
@@ -10648,13 +10701,13 @@ fn chomp_array_cold(vm: &mut Vm, id: GcId, irs: &str, any_tainted: &mut bool) ->
             }
         }
         let was_utf8 = crate::stdlib::is_utf8_flagged(vm, el);
-        let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(el);
-        *any_tainted |= was_tainted;
-        let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(el) {
-            vm.overload_to_perl_string(el)?
+        let (mut s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(el) {
+            vm.overload_to_perl_string_tainted_cold(el)?
         } else {
-            el.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            (el.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
         };
+        let was_tainted = (vm.taint_mode != 0 && vm.is_value_tainted(el)) || ov_tainted;
+        *any_tainted |= was_tainted;
         let r = chomp_string_in_place(&mut s, irs);
         if r > 0 {
             total += r;
@@ -10708,13 +10761,13 @@ fn chomp_hash_cold(vm: &mut Vm, id: GcId, irs: &str, any_tainted: &mut bool) -> 
                 .transpose()?
                 .unwrap_or(Value::UNDEF);
             let was_utf8 = crate::stdlib::is_utf8_flagged(vm, val);
-            let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(val);
-            *any_tainted |= was_tainted;
-            let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(val) {
-                vm.overload_to_perl_string(val)?
+            let (mut s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(val) {
+                vm.overload_to_perl_string_tainted_cold(val)?
             } else {
-                val.to_perl_string(&vm.heap, &vm.interner).into_owned()
+                (val.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
             };
+            let was_tainted = (vm.taint_mode != 0 && vm.is_value_tainted(val)) || ov_tainted;
+            *any_tainted |= was_tainted;
             vm.heap.release(val);
             let r = chomp_string_in_place(&mut s, irs);
             if r > 0 {
@@ -10755,13 +10808,13 @@ fn chomp_hash_cold(vm: &mut Vm, id: GcId, irs: &str, any_tainted: &mut bool) -> 
             }
         }
         let was_utf8 = crate::stdlib::is_utf8_flagged(vm, v);
-        let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(v);
-        *any_tainted |= was_tainted;
-        let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-            vm.overload_to_perl_string(v)?
+        let (mut s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+            vm.overload_to_perl_string_tainted_cold(v)?
         } else {
-            v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            (v.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
         };
+        let was_tainted = (vm.taint_mode != 0 && vm.is_value_tainted(v)) || ov_tainted;
+        *any_tainted |= was_tainted;
         let r = chomp_string_in_place(&mut s, irs);
         if r > 0 {
             total += r;
@@ -10807,12 +10860,22 @@ fn builtin_chomp_impl(vm: &mut Vm, args: &[Value], irs: &str, any_tainted: &mut 
             return chomp_one_slot_cold(vm, Value::from_heap(cid), irs, any_tainted);
         }
         let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
-        *any_tainted |= vm.taint_mode != 0 && vm.is_value_tainted(u);
-        let mut s = u.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let (mut s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(u) {
+            vm.overload_to_perl_string_tainted_cold(u)?
+        } else {
+            (u.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
+        };
+        let was_tainted = (vm.taint_mode != 0 && vm.is_value_tainted(u)) || ov_tainted;
+        *any_tainted |= was_tainted;
         let r = chomp_string_in_place(&mut s, irs);
         if r > 0 {
             total += r;
-            let nv = vm.heap.alloc_str(s);
+            let mut nv = vm.heap.alloc_str(s);
+            if was_tainted {
+                let tv = vm.taint_value(nv);
+                vm.heap.release(nv);
+                nv = tv;
+            }
             vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, nv);
             vm.heap.release(nv);
         }
@@ -10878,7 +10941,7 @@ fn chop_one_slot_cold(vm: &mut Vm, slot: Value, last_ch: &mut String, last_taint
         _ => false,
     });
     let (inner, owned) = read_lvalue_arg_maybe_tied(vm, slot)?;
-    let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(inner);
+    let mut was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(inner);
     let mut was_utf8 = crate::stdlib::is_utf8_flagged(vm, inner);
     let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(inner) {
         if let Some(res) = vm.call_unary_overload(inner, "\"\"") {
@@ -10891,6 +10954,7 @@ fn chop_one_slot_cold(vm: &mut Vm, slot: Value, last_ch: &mut String, last_taint
                     return Err(e);
                 }
             };
+            was_tainted |= vm.taint_mode != 0 && vm.is_value_tainted(rv);
             was_utf8 = crate::stdlib::is_utf8_flagged(vm, rv);
             let out = rv.to_perl_string(&vm.heap, &vm.interner).into_owned();
             vm.heap.release(rv);
@@ -10927,7 +10991,12 @@ fn chop_one_slot_cold(vm: &mut Vm, slot: Value, last_ch: &mut String, last_taint
         last_ch.clear();
         *last_tainted |= was_tainted;
         if is_tied {
-            let nv = vm.heap.alloc_str(String::new());
+            let mut nv = vm.heap.alloc_str(String::new());
+            if was_tainted {
+                let tv = vm.taint_value(nv);
+                vm.heap.release(nv);
+                nv = tv;
+            }
             let wres = vm.write_lvalue_target(slot, nv);
             vm.heap.release(nv);
             wres?;
@@ -10954,12 +11023,12 @@ fn chop_array_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &m
                 .transpose()?
                 .unwrap_or(Value::UNDEF);
             let was_utf8 = crate::stdlib::is_utf8_flagged(vm, el);
-            let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(el);
-            let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(el) {
-                vm.overload_to_perl_string(el)?
+            let (mut s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(el) {
+                vm.overload_to_perl_string_tainted_cold(el)?
             } else {
-                el.to_perl_string(&vm.heap, &vm.interner).into_owned()
+                (el.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
             };
+            let was_tainted = (vm.taint_mode != 0 && vm.is_value_tainted(el)) || ov_tainted;
             vm.heap.release(el);
             if let Some(c) = pop_perl_char_cold(&mut s) {
                 *last_ch = c;
@@ -10999,12 +11068,12 @@ fn chop_array_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &m
             }
         }
         let was_utf8 = crate::stdlib::is_utf8_flagged(vm, el);
-        let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(el);
-        let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(el) {
-            vm.overload_to_perl_string(el)?
+        let (mut s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(el) {
+            vm.overload_to_perl_string_tainted_cold(el)?
         } else {
-            el.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            (el.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
         };
+        let was_tainted = (vm.taint_mode != 0 && vm.is_value_tainted(el)) || ov_tainted;
         if let Some(c) = pop_perl_char_cold(&mut s) {
             *last_ch = c;
             *last_tainted |= was_tainted;
@@ -11059,12 +11128,12 @@ fn chop_hash_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &mu
                 .transpose()?
                 .unwrap_or(Value::UNDEF);
             let was_utf8 = crate::stdlib::is_utf8_flagged(vm, val);
-            let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(val);
-            let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(val) {
-                vm.overload_to_perl_string(val)?
+            let (mut s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(val) {
+                vm.overload_to_perl_string_tainted_cold(val)?
             } else {
-                val.to_perl_string(&vm.heap, &vm.interner).into_owned()
+                (val.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
             };
+            let was_tainted = (vm.taint_mode != 0 && vm.is_value_tainted(val)) || ov_tainted;
             vm.heap.release(val);
             if let Some(c) = pop_perl_char_cold(&mut s) {
                 *last_ch = c;
@@ -11107,12 +11176,12 @@ fn chop_hash_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &mu
             }
         }
         let was_utf8 = crate::stdlib::is_utf8_flagged(vm, v);
-        let was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(v);
-        let mut s = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-            vm.overload_to_perl_string(v)?
+        let (mut s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+            vm.overload_to_perl_string_tainted_cold(v)?
         } else {
-            v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            (v.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
         };
+        let was_tainted = (vm.taint_mode != 0 && vm.is_value_tainted(v)) || ov_tainted;
         if let Some(c) = pop_perl_char_cold(&mut s) {
             *last_ch = c;
             *last_tainted |= was_tainted;
@@ -11163,11 +11232,20 @@ fn builtin_chop_impl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             chop_one_slot_cold(vm, Value::from_heap(cid), &mut last_ch, &mut last_tainted)?;
         } else {
             let u = vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
-            last_tainted = vm.taint_mode != 0 && vm.is_value_tainted(u);
-            let mut s = u.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (mut s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(u) {
+                vm.overload_to_perl_string_tainted_cold(u)?
+            } else {
+                (u.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
+            };
+            last_tainted = (vm.taint_mode != 0 && vm.is_value_tainted(u)) || ov_tainted;
             if let Some(c) = pop_perl_char_cold(&mut s) {
                 last_ch = c;
-                let nv = vm.heap.alloc_str(s);
+                let mut nv = vm.heap.alloc_str(s);
+                if last_tainted {
+                    let tv = vm.taint_value(nv);
+                    vm.heap.release(nv);
+                    nv = tv;
+                }
                 vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, nv);
                 vm.heap.release(nv);
             }
@@ -18061,67 +18139,74 @@ fn builtin_ioctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             };
         }
-        let cur = read_lvalue_slot(vm, arg2);
-        if vm.taint_mode != 0 && vm.is_tainted(cur) {
-            vm.check_taint_op("dependency in ioctl")?;
-        }
-        if !vm.overloads.is_empty() && vm.is_overloaded(cur)
-            && vm.find_overload(cur, "\"\"").is_none()
-            && vm.find_overload(cur, "0+").is_some()
-        {
-            let (f, t) = arg_to_f64_tainted(vm, cur)?;
-            if vm.taint_mode != 0 && t {
+        let (cur, cur_owned) = read_lvalue_slot_maybe_tied(vm, arg2)?;
+        let res = (|| -> VmResult<Value> {
+            if vm.taint_mode != 0 && vm.is_value_tainted(cur) {
                 vm.check_taint_op("dependency in ioctl")?;
             }
-            let iv = if f.is_finite() { f.trunc() as i64 as usize } else { 0 };
-            return match vm.sysops.ioctl(fd, req, IoctlArg::Int(iv)) {
-                Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
-                Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+            if !vm.overloads.is_empty()
+                && vm.is_overloaded(cur)
+                && vm.find_overload(cur, "\"\"").is_none()
+                && vm.find_overload(cur, "0+").is_some()
+            {
+                let (f, t) = arg_to_f64_tainted(vm, cur)?;
+                if vm.taint_mode != 0 && t {
+                    vm.check_taint_op("dependency in ioctl")?;
+                }
+                let iv = if f.is_finite() { f.trunc() as i64 as usize } else { 0 };
+                return match vm.sysops.ioctl(fd, req, IoctlArg::Int(iv)) {
+                    Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                    Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                    Err(e) => {
+                        set_os_errno(vm, e.errno());
+                        Ok(Value::UNDEF)
+                    }
+                };
+            }
+            if !cur.is_heap() && !cur.is_small_str() && !cur.is_undef() {
+                let iv = cur.to_i64(&vm.heap) as usize;
+                return match vm.sysops.ioctl(fd, req, IoctlArg::Int(iv)) {
+                    Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                    Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                    Err(e) => {
+                        set_os_errno(vm, e.errno());
+                        Ok(Value::UNDEF)
+                    }
+                };
+            }
+            let (cur_s, cur_t) = arg_to_pathname_tainted(vm, cur)?;
+            if vm.taint_mode != 0 && cur_t {
+                vm.check_taint_op("dependency in ioctl")?;
+            }
+            let mut raw = perl_str_to_raw_bytes(&cur_s, false);
+            let orig_len = raw.len();
+            if raw.len() < 256 {
+                raw.resize(256, 0);
+            }
+            match vm.sysops.ioctl(fd, req, IoctlArg::Buf(&mut raw)) {
+                Ok(rc) => {
+                    let keep_len = if orig_len > 0 { orig_len } else { raw.len() };
+                    raw.truncate(keep_len);
+                    let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&raw));
+                    let wres = write_lvalue_slot_maybe_tied(vm, arg2, nv);
+                    vm.heap.release(nv);
+                    wres?;
+                    if rc == 0 {
+                        Ok(vm.heap.alloc_str("0 but true".to_owned()))
+                    } else {
+                        Ok(Value::from_i64(rc as i64, &mut vm.heap))
+                    }
+                }
                 Err(e) => {
                     set_os_errno(vm, e.errno());
                     Ok(Value::UNDEF)
                 }
-            };
-        }
-        if !cur.is_heap() && !cur.is_small_str() && !cur.is_undef() {
-            let iv = cur.to_i64(&vm.heap) as usize;
-            return match vm.sysops.ioctl(fd, req, IoctlArg::Int(iv)) {
-                Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
-                Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
-                Err(e) => {
-                    set_os_errno(vm, e.errno());
-                    Ok(Value::UNDEF)
-                }
-            };
-        }
-        let (cur_s, cur_t) = arg_to_pathname_tainted(vm, cur)?;
-        if vm.taint_mode != 0 && cur_t {
-            vm.check_taint_op("dependency in ioctl")?;
-        }
-        let mut raw = perl_str_to_raw_bytes(&cur_s, false);
-        let orig_len = raw.len();
-        if raw.len() < 256 {
-            raw.resize(256, 0);
-        }
-        return match vm.sysops.ioctl(fd, req, IoctlArg::Buf(&mut raw)) {
-            Ok(rc) => {
-                let keep_len = if orig_len > 0 { orig_len } else { raw.len() };
-                raw.truncate(keep_len);
-                let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&raw));
-                let wres = write_lvalue_slot(vm, arg2, nv);
-                vm.heap.release(nv);
-                wres?;
-                if rc == 0 {
-                    Ok(vm.heap.alloc_str("0 but true".to_owned()))
-                } else {
-                    Ok(Value::from_i64(rc as i64, &mut vm.heap))
-                }
             }
-            Err(e) => {
-                set_os_errno(vm, e.errno());
-                Ok(Value::UNDEF)
-            }
-        };
+        })();
+        if cur_owned {
+            vm.heap.release(cur);
+        }
+        return res;
     }
     match vm.sysops.ioctl(fd, req, IoctlArg::Int(0)) {
         Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
@@ -18604,11 +18689,13 @@ fn builtin_msgrcv(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 
 #[cold]
 #[inline(never)]
-fn formline_fetch_field(vm: &mut Vm, arg_v: Option<Value>) -> VmResult<(String, bool, bool)> {
+fn formline_fetch_field(vm: &mut Vm, arg_v: Option<Value>) -> VmResult<(String, bool, bool, bool)> {
     let Some(v) = arg_v else {
-        return Ok((String::new(), false, false));
+        return Ok((String::new(), false, false, false));
     };
+    let mut is_tainted = vm.taint_mode != 0 && vm.is_value_tainted(v);
     let (eff, owned) = read_lvalue_arg_maybe_tied(vm, v)?;
+    is_tainted |= vm.taint_mode != 0 && vm.is_value_tainted(eff);
     let is_def = eff.is_defined(&vm.heap);
     let mut is_u = crate::stdlib::is_utf8_flagged(vm, eff);
     let s = if !vm.overloads.is_empty() && vm.is_overloaded(eff) {
@@ -18622,6 +18709,7 @@ fn formline_fetch_field(vm: &mut Vm, arg_v: Option<Value>) -> VmResult<(String, 
                     return Err(e);
                 }
             };
+            is_tainted |= vm.taint_mode != 0 && vm.is_value_tainted(rv);
             is_u = crate::stdlib::is_utf8_flagged(vm, rv);
             let out = rv.to_perl_string(&vm.heap, &vm.interner).into_owned();
             vm.heap.release(rv);
@@ -18635,12 +18723,18 @@ fn formline_fetch_field(vm: &mut Vm, arg_v: Option<Value>) -> VmResult<(String, 
     if owned {
         vm.heap.release(eff);
     }
-    Ok((s, is_u, is_def))
+    Ok((s, is_u, is_def, is_tainted))
 }
 
 #[cold]
 #[inline(never)]
-fn formline_store_field(vm: &mut Vm, arg_v: Option<Value>, new_s: String, is_utf8: bool) -> VmResult<()> {
+fn formline_store_field(
+    vm: &mut Vm,
+    arg_v: Option<Value>,
+    new_s: String,
+    is_utf8: bool,
+    is_tainted: bool,
+) -> VmResult<()> {
     let Some(v) = arg_v else {
         return Ok(());
     };
@@ -18649,7 +18743,7 @@ fn formline_store_field(vm: &mut Vm, arg_v: Option<Value>, new_s: String, is_utf
             return Err(vm.err_at("Modification of a read-only value attempted"));
         }
     }
-    let nv = if is_utf8 || new_s.chars().any(|c| (c as u32) > 0xFF) {
+    let mut nv = if is_utf8 || new_s.chars().any(|c| (c as u32) > 0xFF) {
         let sid = vm.heap.alloc(HeapObj::Str(new_s));
         let val = Value::from_heap(sid);
         crate::stdlib::mark_utf8_str_val(vm, val);
@@ -18657,6 +18751,11 @@ fn formline_store_field(vm: &mut Vm, arg_v: Option<Value>, new_s: String, is_utf
     } else {
         vm.heap.alloc_str(new_s)
     };
+    if is_tainted && vm.taint_mode != 0 {
+        let tv = vm.taint_value(nv);
+        vm.heap.release(nv);
+        nv = tv;
+    }
     let res = store_lvalue_arg_maybe_tied(vm, v, nv);
     vm.heap.release(nv);
     res
@@ -18808,8 +18907,9 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         .to_perl_string(&vm.heap, &vm.interner)
         .len();
     let in_bytes = is_cur_bytes_mode(vm);
-    let any_tainted = vm.taint_mode != 0 && args.iter().any(|&a| vm.is_value_tainted(a));
-    let (mut pic, mut pic_is_utf8, _) = formline_fetch_field(vm, Some(pic_v))?;
+    let mut any_tainted = vm.taint_mode != 0 && args.iter().any(|&a| vm.is_value_tainted(a));
+    let (mut pic, mut pic_is_utf8, _, pic_tainted) = formline_fetch_field(vm, Some(pic_v))?;
+    any_tainted |= pic_tainted;
     if in_bytes && (pic_is_utf8 || pic.chars().any(|c| (c as u32) > 0xFF)) {
         pic = raw_bytes_to_perl_str(pic.as_bytes());
         pic_is_utf8 = false;
@@ -18869,8 +18969,9 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     let next = chars.get(i + 1).copied();
                     if next == Some('*') {
                         let arg_v = val_args.get(val_idx).copied();
-                        let (mut val_s, v_u8, _) = formline_fetch_field(vm, arg_v)?;
+                        let (mut val_s, v_u8, _, v_tainted) = formline_fetch_field(vm, arg_v)?;
                         any_utf8 |= v_u8;
+                        any_tainted |= v_tainted;
                         if is_fill {
                             any_fill_field = true;
                             if !val_s.is_empty() {
@@ -18888,7 +18989,7 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                                     piece.len(),
                                 )?;
                                 rendered.push_str(piece);
-                                if let Err(e) = formline_store_field(vm, arg_v, rem, v_u8) {
+                                if let Err(e) = formline_store_field(vm, arg_v, rem, v_u8, v_tainted) {
                                     check_formline_budget(vm, acc_prev_len, out.len(), 0, rendered.len())?;
                                     out.push_str(&rendered);
                                     flush_formline_acc(vm, &out, any_utf8, any_tainted)?;
@@ -18938,8 +19039,9 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         }
                         let field_pic: String = chars[start..i].iter().collect();
                         let arg_v = val_args.get(val_idx).copied();
-                        let (raw_val, v_u8, is_def) = formline_fetch_field(vm, arg_v)?;
+                        let (raw_val, v_u8, is_def, v_tainted) = formline_fetch_field(vm, arg_v)?;
                         any_utf8 |= v_u8;
+                        any_tainted |= v_tainted;
                         val_idx += 1;
                         if is_fill && (!is_def || raw_val.is_empty()) {
                             check_formline_budget(
@@ -18996,8 +19098,9 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         total_width,
                     )?;
                     let arg_v = val_args.get(val_idx).copied();
-                    let (mut val_s, v_u8, _) = formline_fetch_field(vm, arg_v)?;
+                    let (mut val_s, v_u8, _, v_tainted) = formline_fetch_field(vm, arg_v)?;
                     any_utf8 |= v_u8;
+                    any_tainted |= v_tainted;
                     let mut pending_fill_store: Option<String> = None;
                     let (raw_val, overflowed) = if is_fill {
                         any_fill_field = true;
@@ -19118,7 +19221,7 @@ fn builtin_formline(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     };
                     min_no_nl_len = rendered.len().saturating_sub(right_pad);
                     if let Some(new_fill) = pending_fill_store {
-                        if let Err(e) = formline_store_field(vm, arg_v, new_fill, v_u8) {
+                        if let Err(e) = formline_store_field(vm, arg_v, new_fill, v_u8, v_tainted) {
                             check_formline_budget(vm, acc_prev_len, out.len(), 0, rendered.len())?;
                             out.push_str(&rendered);
                             flush_formline_acc(vm, &out, any_utf8, any_tainted)?;
@@ -20158,70 +20261,77 @@ fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         return Ok(Value::UNDEF);
     };
     if let Some(&arg2) = args.get(2) {
-        let cur = read_lvalue_slot(vm, arg2);
-        if vm.taint_mode != 0 && vm.is_tainted(cur) {
-            vm.check_taint_op("dependency in fcntl")?;
-        }
-        if !vm.overloads.is_empty() && vm.is_overloaded(cur)
-            && vm.find_overload(cur, "\"\"").is_none()
-            && vm.find_overload(cur, "0+").is_some()
-        {
-            let (f, t) = arg_to_f64_tainted(vm, cur)?;
-            if vm.taint_mode != 0 && t {
+        let (cur, cur_owned) = read_lvalue_slot_maybe_tied(vm, arg2)?;
+        let res = (|| -> VmResult<Value> {
+            if vm.taint_mode != 0 && vm.is_value_tainted(cur) {
                 vm.check_taint_op("dependency in fcntl")?;
             }
-            let iv = if f.is_finite() { f.trunc() as i64 as usize } else { 0 };
-            return match vm.sysops.fcntl_int(fd, cmd, iv) {
-                Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
-                Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+            if !vm.overloads.is_empty()
+                && vm.is_overloaded(cur)
+                && vm.find_overload(cur, "\"\"").is_none()
+                && vm.find_overload(cur, "0+").is_some()
+            {
+                let (f, t) = arg_to_f64_tainted(vm, cur)?;
+                if vm.taint_mode != 0 && t {
+                    vm.check_taint_op("dependency in fcntl")?;
+                }
+                let iv = if f.is_finite() { f.trunc() as i64 as usize } else { 0 };
+                return match vm.sysops.fcntl_int(fd, cmd, iv) {
+                    Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                    Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                    Err(e) => {
+                        set_os_errno(vm, e.errno());
+                        Ok(Value::UNDEF)
+                    }
+                };
+            }
+            if (!arg2.is_heap() && !arg2.is_small_str() && !arg2.is_undef())
+                || (!cur.is_heap() && !cur.is_small_str() && !cur.is_undef())
+            {
+                let iv = cur.to_i64(&vm.heap) as usize;
+                return match vm.sysops.fcntl_int(fd, cmd, iv) {
+                    Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                    Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                    Err(e) => {
+                        set_os_errno(vm, e.errno());
+                        Ok(Value::UNDEF)
+                    }
+                };
+            }
+            let (cur_s, cur_t) = arg_to_pathname_tainted(vm, cur)?;
+            if vm.taint_mode != 0 && cur_t {
+                vm.check_taint_op("dependency in fcntl")?;
+            }
+            let mut raw = perl_str_to_raw_bytes(&cur_s, false);
+            let orig_len = raw.len();
+            if raw.len() < 128 {
+                raw.resize(128, 0);
+            }
+            match vm.sysops.fcntl_buf(fd, cmd, &mut raw) {
+                Ok(rc) => {
+                    if orig_len > 0 {
+                        raw.truncate(orig_len);
+                    }
+                    let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&raw));
+                    let wres = write_lvalue_slot_maybe_tied(vm, arg2, nv);
+                    vm.heap.release(nv);
+                    wres?;
+                    if rc == 0 {
+                        Ok(vm.heap.alloc_str("0 but true".to_owned()))
+                    } else {
+                        Ok(Value::from_i64(rc as i64, &mut vm.heap))
+                    }
+                }
                 Err(e) => {
                     set_os_errno(vm, e.errno());
                     Ok(Value::UNDEF)
                 }
-            };
-        }
-        if (!arg2.is_heap() && !arg2.is_small_str() && !arg2.is_undef())
-            || (!cur.is_heap() && !cur.is_small_str() && !cur.is_undef())
-        {
-            let iv = cur.to_i64(&vm.heap) as usize;
-            return match vm.sysops.fcntl_int(fd, cmd, iv) {
-                Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
-                Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
-                Err(e) => {
-                    set_os_errno(vm, e.errno());
-                    Ok(Value::UNDEF)
-                }
-            };
-        }
-        let (cur_s, cur_t) = arg_to_pathname_tainted(vm, cur)?;
-        if vm.taint_mode != 0 && cur_t {
-            vm.check_taint_op("dependency in fcntl")?;
-        }
-        let mut raw = perl_str_to_raw_bytes(&cur_s, false);
-        let orig_len = raw.len();
-        if raw.len() < 128 {
-            raw.resize(128, 0);
-        }
-        return match vm.sysops.fcntl_buf(fd, cmd, &mut raw) {
-            Ok(rc) => {
-                if orig_len > 0 {
-                    raw.truncate(orig_len);
-                }
-                let nv = vm.heap.alloc_str(raw_bytes_to_perl_str(&raw));
-                let wres = write_lvalue_slot(vm, arg2, nv);
-                vm.heap.release(nv);
-                wres?;
-                if rc == 0 {
-                    Ok(vm.heap.alloc_str("0 but true".to_owned()))
-                } else {
-                    Ok(Value::from_i64(rc as i64, &mut vm.heap))
-                }
             }
-            Err(e) => {
-                set_os_errno(vm, e.errno());
-                Ok(Value::UNDEF)
-            }
-        };
+        })();
+        if cur_owned {
+            vm.heap.release(cur);
+        }
+        return res;
     }
     match vm.sysops.fcntl_int(fd, cmd, 0) {
         Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
