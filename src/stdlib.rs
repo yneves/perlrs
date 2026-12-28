@@ -6407,15 +6407,20 @@ fn val_bytes_for_bytes_pragma(vm: &mut Vm, v: Value) -> VmResult<Vec<u8>> {
 
 #[inline(never)]
 fn bytes_length(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let v = args
-        .first()
-        .copied()
-        .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-    if !v.is_defined(&vm.heap) {
-        return Ok(Value::UNDEF);
+    let (v, owned) = if let Some(&a) = args.first() {
+        (a, false)
+    } else {
+        vm.get_underscore_maybe_tied()?
+    };
+    let res = if !v.is_defined(&vm.heap) {
+        Ok(Value::UNDEF)
+    } else {
+        val_bytes_for_bytes_pragma(vm, v).map(|b| Value::from_i48_unchecked(b.len() as i64))
+    };
+    if owned {
+        vm.heap.release(v);
     }
-    let len = val_bytes_for_bytes_pragma(vm, v)?.len() as i64;
-    Ok(Value::from_i48_unchecked(len))
+    res
 }
 
 #[inline(never)]
@@ -6465,25 +6470,37 @@ fn bytes_substr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 }
 
 fn bytes_chr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let v = args
-        .first()
-        .copied()
-        .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-    let code = stdlib_val_to_i64(vm, v)?;
-    let b = (code & 0xFF) as u8;
-    Ok(vm.heap.alloc_str((b as char).to_string()))
+    let (v, owned) = if let Some(&a) = args.first() {
+        (a, false)
+    } else {
+        vm.get_underscore_maybe_tied()?
+    };
+    let res = stdlib_val_to_i64(vm, v).map(|code| {
+        let b = (code & 0xFF) as u8;
+        vm.heap.alloc_str((b as char).to_string())
+    });
+    if owned {
+        vm.heap.release(v);
+    }
+    res
 }
 
 fn bytes_ord(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let v = args
-        .first()
-        .copied()
-        .unwrap_or_else(|| vm.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
-    if !v.is_defined(&vm.heap) {
-        return Ok(Value::UNDEF);
+    let (v, owned) = if let Some(&a) = args.first() {
+        (a, false)
+    } else {
+        vm.get_underscore_maybe_tied()?
+    };
+    let res = if !v.is_defined(&vm.heap) {
+        Ok(Value::UNDEF)
+    } else {
+        val_bytes_for_bytes_pragma(vm, v)
+            .map(|raw| Value::from_i48_unchecked(raw.first().copied().unwrap_or(0) as i64))
+    };
+    if owned {
+        vm.heap.release(v);
     }
-    let raw = val_bytes_for_bytes_pragma(vm, v)?;
-    Ok(Value::from_i48_unchecked(raw.first().copied().unwrap_or(0) as i64))
+    res
 }
 
 #[inline(never)]
@@ -13751,6 +13768,15 @@ struct ThreadClonePacket {
     open_out_layer: Option<String>,
     taint_latch: bool,
     taint_env_seeded: bool,
+    env_hash_id: GcId,
+    orig_env_id: Option<GcId>,
+    tainted_exec: bool,
+    last_captures_tainted: bool,
+    last_dyn_regex_tainted: bool,
+    taint_table_ids: Vec<GcId>,
+    taint_table_bits: Vec<u64>,
+    re_eval_trusted_qrs: Vec<(GcId, u32)>,
+    has_re_eval_trusted_qrs: bool,
     format_ids: HashSet<(GcId, u32)>,
     elem_ref_cells: HashMap<(GcId, u32, u64), (GcId, u32)>,
     sub_proto_cache: HashMap<(SymId, SymId), String>,
@@ -14144,6 +14170,15 @@ fn snapshot_vm_for_thread(
         open_out_layer: vm.open_out_layer.clone(),
         taint_latch: vm.taint_latch,
         taint_env_seeded: vm.taint_env_seeded,
+        env_hash_id: vm.env_hash_id,
+        orig_env_id: vm.orig_env_id,
+        tainted_exec: vm.tainted_exec,
+        last_captures_tainted: vm.last_captures_tainted,
+        last_dyn_regex_tainted: vm.last_dyn_regex_tainted,
+        taint_table_ids: vm.taint_table.tainted_ids.iter().copied().collect(),
+        taint_table_bits: vm.taint_table.tainted_bits.iter().copied().collect(),
+        re_eval_trusted_qrs: vm.re_eval_trusted_qrs.borrow().iter().copied().collect(),
+        has_re_eval_trusted_qrs: vm.has_re_eval_trusted_qrs.get(),
         format_ids: vm.format_ids.iter().copied().collect(),
         elem_ref_cells: vm.elem_ref_cells.iter().map(|(&k, &v)| (k, v)).collect(),
         sub_proto_cache: vm.sub_proto_cache.iter().map(|(&k, v)| (k, v.clone())).collect(),
@@ -14254,6 +14289,28 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
     vm.open_out_layer = pkt.open_out_layer;
     vm.taint_latch = pkt.taint_latch;
     vm.taint_env_seeded = pkt.taint_env_seeded;
+    vm.env_hash_id = pkt.env_hash_id;
+    vm.orig_env_id = pkt.orig_env_id;
+    if vm.taint_mode != 0 && vm.orig_env_id.is_none() {
+        let env_id = vm.get_global_hash(SymId::MAIN, SymId::ENV);
+        vm.orig_env_id = Some(env_id);
+    }
+    vm.tainted_exec = pkt.tainted_exec;
+    vm.last_captures_tainted = pkt.last_captures_tainted;
+    vm.last_dyn_regex_tainted = pkt.last_dyn_regex_tainted;
+    for id in pkt.taint_table_ids {
+        vm.taint_table.tainted_ids.insert(id);
+    }
+    for bits in pkt.taint_table_bits {
+        vm.taint_table.tainted_bits.insert(bits);
+    }
+    {
+        let mut qrs = vm.re_eval_trusted_qrs.borrow_mut();
+        for entry in pkt.re_eval_trusted_qrs {
+            qrs.insert(entry);
+        }
+    }
+    vm.has_re_eval_trusted_qrs.set(pkt.has_re_eval_trusted_qrs);
     vm.format_ids = pkt.format_ids.into_iter().collect();
     vm.elem_ref_cells = pkt.elem_ref_cells.into_iter().collect();
     vm.sub_proto_cache = pkt.sub_proto_cache.into_iter().collect();

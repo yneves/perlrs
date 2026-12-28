@@ -2550,6 +2550,24 @@ impl Vm {
         Ok(())
     }
 
+    #[inline]
+    pub fn get_underscore_maybe_tied(&mut self) -> VmResult<(Value, bool)> {
+        if !self.tied_scalars.is_empty() || self.has_lvalue_substr {
+            let cid = self.underscore_cell;
+            let v = self.read_cell_maybe_tied(cid)?;
+            if self.taint_mode != 0 && self.is_value_tainted(v) {
+                self.overload_taint_seen = true;
+            }
+            Ok((v, true))
+        } else {
+            let v = self.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
+            if self.taint_mode != 0 && self.is_value_tainted(v) {
+                self.overload_taint_seen = true;
+            }
+            Ok((v, false))
+        }
+    }
+
     #[inline(never)]
     pub fn require_untainted_str(&mut self, v: Value, what: &str) -> VmResult<String> {
         if !self.overloads.is_empty() && self.is_overloaded(v) {
@@ -7792,7 +7810,10 @@ impl Vm {
                 .any(|&v| self.value_or_nested_tainted(v, &mut seen));
             if direct {
                 true
-            } else if call_args.is_empty() && crate::stdlib::native_reads_implicit_underscore(f) {
+            } else if call_args.is_empty()
+                && self.tied_scalars.is_empty()
+                && crate::stdlib::native_reads_implicit_underscore(f)
+            {
                 let u = self.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE);
                 self.is_tainted(u)
             } else {
@@ -31174,34 +31195,37 @@ impl Vm {
                 }
             }
             let any_arg_tainted = ov_arg_tainted || args.iter().any(|&v| self.is_tainted(v));
-            let implicit_us_tainted = (args.is_empty()
-                && matches!(
-                    bid,
-                    BuiltinId::Int
-                        | BuiltinId::Oct
-                        | BuiltinId::Hex
-                        | BuiltinId::Abs
-                        | BuiltinId::Ord
-                        | BuiltinId::Chr
-                        | BuiltinId::Length
-                        | BuiltinId::Sqrt
-                        | BuiltinId::Sin
-                        | BuiltinId::Cos
-                        | BuiltinId::Exp
-                        | BuiltinId::Log
-                        | BuiltinId::Lc
-                        | BuiltinId::Uc
-                        | BuiltinId::Lcfirst
-                        | BuiltinId::Ucfirst
-                        | BuiltinId::Fc
-                        | BuiltinId::Quotemeta
-                        | BuiltinId::Split
-                        | BuiltinId::Chomp
-                        | BuiltinId::Chop
-                        | BuiltinId::Stat
-                        | BuiltinId::Lstat
-                )
-                || (bid == BuiltinId::Split && args.len() < 2))
+            let implicit_us_tainted = self.tied_scalars.is_empty()
+                && (args.is_empty()
+                    && matches!(
+                        bid,
+                        BuiltinId::Int
+                            | BuiltinId::Oct
+                            | BuiltinId::Hex
+                            | BuiltinId::Abs
+                            | BuiltinId::Ord
+                            | BuiltinId::Chr
+                            | BuiltinId::Length
+                            | BuiltinId::Sqrt
+                            | BuiltinId::Sin
+                            | BuiltinId::Cos
+                            | BuiltinId::Exp
+                            | BuiltinId::Log
+                            | BuiltinId::Lc
+                            | BuiltinId::Uc
+                            | BuiltinId::Lcfirst
+                            | BuiltinId::Ucfirst
+                            | BuiltinId::Fc
+                            | BuiltinId::Quotemeta
+                            | BuiltinId::Reverse
+                            | BuiltinId::Split
+                            | BuiltinId::Chomp
+                            | BuiltinId::Chop
+                            | BuiltinId::Stat
+                            | BuiltinId::Lstat
+                    )
+                    || (bid == BuiltinId::Split && args.len() < 2)
+                    || (bid == BuiltinId::Unpack && args.len() < 2))
                 && self.is_tainted(self.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
             let input_tainted = any_arg_tainted || implicit_us_tainted;
             if bid == BuiltinId::Join && input_tainted {

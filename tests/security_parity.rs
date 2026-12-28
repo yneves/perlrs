@@ -6355,3 +6355,188 @@ print "sp=$sp/$sp_t rl=$rl_def/$rl_t od=$od lim=", scalar(@sp_lim), "/$sp_lim_t\
         assert_eq!(run.stdout, format!("sp=hello/1 rl={expected_rl_def} od=1 lim=2/1\n"));
     }
 }
+
+#[test]
+fn final_closure_v7_r2_threads_env_alias_tied_underscore_and_evalbytes_g127_g128() {
+    // G127 (P0): ThreadClonePacket preserves orig_env_id, env_hash_id, taint_table, tainted_exec,
+    // and re_eval_trusted_qrs so threads->create() workers enforce *ENV aliasing/undef/delete
+    // and %ENV->sysops synchronization under -T identically to the main thread.
+    for (label, code) in [
+        (
+            "thread_alias_system",
+            r#"use threads; threads->create(sub { my %c = (PATH => '/usr/bin:/bin'); *ENV = \%c; system('echo BYPASSED'); })->join;"#,
+        ),
+        (
+            "thread_undef_system",
+            r#"use threads; threads->create(sub { undef *ENV; system('echo BYPASSED'); })->join;"#,
+        ),
+        (
+            "thread_delete_main_env_system",
+            r#"use threads; threads->create(sub { delete $main::{ENV}; system('echo BYPASSED'); })->join;"#,
+        ),
+        (
+            "thread_local_alias_system",
+            r#"use threads; threads->create(sub { my %c = (PATH => '/usr/bin:/bin'); local *ENV = \%c; system('echo BYPASSED'); })->join;"#,
+        ),
+        (
+            "thread_local_glob_system",
+            r#"use threads; threads->create(sub { local *ENV; system('echo BYPASSED'); })->join;"#,
+        ),
+        (
+            "thread_alias_qx",
+            r#"use threads; threads->create(sub { my %c = (PATH => '/usr/bin:/bin'); *ENV = \%c; my $o = `echo BYPASSED`; print $o; })->join;"#,
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert!(
+            !run.stdout.contains("BYPASSED"),
+            "G127[{label}] bypassed -T inside thread: out={} err={}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("%ENV is aliased") || run.stderr.contains("Insecure $ENV{PATH}"),
+            "G127[{label}] expected %ENV alias/taint diagnostic, got rc={} err={}",
+            run.exit_code,
+            run.stderr
+        );
+    }
+    // Verify %ENV->sysops sync and $^X taint preservation inside threads.
+    {
+        let code = r#"
+use threads;
+use Scalar::Util qw(tainted);
+my $r = threads->create(sub {
+    $ENV{PATH} = '/usr/bin:/bin';
+    $ENV{PERLRS_G127_SYNC} = 'ok_sync';
+    my $xt = tainted($^X) ? 1 : 0;
+    my $ev = `sh -c 'printf %s "\$PERLRS_G127_SYNC"'`;
+    return "$xt:$ev";
+})->join;
+print "THR=$r\n";
+"#;
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G127 thread sync failed: err={}", run.stderr);
+        assert_eq!(run.stdout, "THR=1:ok_sync\n");
+    }
+
+    // G128 (P0): Zero-arg / implicit-$_ builtins invoke tied $_ FETCH (exactly once) and enforce -T,
+    // plus CORE::evalbytes enforces -T on explicit, overloaded, and tied-$_ arguments.
+    let pre = r#"
+use Scalar::Util qw(tainted refaddr);
+my $t0 = substr($ENV{PATH} // '', 0, 0);
+{
+    package TS128;
+    our $FETCHES = 0;
+    sub TIESCALAR { my ($c, $v) = @_; bless \$v, $c }
+    sub FETCH { $FETCHES++; ${$_[0]} }
+    sub STORE { ${$_[0]} = $_[1] }
+}
+{
+    package OvS128;
+    our %M;
+    use overload q{""} => sub { $M{Scalar::Util::refaddr($_[0])} }, fallback => 1;
+    sub new { my ($c, $v) = @_; my $s = bless {}, $c; $M{Scalar::Util::refaddr($s)} = $v; $s }
+}
+"#;
+    for (label, expect_err, code) in [
+        (
+            "tied_us_unlink",
+            "Insecure dependency in unlink",
+            format!(r#"{pre} $_ = '/nonexistent_g128_safe'; tie $_, 'TS128', '/nonexistent_g128_t' . $t0; unlink; print "BYPASSED";"#),
+        ),
+        (
+            "tied_us_rmdir",
+            "Insecure dependency in rmdir",
+            format!(r#"{pre} $_ = '/nonexistent_g128_safe'; tie $_, 'TS128', '/nonexistent_g128_t' . $t0; rmdir; print "BYPASSED";"#),
+        ),
+        (
+            "tied_us_mkdir",
+            "Insecure dependency in mkdir",
+            format!(r#"{pre} $_ = '/nonexistent_g128_safe'; tie $_, 'TS128', '/nonexistent_g128_t' . $t0; mkdir; print "BYPASSED";"#),
+        ),
+        (
+            "tied_us_chroot",
+            "Insecure dependency in chroot",
+            format!(r#"{pre} $_ = '/nonexistent_g128_safe'; tie $_, 'TS128', '/nonexistent_g128_t' . $t0; chroot; print "BYPASSED";"#),
+        ),
+        (
+            "tied_us_glob",
+            "Insecure dependency in glob",
+            format!(r#"{pre} $_ = '/tmp/*'; tie $_, 'TS128', '/tmp/*' . $t0; my @g = glob; print "BYPASSED";"#),
+        ),
+        (
+            "tied_us_readpipe",
+            "Insecure dependency in ``",
+            format!(r#"{pre} $ENV{{PATH}}='/usr/bin:/bin'; $_ = 'echo SAFE'; tie $_, 'TS128', 'echo BYPASSED' . $t0; my $o = readpipe; print $o;"#),
+        ),
+        (
+            "tied_us_evalbytes",
+            "Insecure dependency in eval",
+            format!(r#"{pre} $_ = '1+1'; tie $_, 'TS128', 'print "BYPASSED"' . $t0; CORE::evalbytes();"#),
+        ),
+        (
+            "explicit_evalbytes_tainted",
+            "Insecure dependency in eval",
+            format!(r#"{pre} CORE::evalbytes('print "BYPASSED"' . $t0);"#),
+        ),
+        (
+            "explicit_evalbytes_ov",
+            "Insecure dependency in eval",
+            format!(r#"{pre} CORE::evalbytes(OvS128->new('print "BYPASSED"' . $t0));"#),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G128[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(expect_err), "G128[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // Derived taint + FETCH-once semantics across implicit-$_ builtins when $_ is tied.
+    {
+        let code = format!(
+            r#"{pre}
+$_ = 'CLEAN';
+tie $_, 'TS128', 'Ab,Cd' . $t0;
+$TS128::FETCHES = 0;
+my $a_lc = lc; my $f1 = $TS128::FETCHES;
+my $a_uc = uc;
+my $a_rev = reverse;
+my $a_len = length;
+my $a_qm = quotemeta;
+my @a_sp = split(/,/);
+my $a_up = unpack('A5');
+my $a_ord = ord;
+use bytes;
+my $b_len = bytes::length();
+my $b_ord = bytes::ord();
+no bytes;
+my @ok = (
+    $f1 == 1 ? 1 : 0,
+    ($a_lc eq 'ab,cd' && tainted($a_lc)) ? 1 : 0,
+    ($a_uc eq 'AB,CD' && tainted($a_uc)) ? 1 : 0,
+    ($a_rev eq 'dC,bA' && tainted($a_rev)) ? 1 : 0,
+    ($a_len == 5 && tainted($a_len)) ? 1 : 0,
+    ($a_qm eq 'Ab\\,Cd' && tainted($a_qm)) ? 1 : 0,
+    (scalar(@a_sp) == 2 && $a_sp[0] eq 'Ab' && tainted($a_sp[0]) && tainted($a_sp[1])) ? 1 : 0,
+    ($a_up eq 'Ab,Cd' && tainted($a_up)) ? 1 : 0,
+    ($a_ord == 65 && tainted($a_ord)) ? 1 : 0,
+    ($b_len == 5 && tainted($b_len)) ? 1 : 0,
+    ($b_ord == 65 && tainted($b_ord)) ? 1 : 0,
+);
+print "G128_DERIVED=", join(',', @ok), "\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G128 derived failed: err={}", run.stderr);
+        assert_eq!(run.stdout, "G128_DERIVED=1,1,1,1,1,1,1,1,1,1,1\n");
+    }
+}
