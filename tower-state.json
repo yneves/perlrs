@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T14:37:10.174Z",
-  "seq": 815,
-  "clearances": [
-    {
-      "id": "clr-855ab0150c36",
-      "flightId": "v8-r4-bonus",
-      "flightName": "v8-r4-bonus",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T14:37:10.174Z",
-      "initialAcquiredAtMs": 1798468630174,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T14:42:10.174Z",
-      "expiresAtMs": 1798468930174,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T14:37:47.695Z",
+  "seq": 816,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
