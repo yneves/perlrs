@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T02:25:54.957Z",
-  "seq": 573,
-  "clearances": [
-    {
-      "id": "clr-4b175d2666b9",
-      "flightId": "v3-r4-stdlib-qmark",
-      "flightName": "v3-r4-stdlib-qmark",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/stdlib.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T02:25:54.957Z",
-      "initialAcquiredAtMs": 1798424754957,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T02:30:54.957Z",
-      "expiresAtMs": 1798425054957,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T02:26:23.402Z",
+  "seq": 574,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
