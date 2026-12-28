@@ -1,31 +1,28 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T15:22:18.043Z",
-  "seq": 827,
+  "updatedAt": "2026-12-28T15:27:55.579Z",
+  "seq": 828,
   "clearances": [
     {
-      "id": "clr-276b840a6edd",
-      "flightId": "fix-v8-r5-g154-g158",
-      "flightName": "fix-v8-r5-g154-g158",
+      "id": "clr-6537499778e9",
+      "flightId": "fix-v8-r5-binop-lockval",
+      "flightName": "fix-v8-r5-binop-lockval",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
       "zones": [
-        "src/builtins.rs",
         "src/compiler.rs",
         "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
         "tests/security_parity.rs"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-28T15:22:18.043Z",
-      "initialAcquiredAtMs": 1798471338043,
+      "acquiredAt": "2026-12-28T15:27:55.579Z",
+      "initialAcquiredAtMs": 1798471675579,
       "renewCount": 0,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T15:27:18.043Z",
-      "expiresAtMs": 1798471638043,
+      "expiresAt": "2026-12-28T15:32:55.579Z",
+      "expiresAtMs": 1798471975579,
       "missionId": null
     }
   ],
