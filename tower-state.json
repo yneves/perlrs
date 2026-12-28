@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T02:26:23.402Z",
-  "seq": 574,
-  "clearances": [],
+  "updatedAt": "2026-12-28T02:26:41.003Z",
+  "seq": 575,
+  "clearances": [
+    {
+      "id": "clr-34986b4b8333",
+      "flightId": "v3-r4-subdepth-cap",
+      "flightName": "v3-r4-subdepth-cap",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/parser.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-28T02:26:41.003Z",
+      "initialAcquiredAtMs": 1798424801003,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-28T02:31:41.003Z",
+      "expiresAtMs": 1798425101003,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
