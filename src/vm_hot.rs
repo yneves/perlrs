@@ -220,6 +220,11 @@ impl VmHotExt for Vm {
                 let next_call_lvalue = self.next_call_lvalue;
                 let has_deleted_bindings = self.has_deleted_call_bindings();
                 let has_qr_interp_closures = self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty());
+                let mut extra_vm_bytes = if max_heap_bytes != 0 {
+                    self.extra_vm_bytes()
+                } else {
+                    0
+                };
                 let frames = &mut self.frames;
                 let regs_all = &mut self.regs;
                 let mut regs = &mut regs_all[frames[fidx].base_reg..];
@@ -247,36 +252,6 @@ impl VmHotExt for Vm {
                 let sysops = self.sysops.as_ref();
                 let max_arr_len = self.budget.max_arr_len;
                 let max_str_bytes = self.budget.max_str_bytes;
-                let extra_vm_bytes = if max_heap_bytes != 0 {
-                    let deleted_slots_bytes = if !self.deleted_array_slots.is_empty() {
-                        self.deleted_array_slots
-                            .values()
-                            .map(|s| s.capacity().saturating_mul(std::mem::size_of::<usize>() * 2))
-                            .fold(0usize, usize::saturating_add)
-                    } else {
-                        0
-                    };
-                    deleted_slots_bytes
-                        .saturating_add(self.interner.estimated_bytes())
-                        .saturating_add(self.regex_cache.estimated_bytes())
-                        .saturating_add(self.subs_estimated_bytes)
-                        .saturating_add(self.pack_ptr_table_bytes)
-                        .saturating_add(self.readonly_hash_keys_bytes)
-                        .saturating_add(self.overloads_bytes)
-                        .saturating_add(self.sub_proto_cache_bytes)
-                        .saturating_add(self.glob_iters_bytes)
-                        .saturating_add(self.hash_utf8_keys_bytes)
-                        .saturating_add(self.hint_snapshots_bytes)
-                        .saturating_add(self.once_regex_cache_bytes)
-                        .saturating_add(self.sub_pinned_regexes_bytes)
-                        .saturating_add(
-                            self.local_undo
-                                .capacity()
-                                .saturating_mul(std::mem::size_of::<LocalUndo>()),
-                        )
-                } else {
-                    0
-                };
                 let vm_ext_state = &mut self.vm_ext_state;
                 let mut last_non_jit_back_ip: usize = usize::MAX;
                 let nl_val = SMALL_NL;
@@ -301,6 +276,7 @@ impl VmHotExt for Vm {
                 let has_hash_utf8_keys = self.hash_utf8_keys.as_ref().is_some_and(|m| !m.is_empty());
                 let has_deleted_array_slots = !self.deleted_array_slots.is_empty();
                 let has_named_captures = self.plus_hash_id != GcId(u32::MAX) || self.minus_hash_id != GcId(u32::MAX);
+                let has_dirty_capture_arr = self.caret_capture_dirty;
                 let has_stash_hashes = !self.stash_hashes.is_empty()
                     || has_named_captures
                     || !self.readonly_hash_keys.is_empty()
@@ -831,7 +807,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ArrayGetImm { dst, target, idx } => {
-                            if has_tied_containers || has_overloads || has_lvalue_substr {
+                            if has_tied_containers || has_overloads || has_lvalue_substr || has_dirty_capture_arr {
                                 break Some(cur_op);
                             }
                             let tv = regs[target as usize];
@@ -870,7 +846,7 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::IndexGet { dst, target, key, is_hash: false } => {
-                            if has_tied_containers || has_overloads || has_lvalue_substr {
+                            if has_tied_containers || has_overloads || has_lvalue_substr || has_dirty_capture_arr {
                                 break Some(cur_op);
                             }
                             let tv = regs[target as usize];
@@ -2132,10 +2108,16 @@ impl VmHotExt for Vm {
                                 && !has_malformed_utf8
                                 && !has_named_captures
                                 && !self.named_hashes_populated
+                                && self.capture_arr_id == GcId(u32::MAX)
                                 && (max_heap_bytes == 0 || frames.len() <= 1)
                                 && (local_marks.len() <= match_saved_depth || last_captures.len == 0) =>
                         {
                             if vm_uses_match_vars {
+                                let prev_cap_bytes = if max_heap_bytes != 0 {
+                                    last_captures.estimated_bytes()
+                                } else {
+                                    0
+                                };
                                 let prev_op = if ip >= 2 { Some(ops[ip - 2]) } else { None };
                                 if let Some(res) = try_fast_match_regex_with_vars(
                                     sub,
@@ -2162,6 +2144,25 @@ impl VmHotExt for Vm {
                                     self.capture_arr_id,
                                     bytes_capture_locs,
                                 ) {
+                                    if max_heap_bytes != 0 {
+                                        let new_cap_bytes = last_captures.estimated_bytes();
+                                        extra_vm_bytes = extra_vm_bytes
+                                            .saturating_sub(prev_cap_bytes)
+                                            .saturating_add(new_cap_bytes);
+                                        if heap
+                                            .estimated_heap_bytes()
+                                            .saturating_add(extra_vm_bytes)
+                                            > max_heap_bytes
+                                        {
+                                            if res.is_heap() {
+                                                heap.release(res);
+                                            }
+                                            return Err(
+                                                "Out of memory: heap byte limit exceeded\n"
+                                                    .to_owned(),
+                                            );
+                                        }
+                                    }
                                     let slot = &mut regs[dst as usize];
                                     let old = *slot;
                                     *slot = res;
@@ -2230,6 +2231,11 @@ impl VmHotExt for Vm {
                                             }
                                         }
                                     }
+                                    let prev_cap_bytes = if max_heap_bytes != 0 {
+                                        last_captures.estimated_bytes()
+                                    } else {
+                                        0
+                                    };
                                     let prev_op = if ip >= 2 { Some(ops[ip - 2]) } else { None };
                                     if let Some(res) = fast_match_regex_op(
                                         rx,
@@ -2256,6 +2262,25 @@ impl VmHotExt for Vm {
                                                 local_steps.saturating_add(pos_map.regex_steps_added);
                                             pos_map.regex_steps_added = 0;
                                         }
+                                        if max_heap_bytes != 0 {
+                                            let new_cap_bytes = last_captures.estimated_bytes();
+                                            extra_vm_bytes = extra_vm_bytes
+                                                .saturating_sub(prev_cap_bytes)
+                                                .saturating_add(new_cap_bytes);
+                                            if heap
+                                                .estimated_heap_bytes()
+                                                .saturating_add(extra_vm_bytes)
+                                                > max_heap_bytes
+                                            {
+                                                if res.is_heap() {
+                                                    heap.release(res);
+                                                }
+                                                return Err(
+                                                    "Out of memory: heap byte limit exceeded\n"
+                                                        .to_owned(),
+                                                );
+                                            }
+                                        }
                                         let slot = &mut regs[dst as usize];
                                         let old = *slot;
                                         *slot = res;
@@ -2274,6 +2299,7 @@ impl VmHotExt for Vm {
                                 && !has_malformed_utf8
                                 && !has_named_captures
                                 && !self.named_hashes_populated
+                                && self.capture_arr_id == GcId(u32::MAX)
                                 && (max_heap_bytes == 0 || frames.len() <= 1)
                                 && (local_marks.len() <= match_saved_depth || last_captures.len == 0) =>
                         {
@@ -2302,6 +2328,11 @@ impl VmHotExt for Vm {
                                 }
                                 break Some(cur_op);
                             }
+                            let prev_cap_bytes = if max_heap_bytes != 0 {
+                                last_captures.estimated_bytes()
+                            } else {
+                                0
+                            };
                             let scope_saved = local_marks.len() <= match_saved_depth;
                             let prev_op = if ip >= 2 { Some(ops[ip - 2]) } else { None };
                             if let Some(res) = fast_match_regex_dyn_op(
@@ -2331,6 +2362,24 @@ impl VmHotExt for Vm {
                                     local_steps =
                                         local_steps.saturating_add(pos_map.regex_steps_added);
                                     pos_map.regex_steps_added = 0;
+                                }
+                                if max_heap_bytes != 0 {
+                                    let new_cap_bytes = last_captures.estimated_bytes();
+                                    extra_vm_bytes = extra_vm_bytes
+                                        .saturating_sub(prev_cap_bytes)
+                                        .saturating_add(new_cap_bytes);
+                                    if heap
+                                        .estimated_heap_bytes()
+                                        .saturating_add(extra_vm_bytes)
+                                        > max_heap_bytes
+                                    {
+                                        if res.is_heap() {
+                                            heap.release(res);
+                                        }
+                                        return Err(
+                                            "Out of memory: heap byte limit exceeded\n".to_owned(),
+                                        );
+                                    }
                                 }
                                 let slot = &mut regs[dst as usize];
                                 let old = *slot;
@@ -2850,7 +2899,10 @@ impl VmHotExt for Vm {
                             continue;
                         }
                         Op::ArrayLastIdx { dst, arr }
-                            if !has_overloads && !has_tied_containers && !frames[fidx].expect_lvalue =>
+                            if !has_overloads
+                                && !has_tied_containers
+                                && !has_dirty_capture_arr
+                                && !frames[fidx].expect_lvalue =>
                         {
                             let v = regs[arr as usize];
                             let last = v
@@ -2876,7 +2928,10 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::SliceToList { target, is_hash: false }
-                            if !has_overloads && !has_tied_containers && !has_arg_lvalue_writer =>
+                            if !has_overloads
+                                && !has_tied_containers
+                                && !has_dirty_capture_arr
+                                && !has_arg_lvalue_writer =>
                         {
                             if fast_slice_to_list(heap, regs, list_buf, target) {
                                 continue;
@@ -2951,7 +3006,11 @@ impl VmHotExt for Vm {
                             continue;
                         }
                         Op::ArrayLen { dst, arr } => {
-                            if has_tied_containers || has_overloads || has_stash_hashes {
+                            if has_tied_containers
+                                || has_overloads
+                                || has_stash_hashes
+                                || has_dirty_capture_arr
+                            {
                                 break Some(cur_op);
                             }
                             let v = regs[arr as usize];
@@ -2977,6 +3036,7 @@ impl VmHotExt for Vm {
                             if !has_tied_containers
                                 && !has_tied_scalars
                                 && !has_overloads
+                                && !has_dirty_capture_arr
                                 && fast_array_to_list(heap, regs, list_buf, ops, ip, arr, has_arg_lvalue_writer)
                             {
                                 continue;
@@ -3070,7 +3130,12 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ForeachIter { idx_reg, list_arr, item_dst, end_target } => {
-                            if has_tied_containers || has_overloads || has_deleted_array_slots || has_lvalue_substr {
+                            if has_tied_containers
+                                || has_overloads
+                                || has_deleted_array_slots
+                                || has_lvalue_substr
+                                || has_dirty_capture_arr
+                            {
                                 break Some(cur_op);
                             }
                             if let Some(idx) = regs[idx_reg as usize].as_inline_int() {
@@ -3188,12 +3253,18 @@ impl VmHotExt for Vm {
                                 && !has_overloads
                                 && !has_named_captures
                                 && !self.named_hashes_populated
+                                && self.capture_arr_id == GcId(u32::MAX)
                                 && (max_heap_bytes == 0 || frames.len() <= 1) =>
                         {
                             if let Some(Some(rx)) = sub.regexes.get(rx_idx as usize) {
                                 if rx.capture_names.iter().any(|n| n.is_some()) {
                                     break Some(cur_op);
                                 }
+                                let prev_cap_bytes = if max_heap_bytes != 0 {
+                                    last_captures.estimated_bytes()
+                                } else {
+                                    0
+                                };
                                 let handled = fast_subst_regex_op(
                                     rx,
                                     regs,
@@ -3217,6 +3288,22 @@ impl VmHotExt for Vm {
                                     pos_map.regex_steps_added = 0;
                                 }
                                 if handled {
+                                    if max_heap_bytes != 0 {
+                                        let new_cap_bytes = last_captures.estimated_bytes();
+                                        extra_vm_bytes = extra_vm_bytes
+                                            .saturating_sub(prev_cap_bytes)
+                                            .saturating_add(new_cap_bytes);
+                                        if heap
+                                            .estimated_heap_bytes()
+                                            .saturating_add(extra_vm_bytes)
+                                            > max_heap_bytes
+                                        {
+                                            return Err(
+                                                "Out of memory: heap byte limit exceeded\n"
+                                                    .to_owned(),
+                                            );
+                                        }
+                                    }
                                     continue;
                                 }
                             }
@@ -3643,6 +3730,8 @@ impl VmHotExt for Vm {
                             && self.tied_hashes.is_empty()
                             && self.tied_arrays.is_empty()
                             && self.stash_hashes.is_empty()
+                            && !self.named_hashes_dirty
+                            && !self.caret_capture_dirty
                             && self.hash_utf8_keys.as_ref().is_none_or(|m| m.is_empty())
                             && fast_push_list_flatten_hot(self, base, src, sigil)
                         {
@@ -12481,14 +12570,7 @@ fn try_fast_match_regex_with_vars(
                         };
                         let (ms, me) = (m.start(), m.end());
                         let nc = ncaps.saturating_sub(1);
-                        last_captures.set_len(nc);
-                        for i in 0..nc {
-                            set_capture_in_place(
-                                last_captures,
-                                i,
-                                locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
-                            );
-                        }
+                        last_captures.set_bytes_locs(text, nc, locs);
                         *last_dyn_match_site = None;
                         if let Some(ref mut pm) = *pending_match_vars {
                             if pm.text_val != tv {

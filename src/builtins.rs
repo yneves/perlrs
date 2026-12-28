@@ -4776,6 +4776,9 @@ fn call_builtin_rest(
                         let n = vm.named_capture_keys(id == vm.minus_hash_id).len() as i64;
                         return Ok(Value::from_i48_unchecked(n));
                     }
+                    if id == vm.capture_arr_id && vm.caret_capture_dirty {
+                        return Ok(Value::from_i48_unchecked(vm.caret_capture_len() as i64));
+                    }
                     if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
                         if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
                             return res;
@@ -4825,6 +4828,16 @@ fn call_builtin_rest(
                     }
                 }
                 return Ok(Value::from_i48_unchecked(count));
+            }
+            if id == vm.capture_arr_id && vm.caret_capture_dirty {
+                let len = vm.caret_capture_len();
+                if ctx == Context::List {
+                    vm.list_buf.clear();
+                    for i in 0..len {
+                        vm.list_buf.push(Value::from_i48_unchecked(i as i64));
+                    }
+                }
+                return Ok(Value::from_i48_unchecked(len as i64));
             }
             if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                 if ctx != Context::List && is_builtin_bool_context(vm, false) {
@@ -4918,6 +4931,12 @@ fn call_builtin_rest(
                 }
                 vm.flush_named_capture_hashes()?;
             }
+            if id == vm.capture_arr_id && vm.caret_capture_dirty {
+                if ctx != Context::List {
+                    return Ok(Value::from_i48_unchecked(vm.caret_capture_len() as i64));
+                }
+                vm.sync_caret_capture_array_checked()?;
+            }
             if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                 if ctx != Context::List && is_builtin_bool_context(vm, false) {
                     return tied_hash_scalar_or_firstkey(vm, id, tie_obj);
@@ -5010,6 +5029,9 @@ fn call_builtin_rest(
             vm.refresh_errno_hash_if_needed(id);
             if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
                 vm.flush_named_capture_hashes()?;
+            }
+            if id == vm.capture_arr_id && vm.caret_capture_dirty {
+                vm.sync_caret_capture_array_checked()?;
             }
             if let Some(tie_obj) = vm.tied_hashes.get_live(id, &vm.heap) {
                 return builtin_each_tied_hash(vm, id, tie_obj, ctx);

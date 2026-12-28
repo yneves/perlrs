@@ -4462,6 +4462,9 @@ fn write_json_container(
     if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
         vm.flush_named_capture_hashes()?;
     }
+    if id == vm.capture_arr_id && vm.caret_capture_dirty {
+        vm.sync_caret_capture_array_checked()?;
+    }
     let cont = match vm.heap.get(id) {
         Some(HeapObj::Array(arr)) => JsonCont::Arr(arr.clone()),
         Some(HeapObj::Hash(map)) => JsonCont::Hash(map.entries_vec()),
@@ -5252,6 +5255,9 @@ fn format_dump(vm: &mut Vm, v: Value, out: &mut String, indent: usize, seen: &mu
                 if vm.is_named_capture_hash(t) && vm.named_hashes_dirty {
                     vm.flush_named_capture_hashes()?;
                 }
+                if t == vm.capture_arr_id && vm.caret_capture_dirty {
+                    vm.sync_caret_capture_array_checked()?;
+                }
                 let dt = match vm.heap.get(t) {
                     Some(HeapObj::Array(a)) => DumpTarget::Arr(a.clone()),
                     Some(HeapObj::Hash(m)) => {
@@ -5794,6 +5800,9 @@ fn deep_eq_inner(
             }
             if (vm.is_named_capture_hash(ta) || vm.is_named_capture_hash(tb)) && vm.named_hashes_dirty {
                 vm.flush_named_capture_hashes()?;
+            }
+            if (ta == vm.capture_arr_id || tb == vm.capture_arr_id) && vm.caret_capture_dirty {
+                vm.sync_caret_capture_array_checked()?;
             }
             let pair = match (vm.heap.get(ta), vm.heap.get(tb)) {
                 (Some(HeapObj::Array(aa)), Some(HeapObj::Array(ab))) => {

@@ -3891,3 +3891,147 @@ if ($s2 =~ /nope_9999999/) {
         );
     }
 }
+
+#[test]
+fn final_closure_v4_r3_fast_match_spans_o1_extra_bytes_hot_sync_flatten_and_lazy_caret_g74_to_g78() {
+    // G74 (P0): try_fast_match_regex_with_vars uses O(1) CaptureBuf::set_bytes_locs
+    // instead of per-capture String cloning and enforces max_heap_bytes.
+    {
+        let code = r#"
+my $d = $&;
+my $big = "```" . ("a" x 4000000);
+my $s = "```" . ("a" x 10000) . "!";
+my $i = 0;
+($s =~ /^```((((((((((((((((\w+))))))))))))))))$/ , $s = $big) while $i++ < 2;
+print "L1=", length($1), " L16=", length($16), "\n";
+"#;
+        let mut cfg = RunConfig::hardened().with_eval(code);
+        cfg.max_heap_bytes = 32 * 1024 * 1024;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_eq!(run.exit_code, 0, "G74 fast match spans failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "L1=4000000 L16=4000000\n");
+    }
+
+    // G75 (P0): extra_vm_bytes() / match_state_rc_bytes() / local_undo_bytes() are O(1):
+    // 180-deep recursion with LocalUndo::MatchState + 10,000 tiny regex matches stays fast.
+    {
+        let code = r#"
+my $d = $&;
+my $s = "aaaa";
+sub rec {
+    my $n = shift;
+    $s =~ /(a+)/;
+    if ($n > 0) { rec($n - 1); }
+    else {
+        my $i = 0;
+        while ($i++ < 10000) { $s =~ /(a+)/; }
+        print "DONE=$1\n";
+    }
+}
+rec(180);
+"#;
+        let t0 = std::time::Instant::now();
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(run.exit_code, 0, "G75 O(1) extra_vm_bytes failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "DONE=aaaa\n");
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "G75 O(N^2) regression: 180-deep + 10k matches took {:.2}s",
+            elapsed.as_secs_f64()
+        );
+    }
+
+    // G76 (P1): run_hot_loop initializes extra_vm_bytes from O(1) self.extra_vm_bytes()
+    // so LocalUndo::MatchState bytes are counted against hot-loop allocations.
+    {
+        let code = r#"
+my $x = "b" x 1000000;
+my $y1 = "";
+my $y2 = "";
+sub hold {
+    my $d = shift;
+    my $s = ("a" x 4000000) . $d;
+    $s =~ /(a+)/;
+    if ($d > 0) { hold($d - 1); }
+    else {
+        my $i = 0;
+        while ($i++ < 15) { $y1 .= $x; $y2 .= $x; }
+        print "LEAKED\n";
+    }
+}
+hold(4);
+"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G76 hot-loop bypassed LocalUndo::MatchState heap budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G76 unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G77 (P1): Op::PushListFlatten and Op::ForeachIter hot & cold paths flush lazy %+/%- and @^CAPTURE.
+    {
+        let code = r#"
+"hello" =~ /(?<k>hello)/;
+my $r = \%+;
+my @a = %$r;
+my $cr = \@{^CAPTURE};
+my @c = @$cr;
+my @fe;
+for my $x (@$cr) { push @fe, $x; }
+print "H=", join(",", @a), " C=", join(",", @c), " FE=", join(",", @fe), "\n";
+"#;
+        let run = execute_captured_with_config(
+            RunConfig::default().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G77 PushListFlatten/ForeachIter failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "H=k,hello C=hello FE=hello\n");
+    }
+
+    // G78 (P1): @{^CAPTURE} is genuinely lazy: scalar(@$cr) & $cr->[0] succeed in O(1)
+    // without swallowing OOM, and full materialization (@a = @$cr) propagates OOM cleanly.
+    {
+        let lazy_code = r#"
+my $cr = \@{^CAPTURE};
+my $s = "a" x 250000;
+my $p = ("(" x 200) . "a+" . (")" x 200);
+$s =~ /$p/;
+print "N=", scalar(@$cr), " LAST=", $#$cr, " L0=", length($cr->[0]), " L1=", length($1), "\n";
+"#;
+        let mut cfg = RunConfig::default().with_eval(lazy_code);
+        cfg.max_heap_bytes = 32 * 1024 * 1024;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_eq!(run.exit_code, 0, "G78 lazy @^CAPTURE scalar/elem failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "N=200 LAST=199 L0=250000 L1=250000\n");
+
+        let mat_code = r#"
+my $cr = \@{^CAPTURE};
+my $s = "a" x 400000;
+my $p = ("(" x 200) . "a+" . (")" x 200);
+$s =~ /$p/;
+my @all = @$cr;
+print scalar(@all), "\n";
+"#;
+        let mut cfg2 = RunConfig::default().with_eval(mat_code);
+        cfg2.max_heap_bytes = 32 * 1024 * 1024;
+        let run2 = execute_captured_with_config(cfg2, b"", Some(65536));
+        assert_ne!(run2.exit_code, 0, "G78 full @^CAPTURE materialization bypassed 32MiB cap");
+        assert!(
+            run2.stderr.contains("Out of memory"),
+            "G78 full @^CAPTURE unexpected stderr={}",
+            run2.stderr
+        );
+    }
+}

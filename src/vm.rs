@@ -1295,6 +1295,9 @@ pub struct Vm {
     pub named_hashes_dirty: bool,
     pub named_hashes_populated: bool,
     pub caret_capture_dirty: bool,
+    pub local_undo_extra_bytes: usize,
+    pub undo_match_rc_counts: HashMap<usize, (usize, usize)>,
+    pub undo_match_rc_bytes: usize,
     pub plus_arr_id: GcId,
     pub minus_arr_id: GcId,
     pub capture_arr_id: GcId,
@@ -1552,6 +1555,9 @@ impl Vm {
             named_hashes_dirty: false,
             named_hashes_populated: false,
             caret_capture_dirty: false,
+            local_undo_extra_bytes: 0,
+            undo_match_rc_counts: HashMap::default(),
+            undo_match_rc_bytes: 0,
             plus_arr_id: GcId(u32::MAX),
             minus_arr_id: GcId(u32::MAX),
             capture_arr_id: GcId(u32::MAX),
@@ -2011,90 +2017,78 @@ impl Vm {
     }
 
     #[inline]
+    fn track_undo_rc_add(&mut self, opt: &Option<Rc<str>>) {
+        if let Some(rc) = opt {
+            let ptr = rc.as_ptr() as usize;
+            let len = rc.len();
+            match self.undo_match_rc_counts.get_mut(&ptr) {
+                Some((cnt, _)) => {
+                    *cnt = cnt.saturating_add(1);
+                }
+                None => {
+                    self.undo_match_rc_counts.insert(ptr, (1, len));
+                    self.undo_match_rc_bytes = self.undo_match_rc_bytes.saturating_add(len);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn track_undo_rc_sub(&mut self, opt: &Option<Rc<str>>) {
+        if let Some(rc) = opt {
+            let ptr = rc.as_ptr() as usize;
+            if let Some((cnt, len)) = self.undo_match_rc_counts.get_mut(&ptr) {
+                if *cnt <= 1 {
+                    let drop_len = *len;
+                    self.undo_match_rc_counts.remove(&ptr);
+                    self.undo_match_rc_bytes = self.undo_match_rc_bytes.saturating_sub(drop_len);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+
+    #[inline]
     pub fn local_undo_bytes(&self) -> usize {
         if self.local_undo.is_empty() {
             return 0;
         }
-        let mut total = self
-            .local_undo
+        self.local_undo
             .capacity()
-            .saturating_mul(std::mem::size_of::<LocalUndo>());
-        for u in &self.local_undo {
-            match u {
-                LocalUndo::HashElem { key, .. } => {
-                    total = total.saturating_add(key.capacity());
-                }
-                LocalUndo::MatchState {
-                    captures,
-                    starts,
-                    ends,
-                    ..
-                } => {
-                    total = total
-                        .saturating_add(captures.estimated_bytes_excluding_subject())
-                        .saturating_add(
-                            starts
-                                .capacity()
-                                .saturating_mul(std::mem::size_of::<Option<i64>>()),
-                        )
-                        .saturating_add(
-                            ends.capacity()
-                                .saturating_mul(std::mem::size_of::<Option<i64>>()),
-                        );
-                }
-                _ => {}
-            }
-        }
-        total
+            .saturating_mul(std::mem::size_of::<LocalUndo>())
+            .saturating_add(self.local_undo_extra_bytes)
     }
 
     /// Account all unique `Rc<str>` buffers held across live match state (`last_captures`,
-    /// `rare_state`) and saved `LocalUndo::MatchState` frames without double-counting shared `Rc`s.
+    /// `rare_state`) and saved `LocalUndo::MatchState` frames in O(1) without heap allocation.
     #[inline]
     pub fn match_state_rc_bytes(&self) -> usize {
-        let has_undo_match = self
-            .local_undo
-            .iter()
-            .any(|u| matches!(u, LocalUndo::MatchState { .. }));
-        let has_rare_match = self.rare_state.as_deref().is_some_and(|r| {
-            r.last_prematch.is_some() || r.last_match.is_some() || r.last_postmatch.is_some()
-        });
-        if !has_undo_match && !has_rare_match {
-            return self.last_captures.subject.as_ref().map_or(0, |s| s.len());
-        }
-        let mut seen: Vec<usize> = Vec::new();
-        let mut total = 0usize;
-        let mut add_rc = |opt: &Option<Rc<str>>| {
+        let mut total = self.undo_match_rc_bytes;
+        let has_undo = !self.undo_match_rc_counts.is_empty();
+        let mut live_ptrs = [0usize; 4];
+        let mut live_n = 0usize;
+        let mut add_live = |opt: &Option<Rc<str>>| {
             if let Some(rc) = opt {
                 let ptr = rc.as_ptr() as usize;
-                if !seen.contains(&ptr) {
-                    seen.push(ptr);
-                    total = total.saturating_add(rc.len());
+                if has_undo && self.undo_match_rc_counts.contains_key(&ptr) {
+                    return;
                 }
+                for &p in &live_ptrs[..live_n] {
+                    if p == ptr {
+                        return;
+                    }
+                }
+                live_ptrs[live_n] = ptr;
+                live_n += 1;
+                total = total.saturating_add(rc.len());
             }
         };
-        add_rc(&self.last_captures.subject);
+        add_live(&self.last_captures.subject);
         if let Some(r) = self.rare_state.as_deref() {
-            add_rc(&r.last_prematch);
-            add_rc(&r.last_match);
-            add_rc(&r.last_postmatch);
-        }
-        if has_undo_match {
-            for u in &self.local_undo {
-                if let LocalUndo::MatchState {
-                    captures,
-                    prematch,
-                    match_str,
-                    postmatch,
-                    ..
-                } = u
-                {
-                    add_rc(&captures.subject);
-                    add_rc(prematch);
-                    add_rc(match_str);
-                    add_rc(postmatch);
-                }
-            }
+            add_live(&r.last_prematch);
+            add_live(&r.last_match);
+            add_live(&r.last_postmatch);
         }
         total
     }
@@ -10137,6 +10131,23 @@ impl Vm {
                     last_successful_regex,
                     caret_n,
                 } => {
+                    let drop_extra = captures
+                        .estimated_bytes_excluding_subject()
+                        .saturating_add(
+                            starts
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<Option<i64>>()),
+                        )
+                        .saturating_add(
+                            ends.capacity()
+                                .saturating_mul(std::mem::size_of::<Option<i64>>()),
+                        );
+                    self.local_undo_extra_bytes =
+                        self.local_undo_extra_bytes.saturating_sub(drop_extra);
+                    self.track_undo_rc_sub(&captures.subject);
+                    self.track_undo_rc_sub(&prematch);
+                    self.track_undo_rc_sub(&match_str);
+                    self.track_undo_rc_sub(&postmatch);
                     self.clear_pending_match_vars();
                     self.last_captures = captures;
                     if self.named_hashes_populated || self.last_captures.named.is_some() {
@@ -10357,6 +10368,9 @@ impl Vm {
                     }
                 }
                 LocalUndo::HashElem { id, key, old } => {
+                    self.local_undo_extra_bytes = self
+                        .local_undo_extra_bytes
+                        .saturating_sub(key.capacity());
                     if let Some(tie_obj) = self.tied_hashes.get_live(id, &self.heap) {
                         let kv = self.heap.alloc_str(key);
                         let tie_res = if let Some(ov) = old {
@@ -12753,13 +12767,7 @@ impl Vm {
                     }
                 } else {
                     let v = match sigil {
-                        GlobalSigil::Array => {
-                            let aid = self.get_global_array(pkg, name);
-                            if aid == self.capture_arr_id && self.caret_capture_dirty {
-                                self.sync_caret_capture_array_checked()?;
-                            }
-                            Value::from_heap(aid)
-                        }
+                        GlobalSigil::Array => Value::from_heap(self.get_global_array(pkg, name)),
                         GlobalSigil::Hash => Value::from_heap(self.get_global_hash(pkg, name)),
                         GlobalSigil::Code => {
                             if let Some(bad_ty) = self.get_stash_bad_ref_cold(pkg, name) {
@@ -12845,9 +12853,6 @@ impl Vm {
                             return Ok(());
                         }
                         let aid = self.get_global_array(pkg, name);
-                        if aid == self.capture_arr_id && self.caret_capture_dirty {
-                            self.sync_caret_capture_array_checked()?;
-                        }
                         if !(pkg == SymId::MAIN
                             && (matches!(name, SymId::MINUS | SymId::PLUS)
                                 || self.interner.resolve(name) == "^CAPTURE"))
@@ -13582,6 +13587,16 @@ impl Vm {
                             return Ok(());
                         }
                     }
+                    if id == self.capture_arr_id && self.caret_capture_dirty {
+                        let len = self.caret_capture_len() as i64;
+                        self.set_reg_owned(base, dst, Value::from_i48_unchecked(len));
+                        return Ok(());
+                    }
+                    if self.is_named_capture_hash(id) && self.named_hashes_dirty {
+                        let len = self.named_capture_keys(id == self.minus_hash_id).len() as i64;
+                        self.set_reg_owned(base, dst, Value::from_i48_unchecked(len));
+                        return Ok(());
+                    }
                     let len = match self.heap.get(id) {
                         Some(HeapObj::Array(a)) => a.len() as i64,
                         Some(HeapObj::Hash(h)) => h.len() as i64,
@@ -13646,6 +13661,11 @@ impl Vm {
                     }
                 }
                 if let Some(id) = tid {
+                    if id == self.capture_arr_id && self.caret_capture_dirty {
+                        let last = self.caret_capture_len() as i64 - 1;
+                        self.set_reg_owned(base, dst, Value::from_i48_unchecked(last));
+                        return Ok(());
+                    }
                     if let Some(tie_obj) = self.tied_arrays.get_live(id, &self.heap) {
                         if let Some(res) = self.call_tied_container_method(tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
                             let rv = res?;
@@ -13707,6 +13727,14 @@ impl Vm {
                             }
                         }
                     } else {
+                        if id == self.capture_arr_id && self.caret_capture_dirty {
+                            if let Err(e) = self.sync_caret_capture_array_checked() {
+                                if let Some(ov) = ov_opt {
+                                    self.heap.release(ov);
+                                }
+                                return Err(e);
+                            }
+                        }
                         let arr_len = match self.heap.get(id) {
                             Some(HeapObj::Array(a)) => a.len(),
                             Some(HeapObj::Glob(g)) => g
@@ -14261,6 +14289,18 @@ impl Vm {
                 let raw_tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
                 let tid = self.resolve_sym_array_target(tgt, raw_tid)?;
                 if let Some(id) = tid {
+                    if id == self.capture_arr_id && self.caret_capture_dirty {
+                        let out = match self.read_caret_capture_elem(idx as i64) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                return Err(e);
+                            }
+                        };
+                        if let Some(ov) = ov_opt { self.heap.release(ov); }
+                        self.set_reg_owned(base, dst, out);
+                        return Ok(());
+                    }
                     if let Some(tie_obj) = self.tied_arrays.get_live(id, &self.heap) {
                         let iv = Value::from_i48_unchecked(idx as i64);
                         let out = match self.call_tied_container_method(tie_obj, SymId::FETCH, &[iv], Context::Scalar) {
@@ -14457,6 +14497,19 @@ impl Vm {
                             }
                         }
                     } else {
+                        if id == self.capture_arr_id && self.caret_capture_dirty {
+                            let idx = kv.to_i64(&self.heap);
+                            let out = match self.read_caret_capture_elem(idx) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                    return Err(e);
+                                }
+                            };
+                            self.set_reg_owned(base, dst, out);
+                            if let Some(ov) = ov_opt { self.heap.release(ov); }
+                            return Ok(());
+                        }
                         if !self.isa_array_ids.is_empty() && self.isa_array_ids.contains(&id) {
                             self.isa_epoch += 1;
                         }
@@ -16669,6 +16722,9 @@ impl Vm {
                 let mut tied_item: Option<Value> = None;
                 let mut is_tied = false;
                 if let Some(tid) = target_id {
+                    if tid == self.capture_arr_id && self.caret_capture_dirty {
+                        self.sync_caret_capture_array_checked()?;
+                    }
                     if let Some(tie_obj) = self.tied_arrays.get_live(tid, &self.heap) {
                         is_tied = true;
                         let sz = match crate::builtins::call_tied_method_opt(
@@ -19669,16 +19725,37 @@ impl Vm {
         }
     }
 
-    #[inline(never)]
-    fn sync_caret_capture_array(&mut self) {
-        self.caret_capture_dirty = true;
-        if self.capture_arr_id != GcId(u32::MAX) {
-            let _ = self.sync_caret_capture_array_checked();
+    #[inline]
+    pub fn caret_capture_len(&self) -> usize {
+        let mut new_len = self.last_captures.len;
+        while new_len > 0 && !self.last_captures.slots[new_len - 1].valid {
+            new_len -= 1;
         }
+        new_len
     }
 
     #[inline(never)]
-    fn sync_caret_capture_array_checked(&mut self) -> VmResult<()> {
+    pub fn read_caret_capture_elem(&mut self, idx: i64) -> VmResult<Value> {
+        let len = self.caret_capture_len();
+        let eff = if idx < 0 { idx + len as i64 } else { idx };
+        if eff < 0 || (eff as usize) >= len {
+            return Ok(Value::UNDEF);
+        }
+        let u = eff as usize;
+        let sl = self.last_captures.slot_str_len(u);
+        if sl > 6 {
+            self.check_heap_budget_add(sl)?;
+        }
+        Ok(self.last_captures.load_val(u, &mut self.heap))
+    }
+
+    #[inline]
+    fn sync_caret_capture_array(&mut self) {
+        self.caret_capture_dirty = true;
+    }
+
+    #[inline(never)]
+    pub fn sync_caret_capture_array_checked(&mut self) -> VmResult<()> {
         if !self.caret_capture_dirty {
             return Ok(());
         }
@@ -19902,11 +19979,31 @@ impl Vm {
             self.get_global_scalar(SymId::MAIN, caret_n_sym)
         };
         self.heap.retain(caret_n);
+        let undo_captures = self.last_captures.clone();
+        let undo_prematch = self.rare_state.as_deref().and_then(|r| r.last_prematch.clone());
+        let undo_match_str = self.rare_state.as_deref().and_then(|r| r.last_match.clone());
+        let undo_postmatch = self.rare_state.as_deref().and_then(|r| r.last_postmatch.clone());
+        let add_extra = undo_captures
+            .estimated_bytes_excluding_subject()
+            .saturating_add(
+                starts
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Option<i64>>()),
+            )
+            .saturating_add(
+                ends.capacity()
+                    .saturating_mul(std::mem::size_of::<Option<i64>>()),
+            );
+        self.local_undo_extra_bytes = self.local_undo_extra_bytes.saturating_add(add_extra);
+        self.track_undo_rc_add(&undo_captures.subject);
+        self.track_undo_rc_add(&undo_prematch);
+        self.track_undo_rc_add(&undo_match_str);
+        self.track_undo_rc_add(&undo_postmatch);
         self.local_undo.push(LocalUndo::MatchState {
-            captures: self.last_captures.clone(),
-            prematch: self.rare_state.as_deref().and_then(|r| r.last_prematch.clone()),
-            match_str: self.rare_state.as_deref().and_then(|r| r.last_match.clone()),
-            postmatch: self.rare_state.as_deref().and_then(|r| r.last_postmatch.clone()),
+            captures: undo_captures,
+            prematch: undo_prematch,
+            match_str: undo_match_str,
+            postmatch: undo_postmatch,
             preserve_match: self.last_preserve_match,
             starts,
             ends,
@@ -20646,7 +20743,9 @@ impl Vm {
                     let raw_idx = idx_v.to_i64(&self.heap);
                     let key_v = Value::from_i64(raw_idx, &mut self.heap);
                     self.heap.release(idx_v);
-                    let val = if let Some(tie_obj) = self.tied_arrays.get_live(id, &self.heap) {
+                    let val = if id == self.capture_arr_id && self.caret_capture_dirty {
+                        self.read_caret_capture_elem(raw_idx)?
+                    } else if let Some(tie_obj) = self.tied_arrays.get_live(id, &self.heap) {
                         let mut idx = raw_idx;
                         if idx < 0 {
                             if let Some(res) = self.call_tied_container_method(tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
@@ -21404,6 +21503,8 @@ impl Vm {
                     self.check_heap_budget_add(
                         k.len().saturating_add(std::mem::size_of::<LocalUndo>()),
                     )?;
+                    self.local_undo_extra_bytes =
+                        self.local_undo_extra_bytes.saturating_add(k.capacity());
                     self.local_undo.push(LocalUndo::HashElem { id, key: k, old });
                 } else if let Some(stash_pkg) = self.stash_hash_pkg(id) {
                     let sym = self.intern_checked(&k)?;
@@ -21415,6 +21516,8 @@ impl Vm {
                     let old = self.stashes.remove(&(stash_pkg, sym)).map(|gid| Value::from_heap(gid));
                     self.bump_pkg_gen(stash_pkg);
                     self.isa_epoch += 1;
+                    self.local_undo_extra_bytes =
+                        self.local_undo_extra_bytes.saturating_add(k.capacity());
                     self.local_undo.push(LocalUndo::HashElem { id, key: k, old });
                 } else {
                     self.check_heap_budget_add(
@@ -21426,6 +21529,8 @@ impl Vm {
                         None
                     };
                     if let Some(o) = old { self.heap.retain(o); }
+                    self.local_undo_extra_bytes =
+                        self.local_undo_extra_bytes.saturating_add(k.capacity());
                     self.local_undo.push(LocalUndo::HashElem { id, key: k, old });
                 }
             } else {
@@ -23675,6 +23780,12 @@ impl Vm {
                         self.list_buf.push(item);
                         continue;
                     }
+                } else if id == self.capture_arr_id && self.caret_capture_dirty {
+                    let raw_idx = idx_v.to_i64(&self.heap);
+                    self.heap.release(idx_v);
+                    let item = self.read_caret_capture_elem(raw_idx)?;
+                    self.list_buf.push(item);
+                    continue;
                 } else if let Some(tie_obj) = self.tied_arrays.get_live(id, &self.heap) {
                     let mut idx = idx_v.to_i64(&self.heap);
                     let allow_neg = idx < 0 && self.tied_array_allows_negative_indices(tie_obj);
@@ -27719,6 +27830,14 @@ impl Vm {
                             self.list_buf.push(elem);
                         }
                     } else {
+                        if tid == self.capture_arr_id && self.caret_capture_dirty {
+                            if let Err(e) = self.sync_caret_capture_array_checked() {
+                                if let Some(ov) = ov_opt {
+                                    self.heap.release(ov);
+                                }
+                                return Err(e);
+                            }
+                        }
                         let arr_len = match self.heap.get(tid) {
                             Some(HeapObj::Array(a)) => a.len(),
                             Some(HeapObj::Glob(g)) => g
@@ -27780,6 +27899,15 @@ impl Vm {
                     } else {
                         if let Some(pkg) = self.stash_hash_pkg(tid) {
                             self.sync_stash_hash(pkg, tid);
+                        }
+                        self.refresh_errno_hash_if_needed(tid);
+                        if self.is_named_capture_hash(tid) && self.named_hashes_dirty {
+                            if let Err(e) = self.flush_named_capture_hashes() {
+                                if let Some(ov) = ov_opt {
+                                    self.heap.release(ov);
+                                }
+                                return Err(e);
+                            }
                         }
                         let has_utf8_keys = self.hash_utf8_keys.as_ref().is_some_and(|m| {
                             !m.is_empty() && m.contains_key(&(tid, self.heap.gen_of(tid)))
