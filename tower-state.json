@@ -1,34 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T23:27:31.693Z",
-  "seq": 1003,
-  "clearances": [
-    {
-      "id": "clr-5e27bda8b414",
-      "flightId": "land-final-v11-r4-g46-to-g49",
-      "flightName": "land-final-v11-r4-g46-to-g49",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T23:27:31.693Z",
-      "initialAcquiredAtMs": 1798500451693,
-      "renewCount": 0,
-      "ownerPid": 25783,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T23:32:31.693Z",
-      "expiresAtMs": 1798500751693,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T23:27:43.139Z",
+  "seq": 1004,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -1832,6 +1807,21 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-final-v11-r3-g41-to-g45 landed fd3edef1 touching zones [src/builtins.rs, src/compiler.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-b507ff4856",
+      "ts": "2026-12-28T23:27:43.139Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v11-r4-g46-to-g49",
+      "headSha": "ffd98393794c29a3fdb55b0adb7e720b992b189a",
+      "zones": [
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-final-v11-r4-g46-to-g49 landed ffd98393 touching zones [src/builtins.rs, src/compiler.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
