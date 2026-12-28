@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T15:27:55.579Z",
-  "seq": 828,
-  "clearances": [
-    {
-      "id": "clr-6537499778e9",
-      "flightId": "fix-v8-r5-binop-lockval",
-      "flightName": "fix-v8-r5-binop-lockval",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/stdlib.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T15:27:55.579Z",
-      "initialAcquiredAtMs": 1798471675579,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T15:32:55.579Z",
-      "expiresAtMs": 1798471975579,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T15:28:23.029Z",
+  "seq": 829,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
