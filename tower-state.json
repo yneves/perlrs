@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T13:19:25.607Z",
-  "seq": 790,
-  "clearances": [
-    {
-      "id": "clr-97dbbe40f834",
-      "flightId": "g139-vm-hot-pop",
-      "flightName": "g139-vm-hot-pop",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T13:19:25.607Z",
-      "initialAcquiredAtMs": 1798463965607,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T13:24:25.607Z",
-      "expiresAtMs": 1798464265607,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T13:19:43.244Z",
+  "seq": 791,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
