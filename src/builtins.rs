@@ -7235,10 +7235,27 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let Some(target) = resolve_tie_target(vm, args[0], true) else {
         return Ok(Value::UNDEF);
     };
-    if let TieTarget::Scalar(cid) = target {
-        if vm.is_readonly(cid) {
-            return Err(vm.err_at("Modification of a read-only value attempted"));
+    match target {
+        TieTarget::Scalar(cid) => {
+            if vm.is_readonly(cid) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
         }
+        TieTarget::Array(aid) => {
+            if vm.is_readonly(aid) || vm.is_readonly_match_array(aid) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
+        }
+        TieTarget::Hash(hid) => {
+            let gen = vm.heap.gen_of(hid);
+            if vm.is_readonly(hid)
+                || vm.is_named_capture_hash(hid)
+                || vm.restricted_hashes.contains_key(&(hid, gen))
+            {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
+        }
+        TieTarget::Handle(_) => {}
     }
     let (pkg_sym, pkg_display, from_plain_str) = if let Some(cls) = args[1]
         .as_blessable_or_target(&vm.heap)

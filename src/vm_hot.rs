@@ -96,6 +96,64 @@ fn parse_small_str_i48(v: Value) -> Option<i64> {
     Some(if neg { -acc } else { acc })
 }
 
+const HOT_SLOW_ARR_ASSIGN: u8 = 1 << 0;
+const HOT_SLOW_SPLIT_ARR: u8 = 1 << 1;
+const HOT_SLOW_READLINE: u8 = 1 << 2;
+const HOT_SLOW_COMMON_BUILTIN: u8 = 1 << 3;
+const HOT_SLOW_MAP_HASHREF: u8 = 1 << 4;
+const HOT_SLOW_RANGE_LIST: u8 = 1 << 5;
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn compute_hot_slow_mask(
+    has_tied_containers: bool,
+    has_overloads: bool,
+    has_readonly: bool,
+    has_readonly_array_elems: bool,
+    has_elem_ref_cells: bool,
+    has_lvalue_substr: bool,
+    has_deleted_array_slots: bool,
+    has_tied_scalars: bool,
+    enforce_limits: bool,
+    has_heap_limit: bool,
+    has_arr_limit: bool,
+    has_str_limit: bool,
+    has_isa_array: bool,
+    has_taint: bool,
+) -> u8 {
+    let mut m = 0u8;
+    let arr_mut = has_tied_containers
+        || has_overloads
+        || has_readonly
+        || has_readonly_array_elems
+        || has_elem_ref_cells;
+    if arr_mut || has_lvalue_substr || has_deleted_array_slots {
+        m |= HOT_SLOW_ARR_ASSIGN;
+    }
+    if arr_mut || has_heap_limit || has_arr_limit || has_str_limit {
+        m |= HOT_SLOW_SPLIT_ARR;
+    }
+    if arr_mut || has_tied_scalars {
+        m |= HOT_SLOW_READLINE;
+    }
+    if has_overloads
+        || has_tied_scalars
+        || has_tied_containers
+        || has_readonly_array_elems
+        || has_elem_ref_cells
+        || has_isa_array
+    {
+        m |= HOT_SLOW_COMMON_BUILTIN;
+    }
+    if enforce_limits || has_readonly || has_tied_containers || has_heap_limit || has_arr_limit {
+        m |= HOT_SLOW_MAP_HASHREF;
+    }
+    if has_taint || has_heap_limit || has_arr_limit {
+        m |= HOT_SLOW_RANGE_LIST;
+    }
+    m
+}
+
 #[inline(always)]
 #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
 fn fast_val_as_i48_hot(v: Value, heap: &Heap) -> Option<i64> {
@@ -273,6 +331,7 @@ impl VmHotExt for Vm {
                 let has_tied_scalars = !self.tied_scalars.is_empty();
                 let readonly_ids = &self.readonly_ids;
                 let has_readonly_array_elems = !self.readonly_array_elems.is_empty();
+                let has_elem_ref_cells = !self.elem_ref_cells.is_empty();
                 let has_lvalue_substr = self.has_lvalue_substr;
                 let has_tied_containers = !self.tied_arrays.is_empty() || !self.tied_hashes.is_empty();
                 let has_hash_utf8_keys = self.hash_utf8_keys.as_ref().is_some_and(|m| !m.is_empty());
@@ -295,6 +354,22 @@ impl VmHotExt for Vm {
                 let sig_hash_id = self.sig_hash_id;
                 let env_hash_id = self.env_hash_id;
                 let isa_array_mask = self.isa_array_mask;
+                let hot_slow_mask = compute_hot_slow_mask(
+                    has_tied_containers,
+                    has_overloads,
+                    has_readonly,
+                    has_readonly_array_elems,
+                    has_elem_ref_cells,
+                    has_lvalue_substr,
+                    has_deleted_array_slots,
+                    has_tied_scalars,
+                    enforce_limits,
+                    max_heap_bytes != 0,
+                    max_arr_len != usize::MAX,
+                    max_str_bytes < 128 * 1024 * 1024,
+                    isa_array_mask != 0,
+                    self.taint_mode != 0,
+                );
                 let mut ops_len = ops.len();
                 loop {
                     if ip >= ops_len {
@@ -1689,6 +1764,7 @@ impl VmHotExt for Vm {
                                         regs,
                                         heap,
                                         underscore_cell,
+                                        hot_slow_mask,
                                     ) {
                                         ip += 4;
                                         continue;
@@ -1768,6 +1844,7 @@ impl VmHotExt for Vm {
                                     sig_hash_id,
                                     env_hash_id,
                                     max_str_bytes,
+                                    hot_slow_mask,
                                 };
                                 if let Some(next_ip) = fast_readline_argv_op(
                                     dst,
@@ -1790,7 +1867,7 @@ impl VmHotExt for Vm {
                             }
                             let arr_v = regs[dst_arr as usize];
                             let str_v = regs[src_str as usize];
-                            if fast_split_space_to_array(heap, arr_v, str_v, isa_array_mask) {
+                            if fast_split_space_to_array(heap, arr_v, str_v, isa_array_mask, hot_slow_mask) {
                                 continue;
                             }
                             break Some(cur_op);
@@ -2081,7 +2158,7 @@ impl VmHotExt for Vm {
                             let arr_v = regs[dst_arr as usize];
                             let str_v = regs[src_str as usize];
                             let sep = sub.const_strs[sep_idx as usize].as_bytes();
-                            if fast_split_lit_to_array(heap, ascii_str_cache, arr_v, str_v, sep, isa_array_mask) {
+                            if fast_split_lit_to_array(heap, ascii_str_cache, arr_v, str_v, sep, isa_array_mask, hot_slow_mask) {
                                 continue;
                             }
                             break Some(cur_op);
@@ -2693,11 +2770,7 @@ impl VmHotExt for Vm {
                                 || id == BuiltinId::Ord as u16)
                                 && !list_buf.is_empty() =>
                         {
-                            let can_fast = !has_overloads
-                                && !has_tied_scalars
-                                && !has_tied_containers
-                                && !has_readonly_array_elems
-                                && isa_array_mask == 0;
+                            let can_fast = (hot_slow_mask & HOT_SLOW_COMMON_BUILTIN) == 0;
                             let allow_list = id == BuiltinId::Ref as u16
                                 || id == BuiltinId::Push as u16
                                 || id == BuiltinId::Pop as u16
@@ -2982,7 +3055,7 @@ impl VmHotExt for Vm {
                             continue;
                         }
                         Op::BuildRangeList { lhs, rhs } if self.taint_mode == 0 => {
-                            if fast_build_range_list(regs, list_buf, lhs, rhs) {
+                            if fast_build_range_list(regs, list_buf, lhs, rhs, hot_slow_mask) {
                                 continue;
                             }
                             break Some(cur_op);
@@ -3111,7 +3184,7 @@ impl VmHotExt for Vm {
                                 && !has_overloads
                                 && !has_lvalue_substr
                                 && !has_deleted_array_slots
-                                && fast_list_buf_tail_to_array(heap, regs, list_buf, isa_array_mask, dst, from)
+                                && fast_list_buf_tail_to_array(heap, regs, list_buf, isa_array_mask, dst, from, hot_slow_mask)
                             {
                                 continue;
                             }
@@ -3127,7 +3200,7 @@ impl VmHotExt for Vm {
                                 && self.each_iters.is_empty()
                             {
                                 list_written_out = false;
-                                if fast_assign_list_to_array(heap, regs, list_buf, isa_array_mask, dst) {
+                                if fast_assign_list_to_array(heap, regs, list_buf, isa_array_mask, dst, hot_slow_mask) {
                                     if !heap.pending_destroys.is_empty() {
                                         break Some(Op::ClearList);
                                     }
@@ -3974,6 +4047,9 @@ impl VmHotExt for Vm {
 
 #[inline(never)]
 fn vm_actually_may_write_arg_lvalue_cold(vm: &Vm) -> bool {
+    if vm.has_svreadonly {
+        return true;
+    }
     for entry in &vm.native_entries {
         if let SubEntry::Native(f) = entry {
             if crate::stdlib::native_wants_lvalue(*f) {
@@ -4034,6 +4110,9 @@ fn vm_actually_may_write_arg_lvalue_cold(vm: &Vm) -> bool {
 
 #[inline(never)]
 fn vm_perl_subs_may_write_arg_lvalue_cold(vm: &Vm) -> bool {
+    if vm.has_svreadonly {
+        return true;
+    }
     let allow_safe_sub_arg = !vm.has_arg_lvalue_writer;
     for sub in &vm.subs {
         let ops = &sub.ops;
@@ -5130,7 +5209,11 @@ fn fast_list_buf_tail_to_array(
     isa_array_mask: u64,
     dst: Reg,
     from: u16,
+    hot_slow_mask: u8,
 ) -> bool {
+    if (hot_slow_mask & HOT_SLOW_ARR_ASSIGN) != 0 {
+        return false;
+    }
     let f = from as usize;
     let tv = regs[dst as usize];
     if let Some(id) = tv.as_ref_target(heap).or_else(|| tv.as_heap()) {
@@ -5180,7 +5263,11 @@ fn fast_assign_list_to_array(
     list_buf: &mut Vec<Value>,
     isa_array_mask: u64,
     dst: Reg,
+    hot_slow_mask: u8,
 ) -> bool {
+    if (hot_slow_mask & HOT_SLOW_ARR_ASSIGN) != 0 {
+        return false;
+    }
     let tv = regs[dst as usize];
     if let Some(id) = tv.as_ref_target(heap).or_else(|| tv.as_heap()) {
         if (isa_array_mask & (1u64 << (id.0 & 63))) != 0 {
@@ -5900,7 +5987,10 @@ fn fast_concat_const_i64(
 }
 
 #[inline(never)]
-fn fast_build_range_list(regs: &[Value], list_buf: &mut Vec<Value>, lhs: Reg, rhs: Reg) -> bool {
+fn fast_build_range_list(regs: &[Value], list_buf: &mut Vec<Value>, lhs: Reg, rhs: Reg, hot_slow_mask: u8) -> bool {
+    if (hot_slow_mask & HOT_SLOW_RANGE_LIST) != 0 {
+        return false;
+    }
     let a = regs[lhs as usize];
     let b = regs[rhs as usize];
     if let (Some(ia), Some(ib)) = (a.as_inline_int(), b.as_inline_int()) {
@@ -8954,6 +9044,7 @@ struct FastReadlineCtx<'a> {
     sig_hash_id: GcId,
     env_hash_id: GcId,
     max_str_bytes: usize,
+    hot_slow_mask: u8,
 }
 
 #[derive(Copy, Clone)]
@@ -9676,6 +9767,9 @@ fn fast_readline_argv_op(
     let has_tied_containers = ctx.has_tied_containers;
     let isa_array_mask = ctx.isa_array_mask;
     let cached_split_arr = &mut *ctx.cached_split_arr;
+    if (ctx.hot_slow_mask & HOT_SLOW_READLINE) != 0 {
+        return None;
+    }
     let nl_val = SMALL_NL;
     if heap.cell_get(irs_cell) != nl_val {
         return None;
@@ -10784,7 +10878,16 @@ fn fast_readline_argv_op(
 }
 
 #[inline(never)]
-fn fast_split_space_to_array(heap: &mut Heap, arr_v: Value, str_v: Value, isa_array_mask: u64) -> bool {
+fn fast_split_space_to_array(
+    heap: &mut Heap,
+    arr_v: Value,
+    str_v: Value,
+    isa_array_mask: u64,
+    hot_slow_mask: u8,
+) -> bool {
+    if (hot_slow_mask & HOT_SLOW_SPLIT_ARR) != 0 {
+        return false;
+    }
     let Some(arr_id) = arr_v.as_heap() else {
         return false;
     };
@@ -10891,7 +10994,11 @@ fn fast_split_lit_to_array(
     str_v: Value,
     sep: &[u8],
     isa_array_mask: u64,
+    hot_slow_mask: u8,
 ) -> bool {
+    if (hot_slow_mask & HOT_SLOW_SPLIT_ARR) != 0 {
+        return false;
+    }
     let Some(arr_id) = arr_v.as_heap() else {
         return false;
     };
@@ -14076,7 +14183,11 @@ fn fast_map_const_key_hashref_loop(
     regs: &mut [Value],
     heap: &mut Heap,
     underscore_cell: GcId,
+    hot_slow_mask: u8,
 ) -> bool {
+    if (hot_slow_mask & HOT_SLOW_MAP_HASHREF) != 0 {
+        return false;
+    }
     if let (
         Op::LoadGlobal {
             dst: v_r,

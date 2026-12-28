@@ -7625,3 +7625,297 @@ if (@fail) {
         run.stdout
     );
 }
+
+#[test]
+fn final_closure_v8_r4_g148_to_g153_scalarcell_index_tie_split_readline_svreadonly_wrappers_and_pop_ref() {
+    let code = r#"
+use strict;
+use warnings;
+use Hash::Util qw(lock_hash lock_keys lock_value);
+
+my @fail;
+sub ok_dies {
+    my ($name, $fn, $pat) = @_;
+    eval { $fn->() };
+    my $e = $@;
+    if (!$e) {
+        push @fail, "$name:expected_die";
+    } elsif (defined $pat && $e !~ $pat) {
+        push @fail, "$name:bad_err($e)";
+    }
+}
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    my $g = defined($got) ? $got : "<UNDEF>";
+    my $w = defined($want) ? $want : "<UNDEF>";
+    if ($g ne $w) {
+        push @fail, "$name:got($g)!=want($w)";
+    }
+}
+
+# G148: ScalarCell indexing must NEVER bypass SvREADONLY, lock_hash, or corrupt \undef / \(1==1)
+{
+    my $ru = \undef;
+    ok_dies("g148_undef_arr_imm", sub { $ru->[0] = "CORRUPTED_UNDEF" }, qr/Not an ARRAY reference/);
+    my $fresh_u = \undef;
+    ok_eq("g148_fresh_undef_intact", defined($$fresh_u) ? $$fresh_u : "U", "U");
+
+    my $ry = \(1 == 1);
+    ok_dies("g148_yes_arr_imm", sub { $ry->[0] = "CORRUPTED_YES" }, qr/Not an ARRAY reference/);
+    ok_eq("g148_yes_intact", $$ry, "1");
+
+    my %h = (k => "SECRET");
+    lock_hash(%h);
+    my $hr = \%h;
+    my $rr = \$hr;
+    ok_dies("g148_rr_hash_const_k", sub { $rr->{k} = "PWN_LOCKED_VAL" }, qr/Not a HASH reference/);
+    ok_dies("g148_rr_hash_const_evil", sub { $rr->{evil} = "PWN_NEW_KEY" }, qr/Not a HASH reference/);
+    my $dyn_k = "k";
+    ok_dies("g148_rr_hash_dyn_k", sub { $rr->{$dyn_k} = "PWN_DYN" }, qr/Not a HASH reference/);
+    ok_eq("g148_hash_intact", "$h{k}:" . (exists($h{evil}) ? 1 : 0), "SECRET:0");
+
+    my $ro = "RO_SECRET";
+    Internals::SvREADONLY($ro, 1);
+    my $rro = \$ro;
+    my $i = 0;
+    ok_dies("g148_rro_hash", sub { $rro->{k} = "PWN_H" }, qr/Not a HASH reference/);
+    ok_dies("g148_rro_arr_imm", sub { $rro->[0] = "PWN_A" }, qr/Not an ARRAY reference/);
+    ok_dies("g148_rro_arr_dyn", sub { $rro->[$i] = "PWN_D" }, qr/Not an ARRAY reference/);
+    ok_eq("g148_ro_intact", $ro, "RO_SECRET");
+
+    my $rc = \1;
+    ok_dies("g148_const_arr", sub { $rc->[0] = "PWN_CONST" }, qr/Not an ARRAY reference/);
+    ok_eq("g148_const_intact", $$rc, "1");
+}
+
+# G149: tie() must enforce lock_hash/lock_keys/lock_value and Internals::SvREADONLY
+{
+    {
+        package TSc149;
+        sub TIESCALAR { bless { v => $_[1] }, $_[0] }
+        sub FETCH { $_[0]{v} }
+        sub STORE { $_[0]{v} = $_[1] }
+        package THa149;
+        sub TIEHASH { bless {}, $_[0] }
+        sub FETCH { "" }
+        sub STORE {}
+        package TAr149;
+        sub TIEARRAY { bless [], $_[0] }
+        sub FETCH { "" }
+        sub STORE {}
+        sub FETCHSIZE { 0 }
+    }
+    my %h = (k => "SECRET");
+    lock_hash(%h);
+    ok_dies("g149_tie_h_evil", sub { tie $h{evil}, "TSc149", "PWN" }, qr/disallowed key/);
+    ok_eq("g149_h_evil_absent", exists($h{evil}) ? 1 : 0, "0");
+    ok_dies("g149_tie_h_k", sub { tie $h{k}, "TSc149", "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g149_h_k_intact", $h{k}, "SECRET");
+    ok_dies("g149_tie_h", sub { tie %h, "THa149" }, qr/Modification of a read-only value/);
+    ok_eq("g149_h_intact", $h{k}, "SECRET");
+
+    my %hk = (k => "SECRET", m => "MUT");
+    lock_keys(%hk);
+    ok_dies("g149_tie_hk", sub { tie %hk, "THa149" }, qr/Modification of a read-only value/);
+    ok_dies("g149_tie_hk_evil", sub { tie $hk{evil}, "TSc149", "PWN" }, qr/disallowed key/);
+    eval { tie $hk{m}, "TSc149", "OK_TIED" };
+    ok_eq("g149_tie_hk_m_allowed", ($@ ? "DIE:$@" : $hk{m}), "OK_TIED");
+
+    my @a = ("ONLY");
+    Internals::SvREADONLY(@a, 1);
+    ok_dies("g149_tie_a_grow", sub { tie $a[5], "TSc149", "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g149_a_len_intact", scalar(@a), "1");
+    ok_dies("g149_tie_a", sub { tie @a, "TAr149" }, qr/Modification of a read-only value/);
+    ok_eq("g149_a_val_intact", $a[0], "ONLY");
+
+    my @b = ("SECRET");
+    Internals::SvREADONLY($b[0], 1);
+    ok_dies("g149_tie_b0", sub { tie $b[0], "TSc149", "PWN" }, qr/Modification of a read-only value/);
+    ok_dies("g149_set_b0", sub { $b[0] = "PWN2" }, qr/Modification of a read-only value/);
+    ok_eq("g149_b0_intact", $b[0], "SECRET");
+}
+
+# G150: SplitSpaceToArray & SplitLitToArray respect SvREADONLY(@a, 1), detach elem refs, clear readonly elems
+{
+    my @a = ("SECRET");
+    Internals::SvREADONLY(@a, 1);
+    ok_dies("g150_split_space", sub { @a = split(" ", "PWNED NOW") }, qr/Modification of a read-only value/);
+    ok_dies("g150_split_lit", sub { @a = split(/,/, "PWNED,NOW") }, qr/Modification of a read-only value/);
+    ok_eq("g150_a_intact", join("|", @a), "SECRET");
+
+    my @b = ("SECRET", "MUT");
+    Internals::SvREADONLY($b[0], 1);
+    my $r = \$b[0];
+    @b = split(" ", "NEW1 NEW2");
+    ok_dies("g150_ref_detached_ro", sub { $$r = "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g150_ref_val", $$r, "SECRET");
+    eval { $b[0] = "MUT_OK" };
+    ok_eq("g150_b0_writable", ($@ ? "DIE:$@" : $b[0]), "MUT_OK");
+
+    my @c = ("SECRET2", "MUT2");
+    Internals::SvREADONLY($c[0], 1);
+    my $rc = \$c[0];
+    @c = split(/,/, "X1,X2");
+    ok_dies("g150_lit_ref_detached_ro", sub { $$rc = "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g150_lit_ref_val", $$rc, "SECRET2");
+    eval { $c[0] = "MUT_OK2" };
+    ok_eq("g150_c0_writable", ($@ ? "DIE:$@" : $c[0]), "MUT_OK2");
+
+    # Sibling: ListBufTailToArray ($x, @ro) = (...)
+    my @d = ("TAIL_RO");
+    Internals::SvREADONLY(@d, 1);
+    my $x;
+    ok_dies("g150_tail_assign_ro", sub { ($x, @d) = (1, "PWN") }, qr/Modification of a read-only value/);
+    ok_eq("g150_d_intact", join("|", @d), "TAIL_RO");
+}
+
+# G152: Cross-scope & indirect SvREADONLY wrappers + foreach/map/grep edge-list aliasing
+{
+    sub lock_it_152 { Internals::SvREADONLY($_[0], 1) }
+    sub caller_fn_152 {
+        my $lex = "LSEC";
+        lock_it_152($lex);
+        my $e = "";
+        eval { $lex = "PWN" };
+        $e = $@ ? "DIE" : "OK";
+        return "$lex:$e";
+    }
+    ok_eq("g152_cross_scope_wrapper", caller_fn_152(), "LSEC:DIE");
+
+    my $f = \&Internals::SvREADONLY;
+    sub lock_ind_152 { $f->(\$_[0], 1) }
+    sub caller_ind_152 {
+        my $lex = "ISEC";
+        lock_ind_152($lex);
+        eval { $lex = "PWN" };
+        return "$lex:" . ($@ ? "DIE" : "OK");
+    }
+    my $top = "TSEC";
+    lock_ind_152($top);
+    eval { $top = "PWN" };
+    ok_eq("g152_coderef_top", "$top:" . ($@ ? "DIE" : "OK"), "TSEC:DIE");
+    ok_eq("g152_coderef_lex", caller_ind_152(), "ISEC:DIE");
+
+    my ($u1, $u2);
+    eval { Internals::SvREADONLY($_, 1) for ($u1, $u2) };
+    ok_eq("g152_for_u_lock_ok", $@ ? "DIE:$@" : "OK", "OK");
+    ok_dies("g152_u1_ro", sub { $u1 = "PWN" }, qr/Modification of a read-only value/);
+    ok_dies("g152_u2_ro", sub { $u2 = "PWN" }, qr/Modification of a read-only value/);
+
+    # map/grep edge-list aliasing: (1, @a), $$ref, @_
+    my @ea = ("A0", "A1");
+    Internals::SvREADONLY($ea[0], 1);
+    ok_dies("g152_map_mixed_1_a", sub { my @o = map { $_ = "P" } (1, @ea) }, qr/Modification of a read-only value/);
+    ok_dies("g152_map_mixed_a", sub { my @o = map { $_ = "P" if $_ eq "A0" } (1, @ea) }, qr/Modification of a read-only value/);
+    my $sro = "SRO";
+    Internals::SvREADONLY($sro, 1);
+    my $sref = \$sro;
+    ok_dies("g152_map_sderef", sub { my @o = map { $_ = "P" } ($$sref) }, qr/Modification of a read-only value/);
+    sub map_args_152 { my @o = map { $_ = "P" } @_ }
+    ok_dies("g152_map_args", sub { map_args_152($sro) }, qr/Modification of a read-only value/);
+
+    # foreach edge-list aliasing: (1, @a), @a[0,1], @h{"k"}, $$ref, @_
+    my %eh = (k => "HRO");
+    lock_value(%eh, "k");
+    ok_dies("g152_for_mixed_1_a", sub { for my $v (1, @ea) { $v = "P" if $v eq "A0" } }, qr/Modification of a read-only value/);
+    ok_dies("g152_for_aslice", sub { for my $v (@ea[0, 1]) { $v = "P" } }, qr/Modification of a read-only value/);
+    ok_dies("g152_for_hslice", sub { for my $v (@eh{"k"}) { $v = "P" } }, qr/Modification of a read-only value/);
+    ok_dies("g152_for_sderef", sub { for my $v ($$sref) { $v = "P" } }, qr/Modification of a read-only value/);
+    sub for_args_152 { for my $v (@_) { $v = "P" } }
+    ok_dies("g152_for_args", sub { for_args_152($sro) }, qr/Modification of a read-only value/);
+}
+
+# G153: Hot Pop detaches elem_ref_cells + slice delete detaches elem refs + fused map respects SvREADONLY
+{
+    my @p = ("A", "B");
+    my $r = \$p[1];
+    pop @p;
+    push @p, "C";
+    ok_eq("g153_pop_detach", "$$r|$p[1]", "B|C");
+
+    my %sh = (a => "HSEC");
+    Internals::SvREADONLY($sh{a}, 1);
+    my $rsh = \$sh{a};
+    delete @sh{"a"};
+    ok_dies("g153_del_hslice_ref", sub { $$rsh = "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g153_del_hslice_val", $$rsh, "HSEC");
+
+    my @sa = ("ASEC", "M");
+    Internals::SvREADONLY($sa[0], 1);
+    my $rsa = \$sa[0];
+    delete @sa[0];
+    ok_dies("g153_del_aslice_ref", sub { $$rsa = "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g153_del_aslice_val", $$rsa, "ASEC");
+
+    my @mro = ("KEEP");
+    Internals::SvREADONLY(@mro, 1);
+    ok_dies("g153_map_ro_arr", sub { @mro = map { { k => $_ } } 1..5 }, qr/Modification of a read-only value/);
+    ok_eq("g153_map_ro_arr_intact", join("|", @mro), "KEEP");
+}
+
+if (@fail) {
+    print "FAIL: ", join(" | ", @fail), "\n";
+} else {
+    print "G148_TO_G153_ALL_OK\n";
+}
+"#;
+    let run = execute_captured_with_config(
+        RunConfig::default().with_eval(code),
+        b"",
+        Some(16384),
+    );
+    assert_eq!(run.exit_code, 0, "G148-G153 err={}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "G148_TO_G153_ALL_OK\n",
+        "G148-G153 failures: {}",
+        run.stdout
+    );
+
+    // G151: Hot Op::Readline (-n and -n -a) must respect Internals::SvREADONLY($_, 1) and Internals::SvREADONLY(@F, 1)
+    let tmp = std::env::temp_dir().join(format!(
+        "perlrs_g151_readline_{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, "line1 a b\nline2 c d\nline3 e f\n").expect("write tmp");
+    let tmp_s = tmp.to_string_lossy().to_string();
+
+    let mut cfg_n = RunConfig::default()
+        .with_eval(r#"if ($. == 1) { Internals::SvREADONLY($_, 1) }"#);
+    cfg_n.loop_n = true;
+    cfg_n.script_args = vec![tmp_s.clone()];
+    let r_n = execute_captured_with_config(cfg_n, b"", Some(4096));
+    assert_ne!(r_n.exit_code, 0, "G151 -n must die on readonly $_");
+    assert!(
+        r_n.stderr.contains("Modification of a read-only value"),
+        "G151 -n stderr={}",
+        r_n.stderr
+    );
+
+    let mut cfg_na_f = RunConfig::default()
+        .with_eval(r#"if ($. == 1) { Internals::SvREADONLY(@F, 1) }"#);
+    cfg_na_f.loop_n = true;
+    cfg_na_f.autosplit = true;
+    cfg_na_f.script_args = vec![tmp_s.clone()];
+    let r_na_f = execute_captured_with_config(cfg_na_f, b"", Some(4096));
+    assert_ne!(r_na_f.exit_code, 0, "G151 -n -a must die on readonly @F");
+    assert!(
+        r_na_f.stderr.contains("Modification of a read-only value"),
+        "G151 -n -a @F stderr={}",
+        r_na_f.stderr
+    );
+
+    let mut cfg_na_u = RunConfig::default()
+        .with_eval(r#"if ($. == 1) { Internals::SvREADONLY($_, 1) }"#);
+    cfg_na_u.loop_n = true;
+    cfg_na_u.autosplit = true;
+    cfg_na_u.script_args = vec![tmp_s];
+    let r_na_u = execute_captured_with_config(cfg_na_u, b"", Some(4096));
+    assert_ne!(r_na_u.exit_code, 0, "G151 -n -a must die on readonly $_");
+    assert!(
+        r_na_u.stderr.contains("Modification of a read-only value"),
+        "G151 -n -a $_ stderr={}",
+        r_na_u.stderr
+    );
+    let _ = std::fs::remove_file(&tmp);
+}
