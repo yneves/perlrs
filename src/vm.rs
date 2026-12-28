@@ -9572,6 +9572,17 @@ impl Vm {
     pub fn set_live_hint_str(&mut self, key: &str, val: Option<&str>) {
         let h_sym = self.interner.intern("^H");
         let hid = self.get_global_hash(SymId::MAIN, h_sym);
+        if self.is_named_capture_hash(hid) {
+            return;
+        }
+        let allowed = if val.is_some() {
+            self.check_hash_write_allowed(hid, key).is_ok()
+        } else {
+            self.check_hash_delete_allowed(hid, key).is_ok()
+        };
+        if !allowed {
+            return;
+        }
         let nv = val.map(|s| self.heap.alloc_str(s.to_owned()));
         let old = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
             if let Some(v) = nv {
@@ -9588,6 +9599,37 @@ impl Vm {
         if let Some(ov) = old {
             self.heap.release(ov);
         }
+    }
+
+    #[inline(never)]
+    pub fn set_live_hint_str_checked(&mut self, key: &str, val: Option<&str>) -> VmResult<()> {
+        let h_sym = self.interner.intern("^H");
+        let hid = self.get_global_hash(SymId::MAIN, h_sym);
+        if self.is_named_capture_hash(hid) {
+            return Err(self.err_at("Modification of a read-only value attempted"));
+        }
+        if val.is_some() {
+            self.check_hash_write_allowed(hid, key)?;
+        } else {
+            self.check_hash_delete_allowed(hid, key)?;
+        }
+        let nv = val.map(|s| self.heap.alloc_str(s.to_owned()));
+        let old = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
+            if let Some(v) = nv {
+                m.insert(key.to_owned(), v)
+            } else {
+                m.remove(key)
+            }
+        } else {
+            if let Some(v) = nv {
+                self.heap.release(v);
+            }
+            None
+        };
+        if let Some(ov) = old {
+            self.heap.release(ov);
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -32184,6 +32226,20 @@ impl Vm {
                 .first()
                 .and_then(|v| v.as_ref_target(&self.heap).or_else(|| v.as_heap()));
             if let Some(tie_obj) = aid_opt.and_then(|id| self.tied_arrays.get_live(id, &self.heap)) {
+                if let Some(id) = aid_opt {
+                    let is_mut = match bid {
+                        BuiltinId::Push | BuiltinId::Unshift => args.len() > 1,
+                        _ => true,
+                    };
+                    if is_mut && (self.is_readonly(id) || self.is_readonly_match_array(id)) {
+                        for a in args.drain(..) {
+                            if a.is_heap() {
+                                self.heap.release(a);
+                            }
+                        }
+                        return Err(self.err_at("Modification of a read-only value attempted"));
+                    }
+                }
                 let method = match bid {
                     BuiltinId::Push => SymId::PUSH_METHOD,
                     BuiltinId::Pop => SymId::POP_METHOD,

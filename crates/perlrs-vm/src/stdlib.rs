@@ -173,3 +173,21 @@ pub fn filter_util_drain_filtered(vm: &mut Vm) -> VmResult<String> {
         None => Ok(String::new()),
     }
 }
+
+/// Extension-state key storing unforgeable `threads::shared` internal tie proxy capabilities.
+pub const EXT_KEY_SHARED_PROXY_CAPS: &str = "ts_proxy_caps";
+pub type SharedProxyCapMap =
+    std::collections::HashMap<(crate::gc::GcId, u32), (u64, u8, crate::gc::GcId)>;
+
+/// Returns true if `tie_obj` is a genuine internal `threads::shared` proxy
+/// (`_Scalar`/`_Array`/`_Hash`) that must be hidden from Perl's `tied()` / `untie()` builtins.
+#[cold]
+#[inline(never)]
+pub fn is_internal_shared_proxy(vm: &Vm, tie_obj: Value) -> bool {
+    let Some(pid) = tie_obj.as_blessable_or_target(&vm.heap) else {
+        return false;
+    };
+    let pgen = vm.heap.gen_of(pid);
+    vm.ext_state::<SharedProxyCapMap>(EXT_KEY_SHARED_PROXY_CAPS)
+        .is_some_and(|m| m.contains_key(&(pid, pgen)))
+}

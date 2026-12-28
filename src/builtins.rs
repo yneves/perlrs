@@ -1401,6 +1401,9 @@ pub fn call_builtin(
             let Some(id) = arr_id else {
                 return Ok(Value::UNDEF);
             };
+            if vm.is_readonly(id) || vm.is_readonly_match_array(id) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             if !vm.tied_arrays.is_empty() {
                 if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
                     if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::SHIFT_METHOD, &[], Context::Scalar) {
@@ -1408,9 +1411,6 @@ pub fn call_builtin(
                     }
                     return Ok(Value::UNDEF);
                 }
-            }
-            if vm.is_readonly(id) {
-                return Err(vm.err_at("Modification of a read-only value attempted"));
             }
             let shifted = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(id) {
                 if arr.is_empty() {
@@ -3333,6 +3333,9 @@ fn call_builtin_rest(
             // In-place array reversal `@a = reverse @a` (signaled via fh_val = Some(arr_container))
             if let Some(arr_v) = fh_val {
                 if let Some(aid) = arr_v.as_heap() {
+                    if vm.is_readonly(aid) || vm.is_readonly_match_array(aid) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
                     if let Some(tie_obj) = vm.tied_arrays.get_live(aid, &vm.heap) {
                         let len = call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar)
                             .transpose()?
@@ -4778,6 +4781,9 @@ fn call_builtin_rest(
             let Some(arr_id) = vm.resolve_array_id(args[0]) else {
                 return Ok(Value::ZERO);
             };
+            if args.len() > 1 && (vm.is_readonly(arr_id) || vm.is_readonly_match_array(arr_id)) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             if !vm.tied_arrays.is_empty() {
                 if let Some(tie_obj) = vm.tied_arrays.get_live(arr_id, &vm.heap) {
                     if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::PUSH_METHOD, &args[1..], Context::Scalar) {
@@ -4785,9 +4791,6 @@ fn call_builtin_rest(
                     }
                     return Ok(Value::ZERO);
                 }
-            }
-            if args.len() > 1 && vm.is_readonly(arr_id) {
-                return Err(vm.err_at("Modification of a read-only value attempted"));
             }
             let added = args.len().saturating_sub(1);
             let (cur_len, old_cap) = match vm.heap.get(arr_id) {
@@ -4833,6 +4836,9 @@ fn call_builtin_rest(
             let Some(id) = arr_id else {
                 return Ok(Value::UNDEF);
             };
+            if vm.is_readonly(id) || vm.is_readonly_match_array(id) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             if !vm.tied_arrays.is_empty() {
                 if let Some(tie_obj) = vm.tied_arrays.get_live(id, &vm.heap) {
                     if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::POP_METHOD, &[], Context::Scalar) {
@@ -4840,9 +4846,6 @@ fn call_builtin_rest(
                     }
                     return Ok(Value::UNDEF);
                 }
-            }
-            if vm.is_readonly(id) {
-                return Err(vm.err_at("Modification of a read-only value attempted"));
             }
             let (popped, new_len) = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(id) {
                 let p = arr.pop();
@@ -4871,6 +4874,9 @@ fn call_builtin_rest(
             let Some(arr_id) = vm.resolve_array_id(args[0]) else {
                 return Ok(Value::ZERO);
             };
+            if args.len() > 1 && (vm.is_readonly(arr_id) || vm.is_readonly_match_array(arr_id)) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             if !vm.tied_arrays.is_empty() {
                 if let Some(tie_obj) = vm.tied_arrays.get_live(arr_id, &vm.heap) {
                     if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::UNSHIFT_METHOD, &args[1..], Context::Scalar) {
@@ -4878,9 +4884,6 @@ fn call_builtin_rest(
                     }
                     return Ok(Value::ZERO);
                 }
-            }
-            if vm.is_readonly(arr_id) {
-                return Err("Modification of a read-only value attempted\n".to_owned());
             }
             let added = args.len().saturating_sub(1);
             let (cur_len, old_cap) = match vm.heap.get(arr_id) {
@@ -4932,6 +4935,9 @@ fn call_builtin_rest(
             let Some(arr_id) = vm.resolve_array_id(args[0]) else {
                 return Ok(Value::UNDEF);
             };
+            if vm.is_readonly(arr_id) || vm.is_readonly_match_array(arr_id) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             if let Some(tie_obj) = vm.tied_arrays.get_live(arr_id, &vm.heap) {
                 if let Some(res) = call_tied_method_opt(vm, tie_obj, SymId::SPLICE_METHOD, &args[1..], ctx) {
                     return res;
@@ -4945,9 +4951,6 @@ fn call_builtin_rest(
                     "Can't locate object method \"SPLICE\" via package \"{}\"",
                     vm.interner.resolve(pkg)
                 )));
-            }
-            if vm.is_readonly(arr_id) {
-                return Err(vm.err_at("Modification of a read-only value attempted"));
             }
             vm.bump_if_isa_array(arr_id);
             let arr_len = match vm.heap.get(arr_id) {
@@ -7492,6 +7495,9 @@ fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let old_opt = match target {
         TieTarget::Scalar(cid) => {
             if let Some(obj) = vm.get_tied_scalar(cid) {
+                if crate::stdlib::is_internal_shared_proxy(vm, obj) {
+                    return Ok(Value::UNDEF);
+                }
                 vm.heap.retain(obj);
                 let inner_refs = count_tied_inner_refs(vm, obj).saturating_sub(1);
                 let cnt_val = Value::from_i48_unchecked(inner_refs as i64);
@@ -7508,8 +7514,24 @@ fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             }
             return Ok(Value::ONE);
         }
-        TieTarget::Array(aid) => vm.tied_arrays.remove_live(aid),
+        TieTarget::Array(aid) => {
+            if vm
+                .tied_arrays
+                .get_live(aid, &vm.heap)
+                .is_some_and(|o| crate::stdlib::is_internal_shared_proxy(vm, o))
+            {
+                return Ok(Value::UNDEF);
+            }
+            vm.tied_arrays.remove_live(aid)
+        }
         TieTarget::Hash(hid) => {
+            if vm
+                .tied_hashes
+                .get_live(hid, &vm.heap)
+                .is_some_and(|o| crate::stdlib::is_internal_shared_proxy(vm, o))
+            {
+                return Ok(Value::UNDEF);
+            }
             if !vm.each_iters.is_empty() {
                 vm.each_iters.remove(&hid.0);
                 vm.ext_state_mut::<HashMap<u32, HashSet<String>>>(EXT_EACH_HASH_KEYS)
@@ -7569,6 +7591,9 @@ fn builtin_tied(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         TieTarget::Handle(io_id) => vm.tied_handles.get(&io_id).copied(),
     };
     if let Some(obj) = obj_opt {
+        if crate::stdlib::is_internal_shared_proxy(vm, obj) {
+            return Ok(Value::UNDEF);
+        }
         if is_builtin_ref_context(vm) {
             vm.heap.retain(obj);
             return Ok(obj);

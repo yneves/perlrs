@@ -8270,16 +8270,19 @@ sub ok_die {
     ok_die("g159_share_undef_singleton", sub { threads::shared::share($ru) });
     ok_eq("g159_undef_intact", defined(${(\undef)}) ? ${(\undef)} : "U", "U");
 
-    # Post-share SvREADONLY scalar cannot be mutated via _Scalar::STORE
+    # Post-share SvREADONLY scalar cannot be mutated, tied() hides internal proxy, and forged proxies cannot access slots
     my $sh :shared = "INIT";
+    ok_eq("g159_tied_shared_scalar_undef", defined(tied($sh)) ? 1 : 0, 0);
     Internals::SvREADONLY($sh, 1);
-    my $tie_obj = tied($sh);
-    ok_die("g159_proxy_scalar_store_ro", sub { threads::shared::_Scalar::STORE($tie_obj, "PWN") });
+    ok_die("g159_ro_shared_scalar_assign", sub { $sh = "PWN" });
     ok_eq("g159_proxy_scalar_ro_intact", $sh, "INIT");
+    my $forged_sc = bless([1], "threads::shared::_Scalar");
+    ok_die("g159_forged_scalar_store_dies", sub { threads::shared::_Scalar::STORE($forged_sc, "PWN_FORGED") });
+    ok_eq("g159_proxy_scalar_ro_intact_2", $sh, "INIT");
 
-    # _Hash::FIRSTKEY / NEXTKEY must reject readonly array / readonly elements / wrong class
+    # _Hash::FIRSTKEY / NEXTKEY must reject readonly array / readonly elements / wrong class / forged proxies
     my %shh :shared = (k1 => 1, k2 => 2);
-    my $h_tie = tied(%shh);
+    ok_eq("g159_tied_shared_hash_undef", defined(tied(%shh)) ? 1 : 0, 0);
     my @fake_ro = (1, 0, ["k1", "k2"]);
     Internals::SvREADONLY(@fake_ro, 1);
     ok_die("g159_proxy_hash_firstkey_ro", sub { threads::shared::_Hash::FIRSTKEY(\@fake_ro) });
@@ -8290,9 +8293,8 @@ sub ok_die {
     threads::shared::_Hash::NEXTKEY(\@fake_unblessed);
     ok_eq("g159_fake_unblessed_not_mutated", $fake_unblessed[1], 0);
 
-    Internals::SvREADONLY(@$h_tie, 1);
-    ok_die("g159_real_hash_tie_firstkey_ro", sub { threads::shared::_Hash::FIRSTKEY($h_tie) });
-    ok_die("g159_real_hash_tie_nextkey_ro", sub { threads::shared::_Hash::NEXTKEY($h_tie) });
+    my $forged_h = bless([1, 0, undef], "threads::shared::_Hash");
+    ok_eq("g159_forged_hash_firstkey_undef", defined(threads::shared::_Hash::FIRSTKEY($forged_h)) ? 1 : 0, 0);
 }
 
 # G160: threads::shared::bless must enforce is_bless_immutable
@@ -8397,4 +8399,203 @@ print "V9_R1_ALL_OK\n";
     let res = execute_captured_with_config(cfg, b"", Some(4096));
     assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "V9_R1_ALL_OK", "stderr={}", res.stderr);
+}
+
+#[test]
+fn final_closure_v9_r2_g1_to_g6_shared_caps_tied_ro_arrays_restore_state_pragmas_hashes_utf8_literals() {
+    let script = r#"
+use strict;
+use warnings;
+use threads;
+use threads::shared;
+use Hash::Util qw(lock_hash lock_keys lock_value);
+use Encode ();
+use Symbol qw(delete_package);
+use Config ();
+
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    $got = defined($got) ? "$got" : "<undef>";
+    $want = defined($want) ? "$want" : "<undef>";
+    if ($got ne $want) {
+        print STDERR "FAIL $name: got=[$got] want=[$want]\n";
+        $fail++;
+    }
+}
+sub ok_die {
+    my ($name, $code) = @_;
+    eval { $code->() };
+    if (!$@) {
+        print STDERR "FAIL $name: expected DIE, got OK\n";
+        $fail++;
+    }
+}
+
+# G1: Unforgeable threads::shared capabilities, tied()/untie() hiding, and lexical isolation
+{
+    my $get_priv;
+    my $get_arr;
+    my $get_hash;
+    {
+        my $secret :shared = "TOP_SECRET";
+        my @sec_a :shared = ("SECRET_A");
+        my %sec_h :shared = (k => "SECRET_H");
+        $get_priv = sub { $secret };
+        $get_arr  = sub { $sec_a[0] };
+        $get_hash = sub { $sec_h{k} };
+        ok_eq("g1_tied_scalar_undef", defined(tied($secret)) ? 1 : 0, 0);
+        ok_eq("g1_tied_arr_undef", defined(tied(@sec_a)) ? 1 : 0, 0);
+        ok_eq("g1_tied_hash_undef", defined(tied(%sec_h)) ? 1 : 0, 0);
+        untie($secret);
+        ok_eq("g1_untie_keeps_shared", defined(is_shared($secret)) ? 1 : 0, 1);
+    }
+    for my $id (1..10) {
+        my $fsc = bless([$id], "threads::shared::_Scalar");
+        ok_eq("g1_forged_sc_fetch_$id", defined(threads::shared::_Scalar::FETCH($fsc)) ? 1 : 0, 0);
+        ok_die("g1_forged_sc_store_$id", sub { threads::shared::_Scalar::STORE($fsc, "PWN") });
+        my $id_copy = $id;
+        my $far = bless(\$id_copy, "threads::shared::_Array");
+        ok_eq("g1_forged_ar_fetch_$id", defined(threads::shared::_Array::FETCH($far, 0)) ? 1 : 0, 0);
+        threads::shared::_Array::STORE($far, 0, "PWN_A");
+        my $fh = bless([$id, 0, undef], "threads::shared::_Hash");
+        ok_eq("g1_forged_h_fetch_$id", defined(threads::shared::_Hash::FETCH($fh, "k")) ? 1 : 0, 0);
+        threads::shared::_Hash::STORE($fh, "k", "PWN_H");
+    }
+    ok_eq("g1_priv_scalar_intact", $get_priv->(), "TOP_SECRET");
+    ok_eq("g1_priv_arr_intact", $get_arr->(), "SECRET_A");
+    ok_eq("g1_priv_hash_intact", $get_hash->(), "SECRET_H");
+}
+
+# G2: Tied/shared SvREADONLY arrays reject pop, shift, push, unshift, splice, and in-place reverse
+{
+    my @sa :shared = ("a", "b", "c");
+    Internals::SvREADONLY(@sa, 1);
+    ok_die("g2_shared_pop", sub { pop @sa });
+    ok_die("g2_shared_shift", sub { shift @sa });
+    ok_die("g2_shared_push", sub { push @sa, "d" });
+    ok_die("g2_shared_unshift", sub { unshift @sa, "z" });
+    ok_die("g2_shared_splice", sub { splice @sa, 0, 1 });
+    ok_die("g2_shared_reverse", sub { @sa = reverse @sa });
+    ok_eq("g2_shared_arr_intact", join(",", @sa), "a,b,c");
+
+    require Tie::Array;
+    my @ta;
+    tie @ta, "Tie::StdArray";
+    @ta = ("x", "y");
+    Internals::SvREADONLY(@ta, 1);
+    ok_die("g2_tied_pop", sub { pop @ta });
+    ok_die("g2_tied_shift", sub { shift @ta });
+    ok_die("g2_tied_push", sub { push @ta, "z" });
+    ok_die("g2_tied_unshift", sub { unshift @ta, "w" });
+    ok_die("g2_tied_splice", sub { splice @ta, 0, 1 });
+    ok_eq("g2_tied_arr_intact", join(",", @ta), "x,y");
+}
+
+# G3: threads::_snapshot_state / _restore_state respect SvREADONLY arrays and locked hashes
+{
+    our @SnapArr = ("OLD");
+    our %SnapHash = (k => "OLD");
+    threads::_snapshot_state();
+    @SnapArr = ("NEW");
+    $SnapHash{k} = "NEW";
+    Internals::SvREADONLY(@SnapArr, 1);
+    lock_hash(%SnapHash);
+    threads::_restore_state();
+    ok_eq("g3_snap_arr_preserved", join(",", @SnapArr), "NEW");
+    ok_eq("g3_snap_hash_preserved", $SnapHash{k}, "NEW");
+}
+
+# G4: use lib, use base, use parent, base->import, use fields enforce SvREADONLY / lock_hash
+{
+    {
+        local @INC = ("/orig");
+        Internals::SvREADONLY(@INC, 1);
+        eval q{ use lib '/tmp/pwn_inc'; };
+        ok_eq("g4_use_lib_died", $@ ? 1 : 0, 1);
+        ok_eq("g4_inc_intact", join(",", @INC), "/orig");
+    }
+    {
+        package G4BasePkg;
+        our @ISA = ("OrigBase");
+        Internals::SvREADONLY(@ISA, 1);
+        eval { require base; base->import("EvilBase") };
+        main::ok_eq("g4_base_import_died", $@ ? 1 : 0, 1);
+        eval q{ use parent -norequire, 'EvilParent'; };
+        main::ok_eq("g4_use_parent_died", $@ ? 1 : 0, 1);
+        main::ok_eq("g4_isa_intact", join(",", @ISA), "OrigBase");
+    }
+    {
+        package G4FieldsPkg;
+        our %FIELDS = (orig => 1);
+        Hash::Util::lock_hash(%FIELDS);
+        eval q{ use fields qw(evil_field); };
+        main::ok_eq("g4_use_fields_died", $@ ? 1 : 0, 1);
+        main::ok_eq("g4_fields_intact", join(",", sort keys %FIELDS), "orig");
+    }
+}
+
+# G5: overload::constant/remove_constant, Symbol::delete_package (lock_value), Config->import (glob alias)
+{
+    {
+        local %^H = ();
+        lock_hash(%^H);
+        eval { require overload; overload::constant(integer => sub { $_[0] }) };
+        ok_eq("g5_overload_const_died", $@ ? 1 : 0, 1);
+        ok_eq("g5_caret_h_empty", scalar(keys %^H), 0);
+        eval { require "open.pm"; "open"->import(":utf8") };
+        ok_eq("g5_open_pragma_locked_died", $@ ? 1 : 0, 1);
+        eval { require re; "re"->import("strict") };
+        ok_eq("g5_re_pragma_locked_died", $@ ? 1 : 0, 1);
+        warnings->unimport("reserved");
+        ok_eq("g5_caret_h_still_empty", scalar(keys %^H), 0);
+    }
+    {
+        local %^H = (integer => sub { $_[0] });
+        lock_hash(%^H);
+        eval { overload::remove_constant("integer") };
+        ok_eq("g5_overload_rm_const_died", $@ ? 1 : 0, 1);
+        ok_eq("g5_caret_h_kept", exists($^H{integer}) ? 1 : 0, 1);
+    }
+    {
+        $G5DelPkg::foo = 1;
+        lock_value(%G5DelPkg::, "foo");
+        ok_die("g5_delpkg_lock_value", sub { delete_package("G5DelPkg") });
+        ok_eq("g5_delpkg_foo_kept", exists($G5DelPkg::{foo}) ? 1 : 0, 1);
+    }
+    {
+        package G5CfgPkg;
+        our %Config = (only => 1);
+        my $orig_ref = \%Config;
+        Hash::Util::lock_hash(%Config);
+        Config->import();
+        main::ok_eq("g5_cfg_orig_untouched", scalar(keys %$orig_ref), 1);
+        main::ok_eq("g5_cfg_aliased_diff_ref", (\%Config == $orig_ref) ? 1 : 0, 0);
+    }
+}
+
+# G6: Encode::_utf8_on/_utf8_off and utf8::encode/decode reject constant literals & never mutate constant flags
+{
+    ok_die("g6_enc_on_lit", sub { Encode::_utf8_on("const_str_g6") });
+    ok_eq("g6_lit_flag_still_0", utf8::is_utf8("const_str_g6") ? 1 : 0, 0);
+    ok_die("g6_enc_off_lit", sub { Encode::_utf8_off("const_str_g6") });
+    ok_die("g6_utf8_encode_lit", sub { utf8::encode("const_str_g6") });
+    ok_die("g6_utf8_encode_undef", sub { utf8::encode(undef) });
+    ok_die("g6_utf8_decode_lit", sub { utf8::decode("const_str_g6") });
+    ok_die("g6_utf8_decode_undef", sub { utf8::decode(undef) });
+    ok_eq("g6_enc_on_undef_ok", defined(Encode::_utf8_on(undef)) ? 1 : 0, 0);
+
+    # CoW flag isolation: Encode::_utf8_off($a) must not flip UTF-8 flag on sibling copy $b
+    my $u = "\x{2603}";
+    my $copy = $u;
+    Encode::_utf8_off($u);
+    ok_eq("g6_cow_sibling_still_utf8", utf8::is_utf8($copy) ? 1 : 0, 1);
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "V9_R2_ALL_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "V9_R2_ALL_OK", "stderr={}", res.stderr);
 }
