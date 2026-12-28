@@ -1,35 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T19:21:00.918Z",
-  "seq": 908,
-  "clearances": [
-    {
-      "id": "clr-af903e996575",
-      "flightId": "land-final-v10-r1-g13-g15-g16",
-      "flightName": "land-final-v10-r1-g13-g15-g16",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "crates/perlrs-vm/src/stdlib.rs",
-        "src/builtins.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T19:21:00.918Z",
-      "initialAcquiredAtMs": 1798485660918,
-      "renewCount": 0,
-      "ownerPid": 50185,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T19:26:00.918Z",
-      "expiresAtMs": 1798485960918,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T19:21:11.923Z",
+  "seq": 909,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -1704,6 +1678,22 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-final-v9-r5-g8-g11-to-g14 landed 41f0d10e touching zones [crates/perlrs-vm/src/stdlib.rs, src/compiler.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-2650aff1a5",
+      "ts": "2026-12-28T19:21:11.923Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v10-r1-g13-g15-g16",
+      "headSha": "6245556e944bd690cf8b9e313c3fe775749ea18d",
+      "zones": [
+        "crates/perlrs-vm/src/stdlib.rs",
+        "src/builtins.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs",
+        "tests/security_parity.rs"
+      ],
+      "summary": "Flight land-final-v10-r1-g13-g15-g16 landed 6245556e touching zones [crates/perlrs-vm/src/stdlib.rs, src/builtins.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
     }
   ],
   "waiters": []
