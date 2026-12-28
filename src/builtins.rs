@@ -958,9 +958,19 @@ pub fn call_tied_method_opt(
 
 #[inline(never)]
 fn read_lvalue_slot(vm: &Vm, v: Value) -> Value {
-    let Some(id) = v.as_heap() else {
+    let Some(mut id) = v.as_heap() else {
         return v;
     };
+    if vm.heap.blessed(id).is_none() {
+        if let Some(HeapObj::Ref(tid)) = vm.heap.get(id) {
+            if matches!(
+                vm.heap.get(*tid),
+                Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+            ) {
+                id = *tid;
+            }
+        }
+    }
     match vm.heap.get(id) {
         Some(HeapObj::ScalarCell(inner)) => *inner,
         Some(HeapObj::LvalueElem { container, key, is_hash }) => {
@@ -1028,9 +1038,19 @@ fn read_lvalue_slot(vm: &Vm, v: Value) -> Value {
 #[cold]
 #[inline(never)]
 fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) -> VmResult<()> {
-    let Some(id) = slot_v.as_heap() else {
+    let Some(mut id) = slot_v.as_heap() else {
         return Ok(());
     };
+    if vm.heap.blessed(id).is_none() {
+        if let Some(HeapObj::Ref(tid)) = vm.heap.get(id) {
+            if matches!(
+                vm.heap.get(*tid),
+                Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+            ) {
+                id = *tid;
+            }
+        }
+    }
     match vm.heap.get(id) {
         Some(HeapObj::ScalarCell(_)) => {
             vm.heap.cell_set(id, new_val);
@@ -1265,33 +1285,7 @@ fn check_taint_args(vm: &mut Vm, args: &[Value], what: &str) -> VmResult<()> {
 #[inline(never)]
 fn check_taint_env(vm: &mut Vm) -> VmResult<()> {
     vm.seed_taint_env_if_needed();
-    let sw = if vm.taint_mode > 0 { "-T" } else { "-t" };
-    if let Some(&gid) = vm.stashes.get(&(SymId::MAIN, SymId::ENV)) {
-        if let Some(HeapObj::Glob(g)) = vm.heap.get(gid) {
-            if g.name != SymId::ENV {
-                let alias_name = vm.interner.resolve(g.name).to_owned();
-                return Err(format!(
-                    "%ENV is aliased to %{} while running with {} switch at {} line {}.\n",
-                    alias_name,
-                    sw,
-                    vm.current_file(),
-                    vm.current_line()
-                ));
-            }
-            if let Some(hid) = g.hash {
-                if let Some(orig_id) = vm.orig_env_id {
-                    if hid != orig_id {
-                        return Err(format!(
-                            "%ENV is aliased to another variable while running with {} switch at {} line {}.\n",
-                            sw,
-                            vm.current_file(),
-                            vm.current_line()
-                        ));
-                    }
-                }
-            }
-        }
-    }
+    vm.check_taint_env_alias()?;
     let env_id = vm.get_global_hash(SymId::MAIN, SymId::ENV);
     let mut insecure_env: Option<String> = None;
     if let Some(HeapObj::Hash(m)) = vm.heap.get(env_id) {
@@ -2554,10 +2548,21 @@ fn call_builtin_rest(
             if args.len() < 2 {
                 return Ok(Value::UNDEF);
             }
-            let offset_arg = args[1].to_i64(&vm.heap);
+            let offset_arg = if !vm.overloads.is_empty() && vm.is_overloaded(args[1]) {
+                let f = vm.overload_to_f64(args[1])?;
+                if f.is_finite() { f.trunc() as i64 } else { 0 }
+            } else {
+                args[1].to_i64(&vm.heap)
+            };
             let len_arg = if args.len() >= 3 {
                 if args[2].is_defined(&vm.heap) {
-                    Some(args[2].to_i64(&vm.heap))
+                    let l = if !vm.overloads.is_empty() && vm.is_overloaded(args[2]) {
+                        let f = vm.overload_to_f64(args[2])?;
+                        if f.is_finite() { f.trunc() as i64 } else { 0 }
+                    } else {
+                        args[2].to_i64(&vm.heap)
+                    };
+                    Some(l)
                 } else {
                     if (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UNINITIALIZED) != 0
                         || vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap)
@@ -11752,7 +11757,14 @@ fn do_stat_resolve(
         return StatOutcome::Err(9);
     }
 
-    let path = operand.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let path = if !vm.overloads.is_empty() && vm.is_overloaded(operand) {
+        match vm.overload_to_perl_string(operand) {
+            Ok(s) => s,
+            Err(e) => return StatOutcome::Croak(e),
+        }
+    } else {
+        operand.to_perl_string(&vm.heap, &vm.interner).into_owned()
+    };
     if path.contains('\0') {
         *vm.ext_state_mut::<LastStatCache>(EXT_LAST_STAT) = LastStatCache {
             valid: false,
@@ -12565,7 +12577,11 @@ fn eval_file_test_l_on_fh(vm: &mut Vm, operand: Value, fh_name: Option<String>) 
         vm.list_buf = saved_list;
         vm.list_written = saved_lw;
     }
-    let path = operand.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let path = if !vm.overloads.is_empty() && vm.is_overloaded(operand) {
+        vm.overload_to_perl_string(operand).unwrap_or_default()
+    } else {
+        operand.to_perl_string(&vm.heap, &vm.interner).into_owned()
+    };
     let sv = vm.heap.alloc_str(path);
     let r = eval_file_test_core(vm, 'l', sv);
     vm.heap.release(sv);
@@ -18046,6 +18062,27 @@ fn builtin_ioctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             };
         }
         let cur = read_lvalue_slot(vm, arg2);
+        if vm.taint_mode != 0 && vm.is_tainted(cur) {
+            vm.check_taint_op("dependency in ioctl")?;
+        }
+        if !vm.overloads.is_empty() && vm.is_overloaded(cur)
+            && vm.find_overload(cur, "\"\"").is_none()
+            && vm.find_overload(cur, "0+").is_some()
+        {
+            let (f, t) = arg_to_f64_tainted(vm, cur)?;
+            if vm.taint_mode != 0 && t {
+                vm.check_taint_op("dependency in ioctl")?;
+            }
+            let iv = if f.is_finite() { f.trunc() as i64 as usize } else { 0 };
+            return match vm.sysops.ioctl(fd, req, IoctlArg::Int(iv)) {
+                Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                Err(e) => {
+                    set_os_errno(vm, e.errno());
+                    Ok(Value::UNDEF)
+                }
+            };
+        }
         if !cur.is_heap() && !cur.is_small_str() && !cur.is_undef() {
             let iv = cur.to_i64(&vm.heap) as usize;
             return match vm.sysops.ioctl(fd, req, IoctlArg::Int(iv)) {
@@ -20122,6 +20159,27 @@ fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     };
     if let Some(&arg2) = args.get(2) {
         let cur = read_lvalue_slot(vm, arg2);
+        if vm.taint_mode != 0 && vm.is_tainted(cur) {
+            vm.check_taint_op("dependency in fcntl")?;
+        }
+        if !vm.overloads.is_empty() && vm.is_overloaded(cur)
+            && vm.find_overload(cur, "\"\"").is_none()
+            && vm.find_overload(cur, "0+").is_some()
+        {
+            let (f, t) = arg_to_f64_tainted(vm, cur)?;
+            if vm.taint_mode != 0 && t {
+                vm.check_taint_op("dependency in fcntl")?;
+            }
+            let iv = if f.is_finite() { f.trunc() as i64 as usize } else { 0 };
+            return match vm.sysops.fcntl_int(fd, cmd, iv) {
+                Ok(0) => Ok(vm.heap.alloc_str("0 but true".to_owned())),
+                Ok(rc) => Ok(Value::from_i64(rc as i64, &mut vm.heap)),
+                Err(e) => {
+                    set_os_errno(vm, e.errno());
+                    Ok(Value::UNDEF)
+                }
+            };
+        }
         if (!arg2.is_heap() && !arg2.is_small_str() && !arg2.is_undef())
             || (!cur.is_heap() && !cur.is_small_str() && !cur.is_undef())
         {

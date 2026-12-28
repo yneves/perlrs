@@ -25905,11 +25905,7 @@ impl<'a> Compiler<'a> {
                     self.cur().sub.emit(Op::ClearList, line);
                     self.compile_list_expr(&args[0])?;
                     self.compile_list_expr(&args[1])?;
-                    if matches!(args[2].kind, ExprKind::Int(_) | ExprKind::Float(_)) {
-                        self.compile_list_expr(&args[2])?;
-                    } else {
-                        self.emit_lvalue_cell_arg(&args[2], line)?;
-                    }
+                    self.emit_optional_lvalue_cell_arg(&args[2], line)?;
                     for a in &args[3..] {
                         self.compile_list_expr(a)?;
                     }
@@ -25918,11 +25914,7 @@ impl<'a> Compiler<'a> {
                     self.compile_list_expr(&args[0])?;
                     self.compile_list_expr(&args[1])?;
                     self.compile_list_expr(&args[2])?;
-                    if matches!(args[3].kind, ExprKind::Int(_) | ExprKind::Float(_)) {
-                        self.compile_list_expr(&args[3])?;
-                    } else {
-                        self.emit_lvalue_cell_arg(&args[3], line)?;
-                    }
+                    self.emit_optional_lvalue_cell_arg(&args[3], line)?;
                     for a in &args[4..] {
                         self.compile_list_expr(a)?;
                     }
@@ -27380,6 +27372,32 @@ impl<'a> Compiler<'a> {
             }
             _ => self.compile_list_expr(expr),
         }
+    }
+
+    #[inline(never)]
+    fn emit_optional_lvalue_cell_arg(&mut self, expr: &Expr, line: u32) -> Result<(), String> {
+        if matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_)) {
+            return self.compile_list_expr(expr);
+        }
+        if self.expr_is_callable_lvalue_lhs(expr)
+            && self.expr_known_non_lvalue_sub_call(expr).is_none()
+            && !self.expr_is_lvalue_sub_call(expr)
+        {
+            let saved = self.cur().alloc_reg();
+            self.cur().sub.emit(Op::NewArrayFromList { dst: saved }, line);
+            let lv_r = self.cur().alloc_reg();
+            self.next_call_is_lvalue = true;
+            let res = self.compile_expr(expr, Context::Scalar, lv_r);
+            self.next_call_is_lvalue = false;
+            res?;
+            self.cur().sub.emit(Op::ClearList, line);
+            self.cur().sub.emit(Op::ArrayToList { arr: saved }, line);
+            self.cur().sub.emit(Op::ClearReg { reg: saved }, line);
+            self.cur().sub.emit(Op::PushList { src: lv_r }, line);
+            self.cur().free_to(saved);
+            return Ok(());
+        }
+        self.emit_lvalue_cell_arg(expr, line)
     }
 
     #[inline(never)]

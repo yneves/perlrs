@@ -6824,6 +6824,7 @@ fn push_pre_slow_ctx(vm: &mut Vm, ctx: PreSlowCtx) -> bool {
 #[inline(never)]
 fn check_qx_env_taint_cold(vm: &mut Vm, cmd_v: Value) -> VmResult<()> {
     vm.seed_taint_env_if_needed();
+    vm.check_taint_env_alias()?;
     let env_id = vm.get_global_hash(SymId::MAIN, SymId::ENV);
     let mut insecure_env: Option<String> = None;
     if let Some(HeapObj::Hash(m)) = vm.heap.get(env_id) {

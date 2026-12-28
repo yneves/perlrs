@@ -6695,7 +6695,7 @@ impl Vm {
     pub fn read_cell_maybe_tied(&mut self, cid: GcId) -> VmResult<Value> {
         if let Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) = self.heap.get(cid) {
             let (t, o, l, iv) = (*target, *offset, crate::gc::decode_lvalue_len(*len), *is_vec);
-            return self.read_lvalue_substr(t, o, l, iv);
+            return self.read_lvalue_substr_id(cid, t, o, l, iv);
         }
         if matches!(self.heap.get(cid), Some(HeapObj::LvalueElem { .. })) {
             return self.deref_lvalue_elem_maybe_tied(Value::from_heap(cid), cid);
@@ -6922,6 +6922,21 @@ impl Vm {
                 id
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn read_lvalue_substr_id(&mut self, lvid: GcId, target: GcId, offset: i64, len: Option<i64>, is_vec: bool) -> VmResult<Value> {
+        let lv_tainted = self.taint_mode != 0 && self.heap.is_tainted(lvid);
+        let rv = self.read_lvalue_substr(target, offset, len, is_vec)?;
+        if lv_tainted && rv.is_defined(&self.heap) && !self.is_value_tainted(rv) {
+            let tv = self.taint_value(rv);
+            if rv.is_heap() {
+                self.heap.release(rv);
+            }
+            return Ok(tv);
+        }
+        Ok(rv)
     }
 
     #[cold]
@@ -7252,6 +7267,7 @@ impl Vm {
                 }
             }
             TargetKind::LvalueSubstr { target, offset, len, is_vec } => {
+                let lv_meta_tainted = self.taint_mode != 0 && self.heap.is_tainted(tid);
                 let base_val = match self.heap.get(target) {
                     Some(HeapObj::ScalarCell(_)) => self.read_cell_maybe_tied(target)?,
                     Some(HeapObj::LvalueElem { .. }) => {
@@ -7263,7 +7279,7 @@ impl Vm {
                         v
                     }
                 };
-                let (mut s, was_tainted) = if !self.overloads.is_empty() && self.is_overloaded(base_val) {
+                let (mut s, mut was_tainted) = if !self.overloads.is_empty() && self.is_overloaded(base_val) {
                     self.overload_to_perl_string_tainted_cold(base_val)?
                 } else {
                     (
@@ -7271,6 +7287,7 @@ impl Vm {
                         self.taint_mode != 0 && self.is_value_tainted(base_val),
                     )
                 };
+                was_tainted |= lv_meta_tainted;
                 self.heap.release(base_val);
                 if is_vec {
                     let bits_i = len.unwrap_or(8);
@@ -7607,7 +7624,7 @@ impl Vm {
             Some(HeapObj::LvalueElem { .. }) => self.deref_lvalue_elem_maybe_tied(v, id),
             Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) => {
                 let (t, o, l, iv) = (*target, *offset, crate::gc::decode_lvalue_len(*len), *is_vec);
-                self.read_lvalue_substr(t, o, l, iv)
+                self.read_lvalue_substr_id(id, t, o, l, iv)
             }
             Some(HeapObj::ScalarCell(_)) => self.read_cell_maybe_tied(id),
             _ => {
@@ -7641,7 +7658,7 @@ impl Vm {
             }
             Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) => {
                 let (t, o, l, iv) = (*target, *offset, crate::gc::decode_lvalue_len(*len), *is_vec);
-                let sv = self.read_lvalue_substr(t, o, l, iv)?;
+                let sv = self.read_lvalue_substr_id(id, t, o, l, iv)?;
                 self.heap.release(v);
                 Ok(sv)
             }
@@ -7731,7 +7748,7 @@ impl Vm {
                 if let Some(id) = v.as_heap() {
                     if let Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) = self.heap.get(id) {
                         let (t, o, l, iv) = (*target, *offset, crate::gc::decode_lvalue_len(*len), *is_vec);
-                        let sv = self.read_lvalue_substr(t, o, l, iv)?;
+                        let sv = self.read_lvalue_substr_id(id, t, o, l, iv)?;
                         resolved.push(sv);
                         temp_owned.push(sv);
                         continue;
@@ -10980,6 +10997,50 @@ impl Vm {
                         if let Some(id) = old_hid { self.heap.release_id(id); }
                         None
                     };
+                    if pkg == SymId::MAIN && name == SymId::ENV && prev == Some(self.env_hash_id) {
+                        if let Some(p) = prev {
+                            let cur_keys: Vec<String> = match self.heap.get(p) {
+                                Some(HeapObj::Hash(m)) => m.keys_vec(),
+                                _ => Vec::new(),
+                            };
+                            for k in &cur_keys {
+                                let _ = self.sysops.set_env_var(k, None);
+                            }
+                        }
+                        if let Some(old_id) = old_hid {
+                            self.env_hash_id = old_id;
+                            if self.orig_env_id == prev {
+                                self.orig_env_id = Some(old_id);
+                            }
+                            let restore_pairs: Vec<(String, Option<String>)> = match self.heap.get(old_id) {
+                                Some(HeapObj::Hash(m)) => m
+                                    .entries_vec()
+                                    .into_iter()
+                                    .map(|(k, v)| {
+                                        let vs = if v.is_defined(&self.heap) {
+                                            Some(v.to_perl_string(&self.heap, &self.interner).into_owned())
+                                        } else {
+                                            None
+                                        };
+                                        (k, vs)
+                                    })
+                                    .collect(),
+                                _ => Vec::new(),
+                            };
+                            for (k, vs) in restore_pairs {
+                                if !k.is_empty() && !k.contains('\0') && !k.contains('=') {
+                                    match vs {
+                                        Some(ref s) if !s.contains('\0') => {
+                                            let _ = self.sysops.set_env_var(&k, Some(s));
+                                        }
+                                        _ => {
+                                            let _ = self.sysops.set_env_var(&k, None);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(p) = prev {
                         if !self.tied_handles.is_empty() && self.heap.rc_of(p) <= 1 {
                             if let Some(HeapObj::Glob(g)) = self.heap.get(p) {
@@ -13269,7 +13330,7 @@ impl Vm {
                         self.deref_lvalue_elem_maybe_tied(cv, cid)?
                     } else if let Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) = self.heap.get(cid) {
                         let (t, o, l, iv) = (*target, *offset, crate::gc::decode_lvalue_len(*len), *is_vec);
-                        self.read_lvalue_substr(t, o, l, iv)?
+                        self.read_lvalue_substr_id(cid, t, o, l, iv)?
                     } else if !self.tied_scalars.is_empty() {
                         self.read_cell_maybe_tied(cid)?
                     } else {
@@ -13719,16 +13780,7 @@ impl Vm {
                         self.local_undo.push(LocalUndo::GlobalArray { pkg, name, old_aid });
                     }
                     GlobalSigil::Hash => {
-                        for e in &mut self.container_ic4 { e.1 = SymId::EMPTY; }
-                        let gid = self.get_or_create_glob(pkg, name);
-                        let new_hid = self.heap.alloc_hash_box();
-                        let old_hid = if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
-                            g.hash.replace(new_hid)
-                        } else {
-                            self.heap.release_id(new_hid);
-                            None
-                        };
-                        self.local_undo.push(LocalUndo::GlobalHash { pkg, name, old_hid });
+                        self.save_local_global_hash(pkg, name);
                     }
                     GlobalSigil::Code => {}
                 }
@@ -16859,13 +16911,28 @@ impl Vm {
             }
             Op::MakeLvalueSubstr { dst, target, off, len } => {
                 let tv = self.reg_at(base + target as usize);
-                let off_v = self.reg_at(base + off as usize).to_i64(&self.heap);
+                let off_raw = self.reg_at(base + off as usize);
+                let (off_v, mut meta_tainted) = if !self.overloads.is_empty() && self.is_overloaded(off_raw) {
+                    let (f, t) = self.overload_to_f64_tainted(off_raw)?;
+                    (if f.is_finite() { f.trunc() as i64 } else { 0 }, t)
+                } else {
+                    (off_raw.to_i64(&self.heap), self.taint_mode != 0 && self.is_tainted(off_raw))
+                };
                 let len_v = if len == u16::MAX {
                     None
                 } else {
                     let lv = self.reg_at(base + len as usize);
                     if lv.is_defined(&self.heap) {
-                        Some(lv.to_i64(&self.heap))
+                        if !self.overloads.is_empty() && self.is_overloaded(lv) {
+                            let (f, t) = self.overload_to_f64_tainted(lv)?;
+                            meta_tainted |= t;
+                            Some(if f.is_finite() { f.trunc() as i64 } else { 0 })
+                        } else {
+                            if self.taint_mode != 0 && self.is_tainted(lv) {
+                                meta_tainted = true;
+                            }
+                            Some(lv.to_i64(&self.heap))
+                        }
                     } else {
                         None
                     }
@@ -16888,28 +16955,53 @@ impl Vm {
                     len: crate::gc::encode_lvalue_len(len_v),
                     is_vec: false,
                 });
+                if self.taint_mode != 0 && meta_tainted {
+                    self.heap.set_tainted(id, true);
+                }
                 self.set_reg_owned(base, dst, Value::from_heap(id));
             }
             Op::MakeLvalueVec { dst, target, off, bits } => {
                 let tv = self.reg_at(base + target as usize);
                 let off_val = self.reg_at(base + off as usize);
-                let off_v = if let Some(bi) = off_val.as_exact_i128(&self.heap) {
-                    if bi > i64::MAX as i128 {
+                let (off_v, mut meta_tainted) = if !self.overloads.is_empty() && self.is_overloaded(off_val) {
+                    let (f, t) = self.overload_to_f64_tainted(off_val)?;
+                    let oi = if f >= 9.0e15 {
+                        i64::MAX
+                    } else if f.is_finite() {
+                        f.trunc() as i64
+                    } else {
+                        0
+                    };
+                    (oi, t)
+                } else if let Some(bi) = off_val.as_exact_i128(&self.heap) {
+                    let oi = if bi > i64::MAX as i128 {
                         i64::MAX
                     } else if bi < i64::MIN as i128 {
                         i64::MIN
                     } else {
                         bi as i64
-                    }
+                    };
+                    (oi, self.taint_mode != 0 && self.is_tainted(off_val))
                 } else {
                     let f = off_val.to_f64(&self.heap);
-                    if f >= 9.0e15 {
+                    let oi = if f >= 9.0e15 {
                         i64::MAX
                     } else {
                         off_val.to_i64(&self.heap)
-                    }
+                    };
+                    (oi, self.taint_mode != 0 && self.is_tainted(off_val))
                 };
-                let bits_v = self.reg_at(base + bits as usize).to_i64(&self.heap);
+                let bits_raw = self.reg_at(base + bits as usize);
+                let bits_v = if !self.overloads.is_empty() && self.is_overloaded(bits_raw) {
+                    let (f, t) = self.overload_to_f64_tainted(bits_raw)?;
+                    meta_tainted |= t;
+                    if f.is_finite() { f.trunc() as i64 } else { 0 }
+                } else {
+                    if self.taint_mode != 0 && self.is_tainted(bits_raw) {
+                        meta_tainted = true;
+                    }
+                    bits_raw.to_i64(&self.heap)
+                };
                 let tid = if let Some(raw_id) = tv.as_heap() {
                     let id = match self.heap.get(raw_id) {
                         Some(HeapObj::Ref(inner)) => *inner,
@@ -16928,6 +17020,9 @@ impl Vm {
                     len: crate::gc::encode_lvalue_len(Some(bits_v)),
                     is_vec: true,
                 });
+                if self.taint_mode != 0 && meta_tainted {
+                    self.heap.set_tainted(id, true);
+                }
                 self.set_reg_owned(base, dst, Value::from_heap(id));
             }
             Op::MakeConstRef { dst, kind } => {
@@ -22497,16 +22592,7 @@ impl Vm {
                     self.local_undo.push(LocalUndo::GlobalArray { pkg, name, old_aid });
                 }
                 GlobalSigil::Hash => {
-                    for e in &mut self.container_ic4 { e.1 = SymId::EMPTY; }
-                    let gid = self.get_or_create_glob(pkg, name);
-                    let new_hid = self.heap.alloc_hash_box();
-                    let old_hid = if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
-                        g.hash.replace(new_hid)
-                    } else {
-                        self.heap.release_id(new_hid);
-                        None
-                    };
-                    self.local_undo.push(LocalUndo::GlobalHash { pkg, name, old_hid });
+                    self.save_local_global_hash(pkg, name);
                 }
                 _ => {}
             }
@@ -23595,7 +23681,7 @@ impl Vm {
                     }
                     Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) if sigil == GlobalSigil::Scalar => {
                         let (t, o, l, iv) = (*target, *offset, crate::gc::decode_lvalue_len(*len), *is_vec);
-                        let sv = self.read_lvalue_substr(t, o, l, iv)?;
+                        let sv = self.read_lvalue_substr_id(tid, t, o, l, iv)?;
                         self.set_reg_owned(base, dst, sv);
                         return Ok(());
                     }
@@ -30453,17 +30539,30 @@ impl Vm {
         non_destructive: bool,
     ) -> VmResult<()> {
         let tv_in = self.reg_at(base + target as usize);
-        let in_tainted = self.taint_mode != 0 && self.is_tainted(tv_in);
+        let mut in_tainted = self.taint_mode != 0 && self.is_tainted(tv_in);
+        let ov_text = if !self.overloads.is_empty() && self.is_overloaded(tv_in) {
+            let (s, ov_t) = self.overload_to_perl_string_tainted_cold(tv_in)?;
+            if self.taint_mode != 0 && ov_t {
+                in_tainted = true;
+            }
+            Some(s)
+        } else {
+            None
+        };
         let f = RegexFlags::from_str(&self.subs[fid].const_strs[flags_str as usize]);
         let replace_empty = self.sub_at(fid).const_strs[replace_str as usize].is_empty();
         // Fast zero-allocation count-only path (`$s =~ tr/a-z//` or `$s =~ tr/0-9//c`):
         // target string is unchanged, so avoid cloning or allocating a new HeapObj::Str.
         if !non_destructive && replace_empty && !f.translit_del && !f.translit_squash {
             let count = {
-                let text = tv_in.to_perl_string(&self.heap, &self.interner);
                 let raw_s = &self.subs[fid].const_strs[search_str as usize];
                 let s = unescape_tr_octal(raw_s);
-                crate::regex_engine::count_tr_only(&text, &s, f)
+                if let Some(ref ov_s) = ov_text {
+                    crate::regex_engine::count_tr_only(ov_s, &s, f)
+                } else {
+                    let text = tv_in.to_perl_string(&self.heap, &self.interner);
+                    crate::regex_engine::count_tr_only(&text, &s, f)
+                }
             };
             if count > 0 && !self.pos_map.is_empty() {
                 let cur_ip = ip.saturating_sub(1);
@@ -30494,7 +30593,7 @@ impl Vm {
         if !non_destructive && !is_count_only {
             self.check_translit_foreach_ro(fid, ip, base, target_out)?;
         }
-        let text = tv_in.to_perl_string(&self.heap, &self.interner).into_owned();
+        let text = ov_text.unwrap_or_else(|| tv_in.to_perl_string(&self.heap, &self.interner).into_owned());
         let s = unescape_tr_octal(&raw_s);
         let r = unescape_tr_octal(&raw_r);
         let max_bytes = self.effective_str_budget();
@@ -31263,7 +31362,7 @@ impl Vm {
 
     #[inline(never)]
     fn coerce_sprintf_overload_args(&mut self, args: &mut [Value]) -> VmResult<()> {
-        if args.len() < 2 {
+        if args.is_empty() {
             return Ok(());
         }
         if self.is_overloaded(args[0]) {
@@ -31360,6 +31459,14 @@ impl Vm {
         let off_v = self.list_buf[1];
         let len_v = self.list_buf.get(2).copied();
         let repl_v = self.list_buf.get(3).copied();
+        if !self.overloads.is_empty()
+            && (self.is_overloaded(a0)
+                || self.is_overloaded(off_v)
+                || len_v.is_some_and(|v| self.is_overloaded(v))
+                || repl_v.is_some_and(|v| self.is_overloaded(v)))
+        {
+            return Ok(false);
+        }
         let cell_and_inner = match a0.as_heap().and_then(|id| self.heap.get(id).map(|o| (id, o))) {
             Some((cid, HeapObj::ScalarCell(inner))) => (Some(cid), *inner),
             _ => (None, a0),
@@ -32068,11 +32175,82 @@ impl Vm {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    pub fn check_taint_env_alias(&self) -> VmResult<()> {
+        let sw = if self.taint_mode > 0 { "-T" } else { "-t" };
+        let Some(&gid) = self.stashes.get(&(SymId::MAIN, SymId::ENV)) else {
+            if self.orig_env_id.is_some() {
+                return Err(format!(
+                    "%ENV is aliased to another variable while running with {} switch at {} line {}.\n",
+                    sw,
+                    self.current_file(),
+                    self.current_line()
+                ));
+            }
+            return Ok(());
+        };
+        if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+            if g.name != SymId::ENV {
+                let alias_name = self.interner.resolve(g.name).to_owned();
+                return Err(format!(
+                    "%ENV is aliased to %{} while running with {} switch at {} line {}.\n",
+                    alias_name,
+                    sw,
+                    self.current_file(),
+                    self.current_line()
+                ));
+            }
+            if let Some(orig_id) = self.orig_env_id {
+                if g.hash != Some(orig_id) {
+                    return Err(format!(
+                        "%ENV is aliased to another variable while running with {} switch at {} line {}.\n",
+                        sw,
+                        self.current_file(),
+                        self.current_line()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn save_local_global_hash(&mut self, pkg: SymId, name: SymId) {
+        for e in &mut self.container_ic4 { e.1 = SymId::EMPTY; }
+        let gid = self.get_or_create_glob(pkg, name);
+        let new_hid = self.heap.alloc_hash_box();
+        let old_hid = if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
+            g.hash.replace(new_hid)
+        } else {
+            self.heap.release_id(new_hid);
+            None
+        };
+        if pkg == SymId::MAIN && name == SymId::ENV && old_hid == Some(self.env_hash_id) {
+            if let Some(old_id) = old_hid {
+                let old_keys: Vec<String> = match self.heap.get(old_id) {
+                    Some(HeapObj::Hash(m)) => m.keys_vec(),
+                    _ => Vec::new(),
+                };
+                for k in &old_keys {
+                    let _ = self.sysops.set_env_var(k, None);
+                }
+                self.env_hash_id = new_hid;
+                if self.orig_env_id == Some(old_id) {
+                    self.orig_env_id = Some(new_hid);
+                }
+            }
+        }
+        self.local_undo.push(LocalUndo::GlobalHash { pkg, name, old_hid });
+    }
+
     #[inline(never)]
     fn exec_qx_op(&mut self, base: usize, dst: Reg, cmd_reg: Reg, ctx: Context) -> VmResult<()> {
         self.heap.flush_all_io();
         if self.taint_mode != 0 {
             self.seed_taint_env_if_needed();
+            self.check_taint_env_alias()?;
             let env_id = self.get_global_hash(SymId::MAIN, SymId::ENV);
             let mut insecure_env: Option<String> = None;
             if let Some(HeapObj::Hash(m)) = self.heap.get(env_id) {
@@ -35671,7 +35849,7 @@ impl Vm {
                         Some(HeapObj::LvalueElem { .. }) => self.deref_lvalue_elem_maybe_tied(Value::from_heap(tid), tid)?,
                         Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) => {
                             let (t, o, l, iv) = (*target, *offset, crate::gc::decode_lvalue_len(*len), *is_vec);
-                            self.read_lvalue_substr(t, o, l, iv)?
+                            self.read_lvalue_substr_id(tid, t, o, l, iv)?
                         }
                         _ => {
                             self.heap.retain_id(tid);
@@ -39304,7 +39482,20 @@ impl Vm {
     fn exec_repeat_list_op(&mut self, base: usize, dst: Reg, count_reg: Reg, ctx: Context) -> VmResult<()> {
         let items = std::mem::take(&mut self.list_buf);
         let cnt_v = self.reg_at(base + count_reg as usize);
-        let rf = cnt_v.to_f64(&self.heap);
+        let cnt_ov = !self.overloads.is_empty() && self.is_overloaded(cnt_v);
+        let rf = if cnt_ov {
+            match self.overload_to_f64(cnt_v) {
+                Ok(f) => f,
+                Err(e) => {
+                    for it in items {
+                        self.heap.release(it);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            cnt_v.to_f64(&self.heap)
+        };
         let n = if !rf.is_finite() {
             0usize
         } else if rf > 16_777_216.0 {
@@ -39313,7 +39504,7 @@ impl Vm {
             }
             return Err("Out of memory during list repeat".to_owned());
         } else {
-            let raw_n = cnt_v.to_i64(&self.heap);
+            let raw_n = if cnt_ov { rf.trunc() as i64 } else { cnt_v.to_i64(&self.heap) };
             if raw_n < 0 {
                 let fidx = self.frames.len() - 1;
                 let warn_on = (self.frame_at(fidx).warnings_mask & warn_flags::MISC) != 0

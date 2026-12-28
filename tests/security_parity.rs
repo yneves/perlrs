@@ -5904,3 +5904,216 @@ print "G120=", join('', @flags), " bn=$bn dn=$dn fl=$fl cl=$cl sm=$sm b_sub=$b_s
         );
     }
 }
+
+#[test]
+fn final_closure_v6_r5_local_env_aliasing_fcntl_ioctl_and_overloads_g121_to_g123() {
+    let ov_pre = r#"
+        use Scalar::Util qw(tainted refaddr);
+        my $t0 = substr($ENV{PATH} // '', 0, 0);
+        {
+            package OvS;
+            our %M;
+            use overload '""' => sub { $M{Scalar::Util::refaddr($_[0])} }, fallback => 1;
+            sub new { my ($c, $v) = @_; my $s = bless {}, $c; $M{Scalar::Util::refaddr($s)} = $v; $s }
+        }
+        {
+            package OvN;
+            our %M;
+            use overload '0+' => sub { $M{Scalar::Util::refaddr($_[0])} }, fallback => 1;
+            sub new { my ($c, $v) = @_; my $s = bless {}, $c; $M{Scalar::Util::refaddr($s)} = $v; $s }
+        }
+    "#;
+
+    // G121 (P0): local %ENV preserves magic %ENV taint/coercion (and allows clean system/qx),
+    // while *ENV aliasing dies in qx, readpipe, and system.
+    for (label, expect_err, code) in [
+        (
+            "local_env_whole_qx",
+            "Insecure $ENV{BASH_ENV}",
+            format!(
+                r#"{ov_pre} {{ local %ENV = (PATH => '/usr/bin:/bin', BASH_ENV => OvS->new('/tmp/evil' . $t0)); my $x = `echo BYPASSED`; print "OUT=$x"; }}"#
+            ),
+        ),
+        (
+            "local_env_single_qx",
+            "Insecure $ENV{IFS}",
+            format!(
+                r#"{ov_pre} {{ local %ENV; $ENV{{PATH}} = '/usr/bin:/bin'; $ENV{{IFS}} = OvS->new(' ' . $t0); my $x = `echo BYPASSED`; print "OUT=$x"; }}"#
+            ),
+        ),
+        (
+            "local_env_slice_readpipe",
+            "Insecure $ENV{BASH_ENV}",
+            format!(
+                r#"{ov_pre} {{ local %ENV; @ENV{{'PATH', 'BASH_ENV'}} = ('/usr/bin:/bin', OvS->new('/tmp/evil' . $t0)); my $x = readpipe('echo BYPASSED'); print "OUT=$x"; }}"#
+            ),
+        ),
+        (
+            "alias_hashref_qx",
+            "%ENV is aliased",
+            format!(
+                r#"{ov_pre} my %clean = (PATH => '/usr/bin:/bin'); *ENV = \%clean; my $x = `echo BYPASSED`; print "OUT=$x";"#
+            ),
+        ),
+        (
+            "local_alias_hashref_qx",
+            "%ENV is aliased",
+            format!(
+                r#"{ov_pre} my %clean = (PATH => '/usr/bin:/bin'); local *ENV = \%clean; my $x = `echo BYPASSED`; print "OUT=$x";"#
+            ),
+        ),
+        (
+            "alias_glob_qx",
+            "%ENV is aliased",
+            format!(
+                r#"{ov_pre} our %other = (PATH => '/usr/bin:/bin'); *ENV = *other; my $x = `echo BYPASSED`; print "OUT=$x";"#
+            ),
+        ),
+        (
+            "local_glob_env_qx",
+            "%ENV is aliased",
+            format!(
+                r#"{ov_pre} local *ENV; $ENV{{PATH}} = '/usr/bin:/bin'; my $x = `echo BYPASSED`; print "OUT=$x";"#
+            ),
+        ),
+        (
+            "local_glob_env_bare_qx",
+            "%ENV is aliased",
+            format!(
+                r#"{ov_pre} local *ENV; my $x = `echo BYPASSED`; print "OUT=$x";"#
+            ),
+        ),
+        (
+            "alias_hashref_readpipe",
+            "%ENV is aliased",
+            format!(
+                r#"{ov_pre} my %clean = (PATH => '/usr/bin:/bin'); *ENV = \%clean; my $x = readpipe('echo BYPASSED'); print "OUT=$x";"#
+            ),
+        ),
+        (
+            "local_glob_env_readpipe",
+            "%ENV is aliased",
+            format!(
+                r#"{ov_pre} local *ENV; my $x = readpipe('echo BYPASSED'); print "OUT=$x";"#
+            ),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G121[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(expect_err), "G121[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+    // Verify clean local %ENV succeeds without spurious aliasing error and restores %ENV on scope exit.
+    {
+        let code = format!(
+            r#"{ov_pre}
+$ENV{{PATH}} = '/usr/bin:/bin';
+$ENV{{G121_KEEP}} = 'outer';
+my $inner_t = -1;
+my $inner_ref = 'BAD';
+my $clean_rc = -1;
+{{
+    local %ENV = (PATH => '/usr/bin:/bin', BASH_ENV => OvS->new('/tmp/evil' . $t0));
+    $inner_t = tainted($ENV{{BASH_ENV}}) ? 1 : 0;
+    $inner_ref = ref($ENV{{BASH_ENV}});
+}}
+{{
+    local %ENV = (PATH => '/usr/bin:/bin');
+    $clean_rc = system('/usr/bin/true');
+}}
+print "t=$inner_t ref=[$inner_ref] rc=$clean_rc keep=", ($ENV{{G121_KEEP}} // ''), " gone=", (exists $ENV{{BASH_ENV}} ? 1 : 0), "\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G121 clean local %ENV failed: err={}", run.stderr);
+        assert_eq!(run.stdout, "t=1 ref=[] rc=0 keep=outer gone=0\n");
+    }
+
+    // G122 (P0): fcntl & ioctl 3rd-arg method/coderef calls preserve tainted values & die under -T.
+    for (label, expect_err, code) in [
+        (
+            "fcntl_ov_str",
+            "Insecure dependency in fcntl",
+            format!(
+                r#"{ov_pre} use Fcntl qw(F_SETFL O_NONBLOCK); open(my $fh, '<', '/dev/null') or die $!; fcntl($fh, F_SETFL, OvS->new(O_NONBLOCK() . $t0)); print "BYPASSED";"#
+            ),
+        ),
+        (
+            "fcntl_ov_num",
+            "Insecure dependency in fcntl",
+            format!(
+                r#"{ov_pre} use Fcntl qw(F_SETFL O_NONBLOCK); open(my $fh, '<', '/dev/null') or die $!; fcntl($fh, F_SETFL, OvN->new(O_NONBLOCK() . $t0)); print "BYPASSED";"#
+            ),
+        ),
+        (
+            "fcntl_coderef_plain",
+            "Insecure dependency in fcntl",
+            format!(
+                r#"{ov_pre} use Fcntl qw(F_SETFL O_NONBLOCK); open(my $fh, '<', '/dev/null') or die $!; my $cb = sub {{ O_NONBLOCK() . $t0 }}; fcntl($fh, F_SETFL, $cb->()); print "BYPASSED";"#
+            ),
+        ),
+        (
+            "ioctl_ov_str",
+            "Insecure dependency in ioctl",
+            format!(
+                r#"{ov_pre} open(my $fh, '<', '/dev/null') or die $!; ioctl($fh, 0x541B, OvS->new('0' . $t0)); print "BYPASSED";"#
+            ),
+        ),
+        (
+            "ioctl_coderef_plain",
+            "Insecure dependency in ioctl",
+            format!(
+                r#"{ov_pre} open(my $fh, '<', '/dev/null') or die $!; my $cb = sub {{ '0' . $t0 }}; ioctl($fh, 0x541B, $cb->()); print "BYPASSED";"#
+            ),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G122[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(expect_err), "G122[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G123 (P1): tr///, 1-arg sprintf, substr/lvalue-substr/lvalue-vec, stat/lstat, and list repeat.
+    {
+        let code = format!(
+            r#"{ov_pre}
+my $os = OvS->new("hello world" . $t0);
+my $tr_r = ($os =~ tr/a-z/A-Z/r);
+my $tr_c = ($os =~ tr/a-z//);
+my $sp1 = sprintf($os);
+my $on2 = OvN->new(2 . $t0);
+my $sub1 = substr("hello", $on2, 2);
+my $sub2 = substr("hello", 0, $on2);
+my $mut = "hello";
+my $sub3 = substr($mut, 0, $on2, "XY");
+my $lv_sub_s = "hello";
+my $lv_sub_t = tainted(substr($lv_sub_s, 0, $on2)) ? 1 : 0;
+my $vbuf = "A";
+my $on8 = OvN->new(8 . $t0);
+my $lv_vec_v = vec($vbuf, 0, $on8);
+my $lv_vec_t = tainted(vec($vbuf, 0, $on8)) ? 1 : 0;
+my @st = stat(OvS->new("/etc/hosts" . $t0));
+my @lst = lstat(OvS->new("/etc/hosts" . $t0));
+my @rep = ("a") x $on2;
+my @flags = map {{ tainted($_) ? 1 : 0 }} ($tr_r, $tr_c, $sp1, $sub1, $sub2, $sub3, $mut, $st[0], $lst[0]);
+print "G123=", join('', @flags),
+      " lv_sub=$lv_sub_t lv_vec=$lv_vec_v/$lv_vec_t",
+      " tr=[$tr_r/$tr_c] sub=[$sub1/$sub2/$mut] rep=", scalar(@rep), "\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G123 failed: err={}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            "G123=111111111 lv_sub=1 lv_vec=65/1 tr=[HELLO WORLD/10] sub=[ll/he/XYllo] rep=2\n"
+        );
+    }
+}
