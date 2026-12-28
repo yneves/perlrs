@@ -1455,7 +1455,6 @@ pub struct Vm {
     pub open_in_layer: Option<String>,
     pub open_out_layer: Option<String>,
     pub taint_latch: bool,
-    pub cur_call_arg_tainted: bool,
     pub taint_env_seeded: bool,
     pub format_ids: HashSet<(GcId, u32)>,
     pub last_read_is_chunk: bool,
@@ -1717,7 +1716,6 @@ impl Vm {
             open_in_layer: None,
             open_out_layer: None,
             taint_latch: false,
-            cur_call_arg_tainted: false,
             taint_env_seeded: false,
             format_ids: HashSet::default(),
             last_read_is_chunk: false,
@@ -4849,6 +4847,43 @@ impl Vm {
         self.get_global_scalar(pkg, name)
             .to_perl_string(&self.heap, &self.interner)
             .into_owned()
+    }
+
+    pub fn read_global_scalar_owned(&mut self, pkg: SymId, name: SymId) -> VmResult<Value> {
+        if let Some(&gid) = self.stashes.get(&(pkg, name)) {
+            if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                if let Some(cell_id) = g.scalar {
+                    if self.named_hashes_dirty
+                        || self.caret_capture_dirty
+                        || !self.tied_scalars.is_empty()
+                    {
+                        return self.read_cell_maybe_tied(cell_id);
+                    }
+                    let v = match self.heap.get(cell_id) {
+                        Some(HeapObj::ScalarCell(v)) => *v,
+                        Some(HeapObj::Glob(_)) => Value::from_heap(cell_id),
+                        Some(HeapObj::LvalueElem { .. }) => {
+                            return self.read_cell_maybe_tied(cell_id);
+                        }
+                        _ => self.heap.cell_get(cell_id),
+                    };
+                    self.heap.retain(v);
+                    return Ok(v);
+                }
+            }
+        }
+        let v = self.get_global_scalar(pkg, name);
+        self.heap.retain(v);
+        Ok(v)
+    }
+
+    #[inline(never)]
+    pub fn read_global_scalar_str(&mut self, pkg: SymId, name: SymId) -> VmResult<(String, bool)> {
+        let v = self.read_global_scalar_owned(pkg, name)?;
+        let tainted = self.taint_mode != 0 && self.is_tainted(v);
+        let s = v.to_perl_string(&self.heap, &self.interner).into_owned();
+        self.heap.release(v);
+        Ok((s, tainted))
     }
 
     #[inline(never)]
@@ -13970,15 +14005,8 @@ impl Vm {
                 }
             }
             Op::JoinArrayWithListSep { dst, arr } => {
-                let sep = if !self.tied_scalars.is_empty() {
-                    let sep_cid = self.ensure_global_scalar_cell(SymId::MAIN, SymId::LIST_SEP);
-                    let sv = self.read_cell_maybe_tied(sep_cid)?;
-                    let s = sv.to_perl_string(&self.heap, &self.interner).into_owned();
-                    self.heap.release(sv);
-                    s
-                } else {
-                    self.get_global_scalar_str(SymId::MAIN, SymId::LIST_SEP)
-                };
+                let (sep, sep_tainted) = self.read_global_scalar_str(SymId::MAIN, SymId::LIST_SEP)?;
+                let mut any_tainted = self.taint_mode != 0 && sep_tainted;
                 let v = self.reg_at(base + arr as usize);
                 let ov_opt = self.resolve_overload_container(v, false)?;
                 let tgt = ov_opt.unwrap_or(v);
@@ -14028,6 +14056,9 @@ impl Vm {
                                 None => Value::UNDEF,
                             };
                             self.heap.release(iv);
+                            if self.taint_mode != 0 && self.is_tainted(elem) {
+                                any_tainted = true;
+                            }
                             let piece = elem.to_perl_string(&self.heap, &self.interner);
                             let push_res = subst_try_push_str(&mut out, &piece, max_str_bytes);
                             self.heap.release(elem);
@@ -14084,6 +14115,9 @@ impl Vm {
                                         }
                                     };
                                     self.heap.release(item);
+                                    if self.taint_mode != 0 && self.is_tainted(v) {
+                                        any_tainted = true;
+                                    }
                                     if !self.overloads.is_empty() && self.is_overloaded(v) {
                                         let s = self.overload_to_perl_string(v);
                                         self.heap.release(v);
@@ -14116,6 +14150,9 @@ impl Vm {
                                             return Err(e);
                                         }
                                     }
+                                    if self.taint_mode != 0 && self.is_tainted(*item) {
+                                        any_tainted = true;
+                                    }
                                     let piece = item.to_perl_string(&self.heap, &self.interner);
                                     if let Err(e) = subst_try_push_str(&mut out, &piece, max_str_bytes) {
                                         if let Some(ov) = ov_opt { self.heap.release(ov); }
@@ -14130,10 +14167,15 @@ impl Vm {
                 if let Some(ov) = ov_opt {
                     self.heap.release(ov);
                 }
-                let sv = match qr_joined {
+                let mut sv = match qr_joined {
                     Some(qv) => qv,
                     None => self.heap.alloc_str(out),
                 };
+                if any_tainted {
+                    let tv = self.taint_value(sv);
+                    self.heap.release(sv);
+                    sv = tv;
+                }
                 self.set_reg_owned(base, dst, sv);
             }
             Op::HashToList { arr_or_hash } => {
@@ -19239,9 +19281,6 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub fn check_taint_op(&mut self, what: &str) -> VmResult<()> {
-        if (what == "dependency in open" || what == "dependency in unlink") && !self.cur_call_arg_tainted {
-            return Ok(());
-        }
         if self.taint_mode > 0 {
             return Err(format!(
                 "Insecure {} while running with -T switch at {} line {}.\n",
@@ -27239,6 +27278,11 @@ impl Vm {
             self.set_reg_owned(base, dst, v);
             return Ok(());
         }
+        let irs_val = if is_default_nl {
+            irs_val
+        } else {
+            self.read_cell_maybe_tied(self.irs_cell)?
+        };
         let fixed_bytes: Option<usize> = if is_default_nl {
             None
         } else {
@@ -27257,7 +27301,11 @@ impl Vm {
         } else {
             None
         };
-        self.exec_readline_slow_cold(base, dst, fh_reg, ctx, irs_val, irs, fixed_bytes)
+        let r = self.exec_readline_slow_cold(base, dst, fh_reg, ctx, irs_val, irs, fixed_bytes);
+        if !is_default_nl {
+            self.heap.release(irs_val);
+        }
+        r
     }
 
     #[cold]
@@ -29978,7 +30026,6 @@ impl Vm {
         let mut join_tainted = false;
         let mut substr_tainted = false;
         let mut substr_arg0: Option<Value> = None;
-        let prev_arg_tainted = self.cur_call_arg_tainted;
         if self.taint_mode != 0 {
             self.seed_taint_env_if_needed();
             let any_arg_tainted = args.iter().any(|&v| self.is_value_tainted(v));
@@ -30002,9 +30049,6 @@ impl Vm {
                     }
                 }
                 self.check_taint_op("dependency in kill")?;
-            }
-            if matches!(bid, BuiltinId::Open | BuiltinId::Unlink) {
-                self.cur_call_arg_tainted = any_arg_tainted;
             }
         }
         let open_arg0_label: Option<(Value, String)> = if bid == BuiltinId::Open && !args.is_empty() {
@@ -30066,7 +30110,6 @@ impl Vm {
                 self.adjust_array_indices_after_shift(aid, delta);
             }
         }
-        self.cur_call_arg_tainted = prev_arg_tainted;
         for a in args.drain(..) {
             if a.is_heap() {
                 self.heap.release(a);

@@ -208,7 +208,7 @@ fn clear_bootstrap_io_file_autoload(vm: &mut Vm) {
 #[inline(never)]
 fn io_file_autoload(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
     let io_pkg = vm.interner.intern("IO::File");
-    let full = vm.get_global_scalar_str(io_pkg, SymId::AUTOLOAD);
+    let (full, _) = vm.read_global_scalar_str(io_pkg, SymId::AUTOLOAD)?;
     let (target_pkg_str, method_name) = full
         .rsplit_once("::")
         .unwrap_or(("IO::File", full.as_str()));

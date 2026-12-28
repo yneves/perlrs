@@ -1417,6 +1417,8 @@ pub fn call_builtin(
                 && vm.selected_fh.is_none()
                 && vm.tied_handles.is_empty()
                 && vm.tied_scalars.is_empty()
+                && !vm.named_hashes_dirty
+                && !vm.caret_capture_dirty
                 && !args.is_empty()
                 && (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UNINITIALIZED) == 0
                 && !vm.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&vm.heap)
@@ -1554,8 +1556,8 @@ fn builtin_print_slow(
             return builtin_print_tied_sep(vm, add_nl, args, fh_val, ofs_tied, ors_tied);
         }
     }
-    let ofs = vm.get_global_scalar_str(SymId::MAIN, SymId::OFS);
-    let ors = vm.get_global_scalar_str(SymId::MAIN, SymId::ORS);
+    let (ofs, _) = vm.read_global_scalar_str(SymId::MAIN, SymId::OFS)?;
+    let (ors, _) = vm.read_global_scalar_str(SymId::MAIN, SymId::ORS)?;
     let mut out = String::new();
     let mut any_utf8 = false;
     let warn_uninit = (vm.caller_warnings_mask(0) & crate::bytecode::warn_flags::UNINITIALIZED) != 0
@@ -1658,7 +1660,7 @@ fn builtin_print_tied_sep(
         all_ok &= write_piece(vm, &s, u8f)?;
     } else {
         let static_ofs = if ofs_tied.is_none() {
-            vm.get_global_scalar_str(SymId::MAIN, SymId::OFS)
+            vm.read_global_scalar_str(SymId::MAIN, SymId::OFS)?.0
         } else {
             String::new()
         };
@@ -1688,7 +1690,7 @@ fn builtin_print_tied_sep(
         vm.heap.release(fv);
         all_ok &= write_piece(vm, &fs, fu8)?;
     } else {
-        let static_ors = vm.get_global_scalar_str(SymId::MAIN, SymId::ORS);
+        let (static_ors, _) = vm.read_global_scalar_str(SymId::MAIN, SymId::ORS)?;
         if !static_ors.is_empty() {
             all_ok &= write_piece(vm, &static_ors, false)?;
         }
@@ -2482,11 +2484,13 @@ fn call_builtin_rest(
             }
         }
         BuiltinId::Chomp => {
-            let irs_val = vm.get_global_scalar(SymId::MAIN, SymId::IRS);
+            let irs_val = vm.read_global_scalar_owned(SymId::MAIN, SymId::IRS)?;
             if !irs_val.is_defined(&vm.heap) {
+                vm.heap.release(irs_val);
                 return Ok(Value::ZERO);
             }
             let irs = irs_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            vm.heap.release(irs_val);
             let total = builtin_chomp_impl(vm, &args, &irs)?;
             Ok(Value::from_i48_unchecked(total))
         }
@@ -5314,7 +5318,7 @@ fn call_builtin_rest(
         }
         BuiltinId::Die => {
             let msg = if args.is_empty() {
-                let prev = vm.get_global_scalar_str(SymId::MAIN, SymId::EVAL_ERR);
+                let (prev, _) = vm.read_global_scalar_str(SymId::MAIN, SymId::EVAL_ERR)?;
                 if prev.is_empty() {
                     "Died\n".to_owned()
                 } else {
@@ -5337,7 +5341,7 @@ fn call_builtin_rest(
         BuiltinId::Warn => {
             let mut m = String::new();
             if args.is_empty() {
-                let prev = vm.get_global_scalar_str(SymId::MAIN, SymId::EVAL_ERR);
+                let (prev, _) = vm.read_global_scalar_str(SymId::MAIN, SymId::EVAL_ERR)?;
                 if prev.is_empty() {
                     m.push_str("Warning: something's wrong");
                 } else {
@@ -5659,7 +5663,6 @@ fn call_builtin_rest(
                 } else {
                     check_taint_args(vm, &args, "dependency in unlink")?;
                 }
-                vm.check_taint_op("dependency in unlink")?;
             }
             #[cfg_attr(not(unix), allow(unused_mut))]
             let mut n = 0i64;
@@ -8996,12 +8999,12 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             return Ok(Value::UNDEF);
         }
         let (pkg, sym) = split_pkg_sym(vm, &fh_name);
-        let spec_v = vm.get_global_scalar(pkg, sym);
+        let spec_v = vm.read_global_scalar_owned(pkg, sym)?;
         if !spec_v.is_defined(&vm.heap) {
+            vm.heap.release(spec_v);
             set_os_errno(vm, 2);
             return Ok(Value::UNDEF);
         }
-        vm.heap.retain(spec_v);
         let res = builtin_open(vm, &[args[0], spec_v]);
         vm.heap.release(spec_v);
         return res;
@@ -9021,6 +9024,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         let trimmed = raw_spec.trim();
         if trimmed == ">-" || trimmed == "<-" || trimmed == "-" {
             let is_write = trimmed == ">-";
+            if vm.taint_mode != 0 && is_write {
+                check_taint_args(vm, &args[1..], "dependency in open")?;
+            }
             let std_sym = if is_write { SymId::STDOUT } else { SymId::STDIN };
             let res_io = if is_write && vm.capture_stdout.is_some() {
                 Ok(IoObj::stdout())
@@ -9184,6 +9190,16 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if matches!(base_mode, ">&" | "<&" | ">&=" | "<&=" | "+>&" | "+<&") {
         let writable = base_mode.contains('>');
         let readable = base_mode.contains('<') || base_mode.starts_with('+');
+        if vm.taint_mode != 0 && writable {
+            if let Err(e) = check_taint_args(vm, &args[1..], "dependency in open")
+                .and_then(|()| vm.require_untainted(target_val, "dependency in open"))
+            {
+                if target_owned {
+                    vm.heap.release(target_val);
+                }
+                return Err(e);
+            }
+        }
         let is_fdopen = base_mode.ends_with('=');
         let mut res_io: Option<IoObj> = None;
         let mut err_no = 9i32;
@@ -9444,7 +9460,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
         if base_mode == "-|" {
             if vm.taint_mode != 0 {
-                if let Err(e) = check_taint_args(vm, &args[1..], "dependency in piped open") {
+                if let Err(e) = check_taint_args(vm, &args[1..], "dependency in piped open")
+                    .and_then(|()| vm.require_untainted(target_val, "dependency in piped open"))
+                {
                     if target_owned {
                         vm.heap.release(target_val);
                     }
@@ -9525,7 +9543,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             io
         } else if base_mode == "|-" {
             if vm.taint_mode != 0 {
-                if let Err(e) = check_taint_args(vm, &args[1..], "dependency in piped open") {
+                if let Err(e) = check_taint_args(vm, &args[1..], "dependency in piped open")
+                    .and_then(|()| vm.require_untainted(target_val, "dependency in piped open"))
+                {
                     if target_owned {
                         vm.heap.release(target_val);
                     }
@@ -9608,7 +9628,6 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             if vm.taint_mode != 0 && (base_mode.contains('>') || base_mode == "+<") {
                 if let Err(e) = check_taint_args(vm, &args[1..], "dependency in open")
                     .and_then(|()| vm.require_untainted(target_val, "dependency in open"))
-                    .and_then(|()| vm.check_taint_op("dependency in open"))
                 {
                     if target_owned {
                         vm.heap.release(target_val);
@@ -11427,19 +11446,35 @@ fn builtin_stat_or_lstat(
 
 #[cold]
 #[inline(never)]
-fn chdir_env_home_or_logdir(vm: &mut Vm) -> Option<String> {
+fn chdir_env_home_or_logdir(vm: &mut Vm) -> VmResult<Option<String>> {
+    if vm.taint_mode != 0 {
+        vm.seed_taint_env_if_needed();
+    }
     let env_id = vm.get_global_hash(SymId::MAIN, SymId::ENV);
-    let HeapObj::Hash(m) = vm.heap.get(env_id)? else {
-        return None;
-    };
-    for key in ["HOME", "LOGDIR"] {
-        if let Some(v) = m.get_str(key) {
-            if v.is_defined(&vm.heap) {
-                return Some(v.to_perl_string(&vm.heap, &vm.interner).into_owned());
+    let mut found: Option<Value> = None;
+    if let Some(HeapObj::Hash(m)) = vm.heap.get(env_id) {
+        for key in ["HOME", "LOGDIR"] {
+            if let Some(v) = m.get_str(key) {
+                if v.is_defined(&vm.heap) {
+                    found = Some(v);
+                    break;
+                }
             }
         }
     }
-    None
+    let Some(raw) = found else {
+        return Ok(None);
+    };
+    let v = vm.deref_lvalue_owned(raw)?;
+    if vm.taint_mode != 0 {
+        if let Err(e) = vm.require_untainted(v, "dependency in chdir") {
+            vm.heap.release(v);
+            return Err(e);
+        }
+    }
+    let path = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    vm.heap.release(v);
+    Ok(Some(path))
 }
 
 #[cold]
@@ -11449,7 +11484,7 @@ fn builtin_chdir(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         check_taint_args(vm, args, "dependency in chdir")?;
     }
     let Some(&arg) = args.first().filter(|v| v.is_defined(&vm.heap)) else {
-        let Some(path) = chdir_env_home_or_logdir(vm) else {
+        let Some(path) = chdir_env_home_or_logdir(vm)? else {
             set_os_errno(vm, 22);
             return Ok(Value::FALSE);
         };
@@ -20555,12 +20590,13 @@ fn core_sub_readline(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Valu
             None => Ok(Value::UNDEF),
         };
     }
-    let irs_v = vm.get_global_scalar(SymId::MAIN, SymId::IRS);
+    let irs_v = vm.read_global_scalar_owned(SymId::MAIN, SymId::IRS)?;
     let irs_opt = if irs_v.is_defined(&vm.heap) {
         Some(irs_v.to_perl_string(&vm.heap, &vm.interner).into_owned())
     } else {
         None
     };
+    vm.heap.release(irs_v);
     let is_utf8 = matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if io.utf8_layer);
     if ctx == Context::List {
         let mut lines = Vec::new();

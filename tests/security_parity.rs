@@ -4374,3 +4374,116 @@ for ($+{k}) { print "blen=", bytes::length(), " bord=", bytes::ord(), "\n"; }
         assert_eq!(run.stdout, "blen=17 bord=104\n");
     }
 }
+
+/// Final closure (v5 R1, G81-G83):
+/// - G81 (P0): -T taint-mode enforcement on 0-arg `unlink;`, 1-arg `open(FH)` (file/write/pipe),
+///   2-arg writable dup `open(my $fh, '>&' . $tainted)` / `'>-'`, and `use re 'taint'` `for ($+{k}) { unlink; }`
+/// - G82 (P1): -T taint-mode enforcement on 0-arg `chdir;` reading tainted `$ENV{HOME}` / `$ENV{LOGDIR}`
+/// - G83 (P1): `read_global_scalar_owned` / `read_global_scalar_str` resolving >6B & tainted dirty captures
+///   aliased to `$,` (OFS), `$\` (ORS), `$"` (LIST_SEP), and `$/` (IRS), plus `Op::JoinArrayWithListSep` taint
+#[test]
+fn final_closure_v5_r1_taint_unlink_open_chdir_and_special_global_lazy_capture_g81_to_g83() {
+    let run_t = |code: &str| {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = 1;
+        execute_captured_with_config(cfg, b"", Some(65536))
+    };
+
+    // G81a: 0-arg `unlink;` on tainted `$_` (plain + `use re 'taint'` dirty capture)
+    for code in [
+        r#"my $p = "/nonexistent_taint_probe_xyz" . substr($ENV{PATH}, 0, 0); for ($p) { unlink; print "BYPASSED"; }"#,
+        r#"use re "taint"; my $p = "/nonexistent_taint_probe_xyz" . substr($ENV{PATH}, 0, 0); $p =~ /(?<k>.+)/; for ($+{k}) { unlink; print "BYPASSED"; }"#,
+    ] {
+        let run = run_t(code);
+        assert_ne!(run.exit_code, 0, "G81 0-arg unlink bypassed -T: stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in unlink"), "stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G81b: 1-arg `open(FH)` (write/append/rw/pipe), writable dup `>&` / `>&=` / `+>&`, and `>-`
+    for code in [
+        r#"our $FH = ">/nonexistent_dir_xyz/file" . substr($ENV{PATH}, 0, 0); open(FH); print "BYPASSED";"#,
+        r#"our $FH = ">>/nonexistent_dir_xyz/file" . substr($ENV{PATH}, 0, 0); open(FH); print "BYPASSED";"#,
+        r#"our $FH = "+</nonexistent_dir_xyz/file" . substr($ENV{PATH}, 0, 0); open(FH); print "BYPASSED";"#,
+        r#"my $t = ">&" . substr($ENV{PATH}, 0, 0) . "99"; open(my $fh, $t); print "BYPASSED";"#,
+        r#"my $t = ">&=" . substr($ENV{PATH}, 0, 0) . "99"; open(my $fh, $t); print "BYPASSED";"#,
+        r#"my $t = "+>&" . substr($ENV{PATH}, 0, 0) . "99"; open(my $fh, $t); print "BYPASSED";"#,
+        r#"my $t = ">-" . substr($ENV{PATH}, 0, 0); open(my $fh, $t); print "BYPASSED";"#,
+        r#"our $P = "| /bin/true" . substr($ENV{PATH}, 0, 0); open(P); print "BYPASSED";"#,
+    ] {
+        let run = run_t(code);
+        assert_ne!(run.exit_code, 0, "G81 open bypassed -T ({code}): stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in "), "stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G82: 0-arg `chdir;` and `chdir(undef);` on tainted `$ENV{HOME}` / `$ENV{LOGDIR}`
+    for code in [
+        r#"$ENV{HOME} = "/tmp" . substr($ENV{PATH}, 0, 0); my $ok = chdir; print "BYPASSED:$ok";"#,
+        r#"delete $ENV{HOME}; $ENV{LOGDIR} = "/tmp" . substr($ENV{PATH}, 0, 0); my $ok = chdir(undef); print "BYPASSED:$ok";"#,
+    ] {
+        let run = run_t(code);
+        assert_ne!(run.exit_code, 0, "G82 chdir bypassed -T: stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in chdir"), "stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G83: >6B and tainted dirty captures aliased to `$,`, `$\`, `$"`, `$/`
+    {
+        let code = r#"
+"SEP_LONG_STR" =~ /(?<k>SEP_LONG_STR)/;
+my $out = "";
+{
+    local *{","} = \$+{k};
+    open my $fh, ">", \$out;
+    print $fh "a", "b";
+}
+"END_LONG_STR" =~ /(?<k>END_LONG_STR)/;
+my $out2 = "";
+{
+    local *{"\\"} = \$+{k};
+    open my $fh, ">", \$out2;
+    print $fh "z";
+}
+"MID_LONG_STR" =~ /(?<k>MID_LONG_STR)/;
+my $joined;
+{
+    local *{'"'} = \$+{k};
+    my @a = ("x", "y");
+    $joined = "@a";
+}
+"REC_DELIM_LONG" =~ /(?<k>REC_DELIM_LONG)/;
+my $rec;
+{
+    local *{"/"} = \$+{k};
+    my $buf = "firstREC_DELIM_LONGsecond";
+    open my $fh, "<", \$buf;
+    $rec = <$fh>;
+    chomp $rec;
+}
+print "$out|$out2|$joined|$rec\n";
+"#;
+        let run = execute_captured_with_config(RunConfig::default().with_eval(code), b"", Some(65536));
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "aSEP_LONG_STRb|zEND_LONG_STR|xMID_LONG_STRy|first\n");
+    }
+
+    // G83 taint propagation through `local *{"\""} = \$+{k}` and array interpolation `"@a"`
+    {
+        let code = r#"
+use re "taint";
+use Scalar::Util qw(tainted);
+"clean_long" =~ /(?<k>clean_long)/;
+my @f = (%+, @{^CAPTURE});
+my $t = $ENV{PATH} . "_x";
+$t =~ /(?<k>.+)/;
+local *{"\""} = \$+{k};
+my @a = ("1", "2");
+my $s = "@a";
+print "T=", (tainted($s) ? 1 : 0), "\n";
+"#;
+        let run = run_t(code);
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "T=1\n");
+    }
+}
