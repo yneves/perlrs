@@ -4980,3 +4980,87 @@ print "DIE=", (tainted($e)?1:0), ":", $die_sig, ":", $warn_sig, "\n";
         assert_eq!(run.stdout, "DIE=1:1:1\n");
     }
 }
+
+/// Final closure (v5 R5, G104-G106): reject shebang `-T`/`-t` without CLI `-T`/`-t`,
+/// keep `$^X` (`SymId::EXEC_NAME`) tainted on first access, and fatally abort on `-T`
+/// in-place edit (`-i` / `$^I`):
+#[test]
+fn final_closure_v5_r5_shebang_taint_caret_x_and_inplace_g104_to_g106() {
+    // G104: shebang `-T` / `-t` without CLI `-T` / `-t` must fatally abort (rc=255)
+    for (flag, expected) in [
+        ("-T", "\"-T\" is on the #! line, it must also be used on the command line"),
+        ("-t", "\"-t\" is on the #! line, it must also be used on the command line"),
+    ] {
+        let mut cfg = RunConfig::default();
+        cfg.inc_dirs.push("/tmp/evil_g104".to_owned());
+        let script = format!("#!/usr/bin/perl {flag}\nprint \"BYPASSED\\n\";\n");
+        let run = execute_captured_with_config(cfg, script.as_bytes(), Some(4096));
+        assert_eq!(run.exit_code, 255, "flag={flag} stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(expected), "flag={flag} stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+    // With CLI `-T`, shebang `-T` runs normally
+    {
+        let mut cfg = RunConfig::default();
+        cfg.taint_mode = 1;
+        let script = "#!/usr/bin/perl -T\nprint \"TAINT=${^TAINT}\\n\";\n";
+        let run = execute_captured_with_config(cfg, script.as_bytes(), Some(4096));
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "TAINT=1\n");
+    }
+
+    // G105: `$^X` is tainted on first access and blocks system()/eval
+    {
+        let mut cfg = RunConfig::default().with_eval(
+            r#"use Scalar::Util qw(tainted); print "X=", (tainted($^X)?1:0), ":", (tainted("$^X")?1:0), "\n";"#,
+        );
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "X=1:1\n");
+    }
+    for (code, expected) in [
+        (
+            r#"my $x = "$^X"; $ENV{PATH}="/bin"; system($x, "-e", "print qq(BYPASSED\\n)"); print "BYPASSED";"#,
+            "Insecure dependency in system",
+        ),
+        (
+            r#"my $x = $^X . ""; $ENV{PATH}="/bin"; eval "print qq(BYPASSED\\n)" . substr($x,0,0); print "BYPASSED";"#,
+            "Insecure dependency in eval",
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G105 bypassed: stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(expected), "expected '{expected}', stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G106: `-T -i.bak -pe` fatally aborts with empty stdout and non-zero exit code
+    {
+        let tmp_dir = std::env::temp_dir().join(format!("perlrs_g106_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let fpath = tmp_dir.join("in.txt");
+        std::fs::write(&fpath, "hello\n").expect("write temp input");
+        let run = perlrs::execute_captured(
+            &[
+                "-T".to_owned(),
+                "-i.bak".to_owned(),
+                "-pe".to_owned(),
+                "s/hello/world/".to_owned(),
+                fpath.to_string_lossy().into_owned(),
+            ],
+            b"",
+            Some(4096),
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_ne!(run.exit_code, 0, "G106 bypassed: stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(run.stdout.is_empty(), "G106 leaked stdout: {:?}", run.stdout);
+        assert!(
+            run.stderr.contains("Insecure dependency in inplace open"),
+            "stderr={}",
+            run.stderr
+        );
+    }
+}

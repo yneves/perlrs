@@ -670,8 +670,11 @@ impl RunConfig {
             self.warnings = true;
         }
         if sb.taint_mode != 0 && self.taint_mode == 0 {
-            self.taint_mode = sb.taint_mode;
-            self.env_inc_dirs.clear();
+            let flag = if sb.taint_mode > 0 { "-T" } else { "-t" };
+            return Err(format!(
+                "\"{}\" is on the #! line, it must also be used on the command line at {} line 1.",
+                flag, script_name
+            ));
         }
         if sb.switch_vars {
             self.switch_vars = true;
@@ -3010,9 +3013,14 @@ pub fn execute_captured(
     let cfg = match RunConfig::parse(args) {
         Ok(c) => c,
         Err(e) => {
+            let code = if e.contains("is on the #! line, it must also be used on the command line") {
+                255
+            } else {
+                2
+            };
             return CapturedRun {
                 stderr: format!("{}\n", e),
-                exit_code: 2,
+                exit_code: code,
                 ..Default::default()
             };
         }
@@ -3034,9 +3042,14 @@ pub fn execute_captured_sandboxed(
     let mut cfg = match RunConfig::parse(args) {
         Ok(c) => c,
         Err(e) => {
+            let code = if e.contains("is on the #! line, it must also be used on the command line") {
+                255
+            } else {
+                2
+            };
             return CapturedRun {
                 stderr: format!("{}\n", e),
-                exit_code: 2,
+                exit_code: code,
                 ..Default::default()
             };
         }
@@ -3113,9 +3126,14 @@ pub fn execute_captured_with_config(
     let (source, file_name) = match cfg.build_source_with_stdin(Some(stdin)) {
         Ok(pair) => pair,
         Err(e) => {
+            let code = if e.contains("is on the #! line, it must also be used on the command line") {
+                255
+            } else {
+                2
+            };
             return CapturedRun {
                 stderr: format!("{}\n", e),
-                exit_code: 2,
+                exit_code: code,
                 ..Default::default()
             };
         }
@@ -3266,7 +3284,11 @@ pub fn execute_captured_with_config(
 #[inline(never)]
 fn cli_eprintln_err_cold(e: &str) -> i32 {
     eprintln!("{}", e);
-    2
+    if e.contains("is on the #! line, it must also be used on the command line") {
+        255
+    } else {
+        2
+    }
 }
 
 #[cold]
@@ -3491,18 +3513,19 @@ fn apply_taint_startup_cold(vm: &mut Vm, taint_mode: i8, switch_syms: &[SymId]) 
         taint_sym,
         crate::value::Value::from_i48_unchecked(taint_mode as i64),
     );
-    // Ensure `$^X` is materialized before `seed_taint_env_if_needed()` so
-    // `Scalar::Util::tainted($^X)` sees a tainted `$^X` even on first access.
-    let caret_x = vm.interner.intern("^X");
-    if !vm.get_global_scalar(SymId::MAIN, caret_x).is_defined(&vm.heap) {
+    // Ensure `$^X` (`SymId::EXEC_NAME`) is materialized and marked loaded before
+    // `seed_taint_env_if_needed()` so `ensure_global_scalar_cell()` never overwrites
+    // it with an untainted string on first access.
+    vm.exec_name_loaded = true;
+    if !vm.get_global_scalar(SymId::MAIN, SymId::EXEC_NAME).is_defined(&vm.heap) {
         let exe = vm
             .sysops
             .current_exe()
             .ok()
             .and_then(|p| p.to_str().map(|s| s.to_owned()))
             .unwrap_or_else(|| "perlrs".to_owned());
-        let xv = vm.heap.alloc_str(exe);
-        vm.set_global_scalar(SymId::MAIN, caret_x, xv);
+        let xv = vm.alloc_tainted_str_always(exe);
+        vm.set_global_scalar(SymId::MAIN, SymId::EXEC_NAME, xv);
         vm.heap.release(xv);
     }
     vm.seed_taint_env_if_needed();

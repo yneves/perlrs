@@ -4734,7 +4734,12 @@ impl Vm {
         if pkg == SymId::MAIN && name == SymId::EXEC_NAME && !self.exec_name_loaded {
             self.exec_name_loaded = true;
             if let Ok(exe) = self.sysops.current_exe() {
-                let exe_s = self.heap.alloc_str(exe.to_string_lossy().into_owned());
+                let s = exe.to_string_lossy().into_owned();
+                let exe_s = if self.taint_mode != 0 {
+                    self.alloc_tainted_str_always(s)
+                } else {
+                    self.heap.alloc_str(s)
+                };
                 self.set_global_scalar(SymId::MAIN, SymId::EXEC_NAME, exe_s);
                 self.heap.release(exe_s);
             }
@@ -19463,11 +19468,20 @@ impl Vm {
                 self.heap.release(tv);
             }
         }
-        let caret_x = self.interner.intern("^X");
-        let xval = self.get_global_scalar(SymId::MAIN, caret_x);
-        if xval.is_defined(&self.heap) {
+        if !self.exec_name_loaded {
+            self.exec_name_loaded = true;
+            if !self.get_global_scalar(SymId::MAIN, SymId::EXEC_NAME).is_defined(&self.heap) {
+                if let Ok(exe) = self.sysops.current_exe() {
+                    let xv = self.alloc_tainted_str_always(exe.to_string_lossy().into_owned());
+                    self.set_global_scalar(SymId::MAIN, SymId::EXEC_NAME, xv);
+                    self.heap.release(xv);
+                }
+            }
+        }
+        let xval = self.get_global_scalar(SymId::MAIN, SymId::EXEC_NAME);
+        if xval.is_defined(&self.heap) && !self.is_value_tainted(xval) {
             let tx = self.taint_value(xval);
-            self.set_global_scalar(SymId::MAIN, caret_x, tx);
+            self.set_global_scalar(SymId::MAIN, SymId::EXEC_NAME, tx);
             if tx.is_heap() {
                 self.heap.release(tx);
             }
@@ -37942,17 +37956,14 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn open_argv_inplace(&mut self, path: &str, ext: &str) -> bool {
+    fn open_argv_inplace(&mut self, path: &str, ext: &str, ext_tainted: bool) -> VmResult<bool> {
         if path.contains('\0') {
-            return false;
+            return Ok(false);
         }
         if self.taint_mode != 0 {
             let argv_val = self.get_global_scalar(SymId::MAIN, SymId::ARGV);
-            if self.is_tainted(argv_val) || self.taint_mode > 0 {
-                if let Err(msg) = self.check_taint_op("dependency in in-place edit") {
-                    let _ = self.write_stderr(msg.as_bytes());
-                    return false;
-                }
+            if self.is_tainted(argv_val) || ext_tainted || self.taint_mode > 0 {
+                self.check_taint_op("dependency in inplace open")?;
             }
         }
         let no_backup = ext.is_empty() || ext == "*";
@@ -37979,7 +37990,7 @@ impl Vm {
                 ..Default::default()
             },
         ) else {
-            return false;
+            return Ok(false);
         };
 
         // CWE-377 fix: CSPRNG-seeded unpredictable name + atomic O_CREAT|O_EXCL (`create_new(true)`).
@@ -38004,11 +38015,11 @@ impl Vm {
                     break;
                 }
                 Err(e) if e.to_io_error().kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return false,
+                Err(_) => return Ok(false),
             }
         }
         let Some((tmp_out, out_f)) = created else {
-            return false;
+            return Ok(false);
         };
 
         let in_id = self.heap.alloc(HeapObj::Io(Box::new(IoObj::from_file(in_f, path.to_owned(), "<".to_owned()))));
@@ -38025,7 +38036,7 @@ impl Vm {
         self.rare_mut().pending_inplace.push((out_id, path.to_owned(), tmp_out, bak_opt, orig_perms));
         #[cfg(target_arch = "wasm32")]
         self.rare_mut().pending_inplace.push((out_id, path.to_owned(), tmp_out, bak_opt));
-        true
+        Ok(true)
     }
 
     #[inline(never)]
@@ -38142,7 +38153,7 @@ impl Vm {
                 }
             }
 
-            if self.read_argv_open_path_cold(&path, carry_lineno) {
+            if self.read_argv_open_path_cold(&path, carry_lineno)? {
                 just_closed_eof = true;
             }
         }
@@ -38150,20 +38161,21 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn read_argv_open_path_cold(&mut self, path: &str, carry_lineno: u64) -> bool {
+    fn read_argv_open_path_cold(&mut self, path: &str, carry_lineno: u64) -> VmResult<bool> {
         // Support `-i[ext]` / `$^I` in-place editing (including `*` prefix/infix pattern; bare `*` = no backup)
-        let active_ext = if let Some(inplace_sym) = self.interner.get("^I") {
+        let (active_ext, ext_tainted) = if let Some(inplace_sym) = self.interner.get("^I") {
             let caret_i = self.get_global_scalar(SymId::MAIN, inplace_sym);
             if caret_i.is_defined(&self.heap) {
-                Some(caret_i.to_perl_string(&self.heap, &self.interner).into_owned())
+                let t = self.taint_mode != 0 && self.is_tainted(caret_i);
+                (Some(caret_i.to_perl_string(&self.heap, &self.interner).into_owned()), t)
             } else {
-                self.inplace_ext.clone()
+                (self.inplace_ext.clone(), false)
             }
         } else {
-            self.inplace_ext.clone()
+            (self.inplace_ext.clone(), false)
         };
         if let Some(ext) = active_ext {
-            if self.open_argv_inplace(path, &ext) {
+            if self.open_argv_inplace(path, &ext, ext_tainted)? {
                 if carry_lineno > 0 {
                     if let Some(in_id) = self.get_std_io(SymId::ARGV) {
                         if let Some(HeapObj::Io(io)) = self.heap.get_mut(in_id) {
@@ -38171,7 +38183,7 @@ impl Vm {
                         }
                     }
                 }
-                return false;
+                return Ok(false);
             }
         }
 
@@ -38186,7 +38198,7 @@ impl Vm {
                 self.set_glob_io(SymId::MAIN, SymId::ARGV, io_id);
                 self.sync_argv_io_cache(Some(io_id));
                 self.heap.release_id(io_id);
-                false
+                Ok(false)
             }
             Err(e) => {
                 let chunk = if carry_lineno > 0 {
@@ -38203,7 +38215,7 @@ impl Vm {
                     chunk
                 );
                 let _ = self.emit_runtime_warning(msg);
-                true
+                Ok(true)
             }
         }
     }
