@@ -1481,6 +1481,7 @@ pub struct Vm {
     pub taint_latch: bool,
     pub taint_env_seeded: bool,
     pub overload_taint_seen: bool,
+    pub last_dyn_regex_tainted: bool,
     pub format_ids: HashSet<(GcId, u32)>,
     pub last_read_is_chunk: bool,
     pub next_call_lvalue: bool,
@@ -1743,6 +1744,7 @@ impl Vm {
             taint_latch: false,
             taint_env_seeded: false,
             overload_taint_seen: false,
+            last_dyn_regex_tainted: false,
             format_ids: HashSet::default(),
             last_read_is_chunk: false,
             next_call_lvalue: false,
@@ -14512,10 +14514,13 @@ impl Vm {
                                         any_tainted = true;
                                     }
                                     if !self.overloads.is_empty() && self.is_overloaded(v) {
-                                        let s = self.overload_to_perl_string(v);
+                                        let s = self.overload_to_perl_string_tainted_cold(v);
                                         self.heap.release(v);
                                         match s {
-                                            Ok(sv) => {
+                                            Ok((sv, ov_t)) => {
+                                                if ov_t {
+                                                    any_tainted = true;
+                                                }
                                                 if let Err(e) = subst_try_push_str(&mut out, &sv, max_str_bytes) {
                                                     loop_err = Some(e);
                                                 }
@@ -17784,8 +17789,11 @@ impl Vm {
                 } else {
                     None
                 };
+                let mut target_ov_tainted = false;
                 let text_owned: Option<String> = if !self.overloads.is_empty() && self.is_overloaded(tv) {
-                    Some(self.overload_to_perl_string(tv)?)
+                    let (s, ov_t) = self.overload_to_perl_string_tainted_cold(tv)?;
+                    target_ov_tainted = ov_t;
+                    Some(s)
                 } else if ctx != Context::List && (tv.is_small_str() || matches!(tv.as_heap().and_then(|id| self.heap.get(id)), Some(HeapObj::Str(_)))) {
                     None
                 } else {
@@ -17818,7 +17826,7 @@ impl Vm {
                     let res = res?;
                     let matched_hit = res.is_truthy(&self.heap) ^ negated;
                     if self.taint_mode != 0 && matched_hit {
-                        self.apply_match_taint_cold(fidx, tv, None, &rx, ctx);
+                        self.apply_match_taint_cold(fidx, tv, None, &rx, ctx, target_ov_tainted, false);
                     }
                     if rx.flags.match_once && matched_hit {
                         let cur_pkg = self.frame_at(fidx).package;
@@ -17901,7 +17909,7 @@ impl Vm {
                 self.drain_regex_match_warnings()?;
                 let matched_hit = res.is_truthy(&self.heap) ^ negated;
                 if self.taint_mode != 0 && matched_hit {
-                    self.apply_match_taint_cold(fidx, tv, None, &rx, ctx);
+                    self.apply_match_taint_cold(fidx, tv, None, &rx, ctx, target_ov_tainted, false);
                 }
                 if rx.flags.match_once {
                     if matched_hit {
@@ -18048,6 +18056,7 @@ impl Vm {
                     .as_blessable_or_target(&self.heap)
                     .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))));
                 let rx_raw = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str)?;
+                let pat_ov_tainted = std::mem::take(&mut self.last_dyn_regex_tainted);
                 let recode_rx_idx = self.subs[fid]
                     .const_strs
                     .get(flags_str as usize)
@@ -18058,7 +18067,7 @@ impl Vm {
                     rx_raw
                 };
                 let pat_is_utf8 = self.regex_pat_is_utf8(&rx, Some(pv));
-                let pv_tainted = self.taint_mode != 0 && self.is_value_tainted(pv);
+                let pv_tainted = self.taint_mode != 0 && (pat_ov_tainted || self.is_value_tainted(pv));
                 self.check_heap_budget_add(rx.estimated_bytes())?;
                 let id = self.heap.alloc(HeapObj::Regex(rx));
                 if self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty())
@@ -18092,6 +18101,11 @@ impl Vm {
                     self.heap.set_blessed(id, Some(regexp_sym));
                 }
                 let rv = self.heap.alloc_ref(id);
+                if pv_tainted {
+                    if let Some(rid) = rv.as_heap() {
+                        self.heap.set_tainted(rid, true);
+                    }
+                }
                 self.heap.release_id(id);
                 self.set_reg_owned(base, dst, rv);
             }
@@ -22995,11 +23009,13 @@ impl Vm {
     #[inline(never)]
     fn exec_push_case_text_op(&mut self, base: usize, src: Reg) -> VmResult<()> {
         let v = self.reg_at(base + src as usize);
-        let v_tainted = self.taint_mode != 0 && self.is_tainted(v);
-        let s = if !self.overloads.is_empty() && self.is_overloaded(v) {
-            self.overload_to_perl_string(v)?
+        let (s, v_tainted) = if !self.overloads.is_empty() && self.is_overloaded(v) {
+            self.overload_to_perl_string_tainted_cold(v)?
         } else {
-            v.to_perl_string(&self.heap, &self.interner).into_owned()
+            (
+                v.to_perl_string(&self.heap, &self.interner).into_owned(),
+                self.taint_mode != 0 && self.is_tainted(v),
+            )
         };
         let prev_bytes = self.rare_state.as_deref().map_or(0, |r| r.case_buf_bytes);
         let new_total = prev_bytes.saturating_add(s.len());
@@ -23671,6 +23687,7 @@ impl Vm {
 
     #[inline(never)]
     fn resolve_dyn_regex(&mut self, fid: usize, ip: usize, base: usize, pat_reg: Reg, flags_str: u32) -> VmResult<Rc<CompiledRegex>> {
+        self.last_dyn_regex_tainted = false;
         let raw_fs = &self.sub_at(fid).const_strs[flags_str as usize];
         if raw_fs.is_empty() && self.overloads.is_empty() {
             let pv = self.reg_at(base + pat_reg as usize);
@@ -23680,6 +23697,9 @@ impl Vm {
                         && !rx.pattern.contains("\\p{")
                         && !rx.pattern.contains("\\P{")
                     {
+                        if self.taint_mode != 0 && self.is_value_tainted(pv) {
+                            self.last_dyn_regex_tainted = true;
+                        }
                         return Ok(Rc::clone(rx));
                     }
                 }
@@ -23699,11 +23719,15 @@ impl Vm {
             }
         }
         let mut pv = self.reg_at(base + pat_reg as usize);
+        let mut pv_tainted = self.taint_mode != 0 && self.is_value_tainted(pv);
         let mut pv_owned = false;
         if !self.overloads.is_empty() && self.is_overloaded(pv) {
             if let Some(res) = self.call_unary_overload(pv, "qr") {
                 pv = res?;
                 pv_owned = true;
+                if self.taint_mode != 0 && self.is_value_tainted(pv) {
+                    pv_tainted = true;
+                }
             } else {
                 for _ in 0..16 {
                     let is_rx = pv
@@ -23727,6 +23751,9 @@ impl Vm {
                         }
                         pv = next;
                         pv_owned = true;
+                        if self.taint_mode != 0 && self.is_value_tainted(pv) {
+                            pv_tainted = true;
+                        }
                     } else if self.overload_fallback(pv) == Some(true) {
                         break;
                     } else {
@@ -23746,6 +23773,7 @@ impl Vm {
                 }
             }
         }
+        self.last_dyn_regex_tainted = pv_tainted;
         let result: VmResult<Rc<CompiledRegex>> = (|| {
         let (rx, compiled_pat, compiled_flags) = if let Some(id) = pv.as_blessable_or_target(&self.heap).filter(|id| matches!(self.heap.get(*id), Some(HeapObj::Regex(_)))) {
             let r_orig = match self.heap.get(id) {
@@ -23754,7 +23782,7 @@ impl Vm {
             };
             let r = if !r_orig.deferred_user_props().is_empty() {
                 let compiling_pkg = self.subs[fid].package;
-                if self.taint_mode != 0 && self.is_value_tainted(pv) {
+                if self.taint_mode != 0 && pv_tainted {
                     let pname = &r_orig.deferred_user_props()[0];
                     let qname = if pname.contains("::") {
                         pname.clone()
@@ -23772,7 +23800,7 @@ impl Vm {
                     r_orig.flags.case_insensitive,
                     compiling_pkg,
                 )? {
-                    if self.taint_mode != 0 && self.is_value_tainted(pv) {
+                    if self.taint_mode != 0 && pv_tainted {
                         let prop = Self::extract_first_user_prop_cold(&r_orig.pattern, self.interner.resolve(compiling_pkg));
                         return Err(self.err_at(&format!("Insecure user-defined property \\p{{{}}}", prop)));
                     }
@@ -23830,7 +23858,7 @@ impl Vm {
             if !self.hint_snapshots.is_empty() {
                 self.apply_frame_re_flags_hint(&mut fl);
             }
-            let pat_tainted = self.taint_mode > 0 && self.is_value_tainted(pv);
+            let pat_tainted = self.taint_mode > 0 && pv_tainted;
             let allow_re_eval = self.current_frame_re_eval_hint()
                 || self.is_qr_re_eval_trusted_cold(None, Some(pv));
             let has_recode_closures = _recode_rx_idx.is_some_and(|ridx| {
@@ -23880,7 +23908,7 @@ impl Vm {
             let compiling_pkg = self.subs[fid].package;
             let expanded_opt = if pat.contains("\\p{") || pat.contains("\\P{") {
                 let exp = crate::stdlib::expand_user_props(self, &pat, fl.case_insensitive, compiling_pkg)?;
-                if exp.is_some() && self.taint_mode != 0 && self.is_value_tainted(pv) {
+                if exp.is_some() && self.taint_mode != 0 && pv_tainted {
                     let raw_prop = Self::extract_raw_prop_name_cold(&pat);
                     return Err(self.err_at(&format!("Insecure user-defined property \"{}\" in regex", raw_prop)));
                 }
@@ -23959,6 +23987,9 @@ impl Vm {
             } else {
                 self.heap.release(pv);
             }
+        }
+        if result.is_err() {
+            self.last_dyn_regex_tainted = false;
         }
         result
     }
@@ -27600,6 +27631,7 @@ impl Vm {
             .as_blessable_or_target(&self.heap)
             .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))));
         let rx_raw = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str)?;
+        let pat_ov_tainted = std::mem::take(&mut self.last_dyn_regex_tainted);
         let ov_qr_val = self.last_qr_overload_val.take();
         let rx = if rx_raw.pattern.is_empty() && !pv_is_regex && ov_qr_val.is_none() {
             self.resolve_empty_regex(rx_raw)?
@@ -27647,8 +27679,11 @@ impl Vm {
         } else {
             None
         };
+        let mut target_ov_tainted = false;
         let text_owned: Option<String> = if !self.overloads.is_empty() && self.is_overloaded(tv) {
-            Some(self.overload_to_perl_string(tv)?)
+            let (s, ov_t) = self.overload_to_perl_string_tainted_cold(tv)?;
+            target_ov_tainted = ov_t;
+            Some(s)
         } else if ctx != Context::List && (tv.is_small_str() || matches!(tv.as_heap().and_then(|id| self.heap.get(id)), Some(HeapObj::Str(_)))) {
             None
         } else {
@@ -27702,7 +27737,15 @@ impl Vm {
                 self.clear_match_state_for_failed_dyn_match_cold();
             }
             if self.taint_mode != 0 && matched_hit {
-                self.apply_match_taint_cold(fidx, tv, Some(pv_for_utf8), &rx, ctx);
+                self.apply_match_taint_cold(
+                    fidx,
+                    tv,
+                    Some(pv_for_utf8),
+                    &rx,
+                    ctx,
+                    target_ov_tainted,
+                    pat_ov_tainted,
+                );
             }
             if rx.flags.match_once && matched_hit {
                 let cur_pkg = self.frame_at(fidx).package;
@@ -27784,7 +27827,15 @@ impl Vm {
             self.clear_match_state_for_failed_dyn_match_cold();
         }
         if self.taint_mode != 0 && matched_hit {
-            self.apply_match_taint_cold(fidx, tv, Some(pv_for_utf8), &rx, ctx);
+            self.apply_match_taint_cold(
+                fidx,
+                tv,
+                Some(pv_for_utf8),
+                &rx,
+                ctx,
+                target_ov_tainted,
+                pat_ov_tainted,
+            );
         }
         if rx.flags.match_once {
             if matched_hit {
@@ -28242,6 +28293,7 @@ impl Vm {
             .as_blessable_or_target(&self.heap)
             .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))));
         let rx_raw = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str as u32)?;
+        let pat_ov_tainted = std::mem::take(&mut self.last_dyn_regex_tainted);
         let rx = if rx_raw.pattern.is_empty() && !pv_is_regex {
             self.resolve_empty_regex(rx_raw)?
         } else {
@@ -28272,14 +28324,25 @@ impl Vm {
             self.emit_uninit_op_warning(fidx, "substitution (s///)")?;
         }
         let pv_for_utf8 = self.reg_at(base + pat_reg as usize);
-        let text = tv_in.to_perl_string(&self.heap, &self.interner).into_owned();
+        let (text, target_ov_tainted) = if !self.overloads.is_empty() && self.is_overloaded(tv_in) {
+            self.overload_to_perl_string_tainted_cold(tv_in)?
+        } else {
+            (tv_in.to_perl_string(&self.heap, &self.interner).into_owned(), false)
+        };
         let (repl, repl_ov_tainted) = if !self.overloads.is_empty() && self.is_overloaded(rv_in) {
             self.overload_to_perl_string_tainted_cold(rv_in)?
         } else {
             (rv_in.to_perl_string(&self.heap, &self.interner).into_owned(), false)
         };
         let (target_tainted, pat_tainted, cap_tainted, repl_tainted) = if self.taint_mode != 0 {
-            let (tt, pt, ct) = self.regex_taint_flags_cold(fidx, tv_in, Some(pv_for_utf8), &rx);
+            let (tt, pt, ct) = self.regex_taint_flags_cold(
+                fidx,
+                tv_in,
+                Some(pv_for_utf8),
+                &rx,
+                target_ov_tainted,
+                pat_ov_tainted,
+            );
             (tt, pt, ct, repl_ov_tainted || self.is_value_tainted(rv_in))
         } else {
             (false, false, false, false)
@@ -28431,12 +28494,16 @@ impl Vm {
         }
         let tv_in = self.reg_at(base + target as usize);
         self.maybe_warn_malformed_utf8_subst(tv_in)?;
+        let (text, target_ov_tainted) = if !self.overloads.is_empty() && self.is_overloaded(tv_in) {
+            self.overload_to_perl_string_tainted_cold(tv_in)?
+        } else {
+            (tv_in.to_perl_string(&self.heap, &self.interner).into_owned(), false)
+        };
         let (target_tainted, pat_tainted, cap_tainted) = if self.taint_mode != 0 {
-            self.regex_taint_flags_cold(fidx, tv_in, None, &rx)
+            self.regex_taint_flags_cold(fidx, tv_in, None, &rx, target_ov_tainted, false)
         } else {
             (false, false, false)
         };
-        let text = tv_in.to_perl_string(&self.heap, &self.interner).into_owned();
         let eval_fid = self.subs[fid].sub_protos[eval_sub_idx as usize];
         let descs = self.sub_at(eval_fid as usize).upvalues.clone();
         let mut upvals = Vec::with_capacity(descs.len());
@@ -28563,6 +28630,7 @@ impl Vm {
             .as_blessable_or_target(&self.heap)
             .is_some_and(|id| matches!(self.heap.get(id), Some(HeapObj::Regex(_))));
         let rx_raw = self.resolve_dyn_regex(fid, ip, base, pat_reg, flags_str as u32)?;
+        let pat_ov_tainted = std::mem::take(&mut self.last_dyn_regex_tainted);
         let rx = if rx_raw.pattern.is_empty() && !pv_is_regex {
             self.resolve_empty_regex(rx_raw)?
         } else {
@@ -28573,12 +28641,16 @@ impl Vm {
         }
         let tv_in = self.reg_at(base + target as usize);
         self.maybe_warn_malformed_utf8_subst(tv_in)?;
+        let (text, target_ov_tainted) = if !self.overloads.is_empty() && self.is_overloaded(tv_in) {
+            self.overload_to_perl_string_tainted_cold(tv_in)?
+        } else {
+            (tv_in.to_perl_string(&self.heap, &self.interner).into_owned(), false)
+        };
         let (target_tainted, pat_tainted, cap_tainted) = if self.taint_mode != 0 {
-            self.regex_taint_flags_cold(fidx, tv_in, Some(pv_in), &rx)
+            self.regex_taint_flags_cold(fidx, tv_in, Some(pv_in), &rx, target_ov_tainted, pat_ov_tainted)
         } else {
             (false, false, false)
         };
-        let text = tv_in.to_perl_string(&self.heap, &self.interner).into_owned();
         let eval_fid = self.subs[fid].sub_protos[eval_sub_idx as usize];
         let descs = self.sub_at(eval_fid as usize).upvalues.clone();
         let mut upvals = Vec::with_capacity(descs.len());
@@ -29883,8 +29955,14 @@ impl Vm {
         } else {
             None
         };
+        let mut target_ov_tainted = false;
         let text_owned: String;
-        let text_ref: &str = if let Some(id) = tv_in.as_heap() {
+        let text_ref: &str = if !self.overloads.is_empty() && self.is_overloaded(tv_in) {
+            let (s_ov, t_ov) = self.overload_to_perl_string_tainted_cold(tv_in)?;
+            target_ov_tainted = t_ov;
+            text_owned = s_ov;
+            text_owned.as_str()
+        } else if let Some(id) = tv_in.as_heap() {
             if let Some(HeapObj::Str(s)) = self.heap.get(id) {
                 s.as_str()
             } else {
@@ -30032,7 +30110,7 @@ impl Vm {
             self.last_successful_regex = Some(Rc::clone(&rx));
         }
         let (target_tainted, pat_tainted, cap_tainted, repl_tainted) = if self.taint_mode != 0 {
-            let (tt, pt, ct) = self.regex_taint_flags_cold(fidx, tv_in, None, &rx);
+            let (tt, pt, ct) = self.regex_taint_flags_cold(fidx, tv_in, None, &rx, target_ov_tainted, false);
             (tt, pt, ct, repl_ov_tainted || self.is_value_tainted(rv_in))
         } else {
             (false, false, false, false)
@@ -34893,8 +34971,10 @@ impl Vm {
         tv: Value,
         pat_opt: Option<Value>,
         rx: &CompiledRegex,
+        target_ov_tainted: bool,
+        pat_ov_tainted: bool,
     ) -> (bool, bool, bool) {
-        let target_tainted = self.is_value_tainted(tv);
+        let target_tainted = target_ov_tainted || self.is_value_tainted(tv);
         let hbits = self
             .frame_hint_slot(fidx)
             .and_then(|sl| self.hint_snapshots.get(sl as usize))
@@ -34906,7 +34986,9 @@ impl Vm {
             && (rx.flags.case_insensitive
                 || rx.pattern.contains('\\')
                 || rx.pattern.contains("[:"));
-        let pat_tainted = pat_opt.is_some_and(|pv| self.is_value_tainted(pv)) || locale_tainted;
+        let pat_tainted = pat_ov_tainted
+            || pat_opt.is_some_and(|pv| self.is_value_tainted(pv))
+            || locale_tainted;
         let cap_tainted = pat_tainted || (re_taint && target_tainted);
         (target_tainted, pat_tainted, cap_tainted)
     }
@@ -34920,8 +35002,11 @@ impl Vm {
         pat_opt: Option<Value>,
         rx: &CompiledRegex,
         ctx: Context,
+        target_ov_tainted: bool,
+        pat_ov_tainted: bool,
     ) {
-        let (_, _, cap_tainted) = self.regex_taint_flags_cold(fidx, tv, pat_opt, rx);
+        let (_, _, cap_tainted) =
+            self.regex_taint_flags_cold(fidx, tv, pat_opt, rx, target_ov_tainted, pat_ov_tainted);
         self.last_captures.tainted = cap_tainted;
         self.last_captures_tainted = cap_tainted;
         if cap_tainted {

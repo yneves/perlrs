@@ -5290,3 +5290,205 @@ for my $c (@checks) {{
         assert!(!run.stdout.contains("BYPASSED"));
     }
 }
+
+/// Regression tests closing G109 (overloaded regex match/dyn-regex/qr/split taint),
+/// G110 (user-defined Unicode property `\p{IsEvil}` pre-rejection on overloaded tainted regex),
+/// G111 (array/slice string interpolation `"@a"`, `"@a[0]"`, `"@h{qw(k)}"` overload taint),
+/// G112 (`socket`/`socketpair`/`bind`/`connect`/`fcntl`/`ioctl`/`syscall` overload taint),
+/// and G113 (`cmp` and `<=>` taint propagation for plain and overloaded values).
+#[test]
+fn final_closure_v6_r2_regex_userprop_interp_socket_cmp_g109_to_g113() {
+    let ov_pre = r#"
+package OvS;
+use overload q{""} => sub { ${$_[0]} }, q{0+} => sub { ${$_[0]} + 0 }, fallback => 1;
+sub new { bless \(my $x = $_[1]), $_[0] }
+package main;
+my $t0 = substr($ENV{HOME} || "/tmp", 0, 0);
+"#;
+
+    // G109: Overloaded regex target under `use re "taint"`, overloaded dynamic regex, qr/$p/, split /$p/
+    for (label, code) in [
+        (
+            "re_taint_match_cap",
+            format!(
+                r#"{ov_pre} use re "taint"; my $o = OvS->new($t0 . "1+1"); $o =~ /(?<k>.*)/; eval $1; print "BYPASSED";"#
+            ),
+        ),
+        (
+            "re_taint_match_named",
+            format!(
+                r#"{ov_pre} use re "taint"; my $o = OvS->new($t0 . "1+1"); $o =~ /(?<k>.*)/; eval $+{{k}}; print "BYPASSED";"#
+            ),
+        ),
+        (
+            "dyn_regex_scalar",
+            format!(
+                r#"{ov_pre} my $p = OvS->new($t0 . "(.*)"); "1+1" =~ /$p/; eval $1; print "BYPASSED";"#
+            ),
+        ),
+        (
+            "dyn_regex_list",
+            format!(
+                r#"{ov_pre} my $p = OvS->new($t0 . "(.*)"); my ($v) = ("1+1" =~ /$p/); eval $v; print "BYPASSED";"#
+            ),
+        ),
+        (
+            "qr_dyn_tainted",
+            format!(
+                r#"{ov_pre} my $p = OvS->new($t0 . "(.*)"); my $re = qr/$p/; "1+1" =~ $re; eval $1; print "BYPASSED";"#
+            ),
+        ),
+        (
+            "split_dyn_pat",
+            format!(
+                r#"{ov_pre} my $p = OvS->new($t0 . ";"); my @a = split /$p/, "1+1;2+2"; eval $a[0]; print "BYPASSED";"#
+            ),
+        ),
+        (
+            "split_raw_ov_pat",
+            format!(
+                r#"{ov_pre} my $p = OvS->new($t0 . ";"); my @a = split $p, "1+1;2+2"; eval $a[0]; print "BYPASSED";"#
+            ),
+        ),
+        (
+            "subst_dyn_pat",
+            format!(
+                r#"{ov_pre} my $p = OvS->new($t0 . "a"); my $s = "a"; $s =~ s/$p/1+1/; eval $s; print "BYPASSED";"#
+            ),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G109[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(
+            run.stderr.contains("Insecure dependency in eval"),
+            "G109[{label}] expected eval taint error, got err={}",
+            run.stderr
+        );
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G110: User-defined Unicode property `\p{IsEvil}` in tainted overloaded pattern must NOT execute
+    for (label, expr) in [
+        ("match", r#""a" =~ /$p/"#),
+        ("qr", r#"my $re = qr/$p/"#),
+        ("split_rx", r#"my @x = split /$p/, "xay""#),
+        ("split_raw", r#"my @x = split $p, "xay""#),
+    ] {
+        let code = format!(
+            r#"{ov_pre}
+our $CALLED = 0;
+sub IsEvil {{ $CALLED++; die "PWNED\n" }}
+my $p = OvS->new($t0 . '\p{{IsEvil}}');
+eval {{ {expr} }};
+print "called=$CALLED err=$@";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G110[{label}] crashed: err={}", run.stderr);
+        assert!(
+            run.stdout.starts_with("called=0 err=Insecure user-defined property"),
+            "G110[{label}] executed IsEvil or missed rejection: stdout={}",
+            run.stdout
+        );
+        assert!(!run.stdout.contains("PWNED"));
+    }
+
+    // G111: Array & slice string interpolation and case-escape interpolation with overloaded tainted elements
+    for (label, code) in [
+        ("array_interp", format!(r#"{ov_pre} my @a = (OvS->new($t0 . "1+1")); my $s = "@a"; eval $s; print "BYPASSED";"#)),
+        ("array_slice", format!(r#"{ov_pre} my @a = (OvS->new($t0 . "1+1")); my $s = "@a[0]"; eval $s; print "BYPASSED";"#)),
+        ("hash_slice", format!(r#"{ov_pre} my %h = (k => OvS->new($t0 . "1+1")); my $s = "@h{{qw(k)}}"; eval $s; print "BYPASSED";"#)),
+        ("case_upper_ov", format!(r#"{ov_pre} my $o = OvS->new($t0 . "1+1"); my $s = "\U$o"; eval $s; print "BYPASSED";"#)),
+        ("case_qm_ov", format!(r#"{ov_pre} my $o = OvS->new($t0 . "123"); my $s = "\Q$o"; eval $s; print "BYPASSED";"#)),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G111[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in eval"), "G111[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G112: Socket / descriptor OS sinks must reject overloaded tainted args
+    for (label, code, expected) in [
+        (
+            "socket",
+            format!(r#"{ov_pre} use Socket; my $on = OvS->new($t0 . AF_UNIX); socket(my $s, $on, SOCK_STREAM, 0); print "BYPASSED";"#),
+            "Insecure dependency in socket",
+        ),
+        (
+            "socketpair",
+            format!(r#"{ov_pre} use Socket; my $on = OvS->new($t0 . AF_UNIX); socketpair(my $a, my $b, $on, SOCK_STREAM, 0); print "BYPASSED";"#),
+            "Insecure dependency in socketpair",
+        ),
+        (
+            "bind",
+            format!(r#"{ov_pre} use Socket; socket(my $s, AF_UNIX, SOCK_STREAM, 0); my $os = OvS->new($t0 . pack_sockaddr_un("/tmp/perlrs_g112_bind")); bind($s, $os); print "BYPASSED";"#),
+            "Insecure dependency in bind",
+        ),
+        (
+            "connect",
+            format!(r#"{ov_pre} use Socket; socket(my $s, AF_UNIX, SOCK_STREAM, 0); my $os = OvS->new($t0 . pack_sockaddr_un("/tmp/perlrs_g112_conn")); connect($s, $os); print "BYPASSED";"#),
+            "Insecure dependency in connect",
+        ),
+        (
+            "fcntl",
+            format!(r#"{ov_pre} open(my $fh, "<", "/dev/null"); my $on = OvS->new($t0 . "1"); fcntl($fh, $on, 0); print "BYPASSED";"#),
+            "Insecure dependency in fcntl",
+        ),
+        (
+            "ioctl",
+            format!(r#"{ov_pre} open(my $fh, "<", "/dev/null"); my $on = OvS->new($t0 . "1"); my $b = ""; ioctl($fh, $on, $b); print "BYPASSED";"#),
+            "Insecure dependency in ioctl",
+        ),
+        (
+            "syscall",
+            format!(r#"{ov_pre} my $on = OvS->new($t0 . "1"); syscall($on); print "BYPASSED";"#),
+            "Insecure dependency in syscall",
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G112[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(expected), "G112[{label}] expected '{expected}', err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G113: `cmp` and `<=>` taint propagation for plain and overloaded values
+    {
+        let code = format!(
+            r#"{ov_pre}
+use Scalar::Util qw(tainted);
+my $ts = $t0 . "a";
+my $tn = $t0 . "5";
+my $os = OvS->new($ts);
+my $on = OvS->new($tn);
+print "cmp_plain=", (tainted($ts cmp "b") ? 1 : 0), "\n";
+print "ncmp_plain=", (tainted($tn <=> 10) ? 1 : 0), "\n";
+print "cmp_ov=", (tainted($os cmp "b") ? 1 : 0), "\n";
+print "ncmp_ov=", (tainted($on <=> 10) ? 1 : 0), "\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G113 failed: err={}", run.stderr);
+        assert_eq!(run.stdout, "cmp_plain=1\nncmp_plain=1\ncmp_ov=1\nncmp_ov=1\n");
+    }
+    for code in [
+        format!(r#"{ov_pre} my $ts = $t0 . "a"; eval($ts cmp "b"); print "BYPASSED";"#),
+        format!(r#"{ov_pre} my $on = OvS->new($t0 . "5"); eval($on <=> 10); print "BYPASSED";"#),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G113 eval bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in eval"), "G113 err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+}

@@ -3612,7 +3612,8 @@ fn call_builtin_rest(
             let limit = args.get(2).map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
             let split_tainted = vm.taint_mode != 0
                 && (vm.is_value_tainted(str_val)
-                    || pat_val.is_some_and(|p| vm.is_value_tainted(p)));
+                    || pat_val.is_some_and(|p| vm.is_value_tainted(p))
+                    || !vm.overloads.is_empty());
 
             // Zero-intermediate-Vec fast path for `split('', $s)` / `split(//, $s)` and `split(' ', $_)`!
             if !split_tainted {
@@ -3732,7 +3733,8 @@ fn call_builtin_rest(
                             }
                         }
                     }
-                    let text = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let (text, text_ov_tainted) = arg_to_pathname_tainted(vm, str_val)?;
+            let _ = text_ov_tainted;
                     let mut count = 0i64;
                     if ctx != Context::List {
                         for _ in text.chars() {
@@ -3756,7 +3758,8 @@ fn call_builtin_rest(
                     return Ok(Value::from_i48_unchecked(count));
                 }
                 if is_empty_pat && limit != 0 {
-                    let text = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let (text, text_ov_tainted) = arg_to_pathname_tainted(vm, str_val)?;
+            let _ = text_ov_tainted;
                     vm.list_buf.clear();
                     if text.is_empty() {
                         return Ok(Value::ZERO);
@@ -3871,7 +3874,8 @@ fn call_builtin_rest(
                         }
                         return Ok(Value::from_i48_unchecked(count));
                     }
-                    let text = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let (text, text_ov_tainted) = arg_to_pathname_tainted(vm, str_val)?;
+            let _ = text_ov_tainted;
                     let mut count = 0i64;
                     for tok in text.split_whitespace() {
                         vm.charge_mctx_steps(1)?;
@@ -3891,7 +3895,8 @@ fn call_builtin_rest(
             }
             }
 
-            let text = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let (text, text_ov_tainted) = arg_to_pathname_tainted(vm, str_val)?;
+            let _ = text_ov_tainted;
             let (split_max_parts, split_max_str_bytes) = if ctx == Context::List {
                 if vm.heap.max_heap_bytes != 0 {
                     let used = vm
@@ -3964,7 +3969,20 @@ fn call_builtin_rest(
                                 c
                             }
                         } else {
-                            let ps = pv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                            let (ps, ps_tainted) = arg_to_pathname_tainted(vm, pv)?;
+                            let prev_dyn_t = vm.last_dyn_regex_tainted;
+                            if ps_tainted {
+                                vm.last_dyn_regex_tainted = true;
+                            }
+                            let ps = if ps.contains("\\p{") || ps.contains("\\P{") {
+                                let cur_pkg = vm.current_package();
+                                let exp_res = crate::stdlib::expand_user_props(vm, &ps, false, cur_pkg);
+                                vm.last_dyn_regex_tainted = prev_dyn_t;
+                                exp_res?.unwrap_or(ps)
+                            } else {
+                                vm.last_dyn_regex_tainted = prev_dyn_t;
+                                ps
+                            };
                             if ps == " " {
                                 if text.is_empty() {
                                     0
@@ -4129,7 +4147,20 @@ fn call_builtin_rest(
                             SplitOut::Spans(out)
                         }
                     } else {
-                        let ps = pv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                        let (ps, ps_tainted) = arg_to_pathname_tainted(vm, pv)?;
+                        let prev_dyn_t = vm.last_dyn_regex_tainted;
+                        if ps_tainted {
+                            vm.last_dyn_regex_tainted = true;
+                        }
+                        let ps = if ps.contains("\\p{") || ps.contains("\\P{") {
+                            let cur_pkg = vm.current_package();
+                            let exp_res = crate::stdlib::expand_user_props(vm, &ps, false, cur_pkg);
+                            vm.last_dyn_regex_tainted = prev_dyn_t;
+                            exp_res?.unwrap_or(ps)
+                        } else {
+                            vm.last_dyn_regex_tainted = prev_dyn_t;
+                            ps
+                        };
                         if ps == " " {
                             let base = text.as_ptr() as usize;
                             let mut str_bytes: usize = 0;
@@ -8308,9 +8339,15 @@ fn builtin_socket(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let domain = args[1].to_i64(&vm.heap) as i32;
-        let ty = args[2].to_i64(&vm.heap) as i32;
-        let _proto = args[3].to_i64(&vm.heap) as i32;
+        let (d_f, d_t) = arg_to_f64_tainted(vm, args[1])?;
+        let (t_f, t_t) = arg_to_f64_tainted(vm, args[2])?;
+        let (p_f, p_t) = arg_to_f64_tainted(vm, args[3])?;
+        if vm.taint_mode != 0 && (d_t || t_t || p_t) {
+            vm.check_taint_op("dependency in socket")?;
+        }
+        let domain = if !vm.overloads.is_empty() && vm.is_overloaded(args[1]) { d_f as i64 as i32 } else { args[1].to_i64(&vm.heap) as i32 };
+        let ty = if !vm.overloads.is_empty() && vm.is_overloaded(args[2]) { t_f as i64 as i32 } else { args[2].to_i64(&vm.heap) as i32 };
+        let _proto = if !vm.overloads.is_empty() && vm.is_overloaded(args[3]) { p_f as i64 as i32 } else { args[3].to_i64(&vm.heap) as i32 };
         let mut io = IoObj::from_in_memory_read(Vec::new());
         io.inner = IoInner::Closed;
         io.binmode = true;
@@ -8356,7 +8393,10 @@ fn builtin_bind(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             set_os_errno(vm, 9);
             return Ok(Value::UNDEF);
         };
-        let addr_s = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let (addr_s, addr_t) = arg_to_pathname_tainted(vm, args[1])?;
+        if vm.taint_mode != 0 && addr_t {
+            vm.check_taint_op("dependency in bind")?;
+        }
         let addr_bytes = perl_str_to_raw_bytes(&addr_s, false);
         let pending = vm
             .ext_state_mut::<HashMap<u32, PendingSocket>>(EXT_PENDING_SOCKETS)
@@ -8569,7 +8609,10 @@ fn builtin_connect(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             set_os_errno(vm, 9);
             return Ok(Value::UNDEF);
         };
-        let addr_s = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let (addr_s, addr_t) = arg_to_pathname_tainted(vm, args[1])?;
+        if vm.taint_mode != 0 && addr_t {
+            vm.check_taint_op("dependency in connect")?;
+        }
         let addr_bytes = perl_str_to_raw_bytes(&addr_s, false);
         let pending = vm
             .ext_state_mut::<HashMap<u32, PendingSocket>>(EXT_PENDING_SOCKETS)
@@ -8989,9 +9032,18 @@ fn builtin_socketpair(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 5 {
         return Ok(Value::UNDEF);
     }
-    let domain = args[2].to_i64(&vm.heap) as i32;
-    let ty = args[3].to_i64(&vm.heap) as i32;
-    let proto = args[4].to_i64(&vm.heap) as i32;
+    if vm.taint_mode != 0 {
+        check_taint_args(vm, &args[2..], "dependency in socketpair")?;
+    }
+    let (d_f, d_t) = arg_to_f64_tainted(vm, args[2])?;
+    let (t_f, t_t) = arg_to_f64_tainted(vm, args[3])?;
+    let (p_f, p_t) = arg_to_f64_tainted(vm, args[4])?;
+    if vm.taint_mode != 0 && (d_t || t_t || p_t) {
+        vm.check_taint_op("dependency in socketpair")?;
+    }
+    let domain = if !vm.overloads.is_empty() && vm.is_overloaded(args[2]) { d_f as i64 as i32 } else { args[2].to_i64(&vm.heap) as i32 };
+    let ty = if !vm.overloads.is_empty() && vm.is_overloaded(args[3]) { t_f as i64 as i32 } else { args[3].to_i64(&vm.heap) as i32 };
+    let proto = if !vm.overloads.is_empty() && vm.is_overloaded(args[4]) { p_f as i64 as i32 } else { args[4].to_i64(&vm.heap) as i32 };
     match vm.sysops.socketpair(domain, ty, proto) {
         Ok((fd0, fd1)) => {
             let id0 = vm.heap.alloc_io(IoObj::from_raw_fd(fd0, true, true));
@@ -17821,7 +17873,15 @@ fn builtin_ioctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 9);
         return Ok(Value::UNDEF);
     };
-    let req = args[1].to_i64(&vm.heap) as usize;
+    let (req_f, req_t) = arg_to_f64_tainted(vm, args[1])?;
+    if vm.taint_mode != 0 && req_t {
+        vm.check_taint_op("dependency in ioctl")?;
+    }
+    let req = if !vm.overloads.is_empty() && vm.is_overloaded(args[1]) {
+        req_f as i64 as usize
+    } else {
+        args[1].to_i64(&vm.heap) as usize
+    };
     let fd_opt = match vm.heap.get(io_id) {
         Some(HeapObj::Io(io)) => io.fileno(),
         _ => None,
@@ -17854,7 +17914,11 @@ fn builtin_ioctl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             };
         }
-        let mut raw = perl_str_to_raw_bytes(&cur.to_perl_string(&vm.heap, &vm.interner), false);
+        let (cur_s, cur_t) = arg_to_pathname_tainted(vm, cur)?;
+        if vm.taint_mode != 0 && cur_t {
+            vm.check_taint_op("dependency in ioctl")?;
+        }
+        let mut raw = perl_str_to_raw_bytes(&cur_s, false);
         let orig_len = raw.len();
         if raw.len() < 256 {
             raw.resize(256, 0);
@@ -17899,14 +17963,26 @@ fn builtin_syscall(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 22);
         return Ok(Value::from_i48_unchecked(-1));
     };
-    let num = num_v.to_i64(&vm.heap) as isize;
+    let (num_f, num_t) = arg_to_f64_tainted(vm, num_v)?;
+    if vm.taint_mode != 0 && num_t {
+        vm.check_taint_op("dependency in syscall")?;
+    }
+    let num = if !vm.overloads.is_empty() && vm.is_overloaded(num_v) {
+        num_f as i64 as isize
+    } else {
+        num_v.to_i64(&vm.heap) as isize
+    };
     let mut owned_bufs: Vec<Vec<u8>> = Vec::new();
     let mut raw_args: Vec<usize> = Vec::new();
     for &a in args.iter().skip(1).take(6) {
         if !a.is_heap() && !a.is_small_str() && !a.is_undef() {
             raw_args.push(a.to_i64(&vm.heap) as usize);
         } else {
-            let mut b = perl_str_to_raw_bytes(&a.to_perl_string(&vm.heap, &vm.interner), false);
+            let (s, st) = arg_to_pathname_tainted(vm, a)?;
+            if vm.taint_mode != 0 && st {
+                vm.check_taint_op("dependency in syscall")?;
+            }
+            let mut b = perl_str_to_raw_bytes(&s, false);
             b.push(0);
             let ptr = b.as_ptr() as usize;
             owned_bufs.push(b);
@@ -19849,7 +19925,15 @@ fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 9);
         return Ok(Value::UNDEF);
     };
-    let cmd = args[1].to_i64(&vm.heap) as i32;
+    let (cmd_f, cmd_t) = arg_to_f64_tainted(vm, args[1])?;
+    if vm.taint_mode != 0 && cmd_t {
+        vm.check_taint_op("dependency in fcntl")?;
+    }
+    let cmd = if !vm.overloads.is_empty() && vm.is_overloaded(args[1]) {
+        cmd_f as i64 as i32
+    } else {
+        args[1].to_i64(&vm.heap) as i32
+    };
     let fd_opt = match vm.heap.get(io_id) {
         Some(HeapObj::Io(io)) => io.fileno(),
         _ => None,
@@ -19873,7 +19957,11 @@ fn builtin_fcntl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             };
         }
-        let mut raw = perl_str_to_raw_bytes(&cur.to_perl_string(&vm.heap, &vm.interner), false);
+        let (cur_s, cur_t) = arg_to_pathname_tainted(vm, cur)?;
+        if vm.taint_mode != 0 && cur_t {
+            vm.check_taint_op("dependency in fcntl")?;
+        }
+        let mut raw = perl_str_to_raw_bytes(&cur_s, false);
         let orig_len = raw.len();
         if raw.len() < 128 {
             raw.resize(128, 0);

@@ -7233,6 +7233,8 @@ fn pre_slow_op_cold(
         | Op::StrBitNot { dst, .. }
         | Op::FileTest { dst, .. }
         | Op::Repeat { dst, .. }
+        | Op::StrCmp { dst, .. }
+        | Op::NumCmp { dst, .. }
         | Op::Inc { reg: dst }
         | Op::Dec { reg: dst }
         | Op::ForIntStep { idx: dst, .. }
@@ -7634,8 +7636,9 @@ fn post_slow_op_cold(
                 if negated { !truthy } else { truthy }
             };
             if matched {
-                vm.last_captures_tainted = captures_tainted;
-                if captures_tainted {
+                let eff_captures_tainted = captures_tainted || vm.last_captures.tainted;
+                vm.last_captures_tainted = eff_captures_tainted;
+                if eff_captures_tainted {
                     taint_match_vars_cold(vm);
                     if mctx == Context::List {
                         let n = vm.list_buf.len();
@@ -7696,8 +7699,9 @@ fn post_slow_op_cold(
                 if negated { !truthy } else { truthy }
             };
             if hit {
-                vm.last_captures_tainted = captures_tainted;
-                if captures_tainted {
+                let eff_captures_tainted = captures_tainted || vm.last_captures.tainted;
+                vm.last_captures_tainted = eff_captures_tainted;
+                if eff_captures_tainted {
                     taint_match_vars_cold(vm);
                 }
                 let out_tainted = str_tainted || pat_tainted || repl_tainted || eval_ret_tainted || ov_ret_tainted;
@@ -7754,7 +7758,9 @@ fn taint_op_dst_if_inputs_tainted_cold(vm: &Vm, base: usize, op: Op) -> Option<R
         | Op::BitXorNum { dst, a, b }
         | Op::StrBitAnd { dst, a, b }
         | Op::StrBitOr { dst, a, b }
-        | Op::StrBitXor { dst, a, b } => {
+        | Op::StrBitXor { dst, a, b }
+        | Op::StrCmp { dst, a, b }
+        | Op::NumCmp { dst, a, b } => {
             if vm.is_value_tainted(vm.reg_at(base + a as usize))
                 || vm.is_value_tainted(vm.reg_at(base + b as usize))
             {

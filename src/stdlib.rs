@@ -11401,30 +11401,30 @@ fn check_user_prop_taint_cold(
     pat: &str,
     is_upper_p: bool,
 ) -> VmResult<()> {
-    let Some(frame) = vm.frames.last() else {
-        return Ok(());
-    };
-    let fid = frame.func_id as usize;
-    let ip = frame.ip.saturating_sub(1);
-    let base = frame.base_reg;
-    let pat_reg = match vm.subs.get(fid).and_then(|s| s.ops.get(ip)) {
-        Some(
-            Op::MatchRegexDyn { pat_reg, .. }
-            | Op::MakeQrDyn { pat_reg, .. }
-            | Op::SubstRegexDyn { pat_reg, .. }
-            | Op::SubstRegexDynEval { pat_reg, .. },
-        ) => *pat_reg,
-        _ => return Ok(()),
-    };
-    let Some(&pv) = vm.regs.get(base + pat_reg as usize) else {
-        return Ok(());
-    };
-    if !vm.is_value_tainted(pv) {
+    let pv_opt = vm.frames.last().and_then(|frame| {
+        let fid = frame.func_id as usize;
+        let ip = frame.ip.saturating_sub(1);
+        let base = frame.base_reg;
+        let pat_reg = match vm.subs.get(fid).and_then(|s| s.ops.get(ip)) {
+            Some(
+                Op::MatchRegexDyn { pat_reg, .. }
+                | Op::MakeQrDyn { pat_reg, .. }
+                | Op::SubstRegexDyn { pat_reg, .. }
+                | Op::SubstRegexDynEval { pat_reg, .. },
+            ) => *pat_reg,
+            _ => return None,
+        };
+        vm.regs.get(base + pat_reg as usize).copied()
+    });
+    let tainted = vm.last_dyn_regex_tainted
+        || pv_opt.is_some_and(|pv| vm.is_value_tainted(pv));
+    if !tainted {
         return Ok(());
     }
-    let is_regex_obj = pv
-        .as_blessable_or_target(&vm.heap)
-        .is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::Regex(_))));
+    let is_regex_obj = pv_opt.is_some_and(|pv| {
+        pv.as_blessable_or_target(&vm.heap)
+            .is_some_and(|id| matches!(vm.heap.get(id), Some(HeapObj::Regex(_))))
+    });
     let msg = if is_regex_obj {
         format!(
             "Insecure user-defined property \\{}{{{}::{}}} at {} line {}.\n",
