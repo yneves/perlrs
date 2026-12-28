@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T12:29:54.693Z",
-  "seq": 763,
-  "clearances": [
-    {
-      "id": "clr-9b0f54456f6d",
-      "flightId": "g134-v8r1-fix",
-      "flightName": "g134-v8r1-fix",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T12:29:54.693Z",
-      "initialAcquiredAtMs": 1798460994693,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T12:34:54.693Z",
-      "expiresAtMs": 1798461294693,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T12:30:24.558Z",
+  "seq": 764,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
