@@ -1221,6 +1221,7 @@ pub struct Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        self.heap.teardown = true;
         if self.has_malformed_utf8_strs_flag.get() {
             MALFORMED_UTF8_VM_COUNT.fetch_sub(1, Ordering::Relaxed);
         }
@@ -2445,6 +2446,7 @@ impl Vm {
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn run_source(&mut self, source: &str, file_name: &str) -> VmResult<Value> {
+        self.heap.max_str_bytes = self.budget.max_str_bytes;
         let res = self.run_source_in_file(source, file_name, SymId::MAIN);
         self.finish_main_result(res)
     }
@@ -2455,6 +2457,7 @@ impl Vm {
         source: &str,
         file_name: &str,
     ) -> VmResult<Value> {
+        self.heap.max_str_bytes = self.budget.max_str_bytes;
         let res = self.exec_compiled_in_file(compiled, source, file_name, SymId::MAIN);
         self.finish_main_result(res)
     }
@@ -3084,10 +3087,14 @@ impl Vm {
         if self.heap.max_heap_bytes != 0 {
             // Bound transient lex/parse/compile amplification (Tokens + AST + bytecode +
             // closure subs + qw/list items + interpolated `$`/`@` sigils + backslash escapes
-            // like `\F`/`\u`/`\l`/`\U`/`\L`/`\Q`) before allocating token/AST vectors.
+            // + ternary `?`:` + regex/group delimiters + dense operators) before allocating
+            // token/AST vectors.
             let mut stmt_or_block = 0usize;
             let mut sigil_ops = 0usize;
             let mut esc_ops = 0usize;
+            let mut branch_ops = 0usize;
+            let mut group_or_rx_ops = 0usize;
+            let mut expr_ops = 0usize;
             let mut sep_tokens = 0usize;
             let mut prev_ws = true;
             for &b in code.as_bytes() {
@@ -3099,6 +3106,18 @@ impl Vm {
                     prev_ws = false;
                 } else if b == b'\\' {
                     esc_ops += 1;
+                    prev_ws = false;
+                } else if b == b'?' || b == b':' {
+                    branch_ops += 1;
+                    prev_ws = false;
+                } else if b == b'/' || b == b'(' || b == b'[' {
+                    group_or_rx_ops += 1;
+                    prev_ws = false;
+                } else if matches!(
+                    b,
+                    b'+' | b'*' | b'%' | b'&' | b'|' | b'^' | b'!' | b'~' | b'<' | b'>' | b'=' | b'.'
+                ) {
+                    expr_ops += 1;
                     prev_ws = false;
                 } else if b == b',' {
                     sep_tokens += 1;
@@ -3118,6 +3137,9 @@ impl Vm {
                 .saturating_add(stmt_or_block.saturating_mul(256))
                 .saturating_add(sigil_ops.saturating_mul(320))
                 .saturating_add(esc_ops.saturating_mul(448))
+                .saturating_add(branch_ops.saturating_mul(224))
+                .saturating_add(group_or_rx_ops.saturating_mul(128))
+                .saturating_add(expr_ops.saturating_mul(64))
                 .saturating_add(sep_tokens.saturating_mul(128));
             self.check_heap_budget_add(compile_peak)?;
         }
@@ -3479,7 +3501,7 @@ impl Vm {
             if b == b'\\'
                 && i + 2 < bytes.len()
                 && (bytes[i + 1] == b'p' || bytes[i + 1] == b'P')
-                && bytes[i + 2] == b'{'
+                && (bytes[i + 2] == b'{' || bytes[i + 2].is_ascii_alphabetic())
             {
                 unicode_props = unicode_props.saturating_add(1);
                 i += 3;
@@ -3524,6 +3546,17 @@ impl Vm {
             self.steps_executed = self
                 .steps_executed
                 .saturating_add(Self::eval_regex_compile_step_cost(pat));
+            if self.steps_executed > self.budget.max_steps {
+                return Err("Execution step limit exceeded\n".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn charge_mctx_steps(&mut self, steps_used: usize) -> VmResult<()> {
+        if steps_used != 0 && self.budget.max_steps != u64::MAX {
+            self.steps_executed = self.steps_executed.saturating_add(steps_used as u64);
             if self.steps_executed > self.budget.max_steps {
                 return Err("Execution step limit exceeded\n".to_owned());
             }
@@ -8093,24 +8126,26 @@ impl Vm {
                                 && !io.binmode
                                 && !io.crlf_layer
                                 && io.layers.iter().any(|(l, _, _)| l == "perlio");
-                            let (sync_cell_opt, is_inmem_write, cur_buf_len, is_sparse_seek) =
+                            let (sync_cell_opt, is_inmem_write, cur_buf_slice, is_sparse_seek) =
                                 match &io.inner {
                                     IoInner::InMemoryWrite(buf, cell_opt) => {
-                                        (*cell_opt, true, buf.len(), false)
+                                        (*cell_opt, true, buf.as_slice(), false)
                                     }
                                     IoInner::InMemoryRw(cursor, cell_opt) => {
-                                        let cur_len = cursor.get_ref().len();
+                                        let cur_slice = cursor.get_ref().as_slice();
+                                        let cur_len = cur_slice.len();
                                         let at_eof = cursor.position() as usize == cur_len;
                                         let extra = proj.saturating_sub(cur_len);
                                         (
                                             *cell_opt,
                                             at_eof,
-                                            cur_len,
+                                            cur_slice,
                                             extra > data.len() && proj > 64 * 1024,
                                         )
                                     }
-                                    _ => (None, false, 0, false),
+                                    _ => (None, false, &[][..], false),
                                 };
+                            let cur_buf_len = cur_buf_slice.len();
                             let will_sync_cell = !defer_perlio && sync_cell_opt.is_some();
                             let next_io_cap = if proj > old_io_bytes {
                                 if is_sparse_seek {
@@ -8122,7 +8157,8 @@ impl Vm {
                                 old_io_bytes
                             };
                             let io_add = next_io_cap.saturating_sub(old_io_bytes);
-                            let str_add = if will_sync_cell {
+                            let mut str_add = 0usize;
+                            if will_sync_cell {
                                 if is_inmem_write && std::str::from_utf8(data).is_ok() {
                                     if let Some(cell_id) = sync_cell_opt {
                                         let cur_val = self.heap.cell_get(cell_id);
@@ -8139,31 +8175,29 @@ impl Vm {
                                                             } else {
                                                                 old_cap
                                                             };
-                                                            next_cap.saturating_sub(old_cap)
-                                                        } else {
-                                                            proj
+                                                            str_add = next_cap.saturating_sub(old_cap);
                                                         }
-                                                    } else {
-                                                        proj
                                                     }
-                                                } else {
-                                                    proj
                                                 }
-                                            } else {
-                                                proj
                                             }
-                                        } else {
-                                            proj
                                         }
-                                    } else {
-                                        proj
                                     }
-                                } else {
-                                    proj
                                 }
-                            } else {
-                                0
-                            };
+                                if in_place_str_id.is_none() {
+                                    let max_lossy_len = if cur_buf_slice.is_ascii() && data.is_ascii() {
+                                        proj
+                                    } else {
+                                        let hole = proj
+                                            .saturating_sub(cur_buf_len.saturating_add(data.len()));
+                                        lossy_utf8_exact_len(cur_buf_slice)
+                                            .saturating_add(lossy_utf8_exact_len(data))
+                                            .saturating_add(hole)
+                                            .saturating_add(3)
+                                    };
+                                    self.check_str_budget(max_lossy_len)?;
+                                    str_add = max_lossy_len;
+                                }
+                            }
                             self.check_heap_budget_add(io_add.saturating_add(str_add))?;
                         }
                     }
@@ -8186,9 +8220,21 @@ impl Vm {
                         if oom_err || defer_perlio || in_place_str_id.is_some() {
                             None
                         } else if let IoInner::InMemoryWrite(ref buf, Some(cell_id)) = io.inner {
-                            Some((cell_id, String::from_utf8_lossy(buf).into_owned()))
+                            match lossy_utf8_to_string_exact(buf) {
+                                Some(s) => Some((cell_id, s)),
+                                None => {
+                                    oom_err = true;
+                                    None
+                                }
+                            }
                         } else if let IoInner::InMemoryRw(ref cursor, Some(cell_id)) = io.inner {
-                            Some((cell_id, String::from_utf8_lossy(cursor.get_ref()).into_owned()))
+                            match lossy_utf8_to_string_exact(cursor.get_ref()) {
+                                Some(s) => Some((cell_id, s)),
+                                None => {
+                                    oom_err = true;
+                                    None
+                                }
+                            }
                         } else {
                             None
                         }
@@ -18030,6 +18076,7 @@ impl Vm {
                 if mctx.fallback_bytes_added != 0 {
                     self.sync_lazy_regex_budget()?;
                 }
+                self.charge_mctx_steps(mctx.budget.steps_used)?;
                 self.list_written = true;
                 return Ok(Value::from_i48_unchecked(count as i64));
             }
@@ -18055,6 +18102,7 @@ impl Vm {
             if mctx.fallback_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
+            self.charge_mctx_steps(mctx.budget.steps_used)?;
             for old in self.list_buf.drain(..) {
                 self.heap.release(old);
             }
@@ -18117,6 +18165,7 @@ impl Vm {
         let found = if self.pos_map.g_budget.is_exhausted() {
             None
         } else {
+            let steps_before = self.pos_map.g_budget.steps_used;
             let mut mctx = self
                 .make_match_context()
                 .with_budget(std::mem::take(&mut self.pos_map.g_budget));
@@ -18127,10 +18176,12 @@ impl Vm {
             } else {
                 rx.find_from_ascii_with_ctx(text, start, None, &mut mctx)
             };
+            let steps_delta = mctx.budget.steps_used.saturating_sub(steps_before);
             self.pos_map.g_budget = mctx.budget;
             if mctx.fallback_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
+            self.charge_mctx_steps(steps_delta)?;
             res
         };
         if let Some(m) = found {
@@ -19669,7 +19720,7 @@ impl Vm {
         let mut pos = 0usize;
         let mut count = 0usize;
         let mut last_m: Option<crate::regex_engine::MatchResult> = None;
-        let mut alt_branches: Option<Vec<CompiledRegex>> = None;
+        let mut alt_branches: Option<Vec<Rc<CompiledRegex>>> = None;
         let mut mctx = self.make_match_context();
 
         loop {
@@ -19699,7 +19750,14 @@ impl Vm {
                 }
                 // Perl 5 zero-width retry rule: after a zero-width match at `end`,
                 // retry at `end` requiring a non-empty match before advancing past `text[end]`.
-                if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches, &mut mctx) {
+                if let Some(m2) = try_zero_width_alt_retry(
+                    rx,
+                    text,
+                    end,
+                    &mut alt_branches,
+                    Some(&mut self.regex_cache),
+                    &mut mctx,
+                ) {
                     expand_subst_repl_into_checked(&mut out, repl, text, &m2, max_str_bytes)?;
                     count += 1;
                     pos = m2.full_span.1;
@@ -19724,6 +19782,7 @@ impl Vm {
         if mctx.fallback_bytes_added != 0 {
             self.sync_lazy_regex_budget()?;
         }
+        self.charge_mctx_steps(mctx.budget.steps_used)?;
         if pos < text.len() {
             subst_try_push_str(&mut out, &text[pos..], max_str_bytes)?;
         }
@@ -26379,12 +26438,23 @@ impl Vm {
             let max_str_bytes = self.budget.max_str_bytes;
             let mut mctx = self.make_match_context();
             let mut last_caps = std::mem::take(&mut self.last_captures);
-            let res = exec_subst_pure_from(&rx, &text, &repl, start_pos, need_match_vars, &mut last_caps, &mut mctx, max_str_bytes);
+            let res = exec_subst_pure_from(
+                &rx,
+                &text,
+                &repl,
+                start_pos,
+                need_match_vars,
+                &mut last_caps,
+                Some(&mut self.regex_cache),
+                &mut mctx,
+                max_str_bytes,
+            );
             self.last_captures = last_caps;
             let (new_opt, cnt, match_info) = res?;
             if mctx.fallback_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
+            self.charge_mctx_steps(mctx.budget.steps_used)?;
             if let Some(info) = match_info {
                 self.apply_match_info(info);
             }
@@ -27967,12 +28037,23 @@ impl Vm {
                 .with_utf8(default_utf8)
                 .with_locale_utf8(locale_utf8);
             let mut last_caps = std::mem::take(&mut self.last_captures);
-            let r = exec_subst_pure_from(&rx, text_ref, repl_ref, start_pos, need_match_vars, &mut last_caps, &mut mctx, max_str_bytes);
+            let r = exec_subst_pure_from(
+                &rx,
+                text_ref,
+                repl_ref,
+                start_pos,
+                need_match_vars,
+                &mut last_caps,
+                Some(&mut self.regex_cache),
+                &mut mctx,
+                max_str_bytes,
+            );
             self.last_captures = last_caps;
             let out = r?;
             if mctx.fallback_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
+            self.charge_mctx_steps(mctx.budget.steps_used)?;
             out
         } else {
             let max_str_bytes = self.budget.max_str_bytes;
@@ -27980,12 +28061,22 @@ impl Vm {
                 .with_utf8(default_utf8)
                 .with_locale_utf8(locale_utf8);
             let mut last_caps = std::mem::take(&mut self.last_captures);
-            let r = exec_subst_pure_ctx(&rx, text_ref, repl_ref, need_match_vars, &mut last_caps, &mut mctx, max_str_bytes);
+            let r = exec_subst_pure_ctx(
+                &rx,
+                text_ref,
+                repl_ref,
+                need_match_vars,
+                &mut last_caps,
+                Some(&mut self.regex_cache),
+                &mut mctx,
+                max_str_bytes,
+            );
             self.last_captures = last_caps;
             let out = r?;
             if mctx.fallback_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
+            self.charge_mctx_steps(mctx.budget.steps_used)?;
             out
         };
         self.sync_pos_match_flags(true);
@@ -38555,35 +38646,47 @@ fn exec_subst_pure_from(
     start_pos: usize,
     need_match_vars: bool,
     last_captures: &mut CaptureBuf,
+    mut regex_cache: Option<&mut RegexCache>,
     mctx: &mut crate::regex_engine::MatchContext,
     max_str_bytes: usize,
 ) -> VmResult<(Option<String>, usize, Option<MatchInfo>)> {
     let orig_pos = start_pos.min(text.len());
     let use_native_gpos = rx.has_g_anchor() && matches!(&rx.backend, RegexBackend::Mini(_));
-    let g_rx_owned = if orig_pos > 0 && !use_native_gpos {
+    let g_rx_owned: Option<Rc<CompiledRegex>> = if orig_pos > 0 && !use_native_gpos {
         let rem = text[orig_pos..].chars().count();
         if let Some(p) = rewrite_g_anchor_for_subst(&rx.pattern, rem) {
-            if !mctx
-                .budget
-                .charge(Vm::eval_regex_compile_step_cost(&p) as usize)
+            if let Some(cached) = regex_cache
+                .as_deref()
+                .and_then(|c| c.get_cached(&p, rx.flags))
             {
-                return Err("Execution step limit exceeded\n".to_owned());
+                Some(cached)
+            } else {
+                if !mctx
+                    .budget
+                    .charge(Vm::eval_regex_compile_step_cost(&p) as usize)
+                {
+                    return Err("Execution step limit exceeded\n".to_owned());
+                }
+                if let Some(cache) = regex_cache.as_deref_mut() {
+                    cache.get_or_compile(&p, rx.flags).ok()
+                } else {
+                    CompiledRegex::compile(&p, rx.flags).map(Rc::new).ok()
+                }
             }
-            CompiledRegex::compile(&p, rx.flags).ok()
         } else {
             None
         }
     } else {
         None
     };
-    let active_rx = g_rx_owned.as_ref().unwrap_or(rx);
+    let active_rx = g_rx_owned.as_deref().unwrap_or(rx);
     let known_ascii = Some(text.is_ascii());
     let mut pos = if g_rx_owned.is_some() { 0 } else { orig_pos };
     let mut g_pos = if g_rx_owned.is_some() { 0 } else { orig_pos };
     let mut count = 0usize;
     let mut last_m: Option<crate::regex_engine::MatchResult> = None;
     let mut out: Option<String> = None;
-    let mut alt_branches: Option<Vec<CompiledRegex>> = None;
+    let mut alt_branches: Option<Vec<Rc<CompiledRegex>>> = None;
     loop {
         if g_rx_owned.is_some() && pos > orig_pos {
             break;
@@ -38624,7 +38727,14 @@ fn exec_subst_pure_from(
                 pos = text.len();
                 break;
             }
-            if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches, mctx) {
+            if let Some(m2) = try_zero_width_alt_retry(
+                rx,
+                text,
+                end,
+                &mut alt_branches,
+                regex_cache.as_deref_mut(),
+                mctx,
+            ) {
                 expand_subst_repl_into_checked(buf, repl, text, &m2, max_str_bytes)?;
                 count += 1;
                 pos = m2.full_span.1;
@@ -38698,16 +38808,27 @@ pub fn exec_subst_pure(
     max_str_bytes: usize,
 ) -> VmResult<(Option<String>, usize, Option<MatchInfo>)> {
     let mut mctx = crate::regex_engine::MatchContext::default();
-    exec_subst_pure_ctx(rx, text, repl, need_match_vars, last_captures, &mut mctx, max_str_bytes)
+    exec_subst_pure_ctx(
+        rx,
+        text,
+        repl,
+        need_match_vars,
+        last_captures,
+        None,
+        &mut mctx,
+        max_str_bytes,
+    )
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub fn exec_subst_pure_ctx(
     rx: &CompiledRegex,
     text: &str,
     repl: &str,
     need_match_vars: bool,
     last_captures: &mut CaptureBuf,
+    mut regex_cache: Option<&mut RegexCache>,
     mctx: &mut crate::regex_engine::MatchContext,
     max_str_bytes: usize,
 ) -> VmResult<(Option<String>, usize, Option<MatchInfo>)> {
@@ -39118,7 +39239,7 @@ pub fn exec_subst_pure_ctx(
     let mut count = 0usize;
     let mut last_m: Option<crate::regex_engine::MatchResult> = None;
     let mut out: Option<String> = None;
-    let mut alt_branches: Option<Vec<CompiledRegex>> = None;
+    let mut alt_branches: Option<Vec<Rc<CompiledRegex>>> = None;
 
     loop {
         if mctx.budget.is_exhausted() {
@@ -39158,7 +39279,14 @@ pub fn exec_subst_pure_ctx(
                 pos = text.len();
                 break;
             }
-            if let Some(m2) = try_zero_width_alt_retry(rx, text, end, &mut alt_branches, mctx) {
+            if let Some(m2) = try_zero_width_alt_retry(
+                rx,
+                text,
+                end,
+                &mut alt_branches,
+                regex_cache.as_deref_mut(),
+                mctx,
+            ) {
                 expand_subst_repl_into_checked(buf, repl, text, &m2, max_str_bytes)?;
                 count += 1;
                 pos = m2.full_span.1;
@@ -39629,13 +39757,15 @@ fn try_zero_width_alt_retry(
     rx: &CompiledRegex,
     text: &str,
     end: usize,
-    alt_branches: &mut Option<Vec<CompiledRegex>>,
+    alt_branches: &mut Option<Vec<Rc<CompiledRegex>>>,
+    regex_cache: Option<&mut RegexCache>,
     mctx: &mut crate::regex_engine::MatchContext,
 ) -> Option<crate::regex_engine::MatchResult> {
     if mctx.budget.is_exhausted() || !rx.pattern.contains('|') {
         return None;
     }
-    let branches = alt_branches.get_or_insert_with(|| compile_top_level_alt_branches(rx));
+    let branches =
+        alt_branches.get_or_insert_with(|| compile_top_level_alt_branches(rx, regex_cache, mctx));
     let tail = &text[end..];
     for br in branches.iter() {
         if mctx.budget.is_exhausted() {
@@ -39660,7 +39790,11 @@ fn try_zero_width_alt_retry(
 
 #[cold]
 #[inline(never)]
-fn compile_top_level_alt_branches(rx: &CompiledRegex) -> Vec<CompiledRegex> {
+fn compile_top_level_alt_branches(
+    rx: &CompiledRegex,
+    mut regex_cache: Option<&mut RegexCache>,
+    mctx: &mut crate::regex_engine::MatchContext,
+) -> Vec<Rc<CompiledRegex>> {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut depth = 0usize;
@@ -39786,11 +39920,59 @@ fn compile_top_level_alt_branches(rx: &CompiledRegex) -> Vec<CompiledRegex> {
         } else {
             format!("\\A(?:{})", p)
         };
-        if let Ok(cr) = CompiledRegex::compile(&anchored, f) {
+        if let Some(cached) = regex_cache.as_deref().and_then(|c| c.get_cached(&anchored, f)) {
+            out.push(cached);
+            continue;
+        }
+        if !mctx
+            .budget
+            .charge(Vm::eval_regex_compile_step_cost(&anchored) as usize)
+        {
+            break;
+        }
+        let compiled = if let Some(cache) = regex_cache.as_deref_mut() {
+            cache.get_or_compile(&anchored, f).ok()
+        } else {
+            CompiledRegex::compile(&anchored, f).map(Rc::new).ok()
+        };
+        if let Some(cr) = compiled {
             out.push(cr);
         }
     }
     out
+}
+
+#[inline]
+fn lossy_utf8_exact_len(bytes: &[u8]) -> usize {
+    if bytes.is_ascii() {
+        return bytes.len();
+    }
+    let mut total = 0usize;
+    for chunk in bytes.utf8_chunks() {
+        total = total.saturating_add(chunk.valid().len());
+        if !chunk.invalid().is_empty() {
+            total = total.saturating_add(3);
+        }
+    }
+    total
+}
+
+#[inline(never)]
+fn lossy_utf8_to_string_exact(bytes: &[u8]) -> Option<String> {
+    let exact = lossy_utf8_exact_len(bytes);
+    let mut out = String::new();
+    out.try_reserve_exact(exact).ok()?;
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        out.push_str(s);
+        return Some(out);
+    }
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            out.push('\u{FFFD}');
+        }
+    }
+    Some(out)
 }
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]

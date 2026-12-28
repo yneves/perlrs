@@ -11495,6 +11495,9 @@ fn fast_subst_regex_op(
     if heap.max_heap_bytes != 0 && (!is_ascii || rx.has_uninit_lazy_ascii_re()) {
         return false;
     }
+    if rx.flags.global && rx.pattern.contains('|') {
+        return false;
+    }
     let Ok((new_text_opt, count, _)) =
         exec_subst_pure(rx, text_ref, repl_ref, false, last_captures, max_str_bytes)
     else {

@@ -644,7 +644,7 @@ fn estimate_fast_tier1_bytes(pattern: &str) -> usize {
         if b == b'\\'
             && i + 2 < bytes.len()
             && (bytes[i + 1] == b'p' || bytes[i + 1] == b'P')
-            && bytes[i + 2] == b'{'
+            && (bytes[i + 2] == b'{' || bytes[i + 2].is_ascii_alphabetic())
         {
             unicode_props = unicode_props.saturating_add(1);
             i += 3;

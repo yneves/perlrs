@@ -2526,3 +2526,101 @@ fn final_closure_v2_r2_eval_escapes_posix_rx_empty_rx_linear_eval_and_inmem_io_g
         assert_eq!(run.stdout, format!("OK:{}\n", 15 * 1024 * 1024 + 1));
     }
 }
+
+#[test]
+fn final_closure_v2_r3_alt_retry_cache_short_uniprop_eval_ternary_and_lossy_io_g35_to_g38() {
+    // G35(1): try_zero_width_alt_retry caches compiled top-level alt branches in RegexCache.
+    {
+        let t0 = std::time::Instant::now();
+        let code = r#"for (1..4000) { my $x = "b"; $x =~ s/^|\p{L}{20}/x/g; } print "OK\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(run.exit_code, 0, "G35 cached alt-retry failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OK\n");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "G35 alt-retry recompiled on every call: elapsed={elapsed:?}"
+        );
+    }
+    // G35(2): Repeated zero-width m//g retry propagates mctx steps into cumulative VM step budget.
+    {
+        let code = r#"for (1..40000) { my $x = "ab"; my @m = ($x =~ /(?:|\p{L}{20})/g); } die "DONE\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G35 m//g retry bypassed cumulative step budget");
+        assert!(
+            run.stderr.contains("Execution step limit exceeded"),
+            "G35 m//g retry unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G36: Single-letter Unicode property escapes (\pL, \PL, \pN, etc.) are counted in step & byte estimators.
+    for (label, code) in [
+        ("short_pL_match", r#"for my $i (1..4000) { "a" =~ /\pL{10}$i/; } die "DONE\n";"#),
+        ("short_pL_like", r#"use Test::More; for my $i (1..4000) { like("a", "\\pL{10}$i"); } die "DONE\n";"#),
+        ("short_pL_subst", r#"for my $i (1..2000) { my $x = "a"; $x =~ s/(?:\pL{20}|\pN{20}|$i)/x/g; } die "DONE\n";"#),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G36 {label} bypassed step budget");
+        assert!(
+            run.stderr.contains("Execution step limit exceeded"),
+            "G36 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G37: Eval pre-lex estimator bounds dense ternary ?/: and regex //+ amplification before lexing.
+    for (label, code) in [
+        ("eval_ternary_ident", r#"eval(("a?b:" x 165000) . "c"); die "DONE:$@\n";"#),
+        ("eval_ternary_num", r#"eval(("1?1:" x 165000) . "1"); die "DONE:$@\n";"#),
+        ("eval_slash_plus", r#"eval(("//+" x 220000) . "1"); die "DONE:$@\n";"#),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G37 {label} bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G37 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G38: Non-UTF-8 3x lossy expansion on in-memory scalar-ref IO is pre-checked before allocating.
+    for (label, code) in [
+        (
+            "lossy_15m_chunked_syswrite_plus_print",
+            r#"my $b = ""; open my $fh, ">", \$b or die $!; binmode $fh; my $c = "\x80" x (1024*1024); for (1..15) { syswrite($fh, $c); } print $fh "x"; die "DONE\n";"#,
+        ),
+        (
+            "lossy_6m_single_print",
+            r#"my $b = ""; open my $fh, ">", \$b or die $!; binmode $fh; print $fh ("\x80" x (6*1024*1024)); die "DONE\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G38 {label} bypassed 32 MiB sandbox budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G38 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+}

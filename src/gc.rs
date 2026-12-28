@@ -575,10 +575,33 @@ impl Drop for IoObj {
 }
 
 #[inline]
-fn bytes_to_string_lossy(bytes: Vec<u8>) -> String {
+fn bytes_to_string_lossy_exact(bytes: Vec<u8>, max_alloc: Option<usize>) -> Option<String> {
     match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        Ok(s) => Some(s),
+        Err(e) => {
+            let raw = e.into_bytes();
+            let mut exact = 0usize;
+            for chunk in raw.utf8_chunks() {
+                exact = exact.saturating_add(chunk.valid().len());
+                if !chunk.invalid().is_empty() {
+                    exact = exact.saturating_add(3);
+                }
+            }
+            if let Some(limit) = max_alloc {
+                if raw.capacity().saturating_add(exact) > limit {
+                    return None;
+                }
+            }
+            let mut out = String::new();
+            out.try_reserve_exact(exact).ok()?;
+            for chunk in raw.utf8_chunks() {
+                out.push_str(chunk.valid());
+                if !chunk.invalid().is_empty() {
+                    out.push('\u{FFFD}');
+                }
+            }
+            Some(out)
+        }
     }
 }
 
@@ -5474,6 +5497,8 @@ pub struct Heap {
     pub pending_destroys: Vec<PendingDestroy>,
     pub qr_code_closures: HashMap<GcId, Vec<(GcId, bool, bool)>>,
     pub max_heap_bytes: usize,
+    pub max_str_bytes: usize,
+    pub teardown: bool,
     pub stats: GcStats,
     pub sysops: std::sync::Arc<dyn perlrs_sys::sysops::SysOps>,
 }
@@ -5504,6 +5529,8 @@ impl Heap {
             pending_destroys: Vec::new(),
             qr_code_closures: HashMap::new(),
             max_heap_bytes: 0,
+            max_str_bytes: usize::MAX,
+            teardown: false,
             stats: GcStats::default(),
             sysops: std::sync::Arc::new(perlrs_sys::sysops::DenyAllSysOps),
         }
@@ -6844,16 +6871,66 @@ impl Heap {
                                     .saturating_sub(io.in_memory_bytes() as u64);
                                 let utf8_layer = io.utf8_layer;
                                 if let Some((cell_id, buf)) = io.close_io() {
-                                    let s = if utf8_layer {
-                                        bytes_to_string_lossy(buf)
-                                    } else if buf.is_ascii() {
-                                        unsafe { String::from_utf8_unchecked(buf) }
-                                    } else {
-                                        buf.into_iter().map(|b| b as char).collect()
-                                    };
-                                    let sv = self.alloc_str(s);
-                                    self.cell_set(cell_id, sv);
-                                    self.release(sv);
+                                    if !self.teardown {
+                                        let avail_budget = if self.max_heap_bytes != 0 {
+                                            Some(
+                                                self.max_heap_bytes
+                                                    .saturating_sub(self.estimated_heap_bytes()),
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        let str_limit = self.max_str_bytes;
+                                        let synced_str = if utf8_layer {
+                                            let limit = avail_budget
+                                                .map(|b| b.min(str_limit.saturating_add(buf.capacity())))
+                                                .unwrap_or(usize::MAX);
+                                            let s = bytes_to_string_lossy_exact(
+                                                buf,
+                                                if avail_budget.is_some() || str_limit != usize::MAX {
+                                                    Some(limit)
+                                                } else {
+                                                    None
+                                                },
+                                            );
+                                            s.filter(|st| st.len() <= str_limit)
+                                        } else if buf.is_ascii() {
+                                            if buf.len() > str_limit
+                                                || avail_budget.is_some_and(|lim| buf.capacity() > lim)
+                                            {
+                                                None
+                                            } else {
+                                                // SAFETY: All bytes are 7-bit ASCII (valid UTF-8).
+                                                Some(unsafe { String::from_utf8_unchecked(buf) })
+                                            }
+                                        } else {
+                                            let est_len = buf.len().saturating_add(
+                                                buf.iter().filter(|&&b| b >= 0x80).count(),
+                                            );
+                                            if est_len > str_limit
+                                                || avail_budget.is_some_and(|lim| {
+                                                    buf.capacity().saturating_add(est_len) > lim
+                                                })
+                                            {
+                                                None
+                                            } else {
+                                                let mut s = String::new();
+                                                if s.try_reserve_exact(est_len).is_ok() {
+                                                    for b in buf {
+                                                        s.push(b as char);
+                                                    }
+                                                    Some(s)
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                        };
+                                        if let Some(s) = synced_str {
+                                            let sv = self.alloc_str(s);
+                                            self.cell_set(cell_id, sv);
+                                            self.release(sv);
+                                        }
+                                    }
                                     if sp < 64 {
                                         stack_buf[sp] = cell_id;
                                         sp += 1;
@@ -8389,6 +8466,8 @@ impl Heap {
             pending_destroys: snap.pending_destroys,
             qr_code_closures: HashMap::new(),
             max_heap_bytes: snap.max_heap_bytes,
+            max_str_bytes: usize::MAX,
+            teardown: false,
             stats,
             sysops: std::sync::Arc::new(perlrs_sys::sysops::DenyAllSysOps),
         }
