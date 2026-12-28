@@ -2521,18 +2521,18 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "_num_buckets", hash_util_num_buckets, false);
             register_native(vm, pkg, "_used_buckets", hash_util_used_buckets, false);
             register_native(vm, pkg, "_bucket_info", hash_util_bucket_info, false);
-            register_native(vm, pkg, "lock_keys", hash_util_noop, false);
-            register_native(vm, pkg, "unlock_keys", hash_util_noop, false);
-            register_native(vm, pkg, "lock_hash", hash_util_lock_hash, false);
-            register_native(vm, pkg, "unlock_hash", hash_util_unlock_hash, false);
-            register_native(vm, pkg, "lock_ref_keys", hash_util_noop, false);
-            register_native(vm, pkg, "unlock_ref_keys", hash_util_noop, false);
-            register_native(vm, pkg, "lock_hashref", hash_util_lock_hash, false);
-            register_native(vm, pkg, "unlock_hashref", hash_util_unlock_hash, false);
-            register_native(vm, pkg, "lock_value", hash_util_lock_value, false);
-            register_native(vm, pkg, "unlock_value", hash_util_unlock_value, false);
-            register_native(vm, pkg, "lock_ref_value", hash_util_noop, false);
-            register_native(vm, pkg, "unlock_ref_value", hash_util_noop, false);
+            register_native(vm, pkg, "_lock_keys", hash_util_lock_keys, false);
+            register_native(vm, pkg, "_unlock_keys", hash_util_unlock_keys, false);
+            register_native(vm, pkg, "_lock_keys_plus", hash_util_lock_keys_plus, false);
+            register_native(vm, pkg, "_lock_hash", hash_util_lock_hash, false);
+            register_native(vm, pkg, "_unlock_hash", hash_util_unlock_hash, false);
+            register_native(vm, pkg, "_lock_value", hash_util_lock_value, false);
+            register_native(vm, pkg, "_unlock_value", hash_util_unlock_value, false);
+            register_native(vm, pkg, "_lock_hash_recurse", hash_util_lock_hash_recurse, false);
+            register_native(vm, pkg, "_unlock_hash_recurse", hash_util_unlock_hash_recurse, false);
+            register_native(vm, pkg, "_hash_locked", hash_util_hash_locked, false);
+            register_native(vm, pkg, "_legal_keys", hash_util_legal_keys, false);
+            register_native(vm, pkg, "_hidden_keys", hash_util_hidden_keys, false);
             register_native(vm, pkg, "_hash_seed", hash_util_hash_seed, false);
             let _ = vm.run_source_in_file(
                 r#"
@@ -2541,8 +2541,8 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
                 our @EXPORT_OK = qw(
                     bucket_ratio num_buckets used_buckets bucket_info
                     bucket_array bucket_stats
-                    lock_keys unlock_keys lock_hash unlock_hash
-                    lock_ref_keys unlock_ref_keys lock_hashref unlock_hashref
+                    lock_keys unlock_keys lock_keys_plus lock_hash unlock_hash
+                    lock_ref_keys unlock_ref_keys lock_ref_keys_plus lock_hashref unlock_hashref
                     lock_value unlock_value lock_ref_value unlock_ref_value
                     lock_hash_recurse unlock_hash_recurse
                     lock_hashref_recurse unlock_hashref_recurse
@@ -2557,17 +2557,31 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
                 sub bucket_stats ($) { return (); }
                 sub hash_seed () { _hash_seed() }
                 sub hash_value ($;$) { my $s = $_[0] // ''; my $h = 0; for (unpack('C*', $s)) { $h = ($h * 33 + $_) & 0x7fffffff; } return $h; }
-                sub hash_locked (\%) { 0 }
-                sub hashref_locked ($) { 0 }
-                sub hash_unlocked (\%) { 1 }
-                sub hashref_unlocked ($) { 1 }
-                sub lock_hash_recurse (\%) { $_[0] }
-                sub unlock_hash_recurse (\%) { $_[0] }
-                sub lock_hashref_recurse ($) { $_[0] }
-                sub unlock_hashref_recurse ($) { $_[0] }
-                sub all_keys (\%\@\@) { my ($h, $k, $p) = @_; @$k = keys %$h; @$p = (); return $h; }
-                sub hidden_keys (\%) { () }
-                sub legal_keys (\%) { keys %{$_[0]} }
+                sub lock_keys (\%;@) { _lock_keys(@_) }
+                sub unlock_keys (\%) { _unlock_keys($_[0]) }
+                sub lock_keys_plus (\%;@) { _lock_keys_plus(@_) }
+                sub lock_ref_keys ($;@) { _lock_keys(@_) }
+                sub unlock_ref_keys ($) { _unlock_keys($_[0]) }
+                sub lock_ref_keys_plus ($;@) { _lock_keys_plus(@_) }
+                sub lock_hash (\%) { _lock_hash($_[0]) }
+                sub unlock_hash (\%) { _unlock_hash($_[0]) }
+                sub lock_hashref ($) { _lock_hash($_[0]) }
+                sub unlock_hashref ($) { _unlock_hash($_[0]) }
+                sub lock_value (\%$) { _lock_value($_[0], $_[1]) }
+                sub unlock_value (\%$) { _unlock_value($_[0], $_[1]) }
+                sub lock_ref_value ($$) { _lock_value($_[0], $_[1]) }
+                sub unlock_ref_value ($$) { _unlock_value($_[0], $_[1]) }
+                sub hash_locked (\%) { _hash_locked($_[0]) }
+                sub hashref_locked ($) { _hash_locked($_[0]) }
+                sub hash_unlocked (\%) { !_hash_locked($_[0]) }
+                sub hashref_unlocked ($) { !_hash_locked($_[0]) }
+                sub lock_hash_recurse (\%) { _lock_hash_recurse($_[0]) }
+                sub unlock_hash_recurse (\%) { _unlock_hash_recurse($_[0]) }
+                sub lock_hashref_recurse ($) { _lock_hash_recurse($_[0]) }
+                sub unlock_hashref_recurse ($) { _unlock_hash_recurse($_[0]) }
+                sub all_keys (\%\@\@) { my ($h, $k, $p) = @_; @$k = keys %$h; @$p = _hidden_keys($h); return $h; }
+                sub hidden_keys (\%) { _hidden_keys($_[0]) }
+                sub legal_keys (\%) { _legal_keys($_[0]) }
                 1;
                 "#,
                 "<Hash/Util.pm>",
@@ -3635,71 +3649,6 @@ fn su_read_slot(vm: &Vm, v: Value) -> Value {
 }
 
 #[inline(never)]
-fn su_write_slot(vm: &mut Vm, slot_v: Value, new_val: Value) {
-    let Some(id) = slot_v.as_heap() else {
-        return;
-    };
-    match vm.heap.get(id) {
-        Some(HeapObj::ScalarCell(_)) => {
-            vm.heap.cell_set(id, new_val);
-        }
-        Some(HeapObj::LvalueElem { container, key, is_hash }) => {
-            let container = *container;
-            let key = *key;
-            let is_hash = *is_hash;
-            if is_hash {
-                let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                vm.heap.retain(new_val);
-                let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(container) {
-                    m.insert(ks, new_val)
-                } else {
-                    vm.heap.release(new_val);
-                    None
-                };
-                if let Some(ov) = old {
-                    vm.heap.release(ov);
-                }
-            } else {
-                if matches!(vm.heap.get(container), Some(HeapObj::ScalarCell(_))) {
-                    vm.heap.cell_set(container, new_val);
-                    return;
-                }
-                let mut idx = key.to_i64(&vm.heap);
-                let max_arr_len = vm.budget.max_arr_len;
-                vm.heap.retain(new_val);
-                let old = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(container) {
-                    if idx < 0 {
-                        idx += arr.len() as i64;
-                    }
-                    if idx >= 0 {
-                        let u = idx as usize;
-                        if u >= arr.len() {
-                            if Vm::try_resize_array(arr, u + 1, max_arr_len).is_err() {
-                                vm.heap.release(new_val);
-                                return;
-                            }
-                        }
-                        let prev = arr[u];
-                        arr[u] = new_val;
-                        Some(prev)
-                    } else {
-                        vm.heap.release(new_val);
-                        None
-                    }
-                } else {
-                    vm.heap.release(new_val);
-                    None
-                };
-                if let Some(ov) = old {
-                    vm.heap.release(ov);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-#[inline(never)]
 pub fn native_wants_lvalue(f: NativeFn) -> bool {
     let p = f as usize;
     p == (su_weaken as NativeFn) as usize
@@ -3754,11 +3703,11 @@ fn su_weaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
+    if vm.is_lvalue_slot_readonly(v) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
     let mut is_mutable_cell = false;
     if let Some(vid) = v.as_heap() {
-        if vm.is_readonly(vid) {
-            return Err(vm.err_at("Modification of a read-only value attempted"));
-        }
         match vm.heap.get(vid) {
             Some(HeapObj::ScalarCell(_)) => {
                 is_mutable_cell = true;
@@ -3767,19 +3716,11 @@ fn su_weaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
                 let container = *container;
                 let key = *key;
                 let is_hash = *is_hash;
-                if vm.is_readonly(container) {
-                    return Err(vm.err_at("Modification of a read-only value attempted"));
-                }
                 if is_hash {
-                    if !vm.readonly_hash_keys.is_empty() {
-                        let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                        let g = vm.heap.gen_of(container);
-                        if vm.readonly_hash_keys.contains(&(container, g, ks)) {
-                            return Err(vm.err_at("Modification of a read-only value attempted"));
-                        }
-                    }
+                    let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    vm.check_hash_write_allowed(container, &ks)?;
                     is_mutable_cell = true;
-                } else if matches!(vm.heap.get(container), Some(HeapObj::ScalarCell(_))) {
+                } else {
                     is_mutable_cell = true;
                 }
             }
@@ -3803,8 +3744,9 @@ fn su_weaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
             return Err(vm.err_at("Modification of a read-only value attempted"));
         }
         let weak_v = vm.heap.alloc_weak_ref(target);
-        su_write_slot(vm, v, weak_v);
+        let wres = vm.write_lvalue_target(v, weak_v);
         vm.heap.release(weak_v);
+        wres?;
     }
     Ok(Value::UNDEF)
 }
@@ -3831,6 +3773,9 @@ fn su_unweaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
+    if vm.is_lvalue_slot_readonly(v) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
     let cur = su_read_slot(vm, v);
     let target_opt = cur.as_heap().and_then(|id| match vm.heap.get(id) {
         Some(HeapObj::WeakRef(t, g)) if vm.heap.is_alive_gen(*t, *g) => Some(*t),
@@ -3846,8 +3791,9 @@ fn su_unweaken(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         } else {
             vm.heap.alloc_ref(target)
         };
-        su_write_slot(vm, v, strong_v);
+        let wres = vm.write_lvalue_target(v, strong_v);
         vm.heap.release(strong_v);
+        wres?;
     }
     Ok(Value::UNDEF)
 }
@@ -3983,28 +3929,7 @@ fn su_readonly(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     let Some(&v) = args.first() else {
         return Ok(Value::ZERO);
     };
-    let Some(id) = v.as_heap() else {
-        return Ok(Value::ZERO);
-    };
-    let ro = match vm.heap.get(id) {
-        Some(HeapObj::ScalarCell(_)) => vm.is_readonly(id),
-        Some(HeapObj::LvalueElem { container, key, is_hash }) => {
-            let container = *container;
-            let key = *key;
-            let is_hash = *is_hash;
-            if vm.is_readonly(container) {
-                true
-            } else if is_hash && !vm.readonly_hash_keys.is_empty() {
-                let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                let g = vm.heap.gen_of(container);
-                vm.readonly_hash_keys.contains(&(container, g, ks))
-            } else {
-                false
-            }
-        }
-        _ => vm.is_readonly(id),
-    };
-    Ok(if ro { Value::ONE } else { Value::ZERO })
+    Ok(if vm.is_lvalue_slot_readonly(v) { Value::ONE } else { Value::ZERO })
 }
 
 #[cold]
@@ -5596,7 +5521,7 @@ fn utf8_write_back(vm: &mut Vm, target_v: Value, nv: Value) -> VmResult<()> {
                     }
                     return Ok(());
                 }
-                su_write_slot(vm, target_v, nv);
+                vm.write_lvalue_target(target_v, nv)?;
             }
             _ => {}
         }
@@ -8177,8 +8102,105 @@ fn hash_util_bucket_info(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
 
 #[cold]
 #[inline(never)]
-fn hash_util_noop(_vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    Ok(args.first().copied().unwrap_or(Value::UNDEF))
+fn hash_util_lock_keys_impl(vm: &mut Vm, args: Vec<Value>, plus: bool) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    if let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
+        if let Some(HeapObj::Hash(hm)) = vm.heap.get(hid) {
+            let existing = hm.keys_vec();
+            let gen = vm.heap.gen_of(hid);
+            let mut allowed: HashSet<String> = HashSet::default();
+            if args.len() > 1 {
+                if plus {
+                    for k in existing {
+                        allowed.insert(k);
+                    }
+                    for &kv in &args[1..] {
+                        allowed.insert(kv.to_perl_string(&vm.heap, &vm.interner).into_owned());
+                    }
+                } else {
+                    for &kv in &args[1..] {
+                        allowed.insert(kv.to_perl_string(&vm.heap, &vm.interner).into_owned());
+                    }
+                    for k in &existing {
+                        if !allowed.contains(k) {
+                            return Err(vm.err_at(&format!(
+                                "Hash has key '{}' which is not in the new key set",
+                                k
+                            )));
+                        }
+                    }
+                }
+            } else {
+                for k in existing {
+                    allowed.insert(k);
+                }
+            }
+            vm.set_restricted_hash_keys(hid, gen, allowed)?;
+        }
+    }
+    vm.heap.retain(v);
+    Ok(v)
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_lock_keys(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    hash_util_lock_keys_impl(vm, args, false)
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_lock_keys_plus(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    hash_util_lock_keys_impl(vm, args, true)
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_unlock_keys(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    if let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
+        if matches!(vm.heap.get(hid), Some(HeapObj::Hash(_))) {
+            let gen = vm.heap.gen_of(hid);
+            vm.unlock_restricted_hash_keys(hid, gen);
+        }
+    }
+    vm.heap.retain(v);
+    Ok(v)
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_lock_one_hash(vm: &mut Vm, hid: GcId, lock: bool) -> VmResult<()> {
+    let keys: Vec<String> = match vm.heap.get(hid) {
+        Some(HeapObj::Hash(hm)) => hm.keys_vec(),
+        _ => return Ok(()),
+    };
+    let gen = vm.heap.gen_of(hid);
+    if lock {
+        let mut allowed: HashSet<String> = HashSet::default();
+        for k in &keys {
+            allowed.insert(k.clone());
+        }
+        vm.set_restricted_hash_keys(hid, gen, allowed)?;
+        for k in keys {
+            vm.insert_readonly_hash_key(hid, gen, k)?;
+        }
+    } else {
+        vm.unlock_restricted_hash_keys(hid, gen);
+        let to_remove: Vec<String> = vm
+            .readonly_hash_keys
+            .iter()
+            .filter(|(c, g, _)| *c == hid && *g == gen)
+            .map(|(_, _, k)| k.clone())
+            .collect();
+        for k in to_remove {
+            vm.remove_readonly_hash_key(hid, gen, k);
+        }
+        for k in keys {
+            vm.remove_readonly_hash_key(hid, gen, k);
+        }
+    }
+    Ok(())
 }
 
 #[cold]
@@ -8186,21 +8208,9 @@ fn hash_util_noop(_vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
 fn hash_util_lock_hash_impl(vm: &mut Vm, args: Vec<Value>, lock: bool) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     if let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) {
-        let keys: Vec<String> = match vm.heap.get(hid) {
-            Some(HeapObj::Hash(hm)) => hm.keys_vec(),
-            _ => Vec::new(),
-        };
-        let gen = vm.heap.gen_of(hid);
-        if lock {
-            for k in keys {
-                vm.insert_readonly_hash_key(hid, gen, k)?;
-            }
-        } else {
-            for k in keys {
-                vm.remove_readonly_hash_key(hid, gen, k);
-            }
-        }
+        hash_util_lock_one_hash(vm, hid, lock)?;
     }
+    vm.heap.retain(v);
     Ok(v)
 }
 
@@ -8214,6 +8224,50 @@ fn hash_util_lock_hash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult
 #[inline(never)]
 fn hash_util_unlock_hash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     hash_util_lock_hash_impl(vm, args, false)
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_lock_hash_recurse_impl(vm: &mut Vm, args: Vec<Value>, lock: bool) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    let Some(root_hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
+        vm.heap.retain(v);
+        return Ok(v);
+    };
+    let mut visited: HashSet<GcId> = HashSet::default();
+    let mut stack: Vec<GcId> = vec![root_hid];
+    while let Some(hid) = stack.pop() {
+        if !visited.insert(hid) {
+            continue;
+        }
+        let child_vals: Vec<Value> = match vm.heap.get(hid) {
+            Some(HeapObj::Hash(hm)) => hm.values_vec(),
+            _ => continue,
+        };
+        hash_util_lock_one_hash(vm, hid, lock)?;
+        for cv in child_vals {
+            let eff = cv.deref_cell(&vm.heap);
+            if let Some(tid) = eff.as_ref_target(&vm.heap) {
+                if matches!(vm.heap.get(tid), Some(HeapObj::Hash(_))) && !visited.contains(&tid) {
+                    stack.push(tid);
+                }
+            }
+        }
+    }
+    vm.heap.retain(v);
+    Ok(v)
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_lock_hash_recurse(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    hash_util_lock_hash_recurse_impl(vm, args, true)
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_unlock_hash_recurse(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    hash_util_lock_hash_recurse_impl(vm, args, false)
 }
 
 #[cold]
@@ -8232,6 +8286,7 @@ fn hash_util_lock_value_impl(vm: &mut Vm, args: Vec<Value>, lock: bool) -> VmRes
             }
         }
     }
+    vm.heap.retain(v);
     Ok(v)
 }
 
@@ -8245,6 +8300,71 @@ fn hash_util_lock_value(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResul
 #[inline(never)]
 fn hash_util_unlock_value(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     hash_util_lock_value_impl(vm, args, false)
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_hash_locked(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    let locked = v
+        .as_ref_target(&vm.heap)
+        .or_else(|| v.as_heap())
+        .is_some_and(|hid| vm.is_hash_restricted(hid) || vm.is_readonly(hid));
+    Ok(if locked { Value::ONE } else { Value::FALSE })
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_legal_keys(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
+        return Ok(Value::ZERO);
+    };
+    let gen = vm.heap.gen_of(hid);
+    let keys: Vec<String> = if let Some(allowed) = vm.restricted_hashes.get(&(hid, gen)) {
+        allowed.iter().cloned().collect()
+    } else if let Some(HeapObj::Hash(hm)) = vm.heap.get(hid) {
+        hm.keys_vec()
+    } else {
+        Vec::new()
+    };
+    let count = keys.len() as i64;
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        for k in keys {
+            let sv = vm.heap.alloc_str(k);
+            vm.list_buf.push(sv);
+        }
+    }
+    Ok(Value::from_i48_unchecked(count))
+}
+
+#[cold]
+#[inline(never)]
+fn hash_util_hidden_keys(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEF);
+    let Some(hid) = v.as_ref_target(&vm.heap).or_else(|| v.as_heap()) else {
+        return Ok(Value::ZERO);
+    };
+    let gen = vm.heap.gen_of(hid);
+    let hidden: Vec<String> = if let Some(allowed) = vm.restricted_hashes.get(&(hid, gen)) {
+        if let Some(HeapObj::Hash(hm)) = vm.heap.get(hid) {
+            allowed.iter().filter(|k| !hm.contains_key(k)).cloned().collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let count = hidden.len() as i64;
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        for k in hidden {
+            let sv = vm.heap.alloc_str(k);
+            vm.list_buf.push(sv);
+        }
+    }
+    Ok(Value::from_i48_unchecked(count))
 }
 
 #[cold]
@@ -13935,6 +14055,7 @@ struct ThreadClonePacket {
     deleted_array_slots: HashMap<GcId, HashSet<usize>>,
     readonly_ids: HashMap<GcId, u32>,
     readonly_hash_keys: HashSet<(GcId, u32, String)>,
+    restricted_hashes: HashMap<(GcId, u32), HashSet<String>>,
     os_err_hash_id: GcId,
     sv_yes_cell: Option<GcId>,
     sv_no_cell: Option<GcId>,
@@ -14344,6 +14465,11 @@ fn snapshot_vm_for_thread(
             .collect(),
         readonly_ids: vm.readonly_ids.iter().map(|(&k, &v)| (k, v)).collect(),
         readonly_hash_keys: vm.readonly_hash_keys.iter().cloned().collect(),
+        restricted_hashes: vm
+            .restricted_hashes
+            .iter()
+            .map(|(&k, v)| (k, v.iter().cloned().collect()))
+            .collect(),
         os_err_hash_id: vm.os_err_hash_id,
         sv_yes_cell: vm.sv_yes_cell,
         sv_no_cell: vm.sv_no_cell,
@@ -14463,6 +14589,11 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
         .collect();
     vm.readonly_ids = pkt.readonly_ids.into_iter().collect();
     vm.readonly_hash_keys = pkt.readonly_hash_keys.into_iter().collect();
+    vm.restricted_hashes = pkt
+        .restricted_hashes
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect();
     vm.os_err_hash_id = pkt.os_err_hash_id;
     vm.sv_yes_cell = pkt.sv_yes_cell;
     vm.sv_no_cell = pkt.sv_no_cell;

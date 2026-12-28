@@ -6985,3 +6985,221 @@ print "G133=$sec2_after/$s2/$ro/$ro_sub_err/$ro_chop_err/$ro_dir_err/$lit_sub_er
         );
     }
 }
+
+#[test]
+fn final_closure_v8_r1_svreadonly_inmem_open_hash_util_and_array_elems_g134() {
+    let code = r#"
+use strict;
+use warnings;
+use bytes ();
+use Encode ();
+use Scalar::Util qw(readonly weaken);
+use Hash::Util qw(
+    lock_hash unlock_hash lock_hashref unlock_hashref
+    lock_value unlock_value lock_ref_value unlock_ref_value
+    lock_keys unlock_keys lock_keys_plus lock_ref_keys unlock_ref_keys
+    lock_hash_recurse unlock_hash_recurse lock_hashref_recurse unlock_hashref_recurse
+    hash_locked hashref_locked hash_unlocked hashref_unlocked
+);
+
+my @fail;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    push @fail, "$name: got=[$got] want=[$want]" if ($got // '<undef>') ne ($want // '<undef>');
+}
+sub ok_dies {
+    my ($name, $sub, $re) = @_;
+    eval { $sub->() };
+    my $err = $@ // '';
+    push @fail, "$name: expected /$re/, got=[$err]" unless $err =~ $re;
+}
+
+# Vector 1: In-memory scalar-ref open() / print / syswrite / close vs Internals::SvREADONLY
+{
+    my $ro = "SECRET_ORIGINAL";
+    Internals::SvREADONLY($ro, 1);
+    for my $mode ('>', '+>') {
+        ok_dies("open_trunc_$mode", sub { open(my $fh, $mode, \$ro) }, qr/Modification of a read-only value/);
+    }
+    for my $mode ('>', '>>', '+>', '+<', '+>>') {
+        ok_dies("open_write_$mode", sub { open(my $fh, $mode, \$ro); print $fh "PWNED"; close $fh }, qr/Modification of a read-only value/);
+    }
+    ok_eq("v1_ro_preserved", $ro, "SECRET_ORIGINAL");
+
+    open(my $rfh, '<', \$ro) or die "read open failed: $!";
+    my $line = <$rfh>;
+    close $rfh;
+    ok_eq("v1_read_ok", $line, "SECRET_ORIGINAL");
+
+    my $late = "BEFORE_LOCK";
+    open(my $wfh, '>', \$late) or die "write open failed: $!";
+    $late = "LOCKED_NOW";
+    Internals::SvREADONLY($late, 1);
+    ok_dies("v1_late_print", sub { print $wfh "PWNED" }, qr/Modification of a read-only value/);
+    ok_dies("v1_late_syswrite", sub { syswrite($wfh, "PWNED") }, qr/Modification of a read-only value/);
+    ok_dies("v1_late_close", sub { close($wfh) }, qr/Modification of a read-only value/);
+    ok_eq("v1_late_preserved", $late, "LOCKED_NOW");
+}
+
+# Vector 2: Locked hash values vs utf8_write_back, bytes::substr, Encode, chop(%h), chomp(%h)
+{
+    my %h = (secret => "ADMIN_TOKEN\n", plain => "NO_NEWLINE");
+    Internals::SvREADONLY($h{secret}, 1);
+    Internals::SvREADONLY($h{plain}, 1);
+    ok_dies("v2_bytes_substr", sub { bytes::substr($h{secret}, 0, 5, "PWNED") }, qr/Modification of a read-only value/);
+    ok_dies("v2_bytes_substr_tern", sub { bytes::substr(1 ? $h{secret} : "", 0, 5, "PWNED") }, qr/Modification of a read-only value/);
+    ok_dies("v2_utf8_encode", sub { utf8::encode($h{secret}) }, qr/Modification of a read-only value/);
+    ok_dies("v2_utf8_decode", sub { utf8::decode($h{secret}) }, qr/Modification of a read-only value/);
+    ok_dies("v2_utf8_upgrade", sub { utf8::upgrade($h{secret}) }, qr/Modification of a read-only value/);
+    ok_dies("v2_utf8_downgrade", sub { utf8::downgrade($h{secret}) }, qr/Modification of a read-only value/);
+    ok_dies("v2_encode_on", sub { Encode::_utf8_on($h{secret}) }, qr/Modification of a read-only value/);
+    ok_dies("v2_encode_off", sub { Encode::_utf8_off($h{secret}) }, qr/Modification of a read-only value/);
+    ok_dies("v2_chop_hash", sub { chop(%h) }, qr/Modification of a read-only value/);
+    ok_dies("v2_chomp_hash", sub { chomp(%h) }, qr/Modification of a read-only value/);
+    ok_dies("v2_chop_elem", sub { chop($h{secret}) }, qr/Modification of a read-only value/);
+    ok_dies("v2_chomp_elem_nomatch", sub { chomp($h{plain}) }, qr/Modification of a read-only value/);
+    ok_eq("v2_secret_preserved", $h{secret}, "ADMIN_TOKEN\n");
+    ok_eq("v2_plain_preserved", $h{plain}, "NO_NEWLINE");
+
+    my %h2 = (k => "no_nl");
+    lock_value(%h2, "k");
+    ok_dies("v2_chomp_hash_nomatch", sub { chomp(%h2) }, qr/Modification of a read-only value/);
+    ok_eq("v2_h2_preserved", $h2{k}, "no_nl");
+}
+
+# Vector 3: Hash::Util prototypes, lock_hash, lock_value, lock_keys, lock_hash_recurse
+{
+    my %h = (secret => "ADMIN", other => "OK");
+    lock_hash(%h);
+    ok_eq("v3_locked_1", hash_locked(%h) ? 1 : 0, 1);
+    ok_eq("v3_unlocked_0", hash_unlocked(%h) ? 1 : 0, 0);
+    ok_eq("v3_ref_locked_1", hashref_locked(\%h) ? 1 : 0, 1);
+    ok_eq("v3_ref_unlocked_0", hashref_unlocked(\%h) ? 1 : 0, 0);
+    ok_dies("v3_assign", sub { $h{secret} = "HACKED" }, qr/Modification of a read-only value/);
+    ok_dies("v3_subst", sub { $h{secret} =~ s/ADMIN/PWNED/ }, qr/Modification of a read-only value/);
+    ok_dies("v3_tr", sub { $h{secret} =~ tr/A/X/ }, qr/Modification of a read-only value/);
+    ok_dies("v3_concat", sub { $h{secret} .= "X" }, qr/Modification of a read-only value/);
+    ok_dies("v3_substr", sub { substr($h{secret}, 0, 1) = "X" }, qr/Modification of a read-only value/);
+    ok_dies("v3_vec", sub { vec($h{secret}, 0, 8) = 65 }, qr/Modification of a read-only value/);
+    ok_dies("v3_inc", sub { $h{secret}++ }, qr/Modification of a read-only value/);
+    ok_dies("v3_slice_set", sub { @h{'secret'} = ("X") }, qr/Modification of a read-only value/);
+    ok_dies("v3_newkey_write", sub { $h{newkey} = "INJ" }, qr/Attempt to access disallowed key 'newkey' in a restricted hash/);
+    ok_dies("v3_newkey_read", sub { my $v = $h{newkey} }, qr/Attempt to access disallowed key 'newkey' in a restricted hash/);
+    ok_dies("v3_newkey_slice", sub { my @v = @h{'newkey'} }, qr/Attempt to access disallowed key 'newkey' in a restricted hash/);
+    ok_eq("v3_newkey_exists", exists($h{newkey}) ? 1 : 0, 0);
+    ok_dies("v3_delete", sub { delete $h{secret} }, qr/Attempt to delete readonly key 'secret' from a restricted hash/);
+    ok_dies("v3_slice_del", sub { delete @h{'secret'} }, qr/Attempt to delete readonly key 'secret' from a restricted hash/);
+    ok_dies("v3_clear", sub { %h = () }, qr/Attempt to delete readonly key/);
+    ok_dies("v3_values_for_us", sub { for (values %h) { $_ = "PWNED" } }, qr/Modification of a read-only value/);
+    ok_dies("v3_values_for_my", sub { for my $v (values %h) { $v = "PWNED" } }, qr/Modification of a read-only value/);
+    ok_dies("v3_scalar_ref", sub { my $r = \$h{secret}; $$r = "PWNED" }, qr/Modification of a read-only value/);
+    ok_dies("v3_open_hash_elem", sub { open(my $fh, ">", \$h{secret}); print $fh "PWNED"; close $fh }, qr/Modification of a read-only value/);
+    my $seen = "";
+    for (values %h) { $seen .= $_ }
+    ok_eq("v3_values_read_ok", length($seen), 7);
+    ok_eq("v3_secret_intact", $h{secret}, "ADMIN");
+
+    unlock_hash(%h);
+    ok_eq("v3_unlocked_1", hash_locked(%h) ? 1 : 0, 0);
+    $h{secret} = "EDITED";
+    $h{newkey} = "ADDED";
+    for (values %h) { $_ = lc($_) }
+    ok_eq("v3_unlocked_mut", "$h{secret}/$h{newkey}", "edited/added");
+
+    my %lv = (secret => "KEEP", open => "EDIT");
+    lock_value(%lv, "secret");
+    ok_dies("v3_lock_value", sub { $lv{secret} = "NO" }, qr/Modification of a read-only value/);
+    $lv{open} = "CHANGED";
+    ok_eq("v3_lock_value_ok", "$lv{secret}/$lv{open}", "KEEP/CHANGED");
+    unlock_value(%lv, "secret");
+    $lv{secret} = "NOW_OK";
+    ok_eq("v3_unlock_value_ok", $lv{secret}, "NOW_OK");
+
+    my %lk = (a => 1, b => 2);
+    lock_keys(%lk);
+    $lk{a} = 10;
+    ok_eq("v3_lock_keys_edit_ok", $lk{a}, 10);
+    ok_dies("v3_lock_keys_new", sub { $lk{c} = 3 }, qr/Attempt to access disallowed key 'c'/);
+    ok_dies("v3_lock_keys_read", sub { my $v = $lk{c} }, qr/Attempt to access disallowed key 'c'/);
+    ok_eq("v3_lock_keys_exists", exists($lk{c}) ? 1 : 0, 0);
+    lock_keys_plus(%lk, "c");
+    $lk{c} = 3;
+    ok_eq("v3_lock_keys_plus", $lk{c}, 3);
+    unlock_keys(%lk);
+    $lk{d} = 4;
+    ok_eq("v3_unlock_keys", $lk{d}, 4);
+
+    my %nested = (inner => { leaf => "SECRET" });
+    $nested{self} = \%nested;
+    lock_hash_recurse(%nested);
+    ok_dies("v3_recurse_leaf", sub { $nested{inner}{leaf} = "PWN" }, qr/Modification of a read-only value/);
+    ok_dies("v3_recurse_new", sub { $nested{inner}{bad} = 1 }, qr/Attempt to access disallowed key 'bad'/);
+    unlock_hash_recurse(%nested);
+    $nested{inner}{leaf} = "OPEN";
+    ok_eq("v3_recurse_unlock", $nested{inner}{leaf}, "OPEN");
+    delete $nested{self};
+}
+
+# Vector 4: Internals::SvREADONLY($a[0], 1) on array elements
+{
+    my @a = ("SECRET\n", "MUTABLE\n");
+    Internals::SvREADONLY($a[0], 1);
+    ok_eq("v4_ro_readback", Internals::SvREADONLY($a[0]) ? 1 : 0, 1);
+    ok_eq("v4_su_readonly", readonly($a[0]) ? 1 : 0, 1);
+    ok_eq("v4_sibling_ro", Internals::SvREADONLY($a[1]) ? 1 : 0, 0);
+
+    ok_dies("v4_assign", sub { $a[0] = "PWN" }, qr/Modification of a read-only value/);
+    ok_dies("v4_dyn_assign", sub { my $i = 0; $a[$i] = "PWN" }, qr/Modification of a read-only value/);
+    ok_dies("v4_slice_assign", sub { @a[0] = ("PWN") }, qr/Modification of a read-only value/);
+    ok_dies("v4_ref_assign", sub { my $r = \$a[0]; $$r = "PWN" }, qr/Modification of a read-only value/);
+    ok_dies("v4_substr_4", sub { substr($a[0], 0, 3, "PWN") }, qr/Modification of a read-only value/);
+    ok_dies("v4_substr_lv", sub { substr($a[0], 0, 3) = "PWN" }, qr/Modification of a read-only value/);
+    ok_dies("v4_bytes_substr", sub { bytes::substr($a[0], 0, 3, "PWN") }, qr/Modification of a read-only value/);
+    ok_dies("v4_utf8_encode", sub { utf8::encode($a[0]) }, qr/Modification of a read-only value/);
+    ok_dies("v4_encode_on", sub { Encode::_utf8_on($a[0]) }, qr/Modification of a read-only value/);
+    ok_dies("v4_chop_arr", sub { chop(@a) }, qr/Modification of a read-only value/);
+    ok_dies("v4_chomp_arr", sub { chomp(@a) }, qr/Modification of a read-only value/);
+    ok_dies("v4_chop_elem", sub { chop($a[0]) }, qr/Modification of a read-only value/);
+    ok_dies("v4_chomp_elem", sub { chomp($a[0]) }, qr/Modification of a read-only value/);
+    ok_dies("v4_for_us", sub { for (@a) { $_ = "PWN" } }, qr/Modification of a read-only value/);
+    ok_dies("v4_for_my", sub { for my $v (@a) { $v = "PWN" } }, qr/Modification of a read-only value/);
+    ok_dies("v4_subst", sub { $a[0] =~ s/SECRET/PWN/ }, qr/Modification of a read-only value/);
+    ok_dies("v4_open_w", sub { open(my $fh, ">", \$a[0]) }, qr/Modification of a read-only value/);
+    ok_eq("v4_a0_intact", $a[0], "SECRET\n");
+
+    # Read-only iteration & sibling mutation must still succeed
+    my $joined = "";
+    for (@a) { $joined .= $_ }
+    ok_eq("v4_for_read_ok", $joined, "SECRET\nMUTABLE\n");
+    $a[1] = "CHANGED";
+    ok_eq("v4_sibling_mut", $a[1], "CHANGED");
+
+    # Unlock via SvREADONLY($a[0], 0)
+    Internals::SvREADONLY($a[0], 0);
+    ok_eq("v4_unlocked_readback", Internals::SvREADONLY($a[0]) ? 1 : 0, 0);
+    $a[0] = "UNLOCKED";
+    ok_eq("v4_unlocked_mut", $a[0], "UNLOCKED");
+
+    # Container-level SvREADONLY(@arr, 1)
+    my @ro_arr = ("x", "y");
+    Internals::SvREADONLY(@ro_arr, 1);
+    ok_dies("v4_arr_ro_set", sub { $ro_arr[0] = "z" }, qr/Modification of a read-only value/);
+    ok_dies("v4_arr_ro_shift", sub { shift @ro_arr }, qr/Modification of a read-only value/);
+    ok_dies("v4_arr_ro_pop", sub { pop @ro_arr }, qr/Modification of a read-only value/);
+    ok_eq("v4_arr_ro_intact", join(",", @ro_arr), "x,y");
+}
+
+if (@fail) {
+    print "FAIL: ", join(" | ", @fail), "\n";
+} else {
+    print "G134_ALL_OK\n";
+}
+"#;
+    let run = execute_captured_with_config(
+        RunConfig::default().with_eval(code),
+        b"",
+        Some(16384),
+    );
+    assert_eq!(run.exit_code, 0, "G134 err={}", run.stderr);
+    assert_eq!(run.stdout, "G134_ALL_OK\n", "G134 failures: {}", run.stdout);
+}

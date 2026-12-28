@@ -1459,6 +1459,8 @@ pub struct Vm {
     pub readonly_hash_keys: HashSet<(GcId, u32, String)>,
     pub readonly_hash_keys_bytes: usize,
     pub readonly_hash_keys_next_prune: usize,
+    pub restricted_hashes: HashMap<(GcId, u32), HashSet<String>>,
+    pub restricted_hashes_bytes: usize,
     pub os_err_hash_id: GcId,
     pub match_saved_depth: usize,
     pub sv_yes_cell: Option<GcId>,
@@ -1725,6 +1727,8 @@ impl Vm {
             readonly_hash_keys: HashSet::default(),
             readonly_hash_keys_bytes: 0,
             readonly_hash_keys_next_prune: 64 * 1024,
+            restricted_hashes: HashMap::default(),
+            restricted_hashes_bytes: 0,
             os_err_hash_id: GcId(u32::MAX),
             match_saved_depth: 0,
             sv_yes_cell: None,
@@ -2155,6 +2159,7 @@ impl Vm {
             .saturating_add(self.pack_ptr_table_bytes)
             .saturating_add(self.local_undo_bytes())
             .saturating_add(self.readonly_hash_keys_bytes)
+            .saturating_add(self.restricted_hashes_bytes)
             .saturating_add(self.overloads_bytes)
             .saturating_add(self.sub_proto_cache_bytes)
             .saturating_add(self.glob_iters_bytes)
@@ -2279,6 +2284,245 @@ impl Vm {
         let sub = key.capacity().saturating_add(64);
         if self.readonly_hash_keys.remove(&(hid, gen, key)) {
             self.readonly_hash_keys_bytes = self.readonly_hash_keys_bytes.saturating_sub(sub);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn prune_restricted_hashes(&mut self) {
+        let heap = &self.heap;
+        self.restricted_hashes
+            .retain(|&(c, g), _| heap.is_alive_gen(c, g));
+        let mut total = 0usize;
+        for keys in self.restricted_hashes.values() {
+            total = total.saturating_add(64);
+            for k in keys {
+                total = total.saturating_add(k.capacity().saturating_add(48));
+            }
+        }
+        self.restricted_hashes_bytes = total;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn set_restricted_hash_keys(
+        &mut self,
+        hid: GcId,
+        gen: u32,
+        allowed: HashSet<String>,
+    ) -> VmResult<()> {
+        let mut add = 64usize;
+        for k in &allowed {
+            add = add.saturating_add(k.capacity().saturating_add(48));
+        }
+        if self.restricted_hashes.len() > 64 {
+            self.prune_restricted_hashes();
+        }
+        self.check_heap_budget_add(add)?;
+        if let Some(old) = self.restricted_hashes.insert((hid, gen), allowed) {
+            let mut sub = 64usize;
+            for k in &old {
+                sub = sub.saturating_add(k.capacity().saturating_add(48));
+            }
+            self.restricted_hashes_bytes = self.restricted_hashes_bytes.saturating_sub(sub);
+        }
+        self.restricted_hashes_bytes = self.restricted_hashes_bytes.saturating_add(add);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn unlock_restricted_hash_keys(&mut self, hid: GcId, gen: u32) {
+        if let Some(old) = self.restricted_hashes.remove(&(hid, gen)) {
+            let mut sub = 64usize;
+            for k in &old {
+                sub = sub.saturating_add(k.capacity().saturating_add(48));
+            }
+            self.restricted_hashes_bytes = self.restricted_hashes_bytes.saturating_sub(sub);
+        }
+    }
+
+    #[inline]
+    pub fn is_hash_restricted(&self, hid: GcId) -> bool {
+        !self.restricted_hashes.is_empty()
+            && self.restricted_hashes.contains_key(&(hid, self.heap.gen_of(hid)))
+    }
+
+    #[inline]
+    pub fn is_readonly_hash_key(&self, hid: GcId, key: &str) -> bool {
+        if self.readonly_hash_keys.is_empty() {
+            return false;
+        }
+        self.readonly_hash_keys
+            .contains(&(hid, self.heap.gen_of(hid), key.to_owned()))
+    }
+
+    #[inline]
+    pub fn check_hash_read_allowed(&self, hid: GcId, key: &str) -> VmResult<()> {
+        if self.restricted_hashes.is_empty() {
+            return Ok(());
+        }
+        if let Some(allowed) = self.restricted_hashes.get(&(hid, self.heap.gen_of(hid))) {
+            if !allowed.contains(key) {
+                return Err(self.err_at(&format!(
+                    "Attempt to access disallowed key '{}' in a restricted hash",
+                    key
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn check_hash_write_allowed(&self, hid: GcId, key: &str) -> VmResult<()> {
+        if self.is_readonly(hid) {
+            return Err(self.err_at("Modification of a read-only value attempted"));
+        }
+        if !self.restricted_hashes.is_empty() {
+            if let Some(allowed) = self.restricted_hashes.get(&(hid, self.heap.gen_of(hid))) {
+                if !allowed.contains(key) {
+                    return Err(self.err_at(&format!(
+                        "Attempt to access disallowed key '{}' in a restricted hash",
+                        key
+                    )));
+                }
+            }
+        }
+        if !self.readonly_hash_keys.is_empty()
+            && self
+                .readonly_hash_keys
+                .contains(&(hid, self.heap.gen_of(hid), key.to_owned()))
+        {
+            return Err(self.err_at("Modification of a read-only value attempted"));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn check_hash_delete_allowed(&self, hid: GcId, key: &str) -> VmResult<()> {
+        if self.is_readonly(hid) {
+            return Err(self.err_at("Modification of a read-only value attempted"));
+        }
+        if self.restricted_hashes.is_empty() {
+            return Ok(());
+        }
+        let gen = self.heap.gen_of(hid);
+        if let Some(allowed) = self.restricted_hashes.get(&(hid, gen)) {
+            if !self.readonly_hash_keys.is_empty()
+                && self.readonly_hash_keys.contains(&(hid, gen, key.to_owned()))
+            {
+                return Err(self.err_at(&format!(
+                    "Attempt to delete readonly key '{}' from a restricted hash",
+                    key
+                )));
+            }
+            if !allowed.contains(key) {
+                return Err(self.err_at(&format!(
+                    "Attempt to delete disallowed key '{}' from a restricted hash",
+                    key
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn check_hash_clear_allowed(&self, hid: GcId) -> VmResult<()> {
+        if self.is_readonly(hid) {
+            return Err(self.err_at("Modification of a read-only value attempted"));
+        }
+        if self.restricted_hashes.is_empty() || self.readonly_hash_keys.is_empty() {
+            return Ok(());
+        }
+        let gen = self.heap.gen_of(hid);
+        if self.restricted_hashes.contains_key(&(hid, gen)) {
+            if let Some(HeapObj::Hash(m)) = self.heap.get(hid) {
+                for k in m.keys_vec() {
+                    if self.readonly_hash_keys.contains(&(hid, gen, k.clone())) {
+                        return Err(self.err_at(&format!(
+                            "Attempt to delete readonly key '{}' from a restricted hash",
+                            k
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn clear_readonly_hash_keys_for_hash(&mut self, hid: GcId) {
+        if self.readonly_hash_keys.is_empty() {
+            return;
+        }
+        let gen = self.heap.gen_of(hid);
+        let to_remove: Vec<String> = self
+            .readonly_hash_keys
+            .iter()
+            .filter(|(c, g, _)| *c == hid && *g == gen)
+            .map(|(_, _, k)| k.clone())
+            .collect();
+        for k in to_remove {
+            self.remove_readonly_hash_key(hid, gen, k);
+        }
+    }
+
+    #[inline]
+    pub fn is_lvalue_slot_readonly(&self, v: Value) -> bool {
+        let Some(id) = v.as_heap() else {
+            return false;
+        };
+        match self.heap.get(id) {
+            Some(HeapObj::ScalarCell(_)) => self.is_readonly(id),
+            Some(HeapObj::LvalueElem { container, key, is_hash }) => {
+                let container = *container;
+                let key = *key;
+                let is_hash = *is_hash;
+                if self.is_readonly(container) {
+                    return true;
+                }
+                if is_hash {
+                    let ks = key.to_perl_string(&self.heap, &self.interner);
+                    if self.is_readonly_hash_key(container, &ks) {
+                        return true;
+                    }
+                    if let Some(HeapObj::Hash(m)) = self.heap.get(container) {
+                        if let Some(ev) = m.get_str(&ks) {
+                            if let Some(cid) = ev.as_heap() {
+                                if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_)))
+                                    && self.is_readonly(cid)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                } else if matches!(self.heap.get(container), Some(HeapObj::ScalarCell(_))) {
+                    self.is_readonly(container)
+                } else if let Some(HeapObj::Array(arr)) = self.heap.get(container) {
+                    let mut idx = key.to_i64(&self.heap);
+                    if idx < 0 {
+                        idx += arr.len() as i64;
+                    }
+                    if idx >= 0 {
+                        if let Some(ev) = arr.get(idx as usize).copied() {
+                            if let Some(cid) = ev.as_heap() {
+                                if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_)))
+                                    && self.is_readonly(cid)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                } else {
+                    false
+                }
+            }
+            _ => self.is_readonly(id),
         }
     }
 
@@ -7176,11 +7420,7 @@ impl Vm {
                         self.heap.release(stored);
                         return Ok(());
                     }
-                    if !self.readonly_hash_keys.is_empty()
-                        && self.readonly_hash_keys.contains(&(container, self.heap.gen_of(container), ks.clone()))
-                    {
-                        return Err(self.err_at("Modification of a read-only value attempted"));
-                    }
+                    self.check_hash_write_allowed(container, &ks)?;
                     self.check_hash_insert_budget(container, ks.len())?;
                     let old_hbytes = match self.heap.get(container) {
                         Some(HeapObj::Hash(m)) => m.estimated_bytes(),
@@ -7251,6 +7491,9 @@ impl Vm {
                             "Modification of non-creatable array value attempted, subscript {}",
                             raw_idx
                         )));
+                    }
+                    if self.is_readonly(container) {
+                        return Err(self.err_at("Modification of a read-only value attempted"));
                     }
                     let u = idx as usize;
                     let existing_lv = match self.heap.get(container) {
@@ -9229,6 +9472,11 @@ impl Vm {
                                     _ => (None, false, &[][..], false),
                                 };
                             let cur_buf_len = cur_buf_slice.len();
+                            if let Some(cell_id) = sync_cell_opt {
+                                if self.is_lvalue_slot_readonly(Value::from_heap(cell_id)) {
+                                    return Err(self.err_at("Modification of a read-only value attempted"));
+                                }
+                            }
                             let will_sync_cell = !defer_perlio && sync_cell_opt.is_some();
                             let next_io_cap = if proj > old_io_bytes {
                                 if is_sparse_seek {
@@ -9244,21 +9492,23 @@ impl Vm {
                             if will_sync_cell {
                                 if is_inmem_write && std::str::from_utf8(data).is_ok() {
                                     if let Some(cell_id) = sync_cell_opt {
-                                        let cur_val = self.heap.cell_get(cell_id);
-                                        if let Some(sid) = cur_val.as_heap() {
-                                            if let Some(slot) = self.heap.slot(sid) {
-                                                if slot.header.rc == 1 {
-                                                    if let HeapObj::Str(ref s) = slot.obj {
-                                                        if s.len() == cur_buf_len {
-                                                            in_place_str_id = Some(sid);
-                                                            let old_cap = s.capacity();
-                                                            let next_cap = if proj > old_cap {
-                                                                proj.checked_next_power_of_two()
-                                                                    .unwrap_or(proj)
-                                                            } else {
-                                                                old_cap
-                                                            };
-                                                            str_add = next_cap.saturating_sub(old_cap);
+                                        if matches!(self.heap.get(cell_id), Some(HeapObj::ScalarCell(_))) {
+                                            let cur_val = self.heap.cell_get(cell_id);
+                                            if let Some(sid) = cur_val.as_heap() {
+                                                if let Some(slot) = self.heap.slot(sid) {
+                                                    if slot.header.rc == 1 {
+                                                        if let HeapObj::Str(ref s) = slot.obj {
+                                                            if s.len() == cur_buf_len {
+                                                                in_place_str_id = Some(sid);
+                                                                let old_cap = s.capacity();
+                                                                let next_cap = if proj > old_cap {
+                                                                    proj.checked_next_power_of_two()
+                                                                        .unwrap_or(proj)
+                                                                } else {
+                                                                    old_cap
+                                                                };
+                                                                str_add = next_cap.saturating_sub(old_cap);
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -9363,11 +9613,15 @@ impl Vm {
                             }
                         }
                     } else if let Some((cell_id, data_str)) = sync {
+                        if self.is_lvalue_slot_readonly(Value::from_heap(cell_id)) {
+                            return Err(self.err_at("Modification of a read-only value attempted"));
+                        }
                         self.check_str_budget(data_str.len())?;
                         self.check_heap_budget_add(data_str.len())?;
                         let sv = self.heap.alloc_str(data_str);
-                        self.heap.cell_set(cell_id, sv);
+                        let wres = self.write_lvalue_target(Value::from_heap(cell_id), sv);
                         self.heap.release(sv);
+                        wres?;
                     }
                     return Ok(true);
                 }
@@ -9857,15 +10111,13 @@ impl Vm {
                 return Err(vm.err_at_cur("Usage: Internals::SvREADONLY(SCALAR[, ON])"));
             }
             let id = target.as_ref_target(&vm.heap).unwrap();
-            let lv_hash_key = match vm.heap.get(id) {
-                Some(HeapObj::LvalueElem { container, key, is_hash: true }) => {
-                    let c = *container;
-                    let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    Some((c, vm.heap.gen_of(c), ks))
-                }
+            let lv_elem = match vm.heap.get(id) {
+                Some(HeapObj::LvalueElem { container, key, is_hash }) => Some((*container, *key, *is_hash)),
                 _ => None,
             };
-            if let Some((c, g, ks)) = lv_hash_key {
+            if let Some((c, key, true)) = lv_elem {
+                let g = vm.heap.gen_of(c);
+                let ks = key.to_perl_string(&vm.heap, &vm.interner).into_owned();
                 if let Some(&flag) = args.get(1) {
                     if flag.is_truthy(&vm.heap) {
                         vm.insert_readonly_hash_key(c, g, ks.clone())?;
@@ -9873,11 +10125,92 @@ impl Vm {
                         vm.remove_readonly_hash_key(c, g, ks.clone());
                     }
                 }
-                return Ok(if vm.readonly_hash_keys.contains(&(c, g, ks)) {
+                return Ok(if vm.is_readonly(c) || vm.readonly_hash_keys.contains(&(c, g, ks)) {
                     Value::ONE
                 } else {
                     Value::FALSE
                 });
+            }
+            if let Some((c, key, false)) = lv_elem {
+                if matches!(vm.heap.get(c), Some(HeapObj::Array(_))) {
+                    let mut idx = key.to_i64(&vm.heap);
+                    if idx < 0 {
+                        if let Some(HeapObj::Array(arr)) = vm.heap.get(c) {
+                            idx += arr.len() as i64;
+                        }
+                    }
+                    if idx < 0 {
+                        return Err(vm.err_at(&format!(
+                            "Modification of non-creatable array value attempted, subscript {}",
+                            idx
+                        )));
+                    }
+                    let u = idx as usize;
+                    let existing_cell = match vm.heap.get(c) {
+                        Some(HeapObj::Array(arr)) => arr
+                            .get(u)
+                            .and_then(|v| v.as_heap())
+                            .filter(|&eid| matches!(vm.heap.get(eid), Some(HeapObj::ScalarCell(_)))),
+                        _ => None,
+                    };
+                    if let Some(cid) = existing_cell {
+                        if let Some(&flag) = args.get(1) {
+                            vm.set_readonly(cid, flag.is_truthy(&vm.heap));
+                        }
+                        return Ok(if vm.is_readonly(cid) || vm.is_readonly(c) {
+                            Value::ONE
+                        } else {
+                            Value::FALSE
+                        });
+                    }
+                    if let Some(&flag) = args.get(1) {
+                        if flag.is_truthy(&vm.heap) {
+                            let gap = vm.resize_array_checked(c, u + 1, true)?;
+                            if let Some((old_len, _)) = gap {
+                                if u > old_len {
+                                    let slots = vm.deleted_array_slots.entry(c).or_default();
+                                    for s in old_len..u {
+                                        slots.insert(s);
+                                    }
+                                }
+                            }
+                            let cur = match vm.heap.get(c) {
+                                Some(HeapObj::Array(arr)) => arr.get(u).copied().unwrap_or(Value::UNDEF),
+                                _ => Value::UNDEF,
+                            };
+                            let cid = vm.heap.alloc_cell(cur);
+                            let prev = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(c) {
+                                let p = arr[u];
+                                arr[u] = Value::from_heap(cid);
+                                Some(p)
+                            } else {
+                                vm.heap.release_id(cid);
+                                None
+                            };
+                            if let Some(ov) = prev {
+                                if ov.is_heap() {
+                                    vm.heap.release(ov);
+                                }
+                            }
+                            if !vm.deleted_array_slots.is_empty() {
+                                if let Some(slots) = vm.deleted_array_slots.get_mut(&c) {
+                                    slots.remove(&u);
+                                    if slots.is_empty() {
+                                        vm.deleted_array_slots.remove(&c);
+                                    }
+                                }
+                            }
+                            vm.set_readonly(cid, true);
+                            return Ok(Value::ONE);
+                        }
+                        return Ok(Value::FALSE);
+                    }
+                    return Ok(if vm.is_readonly(c) {
+                        Value::ONE
+                    } else {
+                        Value::FALSE
+                    });
+                }
             }
             if let Some(&flag) = args.get(1) {
                 let want_ro = flag.is_truthy(&vm.heap);
@@ -14976,6 +15309,19 @@ impl Vm {
                         self.replace_env_hash(id, &items)?;
                         return Ok(());
                     }
+                    self.check_hash_clear_allowed(id)?;
+                    if !self.readonly_hash_keys.is_empty() && !self.is_hash_restricted(id) {
+                        self.clear_readonly_hash_keys_for_hash(id);
+                    }
+                    if !self.restricted_hashes.is_empty() || !self.readonly_hash_keys.is_empty() {
+                        let mut ci = f;
+                        while ci < self.list_buf.len() {
+                            let kv = self.list_buf[ci];
+                            let ks = kv.to_perl_string(&self.heap, &self.interner).into_owned();
+                            self.check_hash_write_allowed(id, &ks)?;
+                            ci += 2;
+                        }
+                    }
                     let old_buckets = if f < self.list_buf.len() {
                         match self.heap.get(id) {
                             Some(HeapObj::Hash(m)) => m.bucket_stats().1,
@@ -15292,6 +15638,14 @@ impl Vm {
                                 }
                                 Value::UNDEF
                             } else {
+                                if !self.restricted_hashes.is_empty() {
+                                    let ks = kv.to_perl_string(&self.heap, &self.interner).into_owned();
+                                    if let Err(e) = self.check_hash_read_allowed(id, &ks) {
+                                        if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
+                                        if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                        return Err(e);
+                                    }
+                                }
                                 Value::UNDEF
                             }
                         } else {
@@ -15316,6 +15670,13 @@ impl Vm {
                                 }
                                 Value::UNDEF
                             } else {
+                                if !self.restricted_hashes.is_empty() {
+                                    if let Err(e) = self.check_hash_read_allowed(id, &k) {
+                                        if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
+                                        if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                        return Err(e);
+                                    }
+                                }
                                 Value::UNDEF
                             }
                         }
@@ -15403,11 +15764,7 @@ impl Vm {
                     return Ok(());
                 };
                 let key_s = kv.to_perl_string(&self.heap, &self.interner).into_owned();
-                if !self.readonly_hash_keys.is_empty()
-                    && self.readonly_hash_keys.contains(&(id, self.heap.gen_of(id), key_s.clone()))
-                {
-                    return Err(self.err_at("Modification of a read-only value attempted"));
-                }
+                self.check_hash_write_allowed(id, &key_s)?;
                 let old_v = match self.heap.get(id) {
                     Some(HeapObj::Hash(m)) => m.get_str(&key_s).unwrap_or(Value::UNDEF),
                     _ => Value::UNDEF,
@@ -17807,15 +18164,107 @@ impl Vm {
                             self.check_freed_iter_elem_cold(it)?;
                         }
                         self.regs[base + idx_reg as usize] = Value::from_i48_unchecked(idx as i64 + 1);
-                        self.set_reg(base, item_dst, it);
-                        if self.subs[fid]
-                            .ops
-                            .get(ip)
-                            .is_some_and(|op| matches!(op, Op::StoreGlobal { sigil: GlobalSigil::Scalar, src, .. } if *src == item_dst))
+                        let it_cell_id = it
+                            .as_heap()
+                            .filter(|&cid| matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_))));
+                        if let Some(cid) = it_cell_id {
+                            let next_op = self.subs[fid].ops.get(ip).copied();
+                            let is_ro_cell = self.is_readonly(cid);
+                            if is_ro_cell {
+                                if let Some(Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg, name, src }) = next_op {
+                                    if src == item_dst {
+                                        let unwrapped = self.deref_lvalue_owned(it)?;
+                                        self.set_reg_owned(base, item_dst, unwrapped);
+                                        let gid = self.get_or_create_glob(pkg, name);
+                                        let prev_cid = match self.heap.get(gid) {
+                                            Some(HeapObj::Glob(g)) => g.scalar,
+                                            _ => None,
+                                        };
+                                        for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
+                                        let ro_cid = self.heap.alloc_cell(unwrapped);
+                                        self.set_readonly(ro_cid, true);
+                                        self.rare_mut().foreach_ro_restore.insert(ro_cid, (fid as u32, end_target));
+                                        if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
+                                            g.scalar = Some(ro_cid);
+                                        } else {
+                                            self.heap.release_id(ro_cid);
+                                        }
+                                        if let Some(pc) = prev_cid {
+                                            if let Some(ref mut r) = self.rare_state { r.foreach_ro_restore.remove(&pc); }
+                                            self.set_readonly(pc, false);
+                                            self.heap.release_id(pc);
+                                        }
+                                        if pkg == SymId::MAIN && name == SymId::UNDERSCORE {
+                                            self.underscore_cell = ro_cid;
+                                        }
+                                        self.frames[fidx].ip = ip + 1;
+                                        return Ok(());
+                                    }
+                                } else if let Some(Op::NewCell { dst: lr, init }) = next_op {
+                                    if init == item_dst {
+                                        self.set_reg(base, item_dst, it);
+                                        self.set_reg(base, lr, it);
+                                        self.frames[fidx].ip = ip + 1;
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            let keep_raw = matches!(
+                                next_op,
+                                Some(Op::MakeRef { src, .. } | Op::MakeScalarRef { src, .. }) if src == item_dst
+                            );
+                            if keep_raw {
+                                self.set_reg(base, item_dst, it);
+                            } else {
+                                let unwrapped = self.deref_lvalue_owned(it)?;
+                                self.set_reg_owned(base, item_dst, unwrapped);
+                            }
+                        } else {
+                            self.set_reg(base, item_dst, it);
+                        }
+                        if let Some(Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg, name, src }) =
+                            self.subs[fid].ops.get(ip).copied()
                         {
-                            self.maybe_bind_foreach_ro_global(fidx, fid, ip, list_arr, idx, it, end_target);
+                            if src == item_dst {
+                                if self.rare_state.as_deref().is_some_and(|r| !r.foreach_ro_restore.is_empty()) {
+                                    if let Some(&gid) = self.stashes.get(&(pkg, name)) {
+                                        if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                                            if let Some(pc) = g.scalar {
+                                                if self
+                                                    .rare_state
+                                                    .as_deref_mut()
+                                                    .is_some_and(|r| r.foreach_ro_restore.remove(&pc).is_some())
+                                                {
+                                                    self.set_readonly(pc, false);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                self.maybe_bind_foreach_ro_global(fidx, fid, ip, list_arr, idx, it, end_target);
+                            }
                         }
                     } else {
+                        if self.rare_state.as_deref().is_some_and(|r| !r.foreach_ro_restore.is_empty()) {
+                            let target_pair = (fid as u32, end_target);
+                            let to_clear: Vec<GcId> = self
+                                .rare_state
+                                .as_deref()
+                                .map(|r| {
+                                    r.foreach_ro_restore
+                                        .iter()
+                                        .filter(|&(_, &v)| v == target_pair)
+                                        .map(|(&k, _)| k)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for pc in to_clear {
+                                if let Some(ref mut r) = self.rare_state {
+                                    r.foreach_ro_restore.remove(&pc);
+                                }
+                                self.set_readonly(pc, false);
+                            }
+                        }
                         self.frames[fidx].ip = end_target as usize;
                     }
                 }
@@ -21983,20 +22432,28 @@ impl Vm {
                         let k = idx_v.to_perl_string(&self.heap, &self.interner).into_owned();
                         self.read_named_capture_key(id == self.minus_hash_id, &k)?
                     } else {
-                        let v = if idx_v.is_small_str() {
+                        let found = if idx_v.is_small_str() {
                             match self.heap.get(id) {
-                                Some(HeapObj::Hash(m)) => m.get_by_val(idx_v, "").unwrap_or(Value::UNDEF),
-                                _ => Value::UNDEF,
+                                Some(HeapObj::Hash(m)) => m.get_by_val(idx_v, ""),
+                                _ => None,
                             }
                         } else {
                             let k = idx_v.to_perl_string(&self.heap, &self.interner);
                             match self.heap.get(id) {
-                                Some(HeapObj::Hash(m)) => m.get_str(&k).unwrap_or(Value::UNDEF),
-                                _ => Value::UNDEF,
+                                Some(HeapObj::Hash(m)) => m.get_str(&k),
+                                _ => None,
                             }
                         };
-                        self.heap.retain(v);
-                        v
+                        if found.is_none() && !self.restricted_hashes.is_empty() {
+                            let ks = idx_v.to_perl_string(&self.heap, &self.interner).into_owned();
+                            if let Err(e) = self.check_hash_read_allowed(id, &ks) {
+                                self.heap.release(idx_v);
+                                if let Some(ov) = ov_opt { self.heap.release(ov); }
+                                return Err(e);
+                            }
+                        }
+                        let v = found.unwrap_or(Value::UNDEF);
+                        self.deref_lvalue_owned(v)?
                     };
                     self.list_buf.push(idx_v);
                     self.list_buf.push(val);
@@ -22035,8 +22492,7 @@ impl Vm {
                             }
                             _ => Value::UNDEF,
                         };
-                        self.heap.retain(v);
-                        v
+                        self.deref_lvalue_owned(v)?
                     };
                     self.list_buf.push(key_v);
                     self.list_buf.push(val);
@@ -22120,6 +22576,18 @@ impl Vm {
                     } else {
                         kv.to_perl_string(&self.heap, &self.interner).into_owned()
                     };
+                    if let Err(e) = self.check_hash_write_allowed(id, &k) {
+                        for rv in rhs_vals {
+                            self.heap.release(rv);
+                        }
+                        for ov in out_vals {
+                            self.heap.release(ov);
+                        }
+                        if let Some(ov) = ov_opt {
+                            self.heap.release(ov);
+                        }
+                        return Err(e);
+                    }
                     if let Some(stash_pkg) = self.stash_hash_pkg(id) {
                         self.write_stash_hash_entry(stash_pkg, &k, vv);
                         continue;
@@ -22205,6 +22673,18 @@ impl Vm {
                             self.heap.release(iv);
                         }
                         continue;
+                    }
+                    if self.is_readonly(id) {
+                        for rv in rhs_vals {
+                            self.heap.release(rv);
+                        }
+                        for ov in out_vals {
+                            self.heap.release(ov);
+                        }
+                        if let Some(ov) = ov_opt {
+                            self.heap.release(ov);
+                        }
+                        return Err(self.err_at("Modification of a read-only value attempted"));
                     }
                     let existing_cell = match self.heap.get(id) {
                         Some(HeapObj::Array(arr)) => {
@@ -22344,6 +22824,19 @@ impl Vm {
                         }
                     } else {
                         let k = idx_v.to_perl_string(&self.heap, &self.interner).into_owned();
+                        if let Err(e) = self.check_hash_delete_allowed(id, &k) {
+                            self.heap.release(idx_v);
+                            for ov in out_vals {
+                                self.heap.release(ov);
+                            }
+                            if let Some(ov) = ov_opt {
+                                self.heap.release(ov);
+                            }
+                            return Err(e);
+                        }
+                        if !self.readonly_hash_keys.is_empty() {
+                            self.remove_readonly_hash_key(id, self.heap.gen_of(id), k.clone());
+                        }
                         self.remove_hash_utf8_key(id, &k);
                         if id == self.sig_hash_id {
                             let _ = self.sync_sig_entry(&k, Value::UNDEF);
@@ -23054,6 +23547,28 @@ impl Vm {
                     self.heap.release(v);
                 }
                 return Err(self.err_at("Not a HASH reference"));
+            }
+            if let Err(e) = self.check_hash_clear_allowed(id) {
+                for v in items {
+                    self.heap.release(v);
+                }
+                return Err(e);
+            }
+            if !self.readonly_hash_keys.is_empty() && !self.is_hash_restricted(id) {
+                self.clear_readonly_hash_keys_for_hash(id);
+            }
+            if !items.is_empty() && (!self.restricted_hashes.is_empty() || !self.readonly_hash_keys.is_empty()) {
+                let mut ci = 0usize;
+                while ci < items.len() {
+                    let ks = items[ci].to_perl_string(&self.heap, &self.interner).into_owned();
+                    if let Err(e) = self.check_hash_write_allowed(id, &ks) {
+                        for v in items {
+                            self.heap.release(v);
+                        }
+                        return Err(e);
+                    }
+                    ci += 2;
+                }
             }
             if items.len() % 2 == 1 {
                 let fidx = self.frames.len().saturating_sub(1);
@@ -24869,6 +25384,15 @@ impl Vm {
                         owned = kv.to_perl_string(&self.heap, &self.interner).into_owned();
                         owned.as_str()
                     };
+                    if let Err(e) = self.check_hash_delete_allowed(id, k_ref) {
+                        if let Some(ov) = ov_opt {
+                            self.heap.release(ov);
+                        }
+                        return Err(e);
+                    }
+                    if !self.readonly_hash_keys.is_empty() {
+                        self.remove_readonly_hash_key(id, self.heap.gen_of(id), k_ref.to_owned());
+                    }
                     if id == self.sig_hash_id {
                         let _ = self.sync_sig_entry(k_ref, Value::UNDEF);
                     }
@@ -24876,9 +25400,6 @@ impl Vm {
                         let _ = self.sysops.set_env_var(k_ref, None);
                     }
                     let mut saved_detached: Option<Vec<(String, SymId, GcId)>> = None;
-                    if !self.readonly_hash_keys.is_empty() {
-                        self.readonly_hash_keys.remove(&(id, self.heap.gen_of(id), k_ref.to_owned()));
-                    }
                     if let Some(stash_pkg) = self.stash_hash_pkg(id) {
                         let child_pkg_opt = if let Some(sub_pkg) = k_ref.strip_suffix("::") {
                             Some(if stash_pkg == SymId::MAIN {
@@ -25173,18 +25694,27 @@ impl Vm {
                     continue;
                 }
                 let item = if is_hash {
-                    if idx_v.is_small_str() {
+                    let found = if idx_v.is_small_str() {
                         match self.heap.get(id) {
-                            Some(HeapObj::Hash(m)) => m.get_by_val(idx_v, "").unwrap_or(Value::UNDEF),
-                            _ => Value::UNDEF,
+                            Some(HeapObj::Hash(m)) => m.get_by_val(idx_v, ""),
+                            _ => None,
                         }
                     } else {
                         let k = idx_v.to_perl_string(&self.heap, &self.interner);
                         match self.heap.get(id) {
-                            Some(HeapObj::Hash(m)) => m.get_str(&k).unwrap_or(Value::UNDEF),
-                            _ => Value::UNDEF,
+                            Some(HeapObj::Hash(m)) => m.get_str(&k),
+                            _ => None,
+                        }
+                    };
+                    if found.is_none() && !self.restricted_hashes.is_empty() {
+                        let ks = idx_v.to_perl_string(&self.heap, &self.interner).into_owned();
+                        if let Err(e) = self.check_hash_read_allowed(id, &ks) {
+                            self.heap.release(idx_v);
+                            if let Some(ov) = ov_opt { self.heap.release(ov); }
+                            return Err(e);
                         }
                     }
+                    found.unwrap_or(Value::UNDEF)
                 } else {
                     let mut idx = idx_v.to_i64(&self.heap);
                     match self.heap.get(id) {
@@ -25196,8 +25726,8 @@ impl Vm {
                     }
                 };
                 self.heap.release(idx_v);
-                self.heap.retain(item);
-                self.list_buf.push(item);
+                let out_item = self.deref_lvalue_owned(item)?;
+                self.list_buf.push(out_item);
             }
         } else {
             for idx_v in indices { self.heap.release(idx_v); }
@@ -29613,6 +30143,10 @@ impl Vm {
                 }
                 _ => None,
             };
+            if elem_opt.is_none() && !self.restricted_hashes.is_empty() {
+                let ks = kv.to_perl_string(&self.heap, &self.interner).into_owned();
+                self.check_hash_read_allowed(cid, &ks)?;
+            }
             if let Some(elem) = elem_opt {
                 if let Some(eid) = elem.as_heap() {
                     if matches!(
@@ -29846,13 +30380,11 @@ impl Vm {
                     owned = kv.to_perl_string(&self.heap, &self.interner).into_owned();
                     owned.as_str()
                 };
-                if !self.readonly_hash_keys.is_empty()
-                    && self.readonly_hash_keys.contains(&(id, self.heap.gen_of(id), k_ref.to_owned()))
-                {
+                if let Err(e) = self.check_hash_write_allowed(id, k_ref) {
                     if let Some(ov) = ov_opt {
                         self.heap.release(ov);
                     }
-                    return Err(self.err_at("Modification of a read-only value attempted"));
+                    return Err(e);
                 }
                 if let Some(stash_pkg) = self.stash_hash_pkg(id) {
                     self.write_stash_hash_entry(stash_pkg, k_ref, vv);
@@ -29989,6 +30521,12 @@ impl Vm {
                 if !self.isa_array_ids.is_empty() && self.isa_array_ids.contains(&id) {
                     self.isa_epoch += 1;
                 }
+                if self.is_readonly(id) {
+                    if let Some(ov) = ov_opt {
+                        self.heap.release(ov);
+                    }
+                    return Err(self.err_at("Modification of a read-only value attempted"));
+                }
                 let raw_idx = kv.to_i64(&self.heap);
                 let mut idx = raw_idx;
                 let lv_id_opt = if let Some(HeapObj::Array(arr)) = self.heap.get(id) {
@@ -30021,6 +30559,25 @@ impl Vm {
                 });
                 if !vv_is_lvalue_cell {
                     if let Some(lv_id) = lv_id_opt {
+                        let skip_noop_foreach_ro_writeback = self.is_readonly(lv_id)
+                            && self.rare_state.as_deref().is_some_and(|r| !r.foreach_ro_restore.is_empty())
+                            && self.frames.last().is_some_and(|f| {
+                                let prev_ip = f.ip.saturating_sub(2);
+                                matches!(
+                                    self.subs[f.func_id as usize].ops.get(prev_ip),
+                                    Some(Op::LoadGlobal { dst: ld, sigil: GlobalSigil::Scalar, pkg, name })
+                                        if *ld == val
+                                            && self.stashes.get(&(*pkg, *name)).is_some_and(|&gid| {
+                                                matches!(self.heap.get(gid), Some(HeapObj::Glob(g)) if g.scalar.is_some_and(|sc| {
+                                                    self.rare_state.as_deref().is_some_and(|r| r.foreach_ro_restore.contains_key(&sc))
+                                                }))
+                                            })
+                                )
+                            });
+                        if skip_noop_foreach_ro_writeback {
+                            if let Some(ov) = ov_opt { self.heap.release(ov); }
+                            return Ok(());
+                        }
                         self.write_lvalue_target(Value::from_heap(lv_id), vv)?;
                         if let Some(ov) = ov_opt { self.heap.release(ov); }
                         return Ok(());
@@ -30189,6 +30746,7 @@ impl Vm {
         } else {
             k_owned_opt.as_deref().unwrap()
         };
+        self.check_hash_write_allowed(id, k_str)?;
         self.check_hash_insert_budget(id, k_str.len())?;
         let old_hbytes = match self.heap.get(id) {
             Some(HeapObj::Hash(m)) => m.estimated_bytes(),
@@ -39921,6 +40479,14 @@ impl Vm {
                     return Ok(());
                 }
             }
+            if !self.restricted_hashes.is_empty() {
+                let ks = self.sub_at(fid).const_strs[key_idx as usize].clone();
+                if let Err(e) = self.check_hash_read_allowed(id, &ks) {
+                    if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
+                    if let Some(ov) = ov_opt { self.heap.release(ov); }
+                    return Err(e);
+                }
+            }
         }
         if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
         if let Some(ov) = ov_opt { self.heap.release(ov); }
@@ -39960,6 +40526,12 @@ impl Vm {
                 }
             } else {
                 self.check_glob_coerce_err_cold(id, idx as usize, vv)?;
+                if self.is_readonly(id) {
+                    if let Some(ov) = ov_opt {
+                        self.heap.release(ov);
+                    }
+                    return Err(self.err_at("Modification of a read-only value attempted"));
+                }
                 if !self.isa_array_ids.is_empty() && self.isa_array_ids.contains(&id) {
                     self.isa_epoch += 1;
                 }
@@ -40140,13 +40712,13 @@ impl Vm {
                 let k_owned = self.sub_at(fid).const_strs[key_idx as usize].clone();
                 self.write_stash_hash_entry(stash_pkg, &k_owned, vv);
             } else {
-                if !self.readonly_hash_keys.is_empty() {
+                if !self.readonly_hash_keys.is_empty() || !self.restricted_hashes.is_empty() || self.is_readonly(id) {
                     let ks = self.sub_at(fid).const_strs[key_idx as usize].clone();
-                    if self.readonly_hash_keys.contains(&(id, self.heap.gen_of(id), ks)) {
+                    if let Err(e) = self.check_hash_write_allowed(id, &ks) {
                         if let Some(ov) = ov_opt {
                             self.heap.release(ov);
                         }
-                        return Err(self.err_at("Modification of a read-only value attempted"));
+                        return Err(e);
                     }
                 }
                 let mut sig_qualified = false;
@@ -40329,11 +40901,9 @@ impl Vm {
             self.heap.release(new_v);
             return Ok(());
         }
-        if !self.readonly_hash_keys.is_empty() {
+        if !self.readonly_hash_keys.is_empty() || !self.restricted_hashes.is_empty() || self.is_readonly(id) {
             let ks = kv.to_perl_string(&self.heap, &self.interner).into_owned();
-            if self.readonly_hash_keys.contains(&(id, self.heap.gen_of(id), ks)) {
-                return Err(self.err_at("Modification of a read-only value attempted"));
-            }
+            self.check_hash_write_allowed(id, &ks)?;
         }
         if self.heap.max_heap_bytes != 0 {
             let key_len = if let Some((_, l)) = kv.as_small_str() {

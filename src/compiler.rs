@@ -2715,11 +2715,20 @@ impl<'a> Compiler<'a> {
                     self.register_threads_shared_protos_cold(pkg, default_subs);
                 }
             }
+            if module == "Hash::Util" {
+                let hu_pkg = self.interner.intern("Hash::Util");
+                self.register_hash_util_all_protos_cold(hu_pkg);
+            }
         }
         for raw in req {
             let short = raw.strip_prefix('&').unwrap_or(&raw);
             if short.is_empty() {
                 continue;
+            }
+            if module == "Hash::Util" {
+                let hu_pkg = self.interner.intern("Hash::Util");
+                self.register_hash_util_all_protos_cold(hu_pkg);
+                self.register_hash_util_one_proto_cold(pkg, short);
             }
             if module == "POSIX" {
                 let tag_key = short.strip_prefix(':').unwrap_or(short);
@@ -7821,6 +7830,29 @@ impl<'a> Compiler<'a> {
 
         let list_has_substr = expr_has_mutable_substr(list);
         let list_is_kv_slice = matches!(&list.kind, ExprKind::Slice { is_kv: true, .. });
+        let list_values_hash_arg: Option<&Expr> = if !matches!(var, Some(Expr { kind: ExprKind::Unary { op: UnOp::Ref, .. }, .. })) {
+            let inner = match &list.kind {
+                ExprKind::List(items) if items.len() == 1 => &items[0],
+                _ => list,
+            };
+            match &inner.kind {
+                ExprKind::Call { callee, args, filehandle: None }
+                    if matches!(&callee.kind, ExprKind::Bareword(w) if w == "values")
+                        && args.len() == 1
+                        && matches!(
+                            &args[0].kind,
+                            ExprKind::Var { sigil: VarSigil::Hash, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Hash, .. }
+                        ) =>
+                {
+                    Some(&args[0])
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let list_is_values_hash = list_values_hash_arg.is_some();
         let list_assign_lvalue_pair: Option<(&Expr, &Expr)> = match &list.kind {
             ExprKind::Binary { op: BinOp::Assign, lhs, rhs } if is_list_like_lvalue(lhs) => {
                 Some((lhs.as_ref(), rhs.as_ref()))
@@ -7883,6 +7915,7 @@ impl<'a> Compiler<'a> {
             };
         let bare_iter_array: Option<(&str, usize)> = if !list_has_substr
             && !list_is_kv_slice
+            && !list_is_values_hash
             && !list_is_lvalue_assign
             && !list_is_single_scalar_var
             && !list_is_kv_lvalue_call
@@ -7965,6 +7998,8 @@ impl<'a> Compiler<'a> {
                 self.compile_foreach_lvalue_assign_cold(alhs, arhs, line)?;
             } else if let Some(sv_expr) = list_single_scalar_var {
                 self.compile_foreach_scalar_var_lvalue_cold(sv_expr, line)?;
+            } else if let Some(vh_arg) = list_values_hash_arg {
+                self.compile_values_lvalue_list(vh_arg, line)?;
             } else if list_is_kv_slice {
                 if let ExprKind::Slice { target, indices, is_hash, .. } = &list.kind {
                     self.compile_kv_slice_lvalue_list(target, indices, *is_hash, line)?;
@@ -8125,7 +8160,13 @@ impl<'a> Compiler<'a> {
                 None
             }
             (Some(Expr { kind: ExprKind::Var { sigil: VarSigil::Scalar, name }, .. }), Some(DeclKind::My)) => {
-                let (lr, is_cell) = self.cur().declare_local(VarSigil::Scalar, name, line);
+                let (lr, mut is_cell) = self.cur().declare_local(VarSigil::Scalar, name, line);
+                if list_is_values_hash && !is_cell {
+                    if let Some(last) = self.cur().locals.last_mut() {
+                        last.is_cell = true;
+                        is_cell = true;
+                    }
+                }
                 Some((lr, is_cell, None))
             }
             (Some(v_expr @ Expr { kind: ExprKind::Var { sigil: VarSigil::Scalar, name }, .. }), decl_opt) => {
@@ -8142,6 +8183,7 @@ impl<'a> Compiler<'a> {
                     if list_has_substr
                         || list_is_lvalue_assign
                         || list_is_single_scalar_var
+                        || list_is_values_hash
                         || list_is_glob_item
                         || list_is_lvalue_call
                         || list_is_const_literal
@@ -8218,6 +8260,7 @@ impl<'a> Compiler<'a> {
         let alias_global_glob = list_has_substr
             || list_is_lvalue_assign
             || list_is_single_scalar_var
+            || list_is_values_hash
             || list_is_args_array
             || list_is_lvalue_call
             || list_is_kv_slice
@@ -8345,7 +8388,9 @@ impl<'a> Compiler<'a> {
         } else {
             match &target_info {
                 Some((lr, true, None)) => {
-                    if list_is_lvalue_call {
+                    if list_is_values_hash {
+                        self.cur().sub.emit(Op::Move { dst: *lr, src: item_reg }, line);
+                    } else if list_is_lvalue_call {
                         let tmp = self.cur().alloc_reg();
                         self.cur().sub.emit(Op::Deref { dst: tmp, src: item_reg, sigil: GlobalSigil::Scalar }, line);
                         self.cur().sub.emit(Op::NewCell { dst: *lr, init: tmp }, line);
@@ -8365,6 +8410,7 @@ impl<'a> Compiler<'a> {
                     let alias_global_glob = list_has_substr
                         || list_is_lvalue_assign
                         || list_is_single_scalar_var
+                        || list_is_values_hash
                         || list_is_lvalue_call
                         || list_is_kv_slice
                         || list_is_kv_lvalue_call
@@ -8388,6 +8434,7 @@ impl<'a> Compiler<'a> {
                             } else if list_has_substr
                                 || list_is_lvalue_assign
                                 || list_is_single_scalar_var
+                                || list_is_values_hash
                                 || list_is_kv_slice
                                 || list_is_kv_lvalue_call
                                 || list_is_glob_item
@@ -10341,6 +10388,72 @@ impl<'a> Compiler<'a> {
         self.cur().sub.emit(Op::ClearReg { reg: ref_r }, line);
         self.cur().free_to(ref_r);
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hash_util_proto_for(name: &str) -> Option<&'static str> {
+        match name {
+            "bucket_ratio"
+            | "num_buckets"
+            | "used_buckets"
+            | "unlock_keys"
+            | "lock_hash"
+            | "unlock_hash"
+            | "hash_locked"
+            | "hash_unlocked"
+            | "lock_hash_recurse"
+            | "unlock_hash_recurse"
+            | "hidden_keys"
+            | "legal_keys" => Some(r"\%"),
+            "lock_keys" | "lock_keys_plus" => Some(r"\%;@"),
+            "lock_value" | "unlock_value" => Some(r"\%$"),
+            "all_keys" => Some(r"\%\@\@"),
+            "lock_ref_keys" | "lock_ref_keys_plus" => Some(r"$;@"),
+            "unlock_ref_keys"
+            | "lock_hashref"
+            | "unlock_hashref"
+            | "hashref_locked"
+            | "hashref_unlocked"
+            | "lock_hashref_recurse"
+            | "unlock_hashref_recurse"
+            | "bucket_info"
+            | "bucket_array"
+            | "bucket_stats" => Some("$"),
+            "lock_ref_value" | "unlock_ref_value" => Some("$$"),
+            "hash_seed" => Some(""),
+            "hash_value" => Some("$;$"),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn register_hash_util_one_proto_cold(&mut self, dst_pkg: SymId, name: &str) {
+        if let Some(p) = Self::hash_util_proto_for(name) {
+            let sym = self.interner.intern(name);
+            self.sub_protos.insert((dst_pkg, sym), p.to_owned());
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn register_hash_util_all_protos_cold(&mut self, hu_pkg: SymId) {
+        const ALL: &[&str] = &[
+            "bucket_ratio", "num_buckets", "used_buckets", "bucket_info",
+            "bucket_array", "bucket_stats", "hash_seed", "hash_value",
+            "lock_keys", "unlock_keys", "lock_keys_plus",
+            "lock_ref_keys", "unlock_ref_keys", "lock_ref_keys_plus",
+            "lock_hash", "unlock_hash", "lock_hashref", "unlock_hashref",
+            "lock_value", "unlock_value", "lock_ref_value", "unlock_ref_value",
+            "hash_locked", "hashref_locked", "hash_unlocked", "hashref_unlocked",
+            "lock_hash_recurse", "unlock_hash_recurse",
+            "lock_hashref_recurse", "unlock_hashref_recurse",
+            "all_keys", "hidden_keys", "legal_keys",
+        ];
+        for &name in ALL {
+            self.register_hash_util_one_proto_cold(hu_pkg, name);
+        }
     }
 
     #[cold]
@@ -21992,6 +22105,59 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
+    fn compile_values_lvalue_list(&mut self, target: &Expr, line: u32) -> Result<(), String> {
+        let tr = self.cur().alloc_reg();
+        self.compile_slice_target(target, true, false, tr, line)?;
+        self.cur().sub.emit(Op::ClearList, line);
+        self.cur().sub.emit(Op::PushList { src: tr }, line);
+        let dummy = self.cur().alloc_reg();
+        self.cur().sub.emit(
+            Op::CallBuiltin {
+                dst: dummy,
+                id: BuiltinId::Keys as u16,
+                fh_reg: u16::MAX,
+                ctx: Context::List,
+            },
+            line,
+        );
+        self.cur().free_to(dummy);
+        let keys_arr = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::NewArrayFromList { dst: keys_arr }, line);
+        self.cur().sub.emit(Op::ClearList, line);
+        let idx_r = self.cur().alloc_reg();
+        let len_r = self.cur().alloc_reg();
+        let one_r = self.cur().alloc_reg();
+        let zidx = self.cur().sub.add_const_val(Value::ZERO);
+        let oidx = self.cur().sub.add_const_val(Value::ONE);
+        self.cur().sub.emit(Op::LoadConst { dst: idx_r, idx: zidx }, line);
+        self.cur().sub.emit(Op::LoadConst { dst: one_r, idx: oidx }, line);
+        self.cur().sub.emit(Op::ArrayLen { dst: len_r, arr: keys_arr }, line);
+        let ltop = self.cur().sub.ops.len() as u32;
+        let cond_r = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::NumLt { dst: cond_r, a: idx_r, b: len_r }, line);
+        let exit_j = self.cur().sub.emit(Op::JumpIfFalse { cond: cond_r, target: 0 }, line);
+        self.cur().free_to(cond_r);
+        let kr = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::IndexGet { dst: kr, target: keys_arr, key: idx_r, is_hash: false }, line);
+        self.cur().sub.emit(
+            Op::PushLvalueElem {
+                target: tr,
+                key: kr,
+                is_hash: true,
+                for_sub_call: false,
+            },
+            line,
+        );
+        self.cur().free_to(kr);
+        self.cur().sub.emit(Op::Add { dst: idx_r, a: idx_r, b: one_r }, line);
+        self.cur().sub.emit(Op::Jump { target: ltop }, line);
+        let after = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(exit_j, after);
+        self.cur().sub.emit(Op::ClearReg { reg: keys_arr }, line);
+        self.cur().free_to(tr);
+        Ok(())
+    }
+
     fn compile_kv_slice_lvalue_list(
         &mut self,
         target: &Expr,

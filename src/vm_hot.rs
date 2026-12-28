@@ -283,6 +283,7 @@ impl VmHotExt for Vm {
                     || has_named_captures
                     || has_dirty_named_hashes
                     || !self.readonly_hash_keys.is_empty()
+                    || !self.restricted_hashes.is_empty()
                     || self.os_err_hash_id != GcId(u32::MAX);
                 let has_sig_handlers = self.has_sig_handlers;
                 let db_sub_active = self.db_sub_active;
@@ -670,6 +671,9 @@ impl VmHotExt for Vm {
                             let tv = regs[target as usize];
                             let kv = regs[key as usize];
                             if let (Some(tid), Some(idx)) = (tv.as_ref_target(heap).or_else(|| tv.as_heap()), kv.as_inline_int()) {
+                                if !readonly_ids.is_empty() && readonly_ids.contains_key(&tid) {
+                                    break Some(cur_op);
+                                }
                                 if (isa_array_mask & (1u64 << (tid.0 & 63))) != 0 {
                                     break Some(cur_op);
                                 }
@@ -715,6 +719,9 @@ impl VmHotExt for Vm {
                             }
                             let tv = regs[target as usize];
                             if let Some(tid) = tv.as_ref_target(heap).or_else(|| tv.as_heap()) {
+                                if !readonly_ids.is_empty() && readonly_ids.contains_key(&tid) {
+                                    break Some(cur_op);
+                                }
                                 if (isa_array_mask & (1u64 << (tid.0 & 63))) != 0 {
                                     break Some(cur_op);
                                 }
@@ -3184,6 +3191,7 @@ impl VmHotExt for Vm {
                                 || has_deleted_array_slots
                                 || has_lvalue_substr
                                 || has_dirty_capture_arr
+                                || !readonly_ids.is_empty()
                             {
                                 break Some(cur_op);
                             }
@@ -3768,6 +3776,7 @@ impl VmHotExt for Vm {
                             && self.plus_hash_id == GcId(u32::MAX)
                             && self.minus_hash_id == GcId(u32::MAX)
                             && self.readonly_hash_keys.is_empty()
+                            && self.restricted_hashes.is_empty()
                             && self.list_buf.len() <= 512
                             && (self.list_buf.len() & 1) == 0
                             && fast_assign_list_to_hash_hot(self, base, dst)

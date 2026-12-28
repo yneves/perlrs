@@ -1517,6 +1517,9 @@ pub fn call_builtin(
                     return Ok(Value::UNDEF);
                 }
             }
+            if vm.is_readonly(id) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             let shifted = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(id) {
                 if arr.is_empty() {
                     None
@@ -1976,6 +1979,11 @@ fn call_builtin_rest(
                 vm.heap.record_container_delta(old_io_bytes, 0);
             }
             if let Some((cell_id, buf)) = sync {
+                if vm.is_lvalue_slot_readonly(Value::from_heap(cell_id)) {
+                    drop(buf);
+                    vm.heap.release_id(cell_id);
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
                 let data = if buf.is_ascii() {
                     if let Err(e) = vm
                         .check_str_budget(buf.len())
@@ -2002,9 +2010,10 @@ fn call_builtin_rest(
                     raw_bytes_to_perl_str(&buf)
                 };
                 let sv = vm.heap.alloc_str(data);
-                vm.heap.cell_set(cell_id, sv);
+                let wres = vm.write_lvalue_target(Value::from_heap(cell_id), sv);
                 vm.heap.release(sv);
                 vm.heap.release_id(cell_id);
+                wres?;
             }
             let mut close_ok = true;
             #[allow(unused_mut)]
@@ -8269,6 +8278,11 @@ fn builtin_syswrite(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         _ => 0,
     };
     if let Some(HeapObj::Io(io)) = vm.heap.get(io_id) {
+        if let IoInner::InMemoryWrite(_, Some(cell_id)) | IoInner::InMemoryRw(_, Some(cell_id)) = io.inner {
+            if vm.is_lvalue_slot_readonly(Value::from_heap(cell_id)) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
+        }
         if let Some(proj) = io.in_memory_projected_len(slice.len()) {
             vm.check_str_budget(proj)?;
             let is_sparse_seek = match &io.inner {
@@ -9916,7 +9930,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     let scalar_ref_cell = if !is_overloaded_target {
         target_val
             .as_ref_target(&vm.heap)
-            .filter(|&id| matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))))
+            .filter(|&id| matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. })))
     } else {
         None
     };
@@ -9939,7 +9953,11 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
         // In-memory scalar reference: `open my $fh, '<', \$str` / `'>'` / `'+<'` / `'+>'` / `'+>>'`
         let read_cell_raw_checked = |vm: &Vm, cid: GcId| -> VmResult<Vec<u8>> {
-            let cv = vm.heap.cell_get(cid);
+            let cv = if matches!(vm.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
+                vm.heap.cell_get(cid)
+            } else {
+                vm.deref_lvalue_elem(Value::from_heap(cid))
+            };
             if let Some(sid) = cv.as_heap() {
                 if let Some(HeapObj::Str(s)) = vm.heap.get(sid) {
                     vm.check_str_budget(s.len())?;
@@ -9953,10 +9971,22 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             Ok(perl_str_to_raw_bytes(&cow, false))
         };
         if matches!(base_mode, "+<" | "+>" | "+>>") {
+            if base_mode == "+>" && vm.is_lvalue_slot_readonly(Value::from_heap(cell_id)) {
+                if target_owned {
+                    vm.heap.release(target_val);
+                }
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             let init_bytes = if base_mode == "+>" {
                 let empty = vm.heap.alloc_str(String::new());
-                vm.heap.cell_set(cell_id, empty);
+                let wres = vm.write_lvalue_target(Value::from_heap(cell_id), empty);
                 vm.heap.release(empty);
+                if let Err(e) = wres {
+                    if target_owned {
+                        vm.heap.release(target_val);
+                    }
+                    return Err(e);
+                }
                 Vec::new()
             } else {
                 match read_cell_raw_checked(vm, cell_id) {
@@ -9973,6 +10003,12 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             vm.heap.retain_id(cell_id);
             IoObj::from_in_memory_rw(init_bytes, pos, Some(cell_id))
         } else if base_mode.starts_with('>') {
+            if base_mode == ">" && vm.is_lvalue_slot_readonly(Value::from_heap(cell_id)) {
+                if target_owned {
+                    vm.heap.release(target_val);
+                }
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             let init_bytes = if base_mode == ">>" {
                 match read_cell_raw_checked(vm, cell_id) {
                     Ok(b) => Some(b),
@@ -9988,8 +10024,14 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             };
             if base_mode == ">" {
                 let empty = vm.heap.alloc_str(String::new());
-                vm.heap.cell_set(cell_id, empty);
+                let wres = vm.write_lvalue_target(Value::from_heap(cell_id), empty);
                 vm.heap.release(empty);
+                if let Err(e) = wres {
+                    if target_owned {
+                        vm.heap.release(target_val);
+                    }
+                    return Err(e);
+                }
             }
             vm.heap.retain_id(cell_id);
             let mut io = IoObj::from_in_memory_write(Some(cell_id));
@@ -10779,6 +10821,9 @@ fn pop_perl_char_cold(s: &mut String) -> Option<String> {
 
 #[inline(never)]
 fn chomp_one_slot_cold(vm: &mut Vm, slot: Value, irs: &str, any_tainted: &mut bool) -> VmResult<i64> {
+    if vm.is_lvalue_slot_readonly(slot) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
     let (inner, owned) = read_lvalue_arg_maybe_tied(vm, slot)?;
     let mut was_tainted = vm.taint_mode != 0 && vm.is_value_tainted(inner);
     let mut was_utf8 = crate::stdlib::is_utf8_flagged(vm, inner);
@@ -10882,6 +10927,9 @@ fn chomp_array_cold(vm: &mut Vm, id: GcId, irs: &str, any_tainted: &mut bool) ->
         Some(HeapObj::Array(arr)) => arr.clone(),
         _ => return Ok(0),
     };
+    if !elems.is_empty() && vm.is_readonly(id) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
     let mut new_elems = Vec::with_capacity(elems.len());
     for el in elems {
         if let Some(eid) = el.as_heap() {
@@ -10993,6 +11041,9 @@ fn chomp_hash_cold(vm: &mut Vm, id: GcId, irs: &str, any_tainted: &mut bool) -> 
         _ => return Ok(0),
     };
     for (k, v) in pairs {
+        if vm.is_readonly(id) || vm.is_readonly_hash_key(id, &k) {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
         if let Some(vid) = v.as_heap() {
             if matches!(vm.heap.get(vid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. })) {
                 total += chomp_one_slot_cold(vm, v, irs, any_tainted)?;
@@ -11120,10 +11171,8 @@ fn builtin_chomp_impl(vm: &mut Vm, args: &[Value], irs: &str, any_tainted: &mut 
 #[cold]
 #[inline(never)]
 fn chop_one_slot_cold(vm: &mut Vm, slot: Value, last_ch: &mut String, last_tainted: &mut bool) -> VmResult<()> {
-    if let Some(id) = slot.as_heap() {
-        if vm.is_readonly(id) {
-            return Err(vm.err_at("Modification of a read-only value attempted"));
-        }
+    if vm.is_lvalue_slot_readonly(slot) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
     }
     let is_tied = slot.as_heap().is_some_and(|id| match vm.heap.get(id) {
         Some(HeapObj::ScalarCell(_)) => vm.get_tied_scalar(id).is_some(),
@@ -11254,6 +11303,9 @@ fn chop_array_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &m
         Some(HeapObj::Array(arr)) => arr.clone(),
         _ => return Ok(()),
     };
+    if !elems.is_empty() && vm.is_readonly(id) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
     let mut new_elems = Vec::with_capacity(elems.len());
     for el in elems {
         if let Some(eid) = el.as_heap() {
@@ -11366,6 +11418,9 @@ fn chop_hash_cold(vm: &mut Vm, id: GcId, last_ch: &mut String, last_tainted: &mu
         _ => return Ok(()),
     };
     for (k, v) in pairs {
+        if vm.is_readonly(id) || vm.is_readonly_hash_key(id, &k) {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
         if let Some(vid) = v.as_heap() {
             if matches!(vm.heap.get(vid), Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. })) {
                 chop_one_slot_cold(vm, v, last_ch, last_tainted)?;
