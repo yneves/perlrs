@@ -193,13 +193,8 @@ pub const EXT_KEY_SHARED_PROXY_CAPS: &str = "ts_proxy_caps";
 pub type SharedProxyCapMap =
     std::collections::HashMap<(crate::gc::GcId, u32), (u64, u8, crate::gc::GcId)>;
 
-/// Extension-state key storing the internal `-W` (`CORE::_WarnAll`) proxy cell so it
-/// stays hidden from Perl's `tied()` / `untie()` builtins.
-pub const EXT_KEY_WARN_ALL_PROXY: &str = "core_warn_all_proxy";
-
 /// Returns true if `tie_obj` is a genuine internal `threads::shared` proxy
-/// (`_Scalar`/`_Array`/`_Hash`) or the `-W` `CORE::_WarnAll` guard proxy
-/// that must be hidden from Perl's `tied()` / `untie()` builtins.
+/// (`_Scalar`/`_Array`/`_Hash`) that must be hidden from Perl's `tied()` / `untie()` builtins.
 #[cold]
 #[inline(never)]
 pub fn is_internal_shared_proxy(vm: &Vm, tie_obj: Value) -> bool {
@@ -207,13 +202,6 @@ pub fn is_internal_shared_proxy(vm: &Vm, tie_obj: Value) -> bool {
         return false;
     };
     let pgen = vm.heap.gen_of(pid);
-    if vm
-        .ext_state::<Option<(crate::gc::GcId, u32)>>(EXT_KEY_WARN_ALL_PROXY)
-        .and_then(|opt| *opt)
-        .is_some_and(|(wid, wgen)| wid == pid && wgen == pgen)
-    {
-        return true;
-    }
     vm.ext_state::<SharedProxyCapMap>(EXT_KEY_SHARED_PROXY_CAPS)
         .is_some_and(|m| m.contains_key(&(pid, pgen)))
 }

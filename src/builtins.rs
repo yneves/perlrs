@@ -568,8 +568,13 @@ fn store_caller_fh_var_slot(vm: &mut Vm, slot: CallerFhSlot, rv: Value) {
             vm.heap.release(rv);
         }
         CallerFhSlot::GlobalScalar(pkg, name) => {
-            if vm.get_global_scalar(pkg, name).is_undef() {
-                vm.set_global_scalar(pkg, name, rv);
+            if vm.get_global_scalar(pkg, name).is_undef()
+                && vm.check_stash_new_glob_allowed(pkg, name).is_ok()
+            {
+                let cid = vm.ensure_global_scalar_cell(pkg, name);
+                if !vm.is_readonly(cid) && !vm.tied_scalars.contains_live(cid, &vm.heap) {
+                    vm.set_global_scalar(pkg, name, rv);
+                }
             }
             vm.heap.release(rv);
         }

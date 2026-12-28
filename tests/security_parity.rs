@@ -9148,3 +9148,144 @@ print "T1=$t1 T2=$t2 W=$w_after\n";
     assert_eq!(g13.exit_code, 0, "G13 stderr={}", g13.stderr);
     assert_eq!(g13.stdout.trim(), "T1=UNDEF T2=UNDEF W=1", "G13 stderr={}", g13.stderr);
 }
+
+/// Regression tests for V10 R1 closing G13 (child OS threads + `tie $^W` under `-W`),
+/// G15 (`%threads::THREADS` and wasm32 `@threads::PENDING` removed from Perl-visible package
+/// globals), and G16 (all checked `set_global_scalar` guards across `re`, `overload`,
+/// `threads::shared`, and `threads`).
+#[test]
+fn final_closure_v10_r1_g13_g15_g16_warnall_threads_tie_and_checked_globals() {
+    // G13 (1) & (2): -W $^W stays forced 1 in child OS threads AND even when user ties $^W
+    let g13_full = r#"
+use strict;
+use warnings;
+use threads;
+
+{
+    package G13MyTie;
+    sub TIESCALAR { bless \(my $v = 0), $_[0] }
+    sub FETCH { ${$_[0]} }
+    sub STORE { ${$_[0]} = $_[1] }
+}
+
+my $child = threads->create(sub {
+    my $t = defined(tied($^W)) ? ref(tied($^W)) : "undef";
+    untie $^W;
+    $^W = 0;
+    return "tied=$t W=$^W";
+})->join();
+
+tie $^W, "G13MyTie";
+$^W = 0;
+my $main_t = defined(tied($^W)) ? ref(tied($^W)) : "undef";
+my $main_w = $^W ? 1 : 0;
+print "CHILD=[$child] MAIN=[tied=$main_t W=$main_w]\n";
+"#;
+    let r13 = perlrs::execute_captured(&["-W".to_owned(), "-e".to_owned(), g13_full.to_owned()], b"", Some(4096));
+    assert_eq!(r13.exit_code, 0, "G13 full stderr={}", r13.stderr);
+    assert_eq!(
+        r13.stdout.trim(),
+        "CHILD=[tied=undef W=1] MAIN=[tied=G13MyTie W=1]",
+        "G13 full stderr={}",
+        r13.stderr
+    );
+
+    // G15 & G16: %threads::THREADS untouched, $^H readonly blocks re & overload,
+    // $re::_DEBUG & $threads::shared::LOCKED untouched when SvREADONLY
+    let script = r#"
+use strict;
+use warnings;
+use Hash::Util qw(lock_hash);
+use threads;
+use threads::shared;
+use re;
+use overload ();
+
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    if (!defined($got) && !defined($want)) { return; }
+    if (!defined($got) || !defined($want) || "$got" ne "$want") {
+        warn "FAIL $name: got=" . (defined($got) ? $got : "<undef>") . " want=" . (defined($want) ? $want : "<undef>") . "\n";
+        $fail++;
+    }
+}
+
+# G15 (1): lock_hash(%threads::THREADS) and SvREADONLY(%threads::THREADS, 1) untouched across create/join/detach
+{
+    no warnings 'once';
+    lock_hash(%threads::THREADS);
+    my $t1 = threads->create(sub { 42 });
+    ok_eq("g15_locked_keys_before_join", scalar(keys %threads::THREADS), 0);
+    ok_eq("g15_t1_join", $t1->join(), 42);
+    ok_eq("g15_locked_keys_after_join", scalar(keys %threads::THREADS), 0);
+
+    my $t2 = threads->create(sub { 99 });
+    $t2->detach();
+    ok_eq("g15_locked_keys_after_detach", scalar(keys %threads::THREADS), 0);
+}
+
+# G16 (1): re::import / re::unimport respect SvREADONLY($^H, 1) and never clobber SvREADONLY($re::_DEBUG, 1)
+{
+    no warnings 'once';
+    $re::_DEBUG = 0;
+    Internals::SvREADONLY($re::_DEBUG, 1);
+    re->import("debug");
+    ok_eq("g16_re_debug_ro_intact", $re::_DEBUG, 0);
+    re->unimport("debug");
+    ok_eq("g16_re_debug_ro_still_0", $re::_DEBUG, 0);
+}
+{
+    my $before = $^H;
+    Internals::SvREADONLY($^H, 1);
+    eval { re->import("eval") };
+    ok_eq("g16_re_import_ro_h_died", $@ ? 1 : 0, 1);
+    ok_eq("g16_re_import_ro_h_unchanged", $^H, $before);
+    eval { re->unimport("eval") };
+    ok_eq("g16_re_unimport_ro_h_died", $@ ? 1 : 0, 1);
+    ok_eq("g16_re_unimport_ro_h_unchanged", $^H, $before);
+
+    # G16 (2): overload::constant / remove_constant respect SvREADONLY($^H, 1)
+    eval { overload::constant(integer => sub { $_[0] }) };
+    ok_eq("g16_ov_const_ro_h_died", $@ ? 1 : 0, 1);
+    eval { overload::remove_constant("integer") };
+    ok_eq("g16_ov_rm_ro_h_died", $@ ? 1 : 0, 1);
+    ok_eq("g16_ov_ro_h_unchanged", $^H, $before);
+    Internals::SvREADONLY($^H, 0);
+}
+
+# G16 (3): threads::shared::lock never clobbers SvREADONLY($threads::shared::LOCKED, 1)
+{
+    no warnings 'once';
+    my $s :shared = 1;
+    $threads::shared::LOCKED = 99;
+    Internals::SvREADONLY($threads::shared::LOCKED, 1);
+    {
+        lock($s);
+        ok_eq("g16_ts_locked_ro_during", $threads::shared::LOCKED, 99);
+    }
+    ok_eq("g16_ts_locked_ro_after", $threads::shared::LOCKED, 99);
+}
+
+# Bonus hardening: local $ro->{k} / local $ro->[0] must not autovivify SvREADONLY global/cell scalars
+{
+    our $g_ro_h;
+    Internals::SvREADONLY($g_ro_h, 1);
+    eval { local $g_ro_h->{k} = 1 };
+    ok_eq("g16_local_ro_glob_hash_died", $@ ? 1 : 0, 1);
+    ok_eq("g16_local_ro_glob_hash_intact", defined($g_ro_h) ? 1 : 0, 0);
+
+    our $g_ro_a;
+    Internals::SvREADONLY($g_ro_a, 1);
+    eval { local $g_ro_a->[0] = 1 };
+    ok_eq("g16_local_ro_glob_arr_died", $@ ? 1 : 0, 1);
+    ok_eq("g16_local_ro_glob_arr_intact", defined($g_ro_a) ? 1 : 0, 0);
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "V10_R1_CORE_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "V10_R1_CORE_OK", "stderr={}", res.stderr);
+}

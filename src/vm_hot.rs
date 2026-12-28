@@ -1709,6 +1709,9 @@ impl VmHotExt for Vm {
                                 || has_lvalue_substr
                                 || has_dirty_capture_arr
                                 || has_dirty_named_hashes
+                                || (self.warnings_all_forced
+                                    && pkg == SymId::MAIN
+                                    && name == SymId::WARNING_FLAG)
                             {
                                 break Some(cur_op);
                             }
@@ -1759,7 +1762,14 @@ impl VmHotExt for Vm {
                             continue;
                         }
                         Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg, name, src } => {
-                            if has_tied_scalars || !pos_map.is_empty() || self.taint_mode != 0 || has_lvalue_substr {
+                            if has_tied_scalars
+                                || !pos_map.is_empty()
+                                || self.taint_mode != 0
+                                || has_lvalue_substr
+                                || (self.warnings_all_forced
+                                    && pkg == SymId::MAIN
+                                    && name == SymId::WARNING_FLAG)
+                            {
                                 break Some(cur_op);
                             }
                             let (cid, check_destroy) = if pkg == SymId::MAIN && name == SymId::UNDERSCORE {

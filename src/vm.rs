@@ -1500,6 +1500,7 @@ pub struct Vm {
     pub in_global_destruct: bool,
     pub in_tied_stderr: bool,
     pub re_debug: bool,
+    pub warnings_all_forced: bool,
     pub re_debug_last_dyn: Option<Box<HashMap<(usize, usize), (String, String, bool)>>>,
     pub elem_ref_cells: HashMap<(GcId, u32, u64), (GcId, u32)>,
     pub sub_proto_cache: HashMap<(SymId, SymId), String>,
@@ -1775,6 +1776,7 @@ impl Vm {
             in_global_destruct: false,
             in_tied_stderr: false,
             re_debug: false,
+            warnings_all_forced: false,
             re_debug_last_dyn: None,
             elem_ref_cells: HashMap::default(),
             sub_proto_cache: HashMap::default(),
@@ -5536,7 +5538,7 @@ impl Vm {
         self.isa_epoch += 1;
     }
 
-    fn ensure_global_scalar_cell(&mut self, pkg: SymId, name: SymId) -> GcId {
+    pub fn ensure_global_scalar_cell(&mut self, pkg: SymId, name: SymId) -> GcId {
         if pkg == SymId::MAIN && name == SymId::EXEC_NAME && !self.exec_name_loaded {
             self.exec_name_loaded = true;
             if let Ok(exe) = self.sysops.current_exe() {
@@ -5625,7 +5627,36 @@ impl Vm {
         }
     }
 
+    #[inline]
+    pub fn is_forced_warn_flag_cell(&self, cid: GcId) -> bool {
+        self.warnings_all_forced
+            && self
+                .stashes
+                .get(&(SymId::MAIN, SymId::WARNING_FLAG))
+                .and_then(|&gid| match self.heap.get(gid) {
+                    Some(HeapObj::Glob(g)) => g.scalar,
+                    _ => None,
+                })
+                == Some(cid)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn set_global_scalar_checked(
+        &mut self,
+        pkg: SymId,
+        name: SymId,
+        val: Value,
+    ) -> VmResult<()> {
+        self.check_stash_new_glob_allowed(pkg, name)?;
+        let cid = self.ensure_global_scalar_cell(pkg, name);
+        self.write_cell_maybe_tied(cid, val)
+    }
+
     pub fn get_global_scalar(&self, pkg: SymId, name: SymId) -> Value {
+        if self.warnings_all_forced && pkg == SymId::MAIN && name == SymId::WARNING_FLAG {
+            return Value::ONE;
+        }
         if let Some(&gid) = self.stashes.get(&(pkg, name)) {
             if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
                 if let Some(cell_id) = g.scalar {
@@ -5691,6 +5722,9 @@ impl Vm {
                     if self.named_hashes_dirty
                         || self.caret_capture_dirty
                         || !self.tied_scalars.is_empty()
+                        || (self.warnings_all_forced
+                            && pkg == SymId::MAIN
+                            && name == SymId::WARNING_FLAG)
                     {
                         return self.read_cell_maybe_tied(cell_id);
                     }
@@ -7636,6 +7670,13 @@ impl Vm {
                     self.list_buf = saved_list;
                     self.list_written = saved_lw;
                     if let Ok(val) = res {
+                        if self.is_forced_warn_flag_cell(cid) {
+                            self.heap.release(val);
+                            if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
+                                self.heap.cell_set(cid, Value::ONE);
+                            }
+                            return Ok(Value::ONE);
+                        }
                         if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_)))
                             && self.tied_scalars.get_live(cid, &self.heap).is_none()
                         {
@@ -7646,7 +7687,13 @@ impl Vm {
                     return res;
                 }
             }
+            if self.is_forced_warn_flag_cell(cid) {
+                return Ok(Value::ONE);
+            }
             return Ok(Value::UNDEF);
+        }
+        if self.is_forced_warn_flag_cell(cid) {
+            return Ok(Value::ONE);
         }
         if let Some(v) = self.read_reg_alias_cell_cold(cid) {
             return Ok(v);
@@ -7764,9 +7811,19 @@ impl Vm {
                     self.list_written = saved_lw;
                     let r = res?;
                     self.heap.release(r);
+                    if self.is_forced_warn_flag_cell(cid) {
+                        self.heap.cell_set(cid, Value::ONE);
+                    }
                     return Ok(());
                 }
             }
+            if self.is_forced_warn_flag_cell(cid) {
+                self.heap.cell_set(cid, Value::ONE);
+            }
+            return Ok(());
+        }
+        if self.is_forced_warn_flag_cell(cid) {
+            self.heap.cell_set(cid, Value::ONE);
             return Ok(());
         }
         if self.write_reg_alias_cell_cold(cid, val) {
@@ -14729,11 +14786,14 @@ impl Vm {
                         return Ok(());
                     }
                     self.check_stash_new_glob_allowed(pkg, name)?;
-            let cid = self.ensure_global_scalar_cell(pkg, name);
+                    let cid = self.ensure_global_scalar_cell(pkg, name);
                     if !self.tied_scalars.is_empty()
                         || self.has_lvalue_substr
                         || self.caret_capture_dirty
                         || self.named_hashes_dirty
+                        || (self.warnings_all_forced
+                            && pkg == SymId::MAIN
+                            && name == SymId::WARNING_FLAG)
                     {
                         let v = self.read_cell_maybe_tied(cid)?;
                         self.set_reg_owned(base, dst, v);
@@ -14936,7 +14996,7 @@ impl Vm {
                             });
                         } else if pkg == SymId::MAIN
                             && name == SymId::WARNING_FLAG
-                            && !self.tied_scalars.is_empty()
+                            && (!self.tied_scalars.is_empty() || self.warnings_all_forced)
                         {
                             let old = self.get_global_scalar(pkg, name);
                             self.heap.retain(old);
@@ -18374,14 +18434,10 @@ impl Vm {
                                     }
                                 }
                                 Op::LoadGlobal { dst: ld, sigil: GlobalSigil::Scalar, pkg, name } if ld == target => {
-                                    let g_ro = self.stashes.get(&(pkg, name)).is_some_and(|&gid| {
-                                        matches!(self.heap.get(gid), Some(HeapObj::Glob(g)) if g.scalar.is_some_and(|sc| self.is_readonly(sc)))
-                                    });
-                                    if g_ro {
+                                    if let Err(e) = self.set_global_scalar_checked(pkg, name, rv) {
                                         self.heap.release(rv);
-                                        return Err(self.err_at("Modification of a read-only value attempted"));
+                                        return Err(e);
                                     }
-                                    self.set_global_scalar(pkg, name, rv);
                                 }
                                 Op::Move { dst: ld, src } if ld == target => {
                                     self.set_reg(base, src, rv);
@@ -24212,6 +24268,11 @@ impl Vm {
                 }
             }
             if let Some((pkg, name)) = found_glob {
+                self.check_stash_new_glob_allowed(pkg, name)?;
+                let gcid = self.ensure_global_scalar_cell(pkg, name);
+                if self.is_readonly(gcid) {
+                    return Err(self.err_at("Modification of a read-only value attempted"));
+                }
                 let new_id = if is_hash {
                     self.heap.alloc_hash_box()
                 } else {
@@ -24219,8 +24280,9 @@ impl Vm {
                 };
                 let ref_id = self.heap.alloc(HeapObj::Ref(new_id));
                 let ref_val = Value::from_heap(ref_id);
-                self.set_global_scalar(pkg, name, ref_val);
+                let wres = self.write_cell_maybe_tied(gcid, ref_val);
                 self.heap.release_id(ref_id);
+                wres?;
                 Some(new_id)
             } else {
                 None
@@ -24228,15 +24290,19 @@ impl Vm {
         } else if let Some(cid) = tv.as_heap() {
             match self.heap.get(cid) {
                 Some(HeapObj::ScalarCell(inner)) if inner.is_undef() => {
+                    if self.is_readonly(cid) {
+                        return Err(self.err_at("Modification of a read-only value attempted"));
+                    }
                     let new_id = if is_hash {
                         self.heap.alloc_hash_box()
                     } else {
                         self.heap.alloc(HeapObj::Array(Vec::new()))
                     };
                     let ref_id = self.heap.alloc(HeapObj::Ref(new_id));
-                    if let Some(HeapObj::ScalarCell(slot)) = self.heap.get_mut(cid) {
-                        *slot = Value::from_heap(ref_id);
-                    }
+                    let ref_val = Value::from_heap(ref_id);
+                    let wres = self.write_cell_maybe_tied(cid, ref_val);
+                    self.heap.release_id(ref_id);
+                    wres?;
                     Some(new_id)
                 }
                 Some(HeapObj::ScalarCell(_)) => None,
@@ -31528,17 +31594,12 @@ impl Vm {
                             }
                         }
                         Some(Op::LoadGlobal { dst: ld, sigil: GlobalSigil::Scalar, pkg, name }) if ld == target => {
-                            let g_ro = self.stashes.get(&(pkg, name)).is_some_and(|&gid| {
-                                matches!(self.heap.get(gid), Some(HeapObj::Glob(g)) if g.scalar.is_some_and(|sc| self.is_readonly(sc)))
-                            });
-                            if g_ro {
-                                return Err(self.err_at("Modification of a read-only value attempted"));
-                            }
                             let cell = self.heap.alloc_cell(vv);
                             let rv = self.heap.alloc_ref(cell);
                             self.heap.release_id(cell);
-                            self.set_global_scalar(pkg, name, rv);
+                            let wres = self.set_global_scalar_checked(pkg, name, rv);
                             self.heap.release(rv);
+                            wres?;
                             return Ok(());
                         }
                         Some(Op::Move { dst: ld, src: s_reg }) if ld == target => {

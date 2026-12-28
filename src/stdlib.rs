@@ -98,6 +98,12 @@ const EXT_KEY_THREAD_LOCK_STACK: &str = "stdlib.thread_lock_stack";
 const EXT_KEY_THREAD_TID_STACK: &str = "stdlib.thread_tid_stack";
 #[cfg(target_arch = "wasm32")]
 const EXT_KEY_WASM_THREAD_HIDS: &str = "stdlib.wasm_thread_hids";
+#[cfg(target_arch = "wasm32")]
+const EXT_KEY_WASM_PENDING: &str = "stdlib.wasm_pending";
+#[cfg(target_arch = "wasm32")]
+const EXT_KEY_WASM_IN_RESUMED: &str = "stdlib.wasm_in_resumed";
+#[cfg(target_arch = "wasm32")]
+const EXT_KEY_WASM_DRAINING: &str = "stdlib.wasm_draining";
 const EXT_KEY_THREADS_INTERNAL_GLOBS: &str = "stdlib.threads_internal_globs";
 const EXT_KEY_FILTER_UTIL_STREAMS: &str = "stdlib.filter_util_streams";
 const EXT_KEY_THREAD_RUNTIME: &str = "stdlib.thread_runtime";
@@ -1439,13 +1445,10 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     fallback => 1;
                 my $NEXT_TID = 1;
                 my $CUR_TID = 0;
-                our $_IN_RESUMED = 0;
-                our $_DRAINING = 0;
-                our $_CREATE_CALLER = 'main';
                 our $DEFAULT_STACK = 65536;
                 our $EXIT_MODE = 'normal';
                 our $STRINGIFY = 0;
-                our %THREADS;
+                my %THREADS;
                 my $MAIN_THR = bless {
                     tid => 0, state => 'running', ctx => 'scalar', res => [],
                     err => undef, stack => 0, exit => 'normal', detached => 0, joined => 0,
@@ -1474,6 +1477,11 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 }
 
                 sub _create_impl {
+                    my $caller_override;
+                    if (@_ && !ref($_[0]) && defined($_[0]) && $_[0] =~ /^\x00CALLER:(.*)$/s) {
+                        shift;
+                        $caller_override = $1;
+                    }
                     my $class = shift;
                     $class = ref($class) || $class || 'threads';
                     my $opts = (ref($_[0]) eq 'HASH') ? shift : {};
@@ -1511,7 +1519,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     if (ref($entry) eq 'CODE') {
                         $code = $entry;
                     } elsif (defined $entry && !ref($entry) && length($entry)) {
-                        my $caller = $_CREATE_CALLER || caller || 'main';
+                        my $caller = (defined($caller_override) && length($caller_override)) ? $caller_override : (caller || 'main');
                         my $fq = ($entry =~ /::/) ? $entry : "${caller}::$entry";
                         no strict 'refs';
                         $code = \&{$fq} if defined &{$fq};
@@ -1524,8 +1532,6 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     $self->{pending} = 1;
                     return $self;
                 }
-
-                our @PENDING;
 
                 sub async (&;@) {
                     unshift @_, 'threads';
@@ -1660,7 +1666,6 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                 require Scalar::Util;
                 our $VERSION = '1.62';
                 our @EXPORT = qw(share shared_clone is_shared cond_wait cond_timedwait cond_signal cond_broadcast bless lock);
-                our $LOCKED = 0;
 
                 sub import {
                     my $class = shift;
@@ -4454,7 +4459,11 @@ fn json_obj_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
                     None => false,
                 };
                 let pk = vm.heap.alloc_str_val("pretty");
-                let pres = call_tied_inc_method(vm, tie_obj, "FETCH", &[pk]);
+                let pres = if let Some(tie_obj2) = vm.tied_hashes.get_live(id, &vm.heap) {
+                    call_tied_inc_method(vm, tie_obj2, "FETCH", &[pk])
+                } else {
+                    Ok(None)
+                };
                 vm.heap.release(pk);
                 let p_flag = match pres? {
                     Some(v) => {
@@ -10834,8 +10843,9 @@ fn filter_util_read(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
         };
         combined.push_str(&chunk);
         let nv = vm.heap.alloc_str(combined);
-        vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, nv);
+        let res = vm.set_global_scalar_checked(SymId::MAIN, SymId::UNDERSCORE, nv);
         vm.heap.release(nv);
+        res?;
     }
     Ok(Value::from_i48_unchecked(status))
 }
@@ -10890,8 +10900,9 @@ fn filter_util_read_exact(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
     let total_len = collected.len() as i64;
     combined.push_str(&collected);
     let nv = vm.heap.alloc_str(combined);
-    vm.set_global_scalar(SymId::MAIN, SymId::UNDERSCORE, nv);
+    let res = vm.set_global_scalar_checked(SymId::MAIN, SymId::UNDERSCORE, nv);
     vm.heap.release(nv);
+    res?;
     Ok(Value::from_i48_unchecked(total_len))
 }
 
@@ -11190,24 +11201,8 @@ pub(crate) fn install_warnings_all_guard(vm: &mut Vm) {
         register_native(vm, pkg, "FETCH", warn_all_fetch, false);
         register_native(vm, pkg, "STORE", warn_all_store, false);
     }
+    vm.warnings_all_forced = true;
     vm.set_global_scalar(SymId::MAIN, SymId::WARNING_FLAG, Value::ONE);
-    let gid = vm.get_or_create_glob(SymId::MAIN, SymId::WARNING_FLAG);
-    let Some(cid) = (match vm.heap.get(gid) {
-        Some(HeapObj::Glob(g)) => g.scalar,
-        _ => None,
-    }) else {
-        return;
-    };
-    let proxy_cell = vm.heap.alloc_cell(Value::ONE);
-    vm.heap.set_blessed(proxy_cell, Some(pkg));
-    let proxy_gen = vm.heap.gen_of(proxy_cell);
-    *vm.ext_state_mut::<Option<(GcId, u32)>>(perlrs_vm::stdlib::EXT_KEY_WARN_ALL_PROXY) =
-        Some((proxy_cell, proxy_gen));
-    let proxy_ref = vm.heap.alloc_ref(proxy_cell);
-    vm.heap.release_id(proxy_cell);
-    if let Some(old) = vm.tied_scalars.insert_live(cid, proxy_ref, &vm.heap) {
-        vm.heap.release(old);
-    }
 }
 
 #[cold]
@@ -14521,15 +14516,6 @@ fn resolve_shared_slot_for_sync(vm: &mut Vm, v: Value) -> VmResult<Arc<SharedSlo
 
 #[cold]
 #[inline(never)]
-fn sync_ts_locked_global(vm: &mut Vm) {
-    let held_shared = vm_thread_runtime(vm).held_shared_locks.len() as i64;
-    let pkg = vm.interner.intern("threads::shared");
-    let sym = vm.interner.intern("LOCKED");
-    vm.set_global_scalar(pkg, sym, Value::from_i48_unchecked(held_shared));
-}
-
-#[cold]
-#[inline(never)]
 fn ts_lock_impl(vm: &mut Vm, args: Vec<Value>, _guarded: bool) -> VmResult<Value> {
     let Some(&v) = args.first() else {
         return Err(vm.err_at_cur("lock can only be used on shared values"));
@@ -14545,7 +14531,6 @@ fn ts_lock_impl(vm: &mut Vm, args: Vec<Value>, _guarded: bool) -> VmResult<Value
             let owner = current_lock_owner_uid(vm);
             slot.lock_reentrant(owner);
             vm_thread_runtime(vm).held_shared_locks.push(sid);
-            sync_ts_locked_global(vm);
         }
         sync_shared_scalar_cell(vm, tid);
     } else if threads_loaded {
@@ -14585,7 +14570,6 @@ fn ts_lock_release(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
                 if let Some(pos) = list.iter().rposition(|&x| x == sid) {
                     list.remove(pos);
                 }
-                sync_ts_locked_global(vm);
             }
         }
     }
@@ -15029,6 +15013,7 @@ struct ThreadClonePacket {
     elem_ref_cells: HashMap<(GcId, u32, u64), (GcId, u32)>,
     sub_proto_cache: HashMap<(SymId, SymId), String>,
     re_debug: bool,
+    warnings_all_forced: bool,
 
     utf8_flagged: Vec<(u32, u32)>,
     attr_registry: Vec<((u32, u32), Vec<String>)>,
@@ -15456,6 +15441,7 @@ fn snapshot_vm_for_thread(
         elem_ref_cells: vm.elem_ref_cells.iter().map(|(&k, &v)| (k, v)).collect(),
         sub_proto_cache: vm.sub_proto_cache.iter().map(|(&k, v)| (k, v.clone())).collect(),
         re_debug: vm.re_debug,
+        warnings_all_forced: vm.warnings_all_forced,
         utf8_flagged,
         attr_registry,
         threads_internal_globs,
@@ -15600,6 +15586,7 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
     vm.elem_ref_cells = pkt.elem_ref_cells.into_iter().collect();
     vm.sub_proto_cache = pkt.sub_proto_cache.into_iter().collect();
     vm.re_debug = pkt.re_debug;
+    vm.warnings_all_forced = pkt.warnings_all_forced;
     if pkt.capture_io {
         vm.capture_stdout = Some(Vec::new());
         vm.capture_stderr = Some(Vec::new());
@@ -16738,11 +16725,8 @@ fn threads_wasm_run_self(vm: &mut Vm, self_val: Value, resumed: bool) -> VmResul
             }
         }
     }
-    let thr_pkg = vm.interner.intern("threads");
-    let in_res_sym = vm.interner.intern("_IN_RESUMED");
-    let prev_in_res = vm.get_global_scalar(thr_pkg, in_res_sym);
-    vm.heap.retain(prev_in_res);
-    vm.set_global_scalar(thr_pkg, in_res_sym, if resumed { Value::ONE } else { Value::ZERO });
+    let prev_in_res = *vm.ext_state_mut::<bool>(EXT_KEY_WASM_IN_RESUMED);
+    *vm.ext_state_mut::<bool>(EXT_KEY_WASM_IN_RESUMED) = resumed;
 
     threads_snapshot_state_internal(vm, Some(code_val), Some(self_val), Some(args_ref), tid);
 
@@ -16781,8 +16765,7 @@ fn threads_wasm_run_self(vm: &mut Vm, self_val: Value, resumed: bool) -> VmResul
     }
 
     threads_restore_state_internal(vm);
-    vm.set_global_scalar(thr_pkg, in_res_sym, prev_in_res);
-    vm.heap.release(prev_in_res);
+    *vm.ext_state_mut::<bool>(EXT_KEY_WASM_IN_RESUMED) = prev_in_res;
     if saved_curr.is_defined(&vm.heap) {
         let ct_sym = vm.interner.intern("curr_test");
         if let Some(ct_sub) = vm.find_sub_in_pkg(SymId::MAIN, ct_sym) {
@@ -16846,14 +16829,9 @@ fn threads_wasm_run_self(vm: &mut Vm, self_val: Value, resumed: bool) -> VmResul
             for old in to_release {
                 vm.heap.release(old);
             }
-            let pend_sym = vm.interner.intern("PENDING");
-            let pend_aid = vm.get_global_array(thr_pkg, pend_sym);
             vm.heap.retain(self_val);
-            if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(pend_aid) {
-                arr.push(self_val);
-            } else {
-                vm.heap.release(self_val);
-            }
+            vm.ext_state_mut::<Vec<Value>>(EXT_KEY_WASM_PENDING)
+                .push(self_val);
             return Ok(());
         } else if err.starts_with("__THREADS_EXIT__") {
             if let Err(e) = wasm_thread_hash_check_write(vm, hid, "err") {
@@ -16906,18 +16884,12 @@ fn threads_wasm_run_self(vm: &mut Vm, self_val: Value, resumed: bool) -> VmResul
 #[cold]
 #[inline(never)]
 fn threads_wasm_drain_pending(vm: &mut Vm) -> VmResult<()> {
-    let thr_pkg = vm.interner.intern("threads");
-    let draining_sym = vm.interner.intern("_DRAINING");
-    if vm.get_global_scalar(thr_pkg, draining_sym).is_truthy(&vm.heap) {
+    if *vm.ext_state_mut::<bool>(EXT_KEY_WASM_DRAINING) {
         return Ok(());
     }
-    vm.set_global_scalar(thr_pkg, draining_sym, Value::ONE);
-    let pend_sym = vm.interner.intern("PENDING");
-    let pend_aid = vm.get_global_array(thr_pkg, pend_sym);
-    let batch: Vec<Value> = match vm.heap.get_mut(pend_aid) {
-        Some(HeapObj::Array(arr)) => std::mem::take(arr),
-        _ => Vec::new(),
-    };
+    *vm.ext_state_mut::<bool>(EXT_KEY_WASM_DRAINING) = true;
+    let batch: Vec<Value> =
+        std::mem::take(vm.ext_state_mut::<Vec<Value>>(EXT_KEY_WASM_PENDING));
     let mut res = Ok(());
     for t in batch {
         if res.is_ok() {
@@ -16925,7 +16897,7 @@ fn threads_wasm_drain_pending(vm: &mut Vm) -> VmResult<()> {
         }
         vm.heap.release(t);
     }
-    vm.set_global_scalar(thr_pkg, draining_sym, Value::ZERO);
+    *vm.ext_state_mut::<bool>(EXT_KEY_WASM_DRAINING) = false;
     res
 }
 
@@ -16935,7 +16907,7 @@ fn threads_wasm_drain_pending(vm: &mut Vm) -> VmResult<()> {
 fn threads_call_impl_wasm(
     vm: &mut Vm,
     impl_name: &str,
-    args: Vec<Value>,
+    mut args: Vec<Value>,
     ctx: Context,
     set_caller_pkg: bool,
 ) -> VmResult<Value> {
@@ -16945,19 +16917,17 @@ fn threads_call_impl_wasm(
         }
     }
     let thr_pkg = vm.interner.intern("threads");
-    if set_caller_pkg {
-        let caller_str = vm.interner.resolve(vm.current_package()).to_owned();
-        let sym = vm.interner.intern("_CREATE_CALLER");
-        let val = vm.heap.alloc_str(caller_str);
-        vm.set_global_scalar(thr_pkg, sym, val);
-        vm.heap.release(val);
-    }
     let impl_sym = vm.interner.intern(impl_name);
     let Some(callee) = vm.find_sub_in_pkg(thr_pkg, impl_sym) else {
         return Ok(Value::UNDEF);
     };
     for &a in &args {
         vm.heap.retain(a);
+    }
+    if set_caller_pkg {
+        let caller_str = vm.interner.resolve(vm.current_package()).to_owned();
+        let val = vm.heap.alloc_str(format!("\x00CALLER:{caller_str}"));
+        args.insert(0, val);
     }
     vm.heap.retain(callee);
     let res = vm.call_value(callee, args, ctx);
@@ -17210,20 +17180,6 @@ fn threads_create_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
         let self_ref = vm.heap.alloc_ref(hid);
         vm.heap.release_id(hid);
 
-        // Register in `%threads::THREADS`.
-        let threads_sym = vm.interner.intern("THREADS");
-        let thr_hash_id = vm.get_global_hash(thr_pkg, threads_sym);
-        vm.heap.retain(self_ref);
-        let prev = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(thr_hash_id) {
-            m.insert(tid.to_string(), self_ref)
-        } else {
-            vm.heap.release(self_ref);
-            None
-        };
-        if let Some(old) = prev {
-            vm.heap.release(old);
-        }
-
         Ok(self_ref)
     }
 }
@@ -17323,14 +17279,6 @@ fn threads_join_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<
                 if let Some(old) = old2 {
                     vm.heap.release(old);
                 }
-            }
-        }
-        let thr_pkg = vm.interner.intern("threads");
-        let threads_sym = vm.interner.intern("THREADS");
-        let thr_hash_id = vm.get_global_hash(thr_pkg, threads_sym);
-        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(thr_hash_id) {
-            if let Some(old) = m.remove(&tid.to_string()) {
-                vm.heap.release(old);
             }
         }
 
@@ -17441,14 +17389,6 @@ fn threads_detach_native(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResul
                     if let Some(old) = old2 {
                         vm.heap.release(old);
                     }
-                }
-            }
-            let thr_pkg = vm.interner.intern("threads");
-            let threads_sym = vm.interner.intern("THREADS");
-            let thr_hash_id = vm.get_global_hash(thr_pkg, threads_sym);
-            if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(thr_hash_id) {
-                if let Some(old) = m.remove(&tid.to_string()) {
-                    vm.heap.release(old);
                 }
             }
         }
@@ -17915,7 +17855,6 @@ fn threads_restore_state_internal(vm: &mut Vm) {
         .ext_state_mut::<Vec<Vec<(u32, u32)>>>(EXT_KEY_THREAD_LOCK_STACK)
         .pop();
     drain_thread_held_shared_locks(vm);
-    sync_ts_locked_global(vm);
 
     let snap = vm
         .ext_state_mut::<Vec<ThreadSnapshot>>(EXT_KEY_THREAD_SNAPS)
@@ -18329,6 +18268,10 @@ fn overload_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
         }
     }
     let h_sym = vm.interner.intern("^H");
+    let h_cid = vm.ensure_global_scalar_cell(SymId::MAIN, h_sym);
+    if vm.is_readonly(h_cid) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
     let mut h_bits = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
     let hid = vm.get_global_hash(SymId::MAIN, h_sym);
     while i + 1 < args.len() {
@@ -18365,8 +18308,9 @@ fn overload_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
         i += 2;
     }
     let nv = Value::from_i64(h_bits, &mut vm.heap);
-    vm.set_global_scalar(SymId::MAIN, h_sym, nv);
+    let res = vm.set_global_scalar_checked(SymId::MAIN, h_sym, nv);
     vm.heap.release(nv);
+    res?;
     Ok(Value::ONE)
 }
 
@@ -18391,6 +18335,10 @@ fn overload_remove_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
             .collect()
     };
     let h_sym = vm.interner.intern("^H");
+    let h_cid = vm.ensure_global_scalar_cell(SymId::MAIN, h_sym);
+    if vm.is_readonly(h_cid) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
     let mut h_bits = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
     let hid = vm.get_global_hash(SymId::MAIN, h_sym);
     for cat in cats {
@@ -18420,8 +18368,9 @@ fn overload_remove_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
         }
     }
     let nv = Value::from_i64(h_bits, &mut vm.heap);
-    vm.set_global_scalar(SymId::MAIN, h_sym, nv);
+    let res = vm.set_global_scalar_checked(SymId::MAIN, h_sym, nv);
     vm.heap.release(nv);
+    res?;
     Ok(Value::ONE)
 }
 
@@ -18622,7 +18571,7 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let cur_pkg = vm.current_package();
     let to_pkg = if cur_pkg == re_pkg { vm.caller_package() } else { cur_pkg };
     let h_sym = vm.interner.intern("^H");
-    let debug_sym = vm.interner.intern("_DEBUG");
+    let h_cid = vm.ensure_global_scalar_cell(SymId::MAIN, h_sym);
     let mut h_bits = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
     let mut h_changed = false;
     let mut exports: Vec<Value> = Vec::new();
@@ -18632,14 +18581,19 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         let s = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
         match s.as_str() {
             "debug" | "debugcolor" | "DEBUG" | "DEBUGCOLOR" => {
+                if vm.is_readonly(h_cid) {
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
                 vm.set_live_hint_str_checked("re/debug", Some("1"))?;
                 vm.set_live_hint_str_checked("re/debug_mode", Some("ALL"))?;
                 vm.re_debug = true;
-                vm.set_global_scalar(re_pkg, debug_sym, Value::ONE);
                 h_bits |= 0x0002_0000;
                 h_changed = true;
             }
             "Debug" | "Debugcolor" => {
+                if vm.is_readonly(h_cid) {
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
                 let mut mode = String::new();
                 for &m_arg in args_iter.by_ref() {
                     let ms = m_arg.to_perl_string(&vm.heap, &vm.interner);
@@ -18654,25 +18608,36 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
                 vm.set_live_hint_str_checked("re/debug", Some("1"))?;
                 vm.set_live_hint_str_checked("re/debug_mode", Some(&mode))?;
                 vm.re_debug = true;
-                vm.set_global_scalar(re_pkg, debug_sym, Value::ONE);
                 h_bits |= 0x0002_0000;
                 h_changed = true;
                 break;
             }
             "eval" => {
+                if vm.is_readonly(h_cid) {
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
                 h_bits |= 0x0020_0000;
                 h_changed = true;
             }
             "taint" => {
+                if vm.is_readonly(h_cid) {
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
                 h_bits |= 0x0010_0000;
                 h_changed = true;
             }
             "strict" => {
+                if vm.is_readonly(h_cid) {
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
                 vm.set_live_hint_str_checked("re/strict", Some("1"))?;
                 h_bits |= 0x0002_0000;
                 h_changed = true;
             }
             f if f.starts_with('/') => {
+                if vm.is_readonly(h_cid) {
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
                 let cur = vm.get_live_hint_str("re/flags").unwrap_or_default();
                 let merged = re_merge_flags(&cur, &f[1..], false);
                 if merged.is_empty() {
@@ -18699,8 +18664,9 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 
     if h_changed {
         let nv = Value::from_i64(h_bits, &mut vm.heap);
-        vm.set_global_scalar(SymId::MAIN, h_sym, nv);
+        let res = vm.set_global_scalar_checked(SymId::MAIN, h_sym, nv);
         vm.heap.release(nv);
+        res?;
     }
     if !exports.is_empty() {
         export_symbols(vm, re_pkg, to_pkg, &exports)?;
@@ -18711,19 +18677,21 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 #[cold]
 #[inline(never)]
 fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let re_pkg = vm.interner.intern("re");
     let h_sym = vm.interner.intern("^H");
-    let debug_sym = vm.interner.intern("_DEBUG");
+    let h_cid = vm.ensure_global_scalar_cell(SymId::MAIN, h_sym);
     let mut h_bits = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
     let mut h_changed = false;
 
     if args.len() <= 1 {
+        if vm.is_readonly(h_cid) {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
         vm.set_live_hint_str_checked("re/debug", None)?;
         vm.set_live_hint_str_checked("re/debug_mode", None)?;
         vm.set_live_hint_str_checked("re/strict", None)?;
         vm.set_live_hint_str_checked("re/flags", None)?;
         vm.set_live_hint_str_checked("reflags", None)?;
-        vm.set_global_scalar(re_pkg, debug_sym, Value::ZERO);
+        vm.re_debug = false;
         h_bits &= !(0x0020_0000 | 0x0010_0000 | 0x0200_0000);
         h_changed = true;
     } else {
@@ -18733,13 +18701,19 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                 "debug" | "Debug" | "debugcolor" | "Debugcolor" | "DEBUG" | "DEBUGCOLOR" => {
                     vm.set_live_hint_str_checked("re/debug", None)?;
                     vm.set_live_hint_str_checked("re/debug_mode", None)?;
-                    vm.set_global_scalar(re_pkg, debug_sym, Value::ZERO);
+                    vm.re_debug = false;
                 }
                 "eval" => {
+                    if vm.is_readonly(h_cid) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
                     h_bits &= !0x0020_0000;
                     h_changed = true;
                 }
                 "taint" => {
+                    if vm.is_readonly(h_cid) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
                     h_bits &= !0x0010_0000;
                     h_changed = true;
                 }
@@ -18747,6 +18721,9 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                     vm.set_live_hint_str_checked("re/strict", None)?;
                 }
                 f if f.starts_with('/') => {
+                    if vm.is_readonly(h_cid) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
                     let cur = vm.get_live_hint_str("re/flags").unwrap_or_default();
                     let merged = if f.len() == 1 {
                         String::new()
@@ -18770,8 +18747,9 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 
     if h_changed {
         let nv = Value::from_i64(h_bits, &mut vm.heap);
-        vm.set_global_scalar(SymId::MAIN, h_sym, nv);
+        let res = vm.set_global_scalar_checked(SymId::MAIN, h_sym, nv);
         vm.heap.release(nv);
+        res?;
     }
     Ok(Value::ONE)
 }
