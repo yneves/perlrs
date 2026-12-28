@@ -2452,13 +2452,69 @@ impl MiniProg {
     }
 }
 
-/// Detect cross-lane code-eval sentinel placeholders (`\x01REEVAL:`, `\x01REPOST:`, `\x01RECOND:`).
+/// Escape literal `\x01` bytes as `\x01\x01` so untrusted text interpolated into a
+/// code-eval-bearing regex pattern can never forge `\x01REEVAL:` / `\x01REPOST:` /
+/// `\x01RECOND:` sentinels (bijective byte-stuffing; `SE-04`).
+#[inline]
+pub fn escape_code_eval_sentinels(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.as_bytes().contains(&0x01) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        if ch == '\x01' {
+            out.push_str("\x01\x01");
+        } else {
+            out.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Reverse `escape_code_eval_sentinels` (`\x01\x01` -> `\x01`).
+#[inline]
+pub fn unescape_code_eval_sentinels(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.as_bytes().contains(&0x01) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x01 && bytes.get(i + 1) == Some(&0x01) {
+            out.push('\x01');
+            i += 2;
+            continue;
+        }
+        let Some(ch) = s[i..].chars().next() else { break; };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Detect unescaped cross-lane code-eval sentinel placeholders (`\x01REEVAL:`, `\x01REPOST:`,
+/// `\x01RECOND:`), ignoring byte-stuffed `\x01\x01` literal pairs.
 #[inline]
 pub fn has_code_eval_sentinel(pat: &str) -> bool {
-    pat.as_bytes().contains(&0x01)
-        && (pat.contains("\x01REEVAL:")
-            || pat.contains("\x01REPOST:")
-            || pat.contains("\x01RECOND:"))
+    let bytes = pat.as_bytes();
+    if !bytes.contains(&0x01) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x01 {
+            if bytes.get(i + 1) == Some(&0x01) {
+                i += 2;
+                continue;
+            }
+            if parse_code_sentinel_at(pat, i).is_some() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Parse `\x01REEVAL:<idx>\x01`, `\x01REPOST:<idx>\x01`, or `\x01RECOND:<idx>\x01` at byte offset `pos`.
@@ -3052,6 +3108,7 @@ struct MiniCompiler<'a> {
     mark_names: Vec<String>,
     raw_code_blocks: Vec<(String, bool, bool)>,
     locale_is_utf8: bool,
+    allow_sentinels: bool,
 }
 
 impl<'a> MiniCompiler<'a> {
@@ -3372,24 +3429,26 @@ impl<'a> MiniCompiler<'a> {
             b'\\' => self.parse_escape(),
             b'(' => self.parse_group(),
             0x01 => {
-                if let Some((kind, idx, end)) = parse_code_sentinel_at(self.pat, self.pos) {
-                    match kind {
-                        "REEVAL" => {
-                            self.pos = end;
-                            return Some(vec![MiniInst::CodeEval {
-                                idx,
-                                is_postponed: false,
-                            }]);
+                if self.allow_sentinels {
+                    if let Some((kind, idx, end)) = parse_code_sentinel_at(self.pat, self.pos) {
+                        match kind {
+                            "REEVAL" => {
+                                self.pos = end;
+                                return Some(vec![MiniInst::CodeEval {
+                                    idx,
+                                    is_postponed: false,
+                                }]);
+                            }
+                            "REPOST" => {
+                                self.pos = end;
+                                return Some(vec![MiniInst::CodeEval {
+                                    idx,
+                                    is_postponed: true,
+                                }]);
+                            }
+                            "RECOND" => return None,
+                            _ => {}
                         }
-                        "REPOST" => {
-                            self.pos = end;
-                            return Some(vec![MiniInst::CodeEval {
-                                idx,
-                                is_postponed: true,
-                            }]);
-                        }
-                        "RECOND" => return None,
-                        _ => {}
                     }
                 }
                 let ch = self.pat[self.pos..].chars().next()?;
@@ -4816,7 +4875,7 @@ impl<'a> MiniCompiler<'a> {
             return None;
         }
         // Code-eval condition: `(?(\x01RECOND:<idx>\x01)yes|no)`
-        if self.bytes[self.pos] == 0x01 {
+        if self.allow_sentinels && self.bytes[self.pos] == 0x01 {
             if let Some(("RECOND", idx, end)) = parse_code_sentinel_at(self.pat, self.pos) {
                 self.pos = end;
                 if self.bytes.get(self.pos) != Some(&b')') {
@@ -5497,7 +5556,17 @@ impl<'a> MiniCompiler<'a> {
 #[cold]
 #[inline(never)]
 pub fn try_compile_mini(normalized: &str, flags: (bool, bool, bool, bool, bool), is_linear: bool) -> Option<MiniProg> {
-    try_compile_mini_with_locale(normalized, flags, is_linear, false)
+    try_compile_mini_with_options(normalized, flags, is_linear, false, false)
+}
+
+#[cold]
+#[inline(never)]
+pub fn try_compile_mini_with_sentinels(
+    normalized: &str,
+    flags: (bool, bool, bool, bool, bool),
+    is_linear: bool,
+) -> Option<MiniProg> {
+    try_compile_mini_with_options(normalized, flags, is_linear, false, true)
 }
 
 #[cold]
@@ -5507,6 +5576,18 @@ pub fn try_compile_mini_with_locale(
     flags: (bool, bool, bool, bool, bool),
     is_linear: bool,
     locale_is_utf8: bool,
+) -> Option<MiniProg> {
+    try_compile_mini_with_options(normalized, flags, is_linear, locale_is_utf8, false)
+}
+
+#[cold]
+#[inline(never)]
+pub fn try_compile_mini_with_options(
+    normalized: &str,
+    flags: (bool, bool, bool, bool, bool),
+    is_linear: bool,
+    locale_is_utf8: bool,
+    allow_sentinels: bool,
 ) -> Option<MiniProg> {
     let mut comp = MiniCompiler {
         pat: normalized,
@@ -5536,6 +5617,7 @@ pub fn try_compile_mini_with_locale(
         mark_names: Vec::new(),
         raw_code_blocks: Vec::new(),
         locale_is_utf8,
+        allow_sentinels,
     };
     let mut code = comp.parse_alt()?;
     comp.skip_x_ws();
@@ -10100,13 +10182,29 @@ pub fn normalize_perl_regex(
     pattern: &str,
     flags: RegexFlags,
 ) -> (String, Vec<Option<String>>, bool, bool, bool) {
-    normalize_perl_regex_with_locale(pattern, flags, false)
+    normalize_perl_regex_with_options(pattern, flags, false, false)
+}
+
+pub fn normalize_perl_regex_with_sentinels(
+    pattern: &str,
+    flags: RegexFlags,
+) -> (String, Vec<Option<String>>, bool, bool, bool) {
+    normalize_perl_regex_with_options(pattern, flags, false, true)
 }
 
 pub fn normalize_perl_regex_with_locale(
     pattern: &str,
     flags: RegexFlags,
     locale_is_utf8: bool,
+) -> (String, Vec<Option<String>>, bool, bool, bool) {
+    normalize_perl_regex_with_options(pattern, flags, locale_is_utf8, false)
+}
+
+pub fn normalize_perl_regex_with_options(
+    pattern: &str,
+    flags: RegexFlags,
+    locale_is_utf8: bool,
+    allow_sentinels: bool,
 ) -> (String, Vec<Option<String>>, bool, bool, bool) {
     let mut prefix = String::new();
     let f = flags.flag_string();
@@ -10250,6 +10348,12 @@ pub fn normalize_perl_regex_with_locale(
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
                 let next = bytes[i + 1];
                 match next {
+                    0x01 if allow_sentinels && bytes.get(i + 2) == Some(&0x01) => {
+                        out.push_str("\\x{01}");
+                        i += 3;
+                        class_start = false;
+                        continue;
+                    }
                     b'c' if i + 2 < bytes.len() => {
                         if bytes[i + 2].is_ascii() {
                             let ctrl = bytes[i + 2].to_ascii_uppercase() ^ 0x40;
@@ -10485,6 +10589,12 @@ pub fn normalize_perl_regex_with_locale(
                 i += 1;
                 continue;
             }
+            if allow_sentinels && bytes[i] == 0x01 && bytes.get(i + 1) == Some(&0x01) {
+                out.push_str("\\x{01}");
+                i += 2;
+                class_start = false;
+                continue;
+            }
             class_start = false;
             let Some(ch) = pattern[i..].chars().next() else { break; };
             out.push(ch);
@@ -10505,8 +10615,19 @@ pub fn normalize_perl_regex_with_locale(
             continue;
         }
 
-        // Preserve cross-lane code-eval sentinel placeholders verbatim (no /i case-folding or escaping).
-        if bytes[i] == 0x01 {
+        // Preserve cross-lane code-eval sentinel placeholders verbatim ONLY when `allow_sentinels`
+        // is set; decode byte-stuffed `\x01\x01` back into a literal `\x{01}` atom (`SE-04`).
+        if allow_sentinels && bytes[i] == 0x01 {
+            if bytes.get(i + 1) == Some(&0x01) {
+                last_closed_cap = false;
+                last_closed_had_opt_cap = false;
+                last_was_quant = false;
+                last_was_keep = false;
+                last_atom_start = out.len();
+                out.push_str("\\x{01}");
+                i += 2;
+                continue;
+            }
             if let Some((_kind, _idx, end)) = parse_code_sentinel_at(pattern, i) {
                 needs_fancy = true;
                 needs_perl_vm = true;
@@ -10789,6 +10910,11 @@ pub fn normalize_perl_regex_with_locale(
                         if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'E' {
                             i += 2;
                             break;
+                        }
+                        if allow_sentinels && bytes[i] == 0x01 && bytes.get(i + 1) == Some(&0x01) {
+                            out.push_str("\\x{01}");
+                            i += 2;
+                            continue;
                         }
                         let Some(ch) = pattern[i..].chars().next() else { break; };
                         if ch.is_ascii()
@@ -11133,6 +11259,12 @@ pub fn normalize_perl_regex_with_locale(
                     last_atom_start = out.len();
                     out.push_str("\\x3E");
                     i += 2;
+                    continue;
+                }
+                0x01 if allow_sentinels && bytes.get(i + 2) == Some(&0x01) => {
+                    last_atom_start = out.len();
+                    out.push_str("\\x{01}");
+                    i += 3;
                     continue;
                 }
                 _ => {
@@ -16456,7 +16588,7 @@ mod uniprop_tests {
         }
 
         // 1. CodeEval sets last_reg_val, passes captures & regmark, and fails closed without hook
-        let prog = try_compile_mini("(*MARK:mk)(a)\x01REEVAL:0\x01b", (false, false, false, false, false), true)
+        let prog = try_compile_mini_with_sentinels("(*MARK:mk)(a)\x01REEVAL:0\x01b", (false, false, false, false, false), true)
             .expect("compile REEVAL");
         assert!(prog.has_code_eval);
         assert!(!prog.is_linear);
@@ -16473,7 +16605,7 @@ mod uniprop_tests {
         assert_eq!(h.committed, vec![0]);
 
         // 2. Backtracking unwinds undo_mark and restores previous last_reg_val
-        let prog_bt = try_compile_mini("(?:a\x01REEVAL:0\x01x|a\x01REEVAL:1\x01b)", (false, false, false, false, false), true)
+        let prog_bt = try_compile_mini_with_sentinels("(?:a\x01REEVAL:0\x01x|a\x01REEVAL:1\x01b)", (false, false, false, false, false), true)
             .expect("test assertion");
         let mut h_bt = TestHook::default();
         let (m, _) = prog_bt.find_from_with_eval("ab", 0, &[], &mut h_bt).expect("test assertion");
@@ -16483,7 +16615,7 @@ mod uniprop_tests {
         assert_eq!(h_bt.unwound, vec![0]);
 
         // 3. Negative lookahead unwinds code eval when inner matches
-        let prog_nla = try_compile_mini("(?!(a)\x01REEVAL:0\x01)ab|ab", (false, false, false, false, false), false)
+        let prog_nla = try_compile_mini_with_sentinels("(?!(a)\x01REEVAL:0\x01)ab|ab", (false, false, false, false, false), false)
             .expect("test assertion");
         let mut h_nla = TestHook::default();
         let (m, _) = prog_nla.find_from_with_eval("ab", 0, &[], &mut h_nla).expect("test assertion");
@@ -16491,7 +16623,7 @@ mod uniprop_tests {
         assert_eq!(h_nla.unwound, vec![0]);
 
         // 4. CondCode: truthy -> yes branch; truthy with failing yes does NOT fall into no branch!
-        let prog_cond = try_compile_mini("(?(\x01RECOND:0\x01)yes|no)", (false, false, false, false, false), false)
+        let prog_cond = try_compile_mini_with_sentinels("(?(\x01RECOND:0\x01)yes|no)", (false, false, false, false, false), false)
             .expect("test assertion");
         let mut h_y = TestHook { cond_answers: vec![true], ..Default::default() };
         assert_eq!(prog_cond.find_from_with_eval("yes", 0, &[], &mut h_y).expect("test assertion").0.expect("test assertion").full_span, (0, 3));
@@ -16502,7 +16634,7 @@ mod uniprop_tests {
         assert!(!h_no_fall.unwound.is_empty());
 
         // 5. Postponed REPOST advances position and unwinds on failure
-        let prog_post = try_compile_mini("a\x01REPOST:0\x01d", (false, false, false, false, false), false)
+        let prog_post = try_compile_mini_with_sentinels("a\x01REPOST:0\x01d", (false, false, false, false, false), false)
             .expect("test assertion");
         let mut h_p = TestHook::default();
         assert_eq!(prog_post.find_from_with_eval("abcd", 0, &[], &mut h_p).expect("test assertion").0.expect("test assertion").full_span, (0, 4));
@@ -16518,7 +16650,7 @@ mod uniprop_tests {
         assert_eq!(prog_post.find_from_with_eval("abcd", 0, &[], &mut h_perr).err().as_deref(), Some("post boom"));
 
         // 7. Raw (?{...}), (??{...}), (?(?{...})yes|no), (?(??{...})yes|no) populate raw_code_blocks
-        let prog_raw = try_compile_mini(
+        let prog_raw = try_compile_mini_with_sentinels(
             r#"(?{ { a => 1 } # }
 })(?(?{ 1 })x|y)(??{ "bc" })"#,
             (false, false, false, false, false),
@@ -16537,7 +16669,7 @@ mod uniprop_tests {
 
         // 8. 65 sibling (?{...}) blocks succeed (depth decrements per return)
         let siblings = "\x01REEVAL:0\x01".repeat(65);
-        let prog_sib = try_compile_mini(&siblings, (false, false, false, false, false), false).expect("test assertion");
+        let prog_sib = try_compile_mini_with_sentinels(&siblings, (false, false, false, false, false), false).expect("test assertion");
         let mut h_sib = TestHook::default();
         assert!(prog_sib.find_from_with_eval("", 0, &[], &mut h_sib).expect("test assertion").0.is_some());
         assert_eq!(h_sib.events.len(), 65);
@@ -16596,7 +16728,7 @@ mod uniprop_tests {
         }
 
         // Backtracking through postponed end positions (2 -> 1)
-        let prog_bt = try_compile_mini("^\x01REPOST:0\x01a", (false, false, false, false, false), false).expect("test assertion");
+        let prog_bt = try_compile_mini_with_sentinels("^\x01REPOST:0\x01a", (false, false, false, false, false), false).expect("test assertion");
         let mut h_bt = MultiHook {
             alts: vec![(2, vec![]), (1, vec![])],
             unwound: Vec::new(),
@@ -16606,7 +16738,7 @@ mod uniprop_tests {
         assert!(h_bt.unwound.is_empty());
 
         // Capture isolation: sub-pattern captures must NOT overwrite outer $1/$2
-        let prog_iso = try_compile_mini("^(.)\x01REPOST:0\x01(.)$", (false, false, false, false, false), false).expect("test assertion");
+        let prog_iso = try_compile_mini_with_sentinels("^(.)\x01REPOST:0\x01(.)$", (false, false, false, false, false), false).expect("test assertion");
         let mut h_iso = MultiHook {
             alts: vec![(3, vec![Some((1, 2)), Some((2, 3))])],
             unwound: Vec::new(),
@@ -16661,7 +16793,7 @@ mod uniprop_tests {
             fn commit_mark(&mut self, _undo_mark: usize) {}
         }
 
-        let prog = try_compile_mini("a\x01REEVAL:0\x01c", (false, false, false, false, false), false).expect("test assertion");
+        let prog = try_compile_mini_with_sentinels("a\x01REEVAL:0\x01c", (false, false, false, false, false), false).expect("test assertion");
         for no_hit in ["abc", "axc", "abxc"] {
             let mut h = CountHook { calls: 0 };
             assert!(prog.find_from_with_eval(no_hit, 0, &[], &mut h).expect("test assertion").0.is_none());

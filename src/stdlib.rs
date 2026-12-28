@@ -3712,6 +3712,7 @@ pub fn native_wants_lvalue(f: NativeFn) -> bool {
         || p == (utf8_downgrade as NativeFn) as usize
         || p == (utf8_encode as NativeFn) as usize
         || p == (utf8_decode as NativeFn) as usize
+        || p == (bytes_substr as NativeFn) as usize
         || p == (ts_share as NativeFn) as usize
         || p == (ts_is_shared as NativeFn) as usize
         || p == (ts_lock as NativeFn) as usize
@@ -6463,7 +6464,10 @@ fn mro_is_universal(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
 #[inline(never)]
 fn val_bytes_for_bytes_pragma(vm: &mut Vm, v: Value) -> VmResult<Vec<u8>> {
     if !vm.overloads.is_empty() && vm.is_overloaded(v) {
-        let s = vm.overload_to_perl_string(v)?;
+        let (s, ov_tainted) = vm.overload_to_perl_string_tainted_cold(v)?;
+        if ov_tainted && vm.taint_mode != 0 {
+            vm.overload_taint_seen = true;
+        }
         return Ok(perl_str_to_raw_bytes(&s, false));
     }
     let u = is_utf8_flagged(vm, v);
@@ -6494,45 +6498,123 @@ fn bytes_substr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     if args.len() < 2 {
         return Ok(Value::UNDEF);
     }
-    let mut raw = val_bytes_for_bytes_pragma(vm, args[0])?;
+    let mut any_tainted = vm.taint_mode != 0 && vm.is_tainted(args[0]);
+    let (target_v, target_owned) = utf8_read_slot_val_maybe_tied(vm, args[0])?;
+    if vm.taint_mode != 0 && vm.is_tainted(target_v) {
+        any_tainted = true;
+    }
+    let prev_ov_taint = vm.overload_taint_seen;
+    vm.overload_taint_seen = false;
+    let raw_res = val_bytes_for_bytes_pragma(vm, target_v);
+    if target_owned {
+        vm.heap.release(target_v);
+    }
+    if vm.taint_mode != 0 && vm.overload_taint_seen {
+        any_tainted = true;
+    }
+    let mut raw = match raw_res {
+        Ok(b) => b,
+        Err(e) => {
+            vm.overload_taint_seen = prev_ov_taint || any_tainted;
+            return Err(e);
+        }
+    };
     let total = raw.len() as i64;
-    let mut off = stdlib_val_to_i64(vm, args[1])?;
+    if vm.taint_mode != 0 && vm.is_tainted(args[1]) {
+        any_tainted = true;
+    }
+    vm.overload_taint_seen = false;
+    let mut off = match stdlib_val_to_i64(vm, args[1]) {
+        Ok(v) => v,
+        Err(e) => {
+            vm.overload_taint_seen = prev_ov_taint || any_tainted;
+            return Err(e);
+        }
+    };
+    if vm.taint_mode != 0 && vm.overload_taint_seen {
+        any_tainted = true;
+    }
     if off < 0 {
         off = (total + off).max(0);
     }
     let start = (off as usize).min(raw.len());
     let end = if args.len() >= 3 && args[2].is_defined(&vm.heap) {
-        let len = stdlib_val_to_i64(vm, args[2])?;
+        if vm.taint_mode != 0 && vm.is_tainted(args[2]) {
+            any_tainted = true;
+        }
+        vm.overload_taint_seen = false;
+        let len = match stdlib_val_to_i64(vm, args[2]) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.overload_taint_seen = prev_ov_taint || any_tainted;
+                return Err(e);
+            }
+        };
+        if vm.taint_mode != 0 && vm.overload_taint_seen {
+            any_tainted = true;
+        }
         if len < 0 {
             (total + len).max(start as i64) as usize
         } else {
             (start as i64 + len).min(total) as usize
         }
     } else {
+        if args.len() >= 3 && vm.taint_mode != 0 && vm.is_tainted(args[2]) {
+            any_tainted = true;
+        }
         raw.len()
     };
     let slice = raw[start..end.max(start)].to_vec();
     if args.len() >= 4 {
-        let repl_bytes = val_bytes_for_bytes_pragma(vm, args[3])?;
+        let is_writable = args[0].as_heap().is_some_and(|id| {
+            matches!(
+                vm.heap.get(id),
+                Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. })
+            )
+        });
+        if !is_writable {
+            vm.overload_taint_seen = prev_ov_taint || any_tainted;
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
+        if vm.taint_mode != 0 && vm.is_tainted(args[3]) {
+            any_tainted = true;
+        }
+        vm.overload_taint_seen = false;
+        let repl_bytes = match val_bytes_for_bytes_pragma(vm, args[3]) {
+            Ok(b) => b,
+            Err(e) => {
+                vm.overload_taint_seen = prev_ov_taint || any_tainted;
+                return Err(e);
+            }
+        };
+        if vm.taint_mode != 0 && vm.overload_taint_seen {
+            any_tainted = true;
+        }
         raw.splice(start..end.max(start), repl_bytes);
         let new_s = raw_bytes_to_perl_str(&raw);
-        if let Some(id) = args[0].as_heap() {
-            match vm.heap.get(id) {
-                Some(HeapObj::Str(_)) => {
-                    if let Some(HeapObj::Str(ref mut existing)) = vm.heap.get_mut(id) {
-                        *existing = new_s;
-                    }
-                }
-                Some(HeapObj::ScalarCell(_)) => {
-                    let nv = vm.heap.alloc_str(new_s);
-                    vm.heap.cell_set(id, nv);
-                    vm.heap.release(nv);
-                }
-                _ => {}
-            }
+        if let Err(e) = vm.check_str_budget(new_s.len()) {
+            vm.overload_taint_seen = prev_ov_taint || any_tainted;
+            return Err(e);
+        }
+        if let Err(e) = vm.check_heap_budget_add(new_s.len()) {
+            vm.overload_taint_seen = prev_ov_taint || any_tainted;
+            return Err(e);
+        }
+        let nv = utf8_alloc_maybe_tainted_str(vm, new_s, any_tainted);
+        let wb = utf8_write_back(vm, args[0], nv);
+        vm.heap.release(nv);
+        if let Err(e) = wb {
+            vm.overload_taint_seen = prev_ov_taint || any_tainted;
+            return Err(e);
         }
     }
-    Ok(vm.heap.alloc_str(raw_bytes_to_perl_str(&slice)))
+    let slice_s = raw_bytes_to_perl_str(&slice);
+    if let Err(e) = vm.check_str_budget(slice_s.len()) {
+        vm.overload_taint_seen = prev_ov_taint || any_tainted;
+        return Err(e);
+    }
+    vm.overload_taint_seen = prev_ov_taint || any_tainted;
+    Ok(utf8_alloc_maybe_tainted_str(vm, slice_s, any_tainted))
 }
 
 fn bytes_chr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {

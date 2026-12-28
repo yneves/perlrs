@@ -6691,3 +6691,168 @@ print "G130=$cnt/$c_t/$u_t/$e1_ok/$e2_ok\n";
         assert_eq!(run.stdout, "G130=5/1/1/1/1\n");
     }
 }
+
+#[test]
+fn final_closure_v7_r4_bytes_substr_cow_taint_and_regex_sentinel_forgery_g131_g132() {
+    // G131 (P0): bytes::substr / lexical `use bytes; substr(...)` must preserve -T taint,
+    // respect tied/lvalue slots, preserve CoW aliasing isolation, and work on small strings.
+    let pre131 = r#"
+use bytes ();
+use Scalar::Util qw(tainted refaddr);
+my $t = substr($ENV{PATH} // '', 0, 0);
+{ package TS131; sub TIESCALAR { my ($c,$v)=@_; bless \$v,$c } sub FETCH { ${$_[0]} } sub STORE { ${$_[0]}=$_[1] } }
+{ package OvS131; our %M; use overload q{""} => sub { $M{Scalar::Util::refaddr($_[0])} }, fallback => 1; sub new { my ($c,$v)=@_; my $s=bless {},$c; $M{Scalar::Util::refaddr($s)}=$v; $s } }
+"#;
+    for (label, code) in [
+        (
+            "bytes_substr_clean_scalar_tainted_repl",
+            format!(r#"{pre131} my $s = 'aaaaaa' . 'bbbbbb'; bytes::substr($s, 0, 12, 'print "BYPASSED\n"' . $t); eval $s; die $@ if $@;"#),
+        ),
+        (
+            "use_bytes_substr_tainted_repl",
+            format!(r#"{pre131} use bytes; my $s = 'aaaaaa' . 'bbbbbb'; substr($s, 0, 12, 'print "BYPASSED\n"' . $t); eval $s; die $@ if $@;"#),
+        ),
+        (
+            "bytes_substr_array_elem_tainted_repl",
+            format!(r#"{pre131} my @arr = ('aaaaaa' . 'bbbbbb'); bytes::substr($arr[0], 0, 12, 'print "BYPASSED\n"' . $t); eval $arr[0]; die $@ if $@;"#),
+        ),
+        (
+            "bytes_substr_hash_elem_tainted_repl",
+            format!(r#"{pre131} my %h = (k => 'aaaaaa' . 'bbbbbb'); bytes::substr($h{{k}}, 0, 12, 'print "BYPASSED\n"' . $t); eval $h{{k}}; die $@ if $@;"#),
+        ),
+        (
+            "bytes_substr_small_inline_str_tainted_repl",
+            format!(r#"{pre131} my $s = 'abc'; bytes::substr($s, 0, 3, 'print "BYPASSED\n"' . $t); eval $s; die $@ if $@;"#),
+        ),
+        (
+            "bytes_substr_tied_scalar_tainted_repl",
+            format!(r#"{pre131} tie my $s, 'TS131', 'abcdef'; bytes::substr($s, 0, 6, 'print "BYPASSED\n"' . $t); eval $s; die $@ if $@;"#),
+        ),
+        (
+            "bytes_substr_overloaded_tainted_repl",
+            format!(r#"{pre131} my $s = 'abcdef'; my $ov = OvS131->new('print "BYPASSED\n"' . $t); bytes::substr($s, 0, 6, $ov); eval $s; die $@ if $@;"#),
+        ),
+        (
+            "bytes_substr_tainted_offset_taints_target_and_ret",
+            format!(r#"{pre131} my $s = 'print "BYPASSED\n"'; my $old = bytes::substr($s, 0 + $t, 0, ''); eval $s; die $@ if $@;"#),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G131[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in eval"), "G131[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // CoW isolation + small-string writeback + return-value taint check
+    {
+        let code = format!(
+            r#"{pre131}
+my $a = 'hello' . 'world';
+my $b = $a;
+my $old = bytes::substr($a, 0, 5, 'XXXXX' . $t);
+my $sm = 'ab';
+bytes::substr($sm, 0, 2, 'xy');
+print "$a/", (tainted($a)?1:0), "/$b/", (tainted($b)?1:0), "/$old/", (tainted($old)?1:0), "/$sm\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G131 CoW failed: err={}", run.stderr);
+        assert_eq!(run.stdout, "XXXXXworld/1/helloworld/0/hello/1/xy\n");
+    }
+
+    // G132 (P0): In-band regex code-eval sentinel forgery (\x01REEVAL:, \x01REPOST:, \x01RECOND:)
+    // must be impossible across m//, s///, qr//, split, static+interp, and (??{...}),
+    // both with and without -T / `use re 'eval'`.
+    for taint_mode in [0i8, 1i8] {
+        let code = r#"
+my $t = ($^T ? substr($ENV{PATH} // '', 0, 0) : '');
+my $n = 0;
+
+# 1. Trusted qr/(?{...})/ + untrusted \x01REEVAL:0\x01 in m//, s///, qr//, split, and repeated
+my $r1 = qr/NEVER_MATCHES(?{ $n += 100 })/;
+my $u = "\x01REEVAL:0\x01" . $t;
+my $m_no = ("a" =~ /$r1|$u/) ? 1 : 0;
+my $m_lit = ("\x01REEVAL:0\x01" =~ /$r1|$u/) ? 1 : 0;
+my $s_str = "a";
+$s_str =~ s/$r1|$u/b/;
+my $u5 = ("\x01REEVAL:0\x01" x 5) . $t;
+"a" =~ /$r1|$u5/;
+my $r2 = qr/$r1|$u/;
+"a" =~ $r2;
+my $r3 = qr/$r2|$u/;
+"a" =~ $r3;
+my @sp = split /$r1|$u/, "a";
+my $sp_cnt = scalar split /$r1|$u/, "a";
+
+# 2. Trusted qr/(??{...})/ + forged \x01REPOST:0\x01
+my $rp = qr/NEVER_MATCHES(??{ $n += 100; 'a' })/;
+my $up = "\x01REPOST:0\x01" . $t;
+"a" =~ /$rp|$up/;
+
+# 3. Trusted qr/(?(?{...})a|b)/ + forged (?(\x01RECOND:0\x01)a|b)
+my $rc = qr/NEVER(?(?{ $n += 100; 1 })a|b)/;
+my $uc = "(?(\x01RECOND:0\x01)a|b)" . $t;
+eval { "a" =~ /$rc|$uc/ };
+
+# 4. Non-taint guard bypass test
+my $admin = 0;
+my $guard = qr/^SECRET_TOKEN_XYZ(?{ $admin = 1 })/;
+my $search = "\x01REEVAL:0\x01";
+"anything" =~ /$guard|$search/;
+
+# 5. Static (?{...}) + interpolated forged sentinel (no qr// at all)
+my $m_static_no = ("a" =~ /NEVER_STATIC(?{ $n += 100 })|$search/) ? 1 : 0;
+my $m_static_lit = ("\x01REEVAL:0\x01" =~ /NEVER_STATIC(?{ $n += 100 })|$search/) ? 1 : 0;
+
+# 6. Standalone forged sentinel matches literal bytes and never triggers code eval
+my $m_solo_no = ("a" =~ /$search/) ? 1 : 0;
+my $m_solo_lit = ("\x01REEVAL:0\x01" =~ /$search/) ? 1 : 0;
+my @sp_solo = split /$search/, "x\x01REEVAL:0\x01y";
+
+# 7. Postponed (??{...}) returning forged sentinel
+my $m_post_no = ("a" =~ /NEVER_P(?{ $n += 100 })|(??{ "\x01REEVAL:0\x01" })/) ? 1 : 0;
+my $m_post_lit = ("\x01REEVAL:0\x01" =~ /NEVER_P(?{ $n += 100 })|(??{ "\x01REEVAL:0\x01" })/) ? 1 : 0;
+
+# 8. Legitimate trusted qr/(?{...})/ STILL executes when its branch genuinely matches
+my $legit = 0;
+my $rg = qr/MATCH_ME(?{ $legit += 7 })/;
+"MATCH_ME" =~ /$rg|$u/;
+
+print "G132=$n/$admin/$m_no/$m_lit/$s_str/", scalar(@sp), "/$sp_cnt/$m_static_no/$m_static_lit/$m_solo_no/$m_solo_lit/", join(":", @sp_solo), "/$m_post_no/$m_post_lit/$legit\n";
+"#;
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = taint_mode;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(
+            run.exit_code, 0,
+            "G132[taint={taint_mode}] failed: out={} err={}",
+            run.stdout, run.stderr
+        );
+        assert_eq!(
+            run.stdout,
+            "G132=0/0/0/1/a/1/1/0/1/0/1/x:y/0/1/7\n",
+            "G132[taint={taint_mode}] mismatch"
+        );
+    }
+
+    // Also verify `use re 'eval'` + untainted forged sentinel still matches literally and never executes closure 0.
+    {
+        let code = r#"
+use re 'eval';
+my $n = 0;
+my $u = "(?{ \$n += 1 })|\x01REEVAL:0\x01";
+my $m = ("a" =~ /NEVER(?{ $n += 100 })|$u/) ? 1 : 0;
+my $solo = "\x01REEVAL:0\x01";
+my $ms = ("a" =~ /$solo/) ? 1 : 0;
+my $ml = ("\x01REEVAL:0\x01" =~ /$solo/) ? 1 : 0;
+print "G132_REEVAL=$n/$m/$ms/$ml\n";
+"#;
+        let run = execute_captured_with_config(RunConfig::default().with_eval(code), b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G132_REEVAL failed: err={}", run.stderr);
+        assert_eq!(run.stdout, "G132_REEVAL=1/1/0/1\n");
+    }
+}

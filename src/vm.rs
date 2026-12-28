@@ -1509,8 +1509,11 @@ pub struct Vm {
     pub rust_stdio_dirty: bool,
     /// Merged `qr//` code-eval closures carried by interpolated pattern strings
     /// produced by `Op::Concat` / `Op::ConcatConst` / `Op::ConcatRange`.
+    /// Tuple: `(closures, untrusted, raw_pat, compile_pat)` where `compile_pat`
+    /// escapes untrusted `\x01` as `\x01\x01` (`SE-04`).
     /// Keyed by `(GcId, generation)` so freed IDs never alias.
-    pub qr_interp_closures: Option<Box<HashMap<(GcId, u32), (Vec<(GcId, bool, bool)>, bool)>>>,
+    pub qr_interp_closures:
+        Option<Box<HashMap<(GcId, u32), (Vec<(GcId, bool, bool)>, bool, String, String)>>>,
     pub rare_state: Option<Box<VmRareState>>,
     /// Capability-based OS boundary for all filesystem, env, signal, and process ops.
     pub sysops: Arc<dyn SysOps>,
@@ -18576,16 +18579,26 @@ impl Vm {
         };
         let eff_pat = expanded_opt.as_deref().unwrap_or(&pat);
         self.check_re_compile_recursion_limit(eff_pat, flags)?;
+        let has_re_code = self.subs[fid]
+            .re_code_subs
+            .as_ref()
+            .and_then(|t| t.get(rx_idx as usize))
+            .is_some_and(|d| !d.is_empty());
         let mut rx = if eff_pat.contains("\\N{") && self.active_charname_resolver_cb().is_some() {
             self.charge_regex_compile_steps(eff_pat)?;
-            self.compile_regex_with_charname_hook(eff_pat, flags, true, true)?
-        } else if eff_pat.contains("(?{")
+            self.compile_regex_with_charname_hook(eff_pat, flags, true, true, has_re_code)?
+        } else if has_re_code
+            || eff_pat.contains("(?{")
             || eff_pat.contains("(??{")
-            || crate::regex_vm::has_code_eval_sentinel(eff_pat)
             || flags.keep_pos
         {
             self.charge_regex_compile_steps(eff_pat)?;
-            match CompiledRegex::compile_static(eff_pat, flags) {
+            let compiled = if has_re_code {
+                CompiledRegex::compile_static_with_sentinels(eff_pat, flags)
+            } else {
+                CompiledRegex::compile_static(eff_pat, flags)
+            };
+            match compiled {
                 Ok(r) => Rc::new(r),
                 Err(e) => {
                     let formatted = self.format_regex_compile_err_for_pat(eff_pat, e);
@@ -19379,7 +19392,7 @@ impl Vm {
         let prev_rc = Rc::clone(prev);
         if has_eval {
             self.charge_regex_compile_steps(&pat)?;
-            Ok(CompiledRegex::compile_with_eval(&pat, flags, true)
+            Ok(CompiledRegex::compile_with_eval_opts(&pat, flags, true, true)
                 .map(Rc::new)
                 .unwrap_or(prev_rc))
         } else {
@@ -20255,12 +20268,17 @@ impl Vm {
         flags: RegexFlags,
         allow_eval: bool,
         is_static: bool,
+        allow_sentinels: bool,
     ) -> VmResult<Rc<CompiledRegex>> {
         let Some(cb) = self.active_charname_resolver_cb() else {
             let rx = if is_static {
-                CompiledRegex::compile_static(pat, flags)
+                if allow_sentinels {
+                    CompiledRegex::compile_static_with_sentinels(pat, flags)
+                } else {
+                    CompiledRegex::compile_static(pat, flags)
+                }
             } else {
-                CompiledRegex::compile_with_eval(pat, flags, allow_eval)
+                CompiledRegex::compile_with_eval_opts(pat, flags, allow_eval, allow_sentinels)
             };
             return rx
                 .map(Rc::new)
@@ -20297,9 +20315,13 @@ impl Vm {
         };
         let compiled = crate::regex_engine::with_charname_resolver(&mut resolver, || {
             if is_static {
-                CompiledRegex::compile_static(pat, flags)
+                if allow_sentinels {
+                    CompiledRegex::compile_static_with_sentinels(pat, flags)
+                } else {
+                    CompiledRegex::compile_static(pat, flags)
+                }
             } else {
-                CompiledRegex::compile_with_eval(pat, flags, allow_eval)
+                CompiledRegex::compile_with_eval_opts(pat, flags, allow_eval, allow_sentinels)
             }
         });
         self.heap.release(cb);
@@ -24200,7 +24222,7 @@ impl Vm {
                     let rx_merged = if r.has_code_eval() {
                         self.charge_regex_compile_steps(&pat)?;
                         Rc::new(
-                            CompiledRegex::compile_with_eval(&pat, merged, true)
+                            CompiledRegex::compile_with_eval_opts(&pat, merged, true, true)
                                 .map_err(|e| self.format_regex_compile_err(e))?,
                         )
                     } else {
@@ -24231,34 +24253,29 @@ impl Vm {
                     .and_then(|v| v.get(ridx))
                     .is_some_and(|l| !l.is_empty())
             });
-            let mut qr_interp_info = self.lookup_qr_interp_info(pv);
-            let mut recovered_pat: Option<String> = None;
-            if has_recode_closures && !self.heap.qr_code_closures.is_empty() {
+            let mut qr_interp_full = self.lookup_qr_interp_full(pv, &pat);
+            if has_recode_closures
+                && (!self.heap.qr_code_closures.is_empty() || pat.as_bytes().contains(&0x01))
+            {
                 if let Some(ridx) = _recode_rx_idx {
                     if let Some((shifted, untrusted)) =
                         self.try_merge_recode_and_qr_interp_cold(fid, ip, base, pat_reg, pv, &pat, ridx)
                     {
-                        qr_interp_info = Some(untrusted);
-                        if !untrusted {
-                            recovered_pat = Some(shifted);
-                        }
+                        qr_interp_full = Some((untrusted, shifted));
                     }
                 }
             }
-            if qr_interp_info.is_none()
+            if qr_interp_full.is_none()
                 && !self.heap.qr_code_closures.is_empty()
                 && crate::regex_vm::has_code_eval_sentinel(&pat)
             {
                 if let Some((shifted, untrusted)) =
                     self.try_recover_qr_interp_closures_cold(fid, ip, base, pat_reg, pv, &pat)
                 {
-                    qr_interp_info = Some(untrusted);
-                    if !untrusted {
-                        recovered_pat = Some(shifted);
-                    }
+                    qr_interp_full = Some((untrusted, shifted));
                 }
             }
-            let trusted_qr_eval = matches!(qr_interp_info, Some(false));
+            let trusted_qr_eval = matches!(qr_interp_full, Some((false, _)));
             let has_re_eval = if trusted_qr_eval {
                 true
             } else {
@@ -24267,7 +24284,13 @@ impl Vm {
                     Err(msg) => return Err(self.err_at(&msg)),
                 }
             };
-            let pat = recovered_pat.unwrap_or(pat);
+            let allow_sentinels =
+                trusted_qr_eval || has_recode_closures || (qr_interp_full.is_some() && has_re_eval);
+            let pat = if let Some((_, compile_pat)) = qr_interp_full {
+                compile_pat
+            } else {
+                pat
+            };
             let compiling_pkg = self.subs[fid].package;
             let expanded_opt = if pat.contains("\\p{") || pat.contains("\\P{") {
                 let exp = crate::stdlib::expand_user_props(self, &pat, fl.case_insensitive, compiling_pkg)?;
@@ -24288,10 +24311,16 @@ impl Vm {
                     fl,
                     allow_re_eval || trusted_qr_eval,
                     false,
+                    allow_sentinels,
                 )?
-            } else if has_re_eval || crate::regex_vm::has_code_eval_sentinel(eff_pat) {
+            } else if has_re_eval || allow_sentinels {
                 self.charge_regex_compile_steps(eff_pat)?;
-                match CompiledRegex::compile_with_eval(eff_pat, fl, allow_re_eval || trusted_qr_eval) {
+                match CompiledRegex::compile_with_eval_opts(
+                    eff_pat,
+                    fl,
+                    allow_re_eval || trusted_qr_eval,
+                    allow_sentinels,
+                ) {
                     Ok(r) => Rc::new(r),
                     Err(e) => {
                         let formatted = self.format_regex_compile_err_for_pat(eff_pat, e);
@@ -41395,7 +41424,7 @@ pub fn find_nonempty_at_cold_ctx(
     {
         return None;
     }
-    let retry_rx = CompiledRegex::compile_with_eval(&retry_pat, retry_flags, true).ok()?;
+    let retry_rx = CompiledRegex::compile_with_eval_opts(&retry_pat, retry_flags, true, false).ok()?;
     let mut hook = NonEmptyRetryHook { min_end: pos + 1 };
     if let Ok((Some(mm), _)) = retry_rx.exec_mini_with_eval_ctx(text, pos, &mut hook, mctx) {
         if mm.full_span.0 == pos && mm.full_span.1 > pos {
@@ -43829,14 +43858,29 @@ impl Vm {
         self.qr_interp_closures
             .as_ref()
             .and_then(|m| m.get(&(id, gen)))
-            .map(|&(_, untrusted)| untrusted)
+            .map(|&(_, untrusted, _, _)| untrusted)
+    }
+
+    #[inline(never)]
+    pub(crate) fn lookup_qr_interp_full(&self, v: Value, raw_pat: &str) -> Option<(bool, String)> {
+        let id = v.as_heap()?;
+        let gen = self.heap.slot_gen(id);
+        let (_, untrusted, stored_raw, compile_pat) = self
+            .qr_interp_closures
+            .as_ref()
+            .and_then(|m| m.get(&(id, gen)))?;
+        if stored_raw == raw_pat {
+            Some((*untrusted, compile_pat.clone()))
+        } else {
+            None
+        }
     }
 
     #[inline(never)]
     fn copy_qr_interp_closures_to_qr(&mut self, pv: Value, dst_qr_id: GcId) {
         let Some(id) = pv.as_heap() else { return };
         let gen = self.heap.slot_gen(id);
-        let Some((list, untrusted)) = self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned() else {
+        let Some((list, untrusted, _, _)) = self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned() else {
             return;
         };
         if untrusted || list.is_empty() {
@@ -43858,6 +43902,11 @@ impl Vm {
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == 0x01 {
+                if bytes.get(i + 1) == Some(&0x01) {
+                    out.push_str("\x01\x01");
+                    i += 2;
+                    continue;
+                }
                 let rest = &s[i..];
                 let prefix = if rest.starts_with("\x01REEVAL:") {
                     Some("\x01REEVAL:")
@@ -43902,7 +43951,7 @@ impl Vm {
             .filter(|&(id, gen)| !self.heap.is_alive_gen(id, gen))
             .collect();
         for k in dead {
-            if let Some((list, _)) = map.remove(&k) {
+            if let Some((list, _, _, _)) = map.remove(&k) {
                 for (cid, _, _) in list {
                     self.heap.release_id(cid);
                 }
@@ -44023,6 +44072,7 @@ impl Vm {
             self.sweep_dead_qr_interp_closures();
         }
         let mut out = String::new();
+        let mut compile_out = String::new();
         let mut merged: Vec<(GcId, bool, bool)> = Vec::new();
         let mut untrusted = false;
         let mut utf8_out = false;
@@ -44049,6 +44099,7 @@ impl Vm {
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
                 let shifted = Self::shift_re_eval_sentinels(&s, merged.len());
                 out.push_str(&shifted);
+                compile_out.push_str(&shifted);
                 for (cid, is_post, is_cond) in list {
                     self.heap.retain_id(cid);
                     merged.push((cid, is_post, is_cond));
@@ -44059,11 +44110,13 @@ impl Vm {
                 let gen = self.heap.slot_gen(id);
                 self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned()
             });
-            if let Some((list, ent_untrusted)) = interp_entry {
+            if let Some((list, ent_untrusted, _ent_raw, ent_compile)) = interp_entry {
                 untrusted |= ent_untrusted;
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
                 let shifted = Self::shift_re_eval_sentinels(&s, merged.len());
+                let shifted_compile = Self::shift_re_eval_sentinels(&ent_compile, merged.len());
                 out.push_str(&shifted);
+                compile_out.push_str(&shifted_compile);
                 for (cid, is_post, is_cond) in list {
                     self.heap.retain_id(cid);
                     merged.push((cid, is_post, is_cond));
@@ -44071,13 +44124,17 @@ impl Vm {
                 continue;
             }
             let s = v.to_perl_string(&self.heap, &self.interner);
-            if crate::regex_vm::has_code_eval_sentinel(&s)
-                || pattern_has_active_re_eval(&s, RegexFlags::default())
-            {
+            if pattern_has_active_re_eval(&s, RegexFlags::default()) {
                 untrusted = true;
             }
             out.push_str(&s);
+            compile_out.push_str(&crate::regex_vm::escape_code_eval_sentinels(&s));
         }
+        let raw_snapshot = if merged.is_empty() {
+            String::new()
+        } else {
+            out.clone()
+        };
         let mut nv = Value::from_heap(self.heap.alloc(HeapObj::Str(out)));
         if utf8_out {
             crate::stdlib::mark_utf8_str_val(self, nv);
@@ -44095,7 +44152,10 @@ impl Vm {
                     self.mark_qr_re_eval_trusted_cold(id);
                 }
                 let gen = self.heap.slot_gen(id);
-                self.qr_interp_closures.get_or_insert_with(Box::default).insert((id, gen), (merged, untrusted));
+                self.qr_interp_closures.get_or_insert_with(Box::default).insert(
+                    (id, gen),
+                    (merged, untrusted, raw_snapshot, compile_out),
+                );
             } else {
                 for (cid, _, _) in merged {
                     self.heap.release_id(cid);
@@ -44248,6 +44308,7 @@ impl Vm {
             reg: Reg,
             end_ip: usize,
             depth: usize,
+            allow_const_lit: bool,
             out: &mut Vec<(Value, bool)>,
         ) -> bool {
             if depth > 64 {
@@ -44267,7 +44328,7 @@ impl Vm {
             };
             match ops[j] {
                 Op::LoadStr { dst, idx } if dst == reg => {
-                    out.push((vm.subs[fid].const_str_vals[idx as usize], true));
+                    out.push((vm.subs[fid].const_str_vals[idx as usize], allow_const_lit));
                     false
                 }
                 Op::Move { dst, src } if dst == reg => {
@@ -44285,7 +44346,7 @@ impl Vm {
                         out.push((cur_v, false));
                         false
                     } else {
-                        collect_parts(vm, ops, fid, base, src, j, depth + 1, out)
+                        collect_parts(vm, ops, fid, base, src, j, depth + 1, false, out)
                     }
                 }
                 Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name } if dst == reg => {
@@ -44309,19 +44370,19 @@ impl Vm {
                     false
                 }
                 Op::Concat { dst, a, b } if dst == reg => {
-                    let c1 = collect_parts(vm, ops, fid, base, a, j, depth + 1, out);
-                    let c2 = collect_parts(vm, ops, fid, base, b, j, depth + 1, out);
+                    let c1 = collect_parts(vm, ops, fid, base, a, j, depth + 1, allow_const_lit, out);
+                    let c2 = collect_parts(vm, ops, fid, base, b, j, depth + 1, allow_const_lit, out);
                     let _ = (c1, c2);
                     true
                 }
                 Op::ConcatConst { dst, str_idx, src, is_suffix } if dst == reg => {
                     let cv = vm.subs[fid].const_str_vals[str_idx as usize];
                     if is_suffix {
-                        collect_parts(vm, ops, fid, base, src, j, depth + 1, out);
-                        out.push((cv, true));
+                        collect_parts(vm, ops, fid, base, src, j, depth + 1, false, out);
+                        out.push((cv, allow_const_lit));
                     } else {
-                        out.push((cv, true));
-                        collect_parts(vm, ops, fid, base, src, j, depth + 1, out);
+                        out.push((cv, allow_const_lit));
+                        collect_parts(vm, ops, fid, base, src, j, depth + 1, false, out);
                     }
                     true
                 }
@@ -44329,7 +44390,7 @@ impl Vm {
                     let s = start as usize;
                     let c = count as usize;
                     for i in 0..c {
-                        collect_parts(vm, ops, fid, base, (s + i) as Reg, j, depth + 1, out);
+                        collect_parts(vm, ops, fid, base, (s + i) as Reg, j, depth + 1, allow_const_lit, out);
                     }
                     true
                 }
@@ -44340,7 +44401,7 @@ impl Vm {
             }
         }
         let mut parts: Vec<(Value, bool)> = Vec::new();
-        if !collect_parts(self, ops, fid, base, pat_reg, cur_ip, 0, &mut parts) {
+        if !collect_parts(self, ops, fid, base, pat_reg, cur_ip, 0, true, &mut parts) {
             return None;
         }
         let fidx = self.frames.len().checked_sub(1)?;
@@ -44356,7 +44417,7 @@ impl Vm {
                             .is_some_and(|m| m.contains_key(&(id, gen)))
                     }))
         });
-        if !has_any_qr {
+        if !has_any_qr && !pat.as_bytes().contains(&0x01) {
             return None;
         }
         let descs_list = self
@@ -44437,14 +44498,14 @@ impl Vm {
                     self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned()
                 })
             };
-            if let Some((list, ent_untrusted)) = interp_entry {
+            if let Some((list, ent_untrusted, _ent_raw, ent_compile)) = interp_entry {
                 any_qr = true;
                 untrusted |= ent_untrusted;
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
                 let raw_shifted = Self::shift_re_eval_sentinels(&s, qr_only_offset);
                 raw_check.push_str(&raw_shifted);
                 qr_only_offset += list.len();
-                let shifted = Self::shift_re_eval_sentinels(&s, merged.len());
+                let shifted = Self::shift_re_eval_sentinels(&ent_compile, merged.len());
                 shifted_out.push_str(&shifted);
                 for (cid, is_post, is_cond) in list {
                     self.heap.retain_id(cid);
@@ -44453,16 +44514,17 @@ impl Vm {
                 continue;
             }
             let s = v.to_perl_string(&self.heap, &self.interner);
-            if !is_const_lit
-                && (crate::regex_vm::has_code_eval_sentinel(&s)
-                    || pattern_has_active_re_eval(&s, RegexFlags::default()))
-            {
+            if !is_const_lit && pattern_has_active_re_eval(&s, RegexFlags::default()) {
                 untrusted = true;
             }
             raw_check.push_str(&s);
-            shifted_out.push_str(&s);
+            if is_const_lit {
+                shifted_out.push_str(&s);
+            } else {
+                shifted_out.push_str(&crate::regex_vm::escape_code_eval_sentinels(&s));
+            }
         }
-        if !any_qr || raw_check != pat {
+        if raw_check != pat || (!any_qr && shifted_out == pat) {
             for (cid, _, _) in merged {
                 self.heap.release_id(cid);
             }
@@ -44470,7 +44532,11 @@ impl Vm {
         }
         if let Some(id) = pv.as_heap() {
             let gen = self.heap.slot_gen(id);
-            if let Some((old_list, _)) = self.qr_interp_closures.get_or_insert_with(Box::default).insert((id, gen), (merged, untrusted)) {
+            if let Some((old_list, _, _, _)) = self
+                .qr_interp_closures
+                .get_or_insert_with(Box::default)
+                .insert((id, gen), (merged, untrusted, pat.to_owned(), shifted_out.clone()))
+            {
                 for (cid, _, _) in old_list {
                     self.heap.release_id(cid);
                 }
@@ -44510,7 +44576,7 @@ impl Vm {
                 if Self::op_writes_reg(&ops[k], r) {
                     return match ops[k] {
                         Op::LoadStr { dst, idx } if dst == r => {
-                            (vm.subs[fid].const_str_vals[idx as usize], true)
+                            (vm.subs[fid].const_str_vals[idx as usize], false)
                         }
                         Op::Move { dst, src } if dst == r => {
                             (vm.reg_at(base + src as usize), false)
@@ -44596,12 +44662,12 @@ impl Vm {
                     self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned()
                 })
             };
-            if let Some((list, ent_untrusted)) = interp_entry {
+            if let Some((list, ent_untrusted, _ent_raw, ent_compile)) = interp_entry {
                 any_qr = true;
                 untrusted |= ent_untrusted;
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
                 raw_check.push_str(&s);
-                let shifted = Self::shift_re_eval_sentinels(&s, merged.len());
+                let shifted = Self::shift_re_eval_sentinels(&ent_compile, merged.len());
                 shifted_out.push_str(&shifted);
                 for (cid, is_post, is_cond) in list {
                     self.heap.retain_id(cid);
@@ -44610,13 +44676,11 @@ impl Vm {
                 continue;
             }
             let s = v.to_perl_string(&self.heap, &self.interner);
-            if crate::regex_vm::has_code_eval_sentinel(&s)
-                || pattern_has_active_re_eval(&s, RegexFlags::default())
-            {
+            if pattern_has_active_re_eval(&s, RegexFlags::default()) {
                 untrusted = true;
             }
             raw_check.push_str(&s);
-            shifted_out.push_str(&s);
+            shifted_out.push_str(&crate::regex_vm::escape_code_eval_sentinels(&s));
         }
         if !any_qr || raw_check != pat {
             for (cid, _, _) in merged {
@@ -44626,7 +44690,15 @@ impl Vm {
         }
         if let Some(id) = pv.as_heap() {
             let gen = self.heap.slot_gen(id);
-            self.qr_interp_closures.get_or_insert_with(Box::default).insert((id, gen), (merged, untrusted));
+            if let Some((old_list, _, _, _)) = self
+                .qr_interp_closures
+                .get_or_insert_with(Box::default)
+                .insert((id, gen), (merged, untrusted, pat.to_owned(), shifted_out.clone()))
+            {
+                for (cid, _, _) in old_list {
+                    self.heap.release_id(cid);
+                }
+            }
         } else {
             for (cid, _, _) in merged {
                 self.heap.release_id(cid);
@@ -44652,7 +44724,7 @@ impl Vm {
         if let Some(pv) = pat_val {
             if let Some(id) = pv.as_heap() {
                 let gen = self.heap.slot_gen(id);
-                if let Some((list, _)) = self
+                if let Some((list, _, _, _)) = self
                     .qr_interp_closures
                     .as_ref()
                     .and_then(|m| m.get(&(id, gen)))
@@ -46259,6 +46331,10 @@ impl<'a> VmReEvalHook<'a> {
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == 0x01 {
+                if bytes.get(i + 1) == Some(&0x01) {
+                    i += 2;
+                    continue;
+                }
                 if let Some((_kind, sidx, end)) = Self::parse_sentinel_at(pat, i) {
                     if sidx as usize == target_idx {
                         return cur;
@@ -47076,7 +47152,8 @@ impl crate::regex_vm::ReEvalHook for VmReEvalHook<'_> {
                     let compile_res: Result<Rc<CompiledRegex>, String> =
                         if self.allow_re_eval && pattern_has_active_re_eval(&pat, eff_flags) {
                             self.vm.charge_regex_compile_steps(&pat).and_then(|()| {
-                                CompiledRegex::compile_with_eval(&pat, eff_flags, true).map(Rc::new)
+                                CompiledRegex::compile_with_eval_opts(&pat, eff_flags, true, false)
+                                    .map(Rc::new)
                             })
                         } else {
                             self.vm.get_or_compile_regex_cached(&pat, eff_flags)

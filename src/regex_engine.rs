@@ -15293,6 +15293,7 @@ impl CompiledRegex {
     fn extract_raw_code_evals(
         pattern: &str,
         flags: RegexFlags,
+        has_trusted_sentinels: bool,
     ) -> Result<(String, Vec<(String, bool, bool)>), String> {
         let bytes = pattern.as_bytes();
         let len = bytes.len();
@@ -15300,10 +15301,14 @@ impl CompiledRegex {
         // (`\x01REEVAL:<n>\x01`, `\x01REPOST:<n>\x01`, `\x01RECOND:<n>\x01`) so raw
         // runtime blocks do not collide with compile-time closure slots.
         let mut base_idx = 0usize;
-        if bytes.contains(&0x01) {
+        if has_trusted_sentinels && bytes.contains(&0x01) {
             let mut j = 0usize;
             while j < len {
                 if bytes[j] == 0x01 {
+                    if bytes.get(j + 1) == Some(&0x01) {
+                        j += 2;
+                        continue;
+                    }
                     if let Some((_kind, existing_idx, end)) =
                         crate::regex_vm::parse_code_sentinel_at(pattern, j)
                     {
@@ -15336,6 +15341,19 @@ impl CompiledRegex {
                     i += 2;
                     continue;
                 }
+                if b == 0x01 {
+                    if has_trusted_sentinels {
+                        if bytes.get(i + 1) == Some(&0x01) {
+                            out.push_str("\x01\x01");
+                            i += 2;
+                            continue;
+                        }
+                    } else {
+                        out.push_str("\x01\x01");
+                        i += 1;
+                        continue;
+                    }
+                }
                 let Some(ch) = pattern[i..].chars().next() else { break; };
                 out.push(ch);
                 i += ch.len_utf8();
@@ -15351,10 +15369,38 @@ impl CompiledRegex {
                         class_first = false;
                         continue;
                     }
+                    if nx == 0x01 {
+                        if has_trusted_sentinels && bytes.get(i + 2) == Some(&0x01) {
+                            out.push_str("\\\x01\x01");
+                            i += 3;
+                        } else if !has_trusted_sentinels {
+                            out.push_str("\\\x01\x01");
+                            i += 2;
+                        } else {
+                            out.push_str("\\\x01");
+                            i += 2;
+                        }
+                        class_first = false;
+                        continue;
+                    }
                     let Some(ch) = pattern[i + 1..].chars().next() else { break; };
                     out.push('\\');
                     out.push(ch);
                     i += 1 + ch.len_utf8();
+                    class_first = false;
+                    continue;
+                }
+                if b == 0x01 {
+                    if has_trusted_sentinels && bytes.get(i + 1) == Some(&0x01) {
+                        out.push_str("\x01\x01");
+                        i += 2;
+                    } else if !has_trusted_sentinels {
+                        out.push_str("\x01\x01");
+                        i += 1;
+                    } else {
+                        out.push('\x01');
+                        i += 1;
+                    }
                     class_first = false;
                     continue;
                 }
@@ -15402,11 +15448,45 @@ impl CompiledRegex {
                     i += 2 + ch.len_utf8();
                     continue;
                 }
+                if nx == 0x01 {
+                    if has_trusted_sentinels && bytes.get(i + 2) == Some(&0x01) {
+                        out.push_str("\\\x01\x01");
+                        i += 3;
+                    } else if !has_trusted_sentinels {
+                        out.push_str("\\\x01\x01");
+                        i += 2;
+                    } else {
+                        out.push_str("\\\x01");
+                        i += 2;
+                    }
+                    continue;
+                }
                 let Some(ch) = pattern[i + 1..].chars().next() else { break; };
                 out.push('\\');
                 out.push(ch);
                 i += 1 + ch.len_utf8();
                 continue;
+            }
+            if b == 0x01 {
+                if has_trusted_sentinels {
+                    if bytes.get(i + 1) == Some(&0x01) {
+                        out.push_str("\x01\x01");
+                        i += 2;
+                        continue;
+                    }
+                    if let Some((_, _, end)) = crate::regex_vm::parse_code_sentinel_at(pattern, i) {
+                        out.push_str(&pattern[i..end]);
+                        i = end;
+                        continue;
+                    }
+                    out.push('\x01');
+                    i += 1;
+                    continue;
+                } else {
+                    out.push_str("\x01\x01");
+                    i += 1;
+                    continue;
+                }
             }
             if b == b'[' {
                 in_class = true;
@@ -15597,19 +15677,34 @@ impl CompiledRegex {
         Ok((out, raw_blocks))
     }
 
-    /// Compile a regex that may contain `\x01REEVAL:` / `\x01REPOST:` / `\x01RECOND:` placeholders,
-    /// or raw `(?{...})` / `(??{...})` / `(?(?{...})yes|no)` / `(?(??{...})yes|no)` when
-    /// `allow_eval == true`. Always routes code-eval patterns directly through `MiniProg`.
+    /// Compile a regex that may contain trusted `\x01REEVAL:` / `\x01REPOST:` / `\x01RECOND:`
+    /// placeholders (ONLY when `allow_sentinels == true`), or raw `(?{...})` / `(??{...})` /
+    /// `(?(?{...})yes|no)` / `(?(??{...})yes|no)` when `allow_eval == true`.
     #[cold]
     #[inline(never)]
     pub fn compile_with_eval(
         pattern: &str,
-        mut flags: RegexFlags,
+        flags: RegexFlags,
         allow_eval: bool,
     ) -> Result<Self, String> {
+        Self::compile_with_eval_opts(pattern, flags, allow_eval, false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn compile_with_eval_opts(
+        pattern: &str,
+        mut flags: RegexFlags,
+        allow_eval: bool,
+        allow_sentinels: bool,
+    ) -> Result<Self, String> {
         check_regex_paren_nesting(pattern, 200)?;
-        let has_sentinel = crate::regex_vm::has_code_eval_sentinel(pattern);
+        let has_sentinel = allow_sentinels && crate::regex_vm::has_code_eval_sentinel(pattern);
         if !allow_eval && !has_sentinel {
+            if allow_sentinels && pattern.as_bytes().contains(&0x01) {
+                let unesc = crate::regex_vm::unescape_code_eval_sentinels(pattern);
+                return Self::compile(&unesc, flags);
+            }
             return Self::compile(pattern, flags);
         }
         if !allow_eval
@@ -15634,18 +15729,23 @@ impl CompiledRegex {
 
         let (work_pat, raw_blocks) =
             if allow_eval && (pat_str.contains("(?{") || pat_str.contains("(??{")) {
-                Self::extract_raw_code_evals(pat_str, flags)?
+                Self::extract_raw_code_evals(pat_str, flags, allow_sentinels)?
+            } else if !allow_sentinels {
+                (
+                    crate::regex_vm::escape_code_eval_sentinels(pat_str).into_owned(),
+                    Vec::new(),
+                )
             } else {
                 (pat_str.to_owned(), Vec::new())
             };
 
         let (normalized, perl_capture_names, _needs_fancy, _needs_perl_vm, _has_huge_quant) =
-            normalize_perl_regex(&work_pat, flags);
+            crate::regex_vm::normalize_perl_regex_with_sentinels(&work_pat, flags);
         if let Some(msg) = normalized.strip_prefix("(?@PERL_ERR:") {
             let clean = msg.strip_suffix(')').unwrap_or(msg);
             return Err(clean.to_owned());
         }
-        let mut mini = try_compile_mini(
+        let mut mini = crate::regex_vm::try_compile_mini_with_sentinels(
             &normalized,
             (
                 flags.case_insensitive,
@@ -15678,18 +15778,28 @@ impl CompiledRegex {
         pattern: &str,
         flags: RegexFlags,
     ) -> Result<Self, String> {
-        Self::compile_with_eval(pattern, flags, true)
+        Self::compile_with_eval_opts(pattern, flags, true, true)
     }
 
-    /// Compile a static (compile-time literal) regex, permitting `(?{ ... })` code blocks
-    /// only when the entire pattern is a pure single balanced `(?{ ... })` wrapper, or when
-    /// pre-compiled `\x01REEVAL:` / `\x01REPOST:` / `\x01RECOND:` placeholders are supplied.
+    /// Compile a static (compile-time literal) regex whose parser-emitted code blocks are
+    /// represented by trusted `\x01REEVAL:` / `\x01REPOST:` / `\x01RECOND:` sentinels.
+    #[cold]
+    #[inline(never)]
+    pub fn compile_static_with_sentinels(pattern: &str, flags: RegexFlags) -> Result<Self, String> {
+        if crate::regex_vm::has_code_eval_sentinel(pattern) {
+            return Self::compile_with_eval_opts(pattern, flags, false, true);
+        }
+        if pattern.as_bytes().contains(&0x01) {
+            let unesc = crate::regex_vm::unescape_code_eval_sentinels(pattern);
+            return Self::compile_static(&unesc, flags);
+        }
+        Self::compile_static(pattern, flags)
+    }
+
+    /// Compile a static (compile-time literal) regex without trusting in-band sentinels.
     #[cold]
     #[inline(never)]
     pub fn compile_static(pattern: &str, flags: RegexFlags) -> Result<Self, String> {
-        if crate::regex_vm::has_code_eval_sentinel(pattern) {
-            return Self::compile_with_eval(pattern, flags, false);
-        }
         if let Some(code) = perlrs_frontend::parser::extract_pure_code_eval(pattern) {
             let pat_flags = compute_pat_flags(pattern, &[]);
             return Ok(Self {
@@ -16905,6 +17015,11 @@ impl CompiledRegex {
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == 0x01 {
+                if bytes.get(i + 1) == Some(&0x01) {
+                    out.push('\x01');
+                    i += 2;
+                    continue;
+                }
                 if let Some((kind, idx, end)) = crate::regex_vm::parse_code_sentinel_at(pattern, i)
                 {
                     let (body, is_post) = raw_blocks
@@ -24080,9 +24195,9 @@ mod tests {
             Some("Dynamic regex code execution (?{...}) is disabled")
         );
 
-        // 2. compile_static accepts sentinel placeholders
-        let rx_sent = CompiledRegex::compile_static("a\x01REEVAL:0\x01b", RegexFlags::default())
-            .expect("compile_static should accept REEVAL sentinel");
+        // 2. compile_static_with_sentinels accepts sentinel placeholders
+        let rx_sent = CompiledRegex::compile_static_with_sentinels("a\x01REEVAL:0\x01b", RegexFlags::default())
+            .expect("compile_static_with_sentinels should accept REEVAL sentinel");
         assert!(rx_sent.has_code_eval());
         assert!(!rx_sent.is_fast());
         let mut h = MockHook {
@@ -24152,7 +24267,7 @@ $x })b"#,
         assert!(CompiledRegex::compile(r"^\d+$", fa).expect("test assertion").find_from("123", 0).is_some());
 
         // to_perl_string preserves sentinels for qr embedding; to_perl_display_string restores (?{})
-        let rx_sent = CompiledRegex::compile_static("1 2 3\x01REEVAL:0\x01", RegexFlags::default()).expect("test assertion");
+        let rx_sent = CompiledRegex::compile_static_with_sentinels("1 2 3\x01REEVAL:0\x01", RegexFlags::default()).expect("test assertion");
         assert_eq!(rx_sent.to_perl_string(), "(?^:1 2 3\x01REEVAL:0\x01)");
         assert_eq!(rx_sent.to_perl_display_string(), "(?^:1 2 3(?{}))");
 
@@ -24178,6 +24293,7 @@ $x })b"#,
         let (work, raw) = CompiledRegex::extract_raw_code_evals(
             "abc\x01REEVAL:0\x01def(?{$run++})",
             RegexFlags::default(),
+            true,
         )
         .expect("test assertion");
         assert_eq!(work, "abc\x01REEVAL:0\x01def\x01REEVAL:1\x01");
@@ -24189,6 +24305,7 @@ $x })b"#,
         let (work2, raw2) = CompiledRegex::extract_raw_code_evals(
             "\x01REPOST:2\x01(?{1})(?(??{2})a|b)",
             RegexFlags::default(),
+            true,
         )
         .expect("test assertion");
         assert_eq!(work2, "\x01REPOST:2\x01\x01REEVAL:3\x01(?(\x01RECOND:4\x01)a|b)");
@@ -24200,10 +24317,21 @@ $x })b"#,
         let (work3, raw3) = CompiledRegex::extract_raw_code_evals(
             "abc\x01REEVAL:0\x01def",
             RegexFlags::default(),
+            true,
         )
         .expect("test assertion");
         assert_eq!(work3, "abc\x01REEVAL:0\x01def");
         assert!(raw3.is_empty());
+
+        // Untrusted strings (has_trusted_sentinels=false) byte-stuff literal \x01 so sentinels cannot be forged.
+        let (work4, raw4) = CompiledRegex::extract_raw_code_evals(
+            "abc\x01REEVAL:0\x01def(?{1})",
+            RegexFlags::default(),
+            false,
+        )
+        .expect("test assertion");
+        assert_eq!(work4, "abc\x01\x01REEVAL:0\x01\x01def\x01REEVAL:0\x01");
+        assert_eq!(raw4.len(), 1);
 
         // RegexFlags::cache_key must distinguish keep_pos (/c) and explicit /u from /d and /a.
         let f_plain = RegexFlags::from_str("g");

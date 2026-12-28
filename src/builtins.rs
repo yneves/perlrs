@@ -4186,26 +4186,66 @@ fn call_builtin_rest(
                                 if ps == "^" {
                                     fl.multiline = true;
                                 }
-                                if crate::regex_vm::has_code_eval_sentinel(&ps) {
-                                    let trusted = vm.lookup_qr_interp_info(pv) == Some(false);
-                                    let allow = trusted || vm.current_frame_re_eval_hint();
-                                    vm.charge_regex_compile_steps(&ps)?;
+                                let qr_interp = vm.lookup_qr_interp_full(pv, &ps);
+                                let allow_re_eval = vm.current_frame_re_eval_hint()
+                                    || vm.is_re_eval_trusted(None, Some(pv));
+                                let pat_tainted = vm.taint_mode > 0 && ps_tainted;
+                                if let Some((untrusted, compile_pat)) = qr_interp {
+                                    if untrusted {
+                                        if let Err(msg) = vm.check_dyn_re_eval_allowed_with_flags(
+                                            &ps,
+                                            fl,
+                                            pat_tainted,
+                                            allow_re_eval,
+                                        ) {
+                                            return Err(vm.err_at(&msg));
+                                        }
+                                    }
+                                    let allow = !untrusted || allow_re_eval;
+                                    vm.charge_regex_compile_steps(&compile_pat)?;
                                     let rx = std::rc::Rc::new(
-                                        crate::regex_engine::CompiledRegex::compile_with_eval(&ps, fl, allow)?,
+                                        crate::regex_engine::CompiledRegex::compile_with_eval_opts(
+                                            &compile_pat,
+                                            fl,
+                                            allow,
+                                            true,
+                                        )?,
                                     );
                                     vm.exec_split_with_eval_cold(None, Some(pv), &rx, &text, limit)?.len()
                                 } else {
-                                    let rx = vm.get_or_compile_regex_cached(&ps, fl)?;
-                                    let mut mctx = vm.make_match_context();
-                                    let c = split_regex_count(vm, &rx, &text, limit, &mut mctx)?;
-                                    if let Some(err) = mctx.oom_error.take() {
-                                        return Err(err);
+                                    let has_raw_eval = match vm.check_dyn_re_eval_allowed_with_flags(
+                                        &ps,
+                                        fl,
+                                        pat_tainted,
+                                        allow_re_eval,
+                                    ) {
+                                        Ok(b) => b,
+                                        Err(msg) => return Err(vm.err_at(&msg)),
+                                    };
+                                    if has_raw_eval {
+                                        vm.charge_regex_compile_steps(&ps)?;
+                                        let rx = std::rc::Rc::new(
+                                            crate::regex_engine::CompiledRegex::compile_with_eval_opts(
+                                                &ps,
+                                                fl,
+                                                true,
+                                                false,
+                                            )?,
+                                        );
+                                        vm.exec_split_with_eval_cold(None, Some(pv), &rx, &text, limit)?.len()
+                                    } else {
+                                        let rx = vm.get_or_compile_regex_cached(&ps, fl)?;
+                                        let mut mctx = vm.make_match_context();
+                                        let c = split_regex_count(vm, &rx, &text, limit, &mut mctx)?;
+                                        if let Some(err) = mctx.oom_error.take() {
+                                            return Err(err);
+                                        }
+                                        if mctx.fallback_bytes_added != 0 {
+                                            vm.sync_lazy_regex_budget()?;
+                                        }
+                                        vm.charge_mctx_steps(mctx.budget.steps_used)?;
+                                        c
                                     }
-                                    if mctx.fallback_bytes_added != 0 {
-                                        vm.sync_lazy_regex_budget()?;
-                                    }
-                                    vm.charge_mctx_steps(mctx.budget.steps_used)?;
-                                    c
                                 }
                             }
                         }
@@ -4395,34 +4435,74 @@ fn call_builtin_rest(
                             if ps == "^" {
                                 fl.multiline = true;
                             }
-                            if crate::regex_vm::has_code_eval_sentinel(&ps) {
-                                let trusted = vm.lookup_qr_interp_info(pv) == Some(false);
-                                let allow = trusted || vm.current_frame_re_eval_hint();
-                                vm.charge_regex_compile_steps(&ps)?;
+                            let qr_interp = vm.lookup_qr_interp_full(pv, &ps);
+                            let allow_re_eval = vm.current_frame_re_eval_hint()
+                                || vm.is_re_eval_trusted(None, Some(pv));
+                            let pat_tainted = vm.taint_mode > 0 && ps_tainted;
+                            if let Some((untrusted, compile_pat)) = qr_interp {
+                                if untrusted {
+                                    if let Err(msg) = vm.check_dyn_re_eval_allowed_with_flags(
+                                        &ps,
+                                        fl,
+                                        pat_tainted,
+                                        allow_re_eval,
+                                    ) {
+                                        return Err(vm.err_at(&msg));
+                                    }
+                                }
+                                let allow = !untrusted || allow_re_eval;
+                                vm.charge_regex_compile_steps(&compile_pat)?;
                                 let rx = std::rc::Rc::new(
-                                    crate::regex_engine::CompiledRegex::compile_with_eval(&ps, fl, allow)?,
+                                    crate::regex_engine::CompiledRegex::compile_with_eval_opts(
+                                        &compile_pat,
+                                        fl,
+                                        allow,
+                                        true,
+                                    )?,
                                 );
                                 SplitOut::Owned(vm.exec_split_with_eval_cold(None, Some(pv), &rx, &text, limit)?)
                             } else {
-                                let rx = vm.get_or_compile_regex_cached(&ps, fl)?;
-                                let mut mctx = vm.make_match_context();
-                                let out = split_regex_spans(
-                                    vm,
-                                    &rx,
-                                    &text,
-                                    limit,
-                                    &mut mctx,
-                                    split_max_parts,
-                                    split_max_str_bytes,
-                                )?;
-                                if let Some(err) = mctx.oom_error.take() {
-                                    return Err(err);
+                                let has_raw_eval = match vm.check_dyn_re_eval_allowed_with_flags(
+                                    &ps,
+                                    fl,
+                                    pat_tainted,
+                                    allow_re_eval,
+                                ) {
+                                    Ok(b) => b,
+                                    Err(msg) => return Err(vm.err_at(&msg)),
+                                };
+                                if has_raw_eval {
+                                    vm.charge_regex_compile_steps(&ps)?;
+                                    let rx = std::rc::Rc::new(
+                                        crate::regex_engine::CompiledRegex::compile_with_eval_opts(
+                                            &ps,
+                                            fl,
+                                            true,
+                                            false,
+                                        )?,
+                                    );
+                                    SplitOut::Owned(vm.exec_split_with_eval_cold(None, Some(pv), &rx, &text, limit)?)
+                                } else {
+                                    let rx = vm.get_or_compile_regex_cached(&ps, fl)?;
+                                    let mut mctx = vm.make_match_context();
+                                    let out = split_regex_spans(
+                                        vm,
+                                        &rx,
+                                        &text,
+                                        limit,
+                                        &mut mctx,
+                                        split_max_parts,
+                                        split_max_str_bytes,
+                                    )?;
+                                    if let Some(err) = mctx.oom_error.take() {
+                                        return Err(err);
+                                    }
+                                    if mctx.fallback_bytes_added != 0 {
+                                        vm.sync_lazy_regex_budget()?;
+                                    }
+                                    vm.charge_mctx_steps(mctx.budget.steps_used)?;
+                                    SplitOut::Spans(out)
                                 }
-                                if mctx.fallback_bytes_added != 0 {
-                                    vm.sync_lazy_regex_budget()?;
-                                }
-                                vm.charge_mctx_steps(mctx.budget.steps_used)?;
-                                SplitOut::Spans(out)
                             }
                         }
                     }

@@ -10975,6 +10975,23 @@ impl<'a> Parser<'a> {
 
     #[cold]
     #[inline(never)]
+    fn escape_re_sentinel_bytes(s: &str) -> std::borrow::Cow<'_, str> {
+        if !s.as_bytes().contains(&0x01) {
+            return std::borrow::Cow::Borrowed(s);
+        }
+        let mut out = String::with_capacity(s.len() + 4);
+        for ch in s.chars() {
+            if ch == '\x01' {
+                out.push_str("\x01\x01");
+            } else {
+                out.push(ch);
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
+    #[cold]
+    #[inline(never)]
     fn extract_and_parse_re_code_blocks(
         &self,
         pattern: &str,
@@ -11029,7 +11046,7 @@ impl<'a> Parser<'a> {
             if sp.kind == crate::lexer::ReCodeBlockKind::CondPost {
                 // Perl 5.34.1 rejects (?(??{...})) as "Unknown switch condition (?(...))".
                 // Leave it verbatim so regex_engine emits the exact diagnostic.
-                new_pattern.push_str(&pattern[cursor..sp.end]);
+                new_pattern.push_str(&Self::escape_re_sentinel_bytes(&pattern[cursor..sp.end]));
                 cursor = sp.end;
                 continue;
             }
@@ -11051,7 +11068,7 @@ impl<'a> Parser<'a> {
                 raw_code: display_code,
                 from_literal: true,
             });
-            new_pattern.push_str(&pattern[cursor..sp.start]);
+            new_pattern.push_str(&Self::escape_re_sentinel_bytes(&pattern[cursor..sp.start]));
             if is_cond {
                 new_pattern.push('(');
             }
@@ -11065,7 +11082,7 @@ impl<'a> Parser<'a> {
             }
             cursor = sp.end;
         }
-        new_pattern.push_str(&pattern[cursor..]);
+        new_pattern.push_str(&Self::escape_re_sentinel_bytes(&pattern[cursor..]));
         Ok((new_pattern, code_blocks))
     }
 
@@ -11140,6 +11157,11 @@ impl<'a> Parser<'a> {
         while let Some(start) = rest.find('\x01') {
             out.push_str(&rest[..start]);
             let after = &rest[start + 1..];
+            if let Some(after_esc) = after.strip_prefix('\x01') {
+                out.push('\x01');
+                rest = after_esc;
+                continue;
+            }
             let Some(end) = after.find('\x01') else { out.push('\x01'); rest = after; break; };
             let tag = &after[..end];
             if let Some(cb) = tag

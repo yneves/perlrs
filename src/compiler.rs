@@ -24796,7 +24796,15 @@ impl<'a> Compiler<'a> {
             {
                 let bytes_pkg = self.interner.intern("bytes");
                 let sym = self.interner.intern(name);
-                self.compile_list_args(args, line)?;
+                if name == "substr" && !args.is_empty() {
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.emit_lvalue_cell_arg(&args[0], line)?;
+                    for a in &args[1..] {
+                        self.compile_list_expr(a)?;
+                    }
+                } else {
+                    self.compile_list_args(args, line)?;
+                }
                 self.cur().sub.emit(
                     Op::CallNamed {
                         dst,
@@ -25982,6 +25990,7 @@ impl<'a> Compiler<'a> {
                     | "Encode::_utf8_off"
                     | "_utf8_on"
                     | "_utf8_off"
+                    | "bytes::substr"
             ) && !args.is_empty()
             {
                 self.cur().sub.emit(Op::ClearList, line);
@@ -29353,6 +29362,7 @@ fn scan_expr_for_closures(
                             | "Encode::_utf8_off"
                             | "_utf8_on"
                             | "_utf8_off"
+                            | "bytes::substr"
                             | "weaken"
                             | "Scalar::Util::weaken"
                             | "unweaken"
