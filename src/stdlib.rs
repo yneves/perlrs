@@ -338,13 +338,27 @@ fn load_module_inner(
         if do_import {
             let mod_pkg = vm.interner.intern(mod_name);
             let unimp_sym = vm.interner.intern("unimport");
-            if let Some(cv) = vm.find_sub_in_pkg(mod_pkg, unimp_sym) {
+            if let Some((cv, _owner)) = resolve_module_hook_method(vm, mod_pkg, unimp_sym) {
                 if is_default_core_pragma_fn(vm, mod_name, true, cv) {
                     let raw_args = args.as_deref().unwrap_or(&[]);
-                    apply_core_pragma_op(vm, mod_name, true, raw_args)?;
+                    let r = apply_core_pragma_op(vm, mod_name, true, raw_args);
+                    if let Some(extra) = args {
+                        for v in extra {
+                            vm.heap.release(v);
+                        }
+                    }
+                    r?;
                 } else {
                     call_module_hook_method(vm, mod_name, cv, args)?;
                 }
+            } else if let Some(extra) = args {
+                for v in extra {
+                    vm.heap.release(v);
+                }
+            }
+        } else if let Some(extra) = args {
+            for v in extra {
+                vm.heap.release(v);
             }
         }
         return Ok(());
@@ -368,7 +382,7 @@ fn load_module_inner(
         }
         if do_import {
             let pkg = vm.interner.intern("overload");
-            if let Some(cv) = vm.find_sub_in_pkg(pkg, SymId::IMPORT) {
+            if let Some((cv, _owner)) = resolve_module_hook_method(vm, pkg, SymId::IMPORT) {
                 if is_native_sub_fn(vm, cv, overload_import) {
                     if let Some(import_args) = args {
                         let mut i = 0;
@@ -384,6 +398,14 @@ fn load_module_inner(
                 } else {
                     call_module_hook_method(vm, mod_name, cv, args)?;
                 }
+            } else if let Some(extra) = args {
+                for v in extra {
+                    vm.heap.release(v);
+                }
+            }
+        } else if let Some(extra) = args {
+            for v in extra {
+                vm.heap.release(v);
             }
         }
         return Ok(());
@@ -395,13 +417,27 @@ fn load_module_inner(
         ensure_core_pragma_registered(vm, mod_name)?;
         if do_import {
             let mod_pkg = vm.interner.intern(mod_name);
-            if let Some(cv) = vm.find_sub_in_pkg(mod_pkg, SymId::IMPORT) {
+            if let Some((cv, _owner)) = resolve_module_hook_method(vm, mod_pkg, SymId::IMPORT) {
                 if is_default_core_pragma_fn(vm, mod_name, false, cv) {
                     let raw_args = args.as_deref().unwrap_or(&[]);
-                    apply_core_pragma_op(vm, mod_name, false, raw_args)?;
+                    let r = apply_core_pragma_op(vm, mod_name, false, raw_args);
+                    if let Some(extra) = args {
+                        for v in extra {
+                            vm.heap.release(v);
+                        }
+                    }
+                    r?;
                 } else {
                     call_module_hook_method(vm, mod_name, cv, args)?;
                 }
+            } else if let Some(extra) = args {
+                for v in extra {
+                    vm.heap.release(v);
+                }
+            }
+        } else if let Some(extra) = args {
+            for v in extra {
+                vm.heap.release(v);
             }
         }
         return Ok(());
@@ -440,48 +476,6 @@ fn load_module_slow(
     caller_pkg: SymId,
     do_import: bool,
 ) -> VmResult<()> {
-    if negated {
-        if mod_name == "mro" {
-            vm.mro_c3_pkgs.remove(&caller_pkg);
-            vm.bump_isa_epoch();
-        }
-        let inc_key = format!("{}.pm", mod_name.replace("::", "/"));
-        if !vm.has_inc_checked(&inc_key)? {
-            if register_native_module(vm, mod_name) {
-                let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
-                let set_res = vm.set_inc_checked(&inc_key, val);
-                vm.heap.release(val);
-                set_res?;
-            } else {
-                let _ = register_builtin_pragma_module(vm, mod_name, &inc_key)?;
-            }
-        }
-        if do_import {
-            let mod_pkg = vm.interner.intern(mod_name);
-            let unimp_sym = vm.interner.intern("unimport");
-            if let Some(mval) = vm.find_sub_in_pkg(mod_pkg, unimp_sym) {
-                let mut call_args = Vec::new();
-                call_args.push(vm.heap.alloc_str(mod_name.to_owned()));
-                if let Some(extra) = args {
-                    for a in extra {
-                        vm.heap.retain(a);
-                        call_args.push(a);
-                    }
-                }
-                let saved_list = std::mem::take(&mut vm.list_buf);
-                let saved_lw = vm.list_written;
-                let res = vm.call_value(mval, call_args, Context::Void);
-                for v in vm.list_buf.drain(..) {
-                    vm.heap.release(v);
-                }
-                vm.list_buf = saved_list;
-                vm.list_written = saved_lw;
-                let r = res?;
-                vm.heap.release(r);
-            }
-        }
-        return Ok(());
-    }
     let inc_key = format!("{}.pm", mod_name.replace("::", "/"));
     let already_loaded = vm.has_inc_checked(&inc_key)?;
 
@@ -595,33 +589,18 @@ fn load_module_slow(
             }
             if !tried_native {
                 tried_native = true;
-                let inc_write_check = if let Some(hid) = vm.get_global_hash_opt(SymId::MAIN, SymId::INC) {
-                    if vm.is_named_capture_hash(hid) {
-                        Err(vm.err_at("Modification of a read-only value attempted"))
-                    } else {
-                        vm.check_hash_write_allowed(hid, &inc_key)
+                match try_load_native_module(vm, mod_name, &inc_key) {
+                    Ok(true) => {
+                        loaded = true;
+                        break;
                     }
-                } else {
-                    Ok(())
-                };
-                if let Err(e) = inc_write_check {
-                    for &v in &inc_entries {
-                        vm.heap.release(v);
-                    }
-                    return Err(e);
-                }
-                if register_native_module(vm, mod_name) {
-                    let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
-                    let set_res = vm.set_inc_checked(&inc_key, val);
-                    vm.heap.release(val);
-                    if let Err(e) = set_res {
+                    Ok(false) => {}
+                    Err(e) => {
                         for &v in &inc_entries {
                             vm.heap.release(v);
                         }
                         return Err(e);
                     }
-                    loaded = true;
-                    break;
                 }
                 match register_builtin_pragma_module(vm, mod_name, &inc_key) {
                     Ok(true) => {
@@ -706,11 +685,7 @@ fn load_module_slow(
                 vm.heap.release(v);
             }
             if !tried_native && inc_entries.is_empty() {
-                if register_native_module(vm, mod_name) {
-                    let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
-                    let set_res = vm.set_inc_checked(&inc_key, val);
-                    vm.heap.release(val);
-                    set_res?;
+                if try_load_native_module(vm, mod_name, &inc_key)? {
                     loaded = true;
                 }
             }
@@ -736,24 +711,48 @@ fn load_module_slow(
     }
 
     if !do_import {
+        if let Some(extra) = args {
+            for v in extra {
+                vm.heap.release(v);
+            }
+        }
         return Ok(());
+    }
+
+    let mod_sym = vm.interner.intern(mod_name);
+    if negated {
+        let unimp_sym = vm.interner.intern("unimport");
+        if let Some((mval, _owner)) = resolve_module_hook_method(vm, mod_sym, unimp_sym) {
+            call_module_hook_method(vm, mod_name, mval, args)?;
+        } else if let Some(extra) = args {
+            for v in extra {
+                vm.heap.release(v);
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some((cv, owner)) = resolve_module_hook_method(vm, mod_sym, SymId::IMPORT) {
+        let is_builtin_special = owner == mod_sym
+            && match mod_name {
+                "constant" => is_native_sub_fn(vm, cv, constant_import),
+                "base" | "parent" => is_native_sub_fn(vm, cv, base_or_parent_import),
+                "Test::More" => is_native_sub_fn(vm, cv, exporter_import),
+                "mro" => is_native_sub_fn(vm, cv, mro_import),
+                "lib" => is_native_sub_fn(vm, cv, lib_import),
+                "if" => is_native_sub_fn(vm, cv, if_import),
+                "subs" => is_native_sub_fn(vm, cv, subs_import),
+                "fields" => is_native_sub_fn(vm, cv, fields_import),
+                _ => false,
+            };
+        if !is_builtin_special {
+            call_module_hook_method(vm, mod_name, cv, args)?;
+            return Ok(());
+        }
     }
 
     // Special compile-time pragmas that take args
     if let Some(import_args) = args {
-        if matches!(mod_name, "lib" | "if" | "constant" | "subs" | "fields" | "mro") {
-            let mod_sym = vm.interner.intern(mod_name);
-            if let Some(cv) = vm.find_sub_in_pkg(mod_sym, SymId::IMPORT) {
-                let is_builtin_native = match mod_name {
-                    "constant" => is_native_sub_fn(vm, cv, constant_import),
-                    _ => false,
-                };
-                if !is_builtin_native {
-                    call_module_hook_method(vm, mod_name, cv, Some(import_args))?;
-                    return Ok(());
-                }
-            }
-        }
         match mod_name {
             "lib" => {
                 let inc_id = vm.get_global_array(SymId::MAIN, SymId::INC);
@@ -790,16 +789,6 @@ fn load_module_slow(
                 return Ok(());
             }
             "base" | "parent" => {
-                let mod_sym = vm.interner.intern(mod_name);
-                if vm.find_sub_in_pkg(mod_sym, SymId::IMPORT).is_none() {
-                    register_native(vm, mod_sym, "import", base_or_parent_import, false);
-                }
-                if let Some(cv) = vm.find_sub_in_pkg(mod_sym, SymId::IMPORT) {
-                    if !is_native_sub_fn(vm, cv, base_or_parent_import) {
-                        call_module_hook_method(vm, mod_name, cv, Some(import_args))?;
-                        return Ok(());
-                    }
-                }
                 apply_base_or_parent(vm, mod_name == "base", caller_pkg, &import_args)?;
                 return Ok(());
             }
@@ -820,7 +809,6 @@ fn load_module_slow(
                 return Ok(());
             }
             "Test::More" => {
-                let mod_sym = vm.interner.intern(mod_name);
                 export_symbols(vm, mod_sym, caller_pkg, &[])?;
                 if !import_args.is_empty() {
                     let _ = tm_plan(vm, import_args, Context::Void);
@@ -908,37 +896,37 @@ fn load_module_slow(
                 return Ok(());
             }
             "PerlIO::scalar" | "sigtrap" | "encoding" | "PerlIO" | "bignum" => {
+                for v in import_args {
+                    vm.heap.release(v);
+                }
                 return Ok(());
             }
             _ => {
-                // Call `Mod->import(@import_args)` if defined
-                let mod_sym = vm.interner.intern(mod_name);
-                if vm.find_sub_in_pkg(mod_sym, SymId::IMPORT).is_some() {
-                    let mut call_args = Vec::with_capacity(import_args.len() + 1);
-                    let mod_val = vm.heap.alloc_str(mod_name.to_owned());
-                    call_args.push(mod_val);
-                    call_args.extend(import_args);
-                    let rv = vm.call_named_sub(mod_sym, SymId::IMPORT, call_args, Context::Void)?;
-                    vm.heap.release(rv);
-                } else if mod_name == "Exporter" {
-                    // Nothing on bare use Exporter
-                } else {
+                if mod_name != "Exporter" {
                     // Auto-export `@EXPORT` / requested `@EXPORT_OK` for native & pure-Perl modules!
                     export_symbols(vm, mod_sym, caller_pkg, &import_args)?;
                 }
                 return Ok(());
             }
         }
-    } else {
-        // Bare `use Mod;` -> call `import` or default `@EXPORT`
-        let mod_sym = vm.interner.intern(mod_name);
-        if vm.find_sub_in_pkg(mod_sym, SymId::IMPORT).is_some() {
-            let mod_val = vm.heap.alloc_str(mod_name.to_owned());
-            let rv = vm.call_named_sub(mod_sym, SymId::IMPORT, vec![mod_val], Context::Void)?;
-            vm.heap.release(rv);
-        } else {
-            export_symbols(vm, mod_sym, caller_pkg, &[])?;
-        }
+    } else if !matches!(
+        mod_name,
+        "Exporter"
+            | "lib"
+            | "base"
+            | "parent"
+            | "if"
+            | "constant"
+            | "mro"
+            | "fields"
+            | "subs"
+            | "PerlIO::scalar"
+            | "sigtrap"
+            | "encoding"
+            | "PerlIO"
+            | "bignum"
+    ) {
+        export_symbols(vm, mod_sym, caller_pkg, &[])?;
     }
 
     Ok(())
@@ -1190,23 +1178,44 @@ fn is_default_core_pragma_fn(vm: &Vm, mod_name: &str, negated: bool, cv: Value) 
 
 #[cold]
 #[inline(never)]
+fn resolve_module_hook_method(
+    vm: &mut Vm,
+    mod_pkg: SymId,
+    method_sym: SymId,
+) -> Option<(Value, SymId)> {
+    let mro = vm.linear_isa(mod_pkg);
+    for cls in mro {
+        if let Some(cv) = vm.find_sub_in_pkg(cls, method_sym) {
+            if cls == SymId::UNIVERSAL
+                && mod_pkg != SymId::UNIVERSAL
+                && is_native_sub_fn(vm, cv, universal_import)
+            {
+                continue;
+            }
+            return Some((cv, cls));
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
 fn call_module_hook_method(
     vm: &mut Vm,
     mod_name: &str,
     cv: Value,
     args: Option<Vec<Value>>,
 ) -> VmResult<()> {
-    let mut call_args = Vec::new();
+    let mut call_args = Vec::with_capacity(args.as_ref().map_or(1, |a| a.len() + 1));
     call_args.push(vm.heap.alloc_str(mod_name.to_owned()));
     if let Some(extra) = args {
-        for a in extra {
-            vm.heap.retain(a);
-            call_args.push(a);
-        }
+        call_args.extend(extra);
     }
     let saved_list = std::mem::take(&mut vm.list_buf);
     let saved_lw = vm.list_written;
+    vm.heap.retain(cv);
     let res = vm.call_value(cv, call_args, Context::Void);
+    vm.heap.release(cv);
     for v in vm.list_buf.drain(..) {
         vm.heap.release(v);
     }
@@ -1297,6 +1306,24 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             let pkg = vm.interner.intern("constant");
             register_native_if_absent(vm, pkg, "import", constant_import, false);
         }
+        "lib" => {
+            let pkg = vm.interner.intern("lib");
+            register_native_if_absent(vm, pkg, "import", lib_import, false);
+            register_native_if_absent(vm, pkg, "unimport", lib_unimport, false);
+        }
+        "if" => {
+            let pkg = vm.interner.intern("if");
+            register_native_if_absent(vm, pkg, "import", if_import, false);
+            register_native_if_absent(vm, pkg, "unimport", if_unimport, false);
+        }
+        "subs" => {
+            let pkg = vm.interner.intern("subs");
+            register_native_if_absent(vm, pkg, "import", subs_import, false);
+        }
+        "fields" => {
+            let pkg = vm.interner.intern("fields");
+            register_native_if_absent(vm, pkg, "import", fields_import, false);
+        }
         "charnames" => {
             let pkg = vm.interner.intern("charnames");
             register_native_if_absent(vm, pkg, "import", charnames_import, false);
@@ -1321,7 +1348,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             let pkg = vm.interner.intern("attributes");
             register_native(vm, pkg, "get", attributes_get, false);
             register_native(vm, pkg, "reftype", su_reftype, false);
-            register_native(vm, pkg, "import", attributes_import, false);
+            register_native_if_absent(vm, pkg, "import", attributes_import, false);
             register_native(vm, pkg, "bootstrap", warnings_noop, false);
             let ok_id = vm.get_global_array(pkg, SymId::EXPORT_OK);
             for nm in ["get", "reftype"] {
@@ -2574,18 +2601,88 @@ fn read_inc_hook_source(vm: &mut Vm, ret_items: &[Value], _inc_key: &str) -> VmR
     Ok(out)
 }
 
+fn is_native_module(name: &str) -> bool {
+    matches!(
+        name,
+        "Exporter"
+            | "warnings"
+            | "mro"
+            | "bytes"
+            | "Symbol"
+            | "UNIVERSAL"
+            | "utf8"
+            | "B"
+            | "Filter::Util::Call"
+            | "re"
+            | "Hash::Util"
+            | "Text::ParseWords"
+            | "IO::Handle"
+            | "IO::File"
+            | "FileHandle"
+            | "Tie::Hash::NamedCapture"
+            | "Scalar::Util"
+            | "List::Util"
+            | "Time::HiRes"
+            | "Fcntl"
+            | "Socket"
+            | "IO::Socket::INET"
+            | "IO::Socket::UNIX"
+            | "POSIX"
+            | "JSON"
+            | "JSON::PP"
+            | "JSON::XS"
+            | "Carp"
+            | "open"
+            | "Devel::Peek"
+            | "File::Temp"
+            | "File::Basename"
+            | "File::Spec"
+            | "File::Spec::Functions"
+            | "File::Path"
+            | "Cwd"
+            | "Data::Dumper"
+            | "File::Copy"
+            | "deprecate"
+            | "IPC::SysV"
+            | "Config"
+            | "Config_heavy.pl"
+            | "Test::More"
+            | "Unicode::UCD"
+            | "Encode"
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn try_load_native_module(vm: &mut Vm, mod_name: &str, inc_key: &str) -> VmResult<bool> {
+    if !is_native_module(mod_name) {
+        return Ok(false);
+    }
+    let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
+    let set_res = vm.set_inc_checked(inc_key, val);
+    vm.heap.release(val);
+    set_res?;
+    let registered = register_native_module(vm, mod_name);
+    debug_assert!(
+        registered,
+        "is_native_module out of sync with register_native_module for {}",
+        mod_name
+    );
+    Ok(registered)
+}
+
 #[cold]
 #[inline(never)]
 fn register_native_module(vm: &mut Vm, name: &str) -> bool {
     let pkg = vm.interner.intern(name);
     let matched = match name {
         "Exporter" => {
-            register_native(vm, pkg, "import", exporter_import, false);
+            register_native_if_absent(vm, pkg, "import", exporter_import, false);
             true
         }
         "warnings" => {
-            register_native(vm, pkg, "import", warnings_import, false);
-            register_native(vm, pkg, "unimport", warnings_unimport, false);
+            register_native_if_absent(vm, pkg, "import", warnings_import, false);
+            register_native_if_absent(vm, pkg, "unimport", warnings_unimport, false);
             register_native(vm, pkg, "enabled", warnings_enabled, false);
             register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
             register_native(vm, pkg, "warn", warnings_warn, false);
@@ -2593,7 +2690,7 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             true
         }
         "mro" => {
-            register_native(vm, pkg, "import", mro_import, false);
+            register_native_if_absent(vm, pkg, "import", mro_import, false);
             register_native(vm, pkg, "get_linear_isa", mro_get_linear_isa, false);
             register_native(vm, pkg, "set_mro", mro_set_mro, false);
             register_native(vm, pkg, "get_mro", mro_get_mro, false);
@@ -2605,8 +2702,8 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             true
         }
         "bytes" => {
-            register_native(vm, pkg, "import", bytes_import, false);
-            register_native(vm, pkg, "unimport", bytes_unimport, false);
+            register_native_if_absent(vm, pkg, "import", bytes_import, false);
+            register_native_if_absent(vm, pkg, "unimport", bytes_unimport, false);
             register_native(vm, pkg, "length", bytes_length, false);
             register_native(vm, pkg, "substr", bytes_substr, false);
             register_native(vm, pkg, "chr", bytes_chr, false);
@@ -2631,17 +2728,17 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
                 "<Symbol.pm>",
                 SymId::MAIN,
             );
-            register_native(vm, pkg, "import", exporter_import, false);
+            register_native_if_absent(vm, pkg, "import", exporter_import, false);
             true
         }
         "UNIVERSAL" => {
-            register_native(vm, pkg, "import", universal_import, false);
+            register_native_if_absent(vm, pkg, "import", universal_import, false);
             register_native(vm, pkg, "VERSION", universal_version, false);
             true
         }
         "utf8" => {
-            register_native(vm, pkg, "import", utf8_import, false);
-            register_native(vm, pkg, "unimport", utf8_unimport, false);
+            register_native_if_absent(vm, pkg, "import", utf8_import, false);
+            register_native_if_absent(vm, pkg, "unimport", utf8_unimport, false);
             register_native(vm, pkg, "native_to_unicode", utf8_identity, false);
             register_native(vm, pkg, "unicode_to_native", utf8_identity, false);
             register_native(vm, pkg, "is_utf8", utf8_true, false);
@@ -2675,13 +2772,13 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "filter_del", filter_util_del, true);
             register_native(vm, pkg, "filter_read", filter_util_read, true);
             register_native(vm, pkg, "filter_read_exact", filter_util_read_exact, true);
-            register_native(vm, pkg, "import", exporter_import, false);
+            register_native_if_absent(vm, pkg, "import", exporter_import, false);
             true
         }
         "re" => {
             vm.re_loaded = true;
-            register_native(vm, pkg, "import", re_import, false);
-            register_native(vm, pkg, "unimport", re_unimport, false);
+            register_native_if_absent(vm, pkg, "import", re_import, false);
+            register_native_if_absent(vm, pkg, "unimport", re_unimport, false);
             let is_re_sym = vm.interner.intern("is_regexp");
             if vm.find_sub_in_pkg(pkg, is_re_sym).is_none() {
                 register_native(vm, pkg, "is_regexp", re_is_regexp, false);
@@ -2702,7 +2799,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             true
         }
         "Hash::Util" => {
-            register_native(vm, pkg, "import", exporter_import, false);
+            register_native_if_absent(vm, pkg, "import", exporter_import, false);
             register_native(vm, pkg, "_bucket_ratio", hash_util_bucket_ratio, false);
             register_native(vm, pkg, "_num_buckets", hash_util_num_buckets, false);
             register_native(vm, pkg, "_used_buckets", hash_util_used_buckets, false);
@@ -3342,8 +3439,8 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             true
         }
         "open" => {
-            register_native(vm, pkg, "import", pragma_open_import, false);
-            register_native(vm, pkg, "unimport", pragma_open_unimport, false);
+            register_native_if_absent(vm, pkg, "import", pragma_open_import, false);
+            register_native_if_absent(vm, pkg, "unimport", pragma_open_unimport, false);
             true
         }
         "Devel::Peek" => {
@@ -3665,7 +3762,7 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
                     m.insert("d_procselfexe".to_owned(), val);
                 }
             }
-            register_native(vm, pkg, "import", config_import, false);
+            register_native_if_absent(vm, pkg, "import", config_import, false);
             register_native(vm, pkg, "non_bincompat_options", config_non_bincompat, false);
             true
         }
@@ -7018,6 +7115,281 @@ fn experimental_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
         vm.heap.release(v);
     }
     wres?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn lib_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let import_args = args.get(1..).unwrap_or(&[]);
+    if import_args.is_empty() {
+        return Ok(Value::ONE);
+    }
+    let inc_id = vm.get_global_array(SymId::MAIN, SymId::INC);
+    if let Some(tie_obj) = vm.tied_arrays.get_live(inc_id, &vm.heap) {
+        if let Some(rv) = call_tied_inc_method(vm, tie_obj, "UNSHIFT", import_args)? {
+            vm.heap.release(rv);
+        }
+        return Ok(Value::ONE);
+    }
+    if vm.is_readonly(inc_id)
+        || vm.is_readonly_match_array(inc_id)
+        || shared_is_readonly(vm, inc_id)
+    {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
+    let added = import_args.len();
+    for &a in import_args.iter().rev() {
+        vm.heap.retain(a);
+        if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(inc_id) {
+            arr.insert(0, a);
+        }
+    }
+    if added > 0 {
+        if !vm.elem_ref_cells.is_empty() {
+            vm.splice_array_elem_refs(inc_id, 0, &[], added);
+        }
+        if !vm.readonly_array_elems.is_empty() {
+            vm.shift_readonly_array_elems_right(inc_id, 0, added);
+        }
+    }
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn lib_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let remove_args = args.get(1..).unwrap_or(&[]);
+    if remove_args.is_empty() {
+        return Ok(Value::ONE);
+    }
+    let mut to_remove: HashSet<String> = HashSet::with_capacity(remove_args.len());
+    for &a in remove_args {
+        to_remove.insert(a.to_perl_string(&vm.heap, &vm.interner).into_owned());
+    }
+    let inc_id = vm.get_global_array(SymId::MAIN, SymId::INC);
+    if let Some(tie_obj) = vm.tied_arrays.get_live(inc_id, &vm.heap) {
+        let cur = read_inc_array(vm)?;
+        let mut kept: Vec<Value> = Vec::with_capacity(cur.len());
+        for v in cur {
+            let s = v.to_perl_string(&vm.heap, &vm.interner);
+            if !v.is_defined(&vm.heap) || !to_remove.contains(s.as_ref()) {
+                kept.push(v);
+            } else {
+                vm.heap.release(v);
+            }
+        }
+        let ss_res = call_tied_inc_method(
+            vm,
+            tie_obj,
+            "STORESIZE",
+            &[Value::from_i48_unchecked(kept.len() as i64)],
+        );
+        if let Err(e) = ss_res {
+            for v in kept {
+                vm.heap.release(v);
+            }
+            return Err(e);
+        }
+        if let Ok(Some(rv)) = ss_res {
+            vm.heap.release(rv);
+        }
+        for (idx, v) in kept.into_iter().enumerate() {
+            let st_res = call_tied_inc_method(
+                vm,
+                tie_obj,
+                "STORE",
+                &[Value::from_i48_unchecked(idx as i64), v],
+            );
+            vm.heap.release(v);
+            if let Some(rv) = st_res? {
+                vm.heap.release(rv);
+            }
+        }
+        return Ok(Value::ONE);
+    }
+    if vm.is_readonly(inc_id)
+        || vm.is_readonly_match_array(inc_id)
+        || shared_is_readonly(vm, inc_id)
+    {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
+    let removed_vals: Vec<Value> = if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(inc_id) {
+        let mut kept = Vec::with_capacity(arr.len());
+        let mut rem = Vec::new();
+        for v in arr.drain(..) {
+            let is_match = if let Some((b, l)) = v.as_small_str() {
+                std::str::from_utf8(&b[..l]).is_ok_and(|s| to_remove.contains(s))
+            } else {
+                false
+            };
+            if is_match {
+                rem.push(v);
+            } else {
+                kept.push(v);
+            }
+        }
+        *arr = kept;
+        rem
+    } else {
+        Vec::new()
+    };
+    for v in removed_vals {
+        vm.heap.release(v);
+    }
+    // Also remove heap-string matches (need immutable heap borrow for to_perl_string)
+    let mut keep_mask: Vec<bool> = Vec::new();
+    if let Some(HeapObj::Array(arr)) = vm.heap.get(inc_id) {
+        keep_mask.reserve(arr.len());
+        for &v in arr {
+            let s = v.to_perl_string(&vm.heap, &vm.interner);
+            keep_mask.push(!to_remove.contains(s.as_ref()));
+        }
+    }
+    if keep_mask.iter().any(|&k| !k) {
+        let mut dropped = Vec::new();
+        if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(inc_id) {
+            let mut kept = Vec::with_capacity(arr.len());
+            for (v, k) in arr.drain(..).zip(keep_mask) {
+                if k {
+                    kept.push(v);
+                } else {
+                    dropped.push(v);
+                }
+            }
+            *arr = kept;
+        }
+        for v in dropped {
+            vm.heap.release(v);
+        }
+    }
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn if_pragma_dispatch(vm: &mut Vm, args: Vec<Value>, negated: bool) -> VmResult<Value> {
+    let import_args = args.get(1..).unwrap_or(&[]);
+    if import_args.len() >= 2 && import_args[0].is_truthy(&vm.heap) {
+        let if_pkg = vm.interner.intern("if");
+        let cur_pkg = vm.current_package();
+        let caller_pkg = if cur_pkg == if_pkg {
+            vm.caller_package()
+        } else {
+            cur_pkg
+        };
+        let target = vm.require_untainted_str(import_args[1], "dependency in require")?;
+        let rest = if import_args.len() > 2 {
+            let mut out = Vec::with_capacity(import_args.len() - 2);
+            for &v in &import_args[2..] {
+                vm.heap.retain(v);
+                out.push(v);
+            }
+            Some(out)
+        } else {
+            None
+        };
+        load_module(vm, &target, negated, rest, caller_pkg)?;
+    }
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn if_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if_pragma_dispatch(vm, args, false)
+}
+
+#[cold]
+#[inline(never)]
+fn if_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if_pragma_dispatch(vm, args, true)
+}
+
+#[cold]
+#[inline(never)]
+fn subs_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let subs_pkg = vm.interner.intern("subs");
+    let cur_pkg = vm.current_package();
+    let caller_pkg = if cur_pkg == subs_pkg {
+        vm.caller_package()
+    } else {
+        cur_pkg
+    };
+    for &arg in args.iter().skip(1) {
+        let sname = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        vm.check_stash_write_allowed(caller_pkg, &sname)?;
+        let sym = vm.interner.intern(&sname);
+        vm.declare_perl_sub_stub(caller_pkg, sym);
+    }
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn fields_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let fields_pkg = vm.interner.intern("fields");
+    let cur_pkg = vm.current_package();
+    let caller_pkg = if cur_pkg == fields_pkg {
+        vm.caller_package()
+    } else {
+        cur_pkg
+    };
+    let fields_sym = vm.interner.intern("FIELDS");
+    vm.check_stash_new_glob_allowed(caller_pkg, fields_sym)?;
+    let hid = vm.get_global_hash(caller_pkg, fields_sym);
+    let mut next_idx = match vm.heap.get(hid) {
+        Some(HeapObj::Hash(m)) => m.len() as i64 + 1,
+        _ => 1,
+    };
+    for &arg in args.iter().skip(1) {
+        let fname = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if let Some(tie_obj) = vm.tied_hashes.get_live(hid, &vm.heap) {
+            let kv = vm.heap.alloc_str(fname);
+            let ex_res = call_tied_inc_method(vm, tie_obj, "EXISTS", &[kv]);
+            let already = match ex_res {
+                Ok(Some(rv)) => {
+                    let t = rv.is_truthy(&vm.heap);
+                    vm.heap.release(rv);
+                    t
+                }
+                Ok(None) => false,
+                Err(e) => {
+                    vm.heap.release(kv);
+                    return Err(e);
+                }
+            };
+            if !already {
+                if let Some(tie_obj2) = vm.tied_hashes.get_live(hid, &vm.heap) {
+                    let val = Value::from_i48_unchecked(next_idx);
+                    let st_res = call_tied_inc_method(vm, tie_obj2, "STORE", &[kv, val]);
+                    vm.heap.release(kv);
+                    if let Some(rv) = st_res? {
+                        vm.heap.release(rv);
+                    }
+                    next_idx += 1;
+                    continue;
+                }
+            }
+            vm.heap.release(kv);
+            continue;
+        }
+        let already = matches!(
+            vm.heap.get(hid),
+            Some(HeapObj::Hash(m)) if m.get_str(&fname).is_some()
+        );
+        if !already {
+            if vm.is_named_capture_hash(hid) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
+            vm.check_hash_write_allowed(hid, &fname)?;
+            let val = Value::from_i48_unchecked(next_idx);
+            if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                m.insert(fname, val);
+                next_idx += 1;
+            }
+        }
+    }
     Ok(Value::ONE)
 }
 

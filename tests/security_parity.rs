@@ -10152,3 +10152,284 @@ print "V10_R5_CORE_OK\n";
     assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "V10_R5_CORE_OK", "stderr={}", res.stderr);
 }
+
+#[test]
+fn final_closure_v11_r1_g34_to_g36_no_inc_hooks_native_inc_order_and_isa_import_hooks() {
+    // G34: `no <Module>` enforces @INC hooks, taint, missing-module errors, and does not prematurely reset mro.
+    let g34_script = r#"
+use Hash::Util qw(lock_hash);
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $exp) = @_;
+    if (($got // '<UNDEF>') ne ($exp // '<UNDEF>')) {
+        warn "FAIL $name: got=[$got] exp=[$exp]\n";
+        $fail++;
+    }
+}
+
+# (1) `no <Module>` must invoke @INC security hooks and never load blocked native/pragma/AnyDBM modules
+{
+    local @INC = (sub { die "POLICY_DENIED:$_[1]" }, @INC);
+    my $r = "";
+    for my $m (qw(POSIX JSON::PP Socket Fcntl File::Path overload strict warnings feature experimental bytes sort mro re AnyDBM_File NonExistentG34Mod)) {
+        my $f = "$m.pm"; $f =~ s{::}{/}g;
+        local $INC{$f};
+        delete $INC{$f};
+        eval "no $m; 1";
+        $r .= ($@ =~ /POLICY_DENIED/ ? "D" : "O");
+    }
+    ok_eq("g34_no_inc_hook", $r, "DDDDDDDDDDDDDDDD");
+    ok_eq("g34_no_posix_leak", defined(&POSIX::floor) ? 1 : 0, 0);
+    ok_eq("g34_no_json_leak", defined(&JSON::PP::encode_json) ? 1 : 0, 0);
+}
+
+# (2) `no NonExistentMod` must die with Can't locate
+{
+    eval "no NonExistentModG34X; 1";
+    ok_eq("g34_no_missing", $@ =~ /Can't locate/ ? "D" : "O", "D");
+}
+
+# (3) `no mro` must NOT reset package MRO from c3 to dfs on locked %INC or normal load
+{
+    package G34MroPkg;
+    use mro 'c3';
+    my $b = mro::get_mro('G34MroPkg');
+    {
+        local %INC;
+        Hash::Util::lock_hash(%INC);
+        eval "no mro; 1";
+        my $e = $@ ? "D" : "O";
+        my $a = mro::get_mro('G34MroPkg');
+        main::ok_eq("g34_no_mro_locked", "$b:$e:$a", "c3:D:c3");
+    }
+    eval "no mro; 1";
+    my $a2 = mro::get_mro('G34MroPkg');
+    main::ok_eq("g34_no_mro_normal", $a2, "c3");
+}
+
+# (4) `no if`, `no lib`, `lib->import`, `subs->import`, `fields->import` respect @INC hooks, tied @INC, and locked stashes
+{
+    require "if.pm";
+    local @INC = (sub { die "POLICY_DENIED:$_[1]" }, @INC);
+    eval q{ no if 1, "POSIX"; };
+    ok_eq("g34_no_if_hook", $@ =~ /POLICY_DENIED/ ? "D" : "O", "D");
+}
+{
+    package G34RoArr;
+    sub TIEARRAY { bless [], shift }
+    sub FETCHSIZE { 0 }
+    sub FETCH { undef }
+    sub UNSHIFT { die "RO_UNSHIFT" }
+    sub STORE { die "RO_STORE" }
+    sub STORESIZE { die "RO_STORESIZE" }
+    package main;
+    require lib;
+    local @INC;
+    tie @INC, 'G34RoArr';
+    eval { lib->import("/x") };
+    ok_eq("g34_lib_import_tied", $@ ? "D" : "O", "D");
+    eval q{ no lib "/x"; 1 };
+    ok_eq("g34_no_lib_tied", $@ ? "D" : "O", "D");
+}
+{
+    package G34LockedStash;
+    our $keep = 1;
+    package main;
+    require subs;
+    require fields;
+    Hash::Util::lock_hash(%G34LockedStash::);
+    eval { package G34LockedStash; subs->import("pwn") };
+    ok_eq("g34_subs_import_locked", $@ ? "D" : "O", "D");
+    eval { package G34LockedStash; fields->import("pwn") };
+    ok_eq("g34_fields_import_locked", $@ ? "D" : "O", "D");
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "G34_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g34_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G34_OK", "stderr={}", res.stderr);
+
+    // G35: tied %INC (STORE dies) and locked %INC (`no <Mod>`, `-T` empty `@INC`) must never leak native symbols
+    let g35_tied_script = r#"
+package G35DenyInc;
+sub TIEHASH { bless {}, shift }
+sub EXISTS  { 0 }
+sub FETCH   { undef }
+sub STORE   { die "TIED_INC_DENIED" }
+sub DELETE  { die "TIED_INC_DENIED" }
+package main;
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $exp) = @_;
+    if (($got // '<UNDEF>') ne ($exp // '<UNDEF>')) {
+        warn "FAIL $name: got=[$got] exp=[$exp]\n";
+        $fail++;
+    }
+}
+{
+    local %INC;
+    tie %INC, 'G35DenyInc';
+    my $e = "";
+    for my $m (qw(POSIX JSON::PP Scalar::Util File::Path Socket Fcntl)) {
+        eval "require $m; 1";
+        $e .= $@ ? "D" : "O";
+    }
+    for my $m (qw(POSIX JSON::PP Socket)) {
+        eval "no $m; 1";
+        $e .= $@ ? "D" : "O";
+    }
+    untie %INC;
+    ok_eq("g35_tied_inc_dies", $e, "DDDDDDDDD");
+    my @leaks;
+    push @leaks, "POSIX"        if defined(&POSIX::floor);
+    push @leaks, "JSON::PP"     if defined(&JSON::PP::encode_json);
+    push @leaks, "Scalar::Util" if defined(&Scalar::Util::blessed);
+    push @leaks, "File::Path"   if defined(&File::Path::make_path);
+    push @leaks, "Socket"       if defined(&Socket::pack_sockaddr_in);
+    push @leaks, "Fcntl"        if defined(&Fcntl::O_RDONLY);
+    ok_eq("g35_tied_inc_leaks", join(",", @leaks), "");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G35_TIED_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g35_tied_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G35_TIED_OK", "stderr={}", res.stderr);
+
+    // G35 under -T taint mode (empty @INC) + locked %INC
+    let g35_taint_script = r#"
+use Hash::Util qw(lock_hash);
+my $fail = 0;
+{
+    local %INC;
+    lock_hash(%INC);
+    for my $m (qw(POSIX JSON::PP Socket File::Path Fcntl)) {
+        eval "require $m; 1";
+        $fail++ unless $@;
+        eval "no $m; 1";
+        $fail++ unless $@;
+    }
+}
+$fail++ if defined(&POSIX::floor) || defined(&JSON::PP::encode_json) || defined(&Socket::pack_sockaddr_in) || defined(&File::Path::make_path) || defined(&Fcntl::O_RDONLY);
+die "FAILURES=$fail\n" if $fail;
+print "G35_TAINT_OK\n";
+"#;
+    let res = execute_captured_with_config(
+        RunConfig::default().with_taint_mode(1).with_eval(g35_taint_script),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G35_TAINT_OK", "stderr={}", res.stderr);
+
+    // G36: @ISA-inherited import/unimport hooks (general + core pragmas) + UNIVERSAL + Test::More/bignum/sigtrap/encoding/PerlIO/PerlIO::scalar hooks
+    let g36_script = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $exp) = @_;
+    if (($got // '<UNDEF>') ne ($exp // '<UNDEF>')) {
+        warn "FAIL $name: got=[$got] exp=[$exp]\n";
+        $fail++;
+    }
+}
+
+{
+    package G36BaseImp;
+    our @log;
+    sub import   { push @log, "I:" . join(":", @_) }
+    sub unimport { push @log, "U:" . join(":", @_) }
+    package G36ChildMod;
+    BEGIN { our @ISA = ('G36BaseImp'); $INC{"G36ChildMod.pm"} = 1; }
+    package main;
+    use G36ChildMod 'a1', 'a2';
+    no  G36ChildMod 'u1';
+    use G36ChildMod;
+    no  G36ChildMod;
+    ok_eq("g36_child_isa", join(",", @G36BaseImp::log), "I:G36ChildMod:a1:a2,U:G36ChildMod:u1,I:G36ChildMod,U:G36ChildMod");
+}
+
+# Core pragmas & special modules inheriting import/unimport from MyHook via @ISA
+{
+    package G36Hook;
+    our @log;
+    sub import   { push @log, "I:" . join(":", @_) }
+    sub unimport { push @log, "U:" . join(":", @_) }
+    package main;
+    BEGIN {
+        for my $m (qw(strict warnings utf8 integer feature overload bytes locale charnames less sort filetest experimental lib base parent if constant mro fields subs bignum sigtrap encoding PerlIO PerlIO::scalar Test::More)) {
+            my $f = "$m.pm"; $f =~ s{::}{/}g;
+            $INC{$f} = 1;
+            no strict 'refs';
+            delete ${"${m}::"}{import};
+            delete ${"${m}::"}{unimport};
+            @{"${m}::ISA"} = ('G36Hook');
+        }
+    }
+    use strict 'refs'; no strict 'refs';
+    use warnings 'all'; no warnings 'all';
+    use utf8; no utf8;
+    use integer; no integer;
+    use feature 'say'; no feature 'say';
+    use overload q{""} => sub { "x" }; no overload q{""};
+    use bytes; no bytes;
+    use experimental 'signatures'; no experimental 'signatures';
+    use lib '/x'; no lib '/x';
+    use base 'Foo';
+    use parent 'Bar';
+    use mro 'c3'; no mro;
+    use bignum 'hex'; no bignum 'hex';
+    use sigtrap 'die';
+    use encoding 'utf8';
+    use PerlIO 'raw';
+    use PerlIO::scalar 'x';
+    use Test::More tests => 1; no Test::More;
+    BEGIN {
+        main::ok_eq(
+            "g36_pragma_isa_hooks",
+            join(",", map { s/:CODE\(0x[0-9a-f]+\)/:CODE/gr } @G36Hook::log),
+            "I:strict:refs,U:strict:refs,I:warnings:all,U:warnings:all,I:utf8,U:utf8,I:integer,U:integer,I:feature:say,U:feature:say,I:overload:\"\":CODE,U:overload:\"\",I:bytes,U:bytes,I:experimental:signatures,U:experimental:signatures,I:lib:/x,U:lib:/x,I:base:Foo,I:parent:Bar,I:mro:c3,U:mro,I:bignum:hex,U:bignum:hex,I:sigtrap:die,I:encoding:utf8,I:PerlIO:raw,I:PerlIO::scalar:x,I:Test::More:tests:1,U:Test::More"
+        );
+    }
+}
+
+# Direct *<Mod>::import hook on bignum/sigtrap/encoding/PerlIO/PerlIO::scalar/Test::More
+{
+    our @dlog;
+    BEGIN {
+        no strict 'refs';
+        no warnings 'redefine';
+        for my $m (qw(bignum sigtrap encoding PerlIO PerlIO::scalar Test::More)) {
+            *{"${m}::import"} = sub { push @main::dlog, "D:$_[0]" };
+        }
+    }
+    use bignum 'hex';
+    use sigtrap 'die';
+    use encoding 'utf8';
+    use PerlIO 'raw';
+    use PerlIO::scalar 'x';
+    use Test::More tests => 1;
+    ok_eq("g36_direct_hooks", join(",", @dlog), "D:bignum,D:sigtrap,D:encoding,D:PerlIO,D:PerlIO::scalar,D:Test::More");
+}
+
+# User-installed UNIVERSAL::import / UNIVERSAL::unimport hooks
+{
+    our @ulog;
+    BEGIN {
+        $INC{"G36UniMod.pm"} = 1;
+        *UNIVERSAL::import   = sub { push @main::ulog, "UI:@_" };
+        *UNIVERSAL::unimport = sub { push @main::ulog, "UU:@_" };
+    }
+    use G36UniMod 'p';
+    no  G36UniMod 'q';
+    ok_eq("g36_universal_hooks", join(",", @ulog), "UI:G36UniMod p,UU:G36UniMod q");
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "G36_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g36_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G36_OK", "stderr={}", res.stderr);
+}
