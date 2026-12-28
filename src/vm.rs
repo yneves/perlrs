@@ -35619,14 +35619,19 @@ impl Vm {
             !matches!(self.heap.get(id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed))
         }) {
             self.check_in_memory_read_budget_extra(io_id, None, false, Some(b"\n"), 0)?;
+            let max_str = self.budget.max_str_bytes;
             let res = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
-                let ok = io.read_line_into(dst).unwrap_or(false);
-                let ln = io.lineno;
-                (ok, ln)
+                match io.read_line_into_capped(dst, max_str) {
+                    Ok(ok) => (Ok(ok), io.lineno),
+                    Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                        (Err("Out of memory during string extend\n".to_owned()), io.lineno)
+                    }
+                    Err(_) => (Ok(false), io.lineno),
+                }
             } else {
-                (false, 0)
+                (Ok(false), 0)
             };
-            if res.0 {
+            if res.0? {
                 self.check_str_budget(dst.len())?;
                 self.check_heap_budget_add(dst.capacity())?;
                 self.sync_argv_io_cache(Some(io_id));
@@ -36023,23 +36028,27 @@ impl Vm {
                     irs.map(|s| s.as_bytes()),
                     0,
                 )?;
+                let max_str = self.budget.max_str_bytes;
                 let res = if let Some(HeapObj::Io(io)) = self.heap.get_mut(io_id) {
-                    let r = if irs == Some("\n") {
+                    let r: VmResult<Option<String>> = if irs == Some("\n") {
                         let mut line = String::new();
-                        if io.read_line_into(&mut line).unwrap_or(false) {
-                            Some(line)
-                        } else {
-                            None
+                        match io.read_line_into_capped(&mut line, max_str) {
+                            Ok(true) => Ok(Some(line)),
+                            Ok(false) => Ok(None),
+                            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                                Err("Out of memory during string extend\n".to_owned())
+                            }
+                            Err(_) => Ok(None),
                         }
                     } else {
-                        io.read_record(irs).unwrap_or(None)
+                        Ok(io.read_record(irs).unwrap_or(None))
                     };
                     let ln = io.lineno;
                     (r, ln)
                 } else {
-                    (None, 0)
+                    (Ok(None), 0)
                 };
-                if let Some(line) = res.0 {
+                if let Some(line) = res.0? {
                     self.check_str_budget(line.len())?;
                     self.check_heap_budget_add(line.capacity())?;
                     self.sync_argv_io_cache(Some(io_id));

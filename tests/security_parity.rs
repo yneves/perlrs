@@ -2852,3 +2852,107 @@ fn final_closure_v2_r5_modifier_depth_declared_refs_and_all_readline_paths_g42_t
         );
     }
 }
+
+#[test]
+fn final_closure_v3_r1_compiler_u16_bounds_free_to_and_argv_max_str_bytes_g45_to_g48() {
+    // G45 (P0): u16 register counter overflow returns a clean compile error instead of wrapping
+    // to 0 and panicking with SIGABRT at runtime (`my $a;` x 65536, `my ($a,...)` x 65537, and
+    // repeated declared_refs).
+    for (label, code) in [
+        ("reg_overflow_65536_my", "my $a;".repeat(65536)),
+        (
+            "reg_overflow_65537_list_my",
+            format!("my ({});", vec!["$a"; 65537].join(",")),
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G45 {label} should reject > 65533 registers");
+        assert!(
+            run.stderr.contains("Too many registers/locals"),
+            "G45 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G46 (P0): u16 closure prototype table overflow returns a clean compile error instead of
+    // silently wrapping index 65536 to 0 and invoking closure #0.
+    {
+        let mut code = String::from("my $f = sub { return 111; }; my $g;\n");
+        for _ in 0..65535 {
+            code.push_str("$g = sub { 0 };\n");
+        }
+        code.push_str("$g = sub { return 222; }; print \"GOT:\", $g->(), \"\\n\";");
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G46 > 65535 closures should reject cleanly");
+        assert!(
+            !run.stdout.contains("GOT:111"),
+            "G46 wrapped closure #65536 to closure #0! stdout={}",
+            run.stdout
+        );
+        assert!(
+            run.stderr.contains("Too many closures/subroutines"),
+            "G46 unexpected stderr={}",
+            run.stderr
+        );
+    }
+
+    // G47: Cumulative declared_refs AST expansion budget stops repeated 100x20 statements
+    // cleanly before O(N^2) CPU or RSS blowup in both top-level and eval().
+    {
+        let stmt = format!("my {}({});\n", "\\".repeat(100), vec!["$a"; 20].join(","));
+        let top = format!("use feature 'declared_refs';\n{}", stmt.repeat(500));
+        let run_top = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&top),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_top.exit_code, 0, "G47 repeated declared_refs should fail");
+        assert!(
+            run_top.stderr.contains("Expression nested too deeply"),
+            "G47 top-level unexpected stderr={}",
+            run_top.stderr
+        );
+
+        let eval_code = r#"my $st = "my " . (chr(92) x 100) . "(" . ('$a,' x 19) . '$a);'; eval("use feature 'declared_refs';\n" . ($st x 200)); print "OK:", ($@ =~ /Expression nested too deeply/ ? 1 : 0), "\n";"#;
+        let run_ev = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(eval_code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run_ev.exit_code, 0, "G47 eval failed: stderr={}", run_ev.stderr);
+        assert_eq!(run_ev.stdout, "OK:1\n");
+    }
+
+    // G48: --max-str-bytes without --max-heap-bytes is strictly enforced on `while (<>)`
+    // (including line 2+ in fast_readline_argv_op).
+    {
+        let mut cfg = RunConfig::default().with_eval(
+            r#"while (<>) { print "READ_LEN:", length($_), "\n" if length($_) > 1048576; }"#,
+        );
+        cfg.budget.max_str_bytes = 1048576;
+        let mut stdin_bytes = Vec::with_capacity(4 + 10_485_760 + 2);
+        stdin_bytes.extend_from_slice(b"hi\n");
+        stdin_bytes.extend(std::iter::repeat(b'a').take(10_485_760));
+        stdin_bytes.push(b'\n');
+        let run = execute_captured_with_config(cfg, &stdin_bytes, Some(65536));
+        assert_ne!(run.exit_code, 0, "G48 while (<>) bypassed max_str_bytes=1MiB");
+        assert!(
+            !run.stdout.contains("READ_LEN:"),
+            "G48 leaked oversized line: stdout={}",
+            run.stdout
+        );
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G48 unexpected stderr={}",
+            run.stderr
+        );
+    }
+}

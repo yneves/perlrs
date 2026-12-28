@@ -2553,12 +2553,28 @@ impl IoObj {
     /// Fast line reader for `$/ = "\n"` writing directly into a caller-reused `String`.
     /// Returns `Ok(true)` if a line was read, `Ok(false)` on EOF.
     pub fn read_line_into(&mut self, dst: &mut String) -> std::io::Result<bool> {
+        self.read_line_into_capped(dst, usize::MAX)
+    }
+
+    /// Bounded line reader for `$/ = "\n"` rejecting lines exceeding `max_str_bytes` mid-read
+    /// with `ErrorKind::OutOfMemory` before allocating unbounded line buffers.
+    pub fn read_line_into_capped(
+        &mut self,
+        dst: &mut String,
+        max_str_bytes: usize,
+    ) -> std::io::Result<bool> {
         dst.clear();
         self.last_bad_utf8_byte = None;
         if !self.crlf_layer && self.raw_pos < self.raw_buf.len() && self.raw_is_ascii {
             let avail = &self.raw_buf[self.raw_pos..];
             if let Some(pos) = memchr::memchr(b'\n', avail) {
                 let take = pos + 1;
+                if take > max_str_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        "Out of memory during string extend",
+                    ));
+                }
                 // SAFETY: `self.raw_is_ascii` guarantees all bytes in `self.raw_buf` are valid UTF-8.
                 dst.push_str(unsafe { std::str::from_utf8_unchecked(&avail[..take]) });
                 self.raw_pos += take;
@@ -2572,15 +2588,25 @@ impl IoObj {
                 return Ok(true);
             }
         }
-        self.read_line_into_slow(dst)
+        self.read_line_into_slow(dst, max_str_bytes)
     }
 
     #[cold]
     #[inline(never)]
-    fn read_line_into_slow(&mut self, dst: &mut String) -> std::io::Result<bool> {
+    fn read_line_into_slow(
+        &mut self,
+        dst: &mut String,
+        max_str_bytes: usize,
+    ) -> std::io::Result<bool> {
         let mut pending_utf8 = [0u8; 4];
         let mut pending_len = 0usize;
         loop {
+            if dst.len() > max_str_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "Out of memory during string extend",
+                ));
+            }
             if self.raw_pos < self.raw_buf.len() {
                 if pending_len > 0 {
                     let avail = &self.raw_buf[self.raw_pos..];
@@ -2644,6 +2670,12 @@ impl IoObj {
                 let avail = &self.raw_buf[self.raw_pos..];
                 if let Some(pos) = memchr::memchr(b'\n', avail) {
                     let take = pos + 1;
+                    if dst.len().saturating_add(take) > max_str_bytes {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::OutOfMemory,
+                            "Out of memory during string extend",
+                        ));
+                    }
                     let is_raw = self.is_raw_layer();
                     let raw_is_ascii = self.raw_is_ascii;
                     Self::push_decoded_slice_parts(
@@ -2657,6 +2689,12 @@ impl IoObj {
                         dst.truncate(dst.len() - 2);
                         dst.push('\n');
                     }
+                    if dst.len() > max_str_bytes {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::OutOfMemory,
+                            "Out of memory during string extend",
+                        ));
+                    }
                     self.raw_pos += take;
                     if self.raw_pos == self.raw_buf.len() {
                         self.raw_buf.clear();
@@ -2665,6 +2703,12 @@ impl IoObj {
                     }
                     self.lineno += 1; self.had_read = true;
                     return Ok(true);
+                }
+                if dst.len().saturating_add(avail.len()) > max_str_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        "Out of memory during string extend",
+                    ));
                 }
                 let is_raw = self.is_raw_layer();
                 let raw_is_ascii = self.raw_is_ascii;
@@ -2709,6 +2753,12 @@ impl IoObj {
                             }
                         }
                     }
+                }
+                if dst.len() > max_str_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        "Out of memory during string extend",
+                    ));
                 }
                 self.raw_buf.clear();
                 self.raw_pos = 0;

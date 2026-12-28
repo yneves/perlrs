@@ -1769,6 +1769,7 @@ impl VmHotExt for Vm {
                                         && readonly_ids.is_empty(),
                                     sig_hash_id,
                                     env_hash_id,
+                                    max_str_bytes,
                                 };
                                 if let Some(next_ip) = fast_readline_argv_op(
                                     dst,
@@ -8696,6 +8697,7 @@ struct FastReadlineCtx<'a> {
     allow_na_batch: bool,
     sig_hash_id: GcId,
     env_hash_id: GcId,
+    max_str_bytes: usize,
 }
 
 #[derive(Copy, Clone)]
@@ -9422,10 +9424,23 @@ fn fast_readline_argv_op(
     if heap.cell_get(irs_cell) != nl_val {
         return None;
     }
-    if heap.max_heap_bytes != 0 {
+    if heap.max_heap_bytes != 0 || ctx.max_str_bytes < 128 * 1024 * 1024 {
         return None;
     }
-    if matches!(heap.get(io_id), Some(HeapObj::Io(io)) if io.utf8_layer || io.last_bad_utf8_byte.is_some()) {
+    if let Some(HeapObj::Io(io)) = heap.get_mut(io_id) {
+        if io.utf8_layer || io.last_bad_utf8_byte.is_some() {
+            return None;
+        }
+        if io.raw_pos >= io.raw_buf.len() && !io.is_eof_reached {
+            let _ = io.fill_raw_buf();
+        }
+        if io.raw_pos < io.raw_buf.len()
+            && memchr::memchr(b'\n', &io.raw_buf[io.raw_pos..]).is_none()
+            && !io.is_eof_reached
+        {
+            return None;
+        }
+    } else {
         return None;
     }
     let ops = sub.ops.as_slice();

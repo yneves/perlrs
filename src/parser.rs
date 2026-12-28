@@ -55,6 +55,7 @@ pub struct Parser<'a> {
     expr_depth: usize,
     stmt_depth: usize,
     block_depth: usize,
+    declared_ref_nodes: usize,
     brace_deref_depth: usize,
     tmp_counter: usize,
     feature_evalbytes: bool,
@@ -232,6 +233,7 @@ impl<'a> Parser<'a> {
             expr_depth: 0,
             stmt_depth: 0,
             block_depth: 0,
+            declared_ref_nodes: 0,
             brace_deref_depth: 0,
             tmp_counter: 0,
             feature_evalbytes: false,
@@ -425,6 +427,7 @@ impl<'a> Parser<'a> {
             expr_depth: 0,
             stmt_depth: 0,
             block_depth: 0,
+            declared_ref_nodes: 0,
             brace_deref_depth: 0,
             tmp_counter: 0,
             feature_evalbytes: false,
@@ -7276,7 +7279,9 @@ impl<'a> Parser<'a> {
         if is_decl_ref {
             if ref_count > 1 {
                 if let ExprKind::List(items) = &t.kind {
-                    if (ref_count - 1).saturating_mul(items.len()) > 2048 {
+                    let added = (ref_count - 1).saturating_mul(items.len());
+                    self.declared_ref_nodes = self.declared_ref_nodes.saturating_add(added);
+                    if added > 2048 || self.declared_ref_nodes > 4096 {
                         return Err(self.expr_depth_overflow_err());
                     }
                 }
@@ -10335,6 +10340,7 @@ impl<'a> Parser<'a> {
             expr_depth: 0,
             stmt_depth: 0,
             block_depth: 0,
+            declared_ref_nodes: 0,
             brace_deref_depth: 0,
             tmp_counter: self.tmp_counter,
             feature_evalbytes: self.feature_evalbytes,
@@ -10421,6 +10427,7 @@ impl<'a> Parser<'a> {
             expr_depth: 0,
             stmt_depth: 0,
             block_depth: 0,
+            declared_ref_nodes: 0,
             brace_deref_depth: 0,
             tmp_counter: self.tmp_counter,
             feature_evalbytes: self.feature_evalbytes,

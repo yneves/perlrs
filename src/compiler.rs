@@ -31,6 +31,7 @@ struct LocalVar {
     is_cell: bool, // true if captured scalar wrapped in ScalarCell, or Array/Hash container
     no_proto_lvalue: bool, // true for for-aliases, :shared/attribute locals, and share() targets
     seq: u32,
+    max_end_after: Reg, // monotonic max(l.reg + 1) over locals[0..=self] for O(1) free_to
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +114,7 @@ struct FuncCompiler {
     preserve_cells_on_goto: bool,
     is_re_code: bool,
     warn_undef_return: bool,
+    overflow_err: Option<String>,
 }
 
 impl FuncCompiler {
@@ -167,6 +169,7 @@ impl FuncCompiler {
             preserve_cells_on_goto: false,
             is_re_code: false,
             warn_undef_return: false,
+            overflow_err: None,
         }
     }
 
@@ -393,6 +396,12 @@ impl FuncCompiler {
     }
 
     fn alloc_reg(&mut self) -> Reg {
+        if self.next_reg >= u16::MAX - 1 {
+            self.overflow_err.get_or_insert_with(|| {
+                "Too many registers/locals in single subroutine (> 65533)".to_owned()
+            });
+            return 0;
+        }
         let r = self.next_reg;
         self.next_reg += 1;
         if self.next_reg > self.peak_reg {
@@ -404,8 +413,33 @@ impl FuncCompiler {
         r
     }
 
+    #[inline]
+    fn push_local(&mut self, mut loc: LocalVar) {
+        let prev_max = self.locals.last().map_or(0, |l| l.max_end_after);
+        loc.max_end_after = prev_max.max(loc.reg.saturating_add(1));
+        self.locals.push(loc);
+    }
+
+    #[inline]
+    fn extend_locals(&mut self, iter: impl IntoIterator<Item = LocalVar>) {
+        for loc in iter {
+            self.push_local(loc);
+        }
+    }
+
+    #[inline]
+    fn push_sub_proto(&mut self, fid: u32) -> Result<u16, String> {
+        let idx = self.sub.sub_protos.len();
+        if idx >= u16::MAX as usize {
+            return Err("Too many closures/subroutines in single subroutine (> 65535)".to_owned());
+        }
+        self.sub.sub_protos.push(fid);
+        Ok(idx as u16)
+    }
+
+    #[inline]
     fn free_to(&mut self, mark: Reg) {
-        let min_safe = self.locals.iter().map(|l| l.reg + 1).max().unwrap_or(0);
+        let min_safe = self.locals.last().map_or(0, |l| l.max_end_after);
         self.next_reg = mark.max(min_safe);
     }
 
@@ -469,6 +503,12 @@ impl FuncCompiler {
         let captured = self.captured_names.contains(&(sigil, name.to_owned()));
         let reg = if self.preserve_cells_on_goto && sigil == VarSigil::Scalar && captured {
             let r = self.peak_reg.max(self.next_reg);
+            if r >= u16::MAX - 1 {
+                self.overflow_err.get_or_insert_with(|| {
+                    "Too many registers/locals in single subroutine (> 65533)".to_owned()
+                });
+                return (0, false);
+            }
             self.peak_reg = r + 1;
             self.next_reg = self.peak_reg;
             if self.peak_reg > self.sub.num_regs {
@@ -524,7 +564,7 @@ impl FuncCompiler {
             }
         }
         let seq = self.next_seq();
-        self.locals.push(LocalVar {
+        self.push_local(LocalVar {
             sigil,
             name: name.to_owned(),
             reg,
@@ -532,6 +572,7 @@ impl FuncCompiler {
             is_cell,
             no_proto_lvalue: false,
             seq,
+            max_end_after: 0,
         });
         (reg, is_cell)
     }
@@ -540,6 +581,12 @@ impl FuncCompiler {
         let captured = self.captured_names.contains(&(VarSigil::Scalar, name.to_owned()));
         let reg = if self.preserve_cells_on_goto && captured {
             let r = self.peak_reg.max(self.next_reg);
+            if r >= u16::MAX - 1 {
+                self.overflow_err.get_or_insert_with(|| {
+                    "Too many registers/locals in single subroutine (> 65533)".to_owned()
+                });
+                return (0, false);
+            }
             self.peak_reg = r + 1;
             self.next_reg = self.peak_reg;
             if self.peak_reg > self.sub.num_regs {
@@ -570,7 +617,7 @@ impl FuncCompiler {
             .get_or_insert_with(|| Box::new(Vec::new()))
             .push((reg, name.to_owned()));
         let seq = self.next_seq();
-        self.locals.push(LocalVar {
+        self.push_local(LocalVar {
             sigil: VarSigil::Scalar,
             name: name.to_owned(),
             reg,
@@ -578,6 +625,7 @@ impl FuncCompiler {
             is_cell,
             no_proto_lvalue: false,
             seq,
+            max_end_after: 0,
         });
         (reg, is_cell)
     }
@@ -1372,8 +1420,7 @@ impl<'a> Compiler<'a> {
         let pkg = self.cur().package;
         let anon_name = self.interner.intern(&format!("__FORMAT_{}", name));
         let fid = self.compile_sub_body(anon_name, pkg, &fstmts, true)?;
-        let pidx = self.cur().sub.sub_protos.len() as u16;
-        self.cur().sub.sub_protos.push(fid);
+        let pidx = self.cur().push_sub_proto(fid)?;
         let cr = self.cur().alloc_reg();
         let nr = self.cur().alloc_reg();
         let nidx = self.cur().sub.add_const_str(name.to_owned());
@@ -1774,9 +1821,14 @@ impl<'a> Compiler<'a> {
 
     #[inline]
     fn pop_func(&mut self) -> Result<FuncCompiler, String> {
-        self.stack
+        let fc = self
+            .stack
             .pop()
-            .ok_or_else(|| "Internal compiler error: empty function stack".to_owned())
+            .ok_or_else(|| "Internal compiler error: empty function stack".to_owned())?;
+        if let Some(err) = fc.overflow_err {
+            return Err(err);
+        }
+        Ok(fc)
     }
 
     #[inline]
@@ -1981,14 +2033,20 @@ impl<'a> Compiler<'a> {
 
     #[inline(never)]
     fn add_upvalue(&mut self, fn_idx: usize, desc: UpvalDesc) -> u16 {
-        let upvals = &mut self.stack[fn_idx].sub.upvalues;
-        for (i, existing) in upvals.iter().enumerate() {
+        let fc = &mut self.stack[fn_idx];
+        for (i, existing) in fc.sub.upvalues.iter().enumerate() {
             if *existing == desc {
                 return i as u16;
             }
         }
-        let idx = upvals.len() as u16;
-        upvals.push(desc);
+        if fc.sub.upvalues.len() >= u16::MAX as usize {
+            fc.overflow_err.get_or_insert_with(|| {
+                "Too many captured upvalues in single closure (> 65535)".to_owned()
+            });
+            return 0;
+        }
+        let idx = fc.sub.upvalues.len() as u16;
+        fc.sub.upvalues.push(desc);
         idx
     }
 
@@ -2733,6 +2791,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_stmt(&mut self, stmt: &Stmt, ctx: Context, dst: Reg) -> Result<(), String> {
+        if let Some(ref err) = self.cur().overflow_err {
+            return Err(err.clone());
+        }
         let line = stmt.line;
         if line != 0 {
             self.cur().current_line = line;
@@ -3265,8 +3326,7 @@ impl<'a> Compiler<'a> {
             } else {
                 None
             };
-            let pidx = self.cur().sub.sub_protos.len() as u16;
-            self.cur().sub.sub_protos.push(fid);
+            let pidx = self.cur().push_sub_proto(fid)?;
             let cr = self.cur().alloc_reg();
             self.cur().sub.emit(Op::MakeClosure { dst: cr, proto_idx: pidx }, line);
             if let Some(ref lex_alias) = closure_lexsub_alias {
@@ -5469,7 +5529,7 @@ impl<'a> Compiler<'a> {
                         // Pin limit_reg for the duration of the loop so temporaries never clobber it
                         let d = self.cur().scope_depth;
                         let seq = self.cur().next_seq();
-                        self.cur().locals.push(LocalVar {
+                        self.cur().push_local(LocalVar {
                             sigil: VarSigil::Scalar,
                             name: "\x00loop_limit".to_owned(),
                             reg: limit_reg,
@@ -5477,6 +5537,7 @@ impl<'a> Compiler<'a> {
                             is_cell: false,
                             no_proto_lvalue: false,
                             seq,
+                            max_end_after: 0,
                         });
                         limit_reg
                     };
@@ -5851,7 +5912,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        self.cur().locals.extend(cond_locals);
+        self.cur().extend_locals(cond_locals);
         Ok(())
     }
 
@@ -6864,8 +6925,7 @@ impl<'a> Compiler<'a> {
                 let pkg = self.cur().package;
                 let anon_name = self.interner.intern(&format!("__FORMAT_{}", name));
                 let fid = self.compile_sub_body(anon_name, pkg, &fstmts, true)?;
-                let pidx = self.cur().sub.sub_protos.len() as u16;
-                self.cur().sub.sub_protos.push(fid);
+                let pidx = self.cur().push_sub_proto(fid)?;
                 let stmt_ptr = stmt as *const Stmt as usize;
                 if let Some(impl_var) = self.nested_format_impl_vars.get(&stmt_ptr).cloned() {
                     if let Some(top) = self.cur().scope_stack.last_mut() {
@@ -7229,7 +7289,7 @@ impl<'a> Compiler<'a> {
                         self.cur().sub.emit(Op::PopListRaw { dst: lr }, line);
                         let seq = self.cur().next_seq();
                         let depth = self.cur().scope_depth;
-                        self.cur().locals.push(LocalVar {
+                        self.cur().push_local(LocalVar {
                             sigil: VarSigil::Scalar,
                             name: lvn.clone(),
                             reg: lr,
@@ -7237,6 +7297,7 @@ impl<'a> Compiler<'a> {
                             is_cell: true,
                             no_proto_lvalue: true,
                             seq,
+                            max_end_after: 0,
                         });
                         let redo_target = self.cur().sub.ops.len() as u32;
                         self.cur().loops.push(LoopCtx {
@@ -7285,7 +7346,7 @@ impl<'a> Compiler<'a> {
                         self.cur().free_to(tr);
                         let seq = self.cur().next_seq();
                         let depth = self.cur().scope_depth;
-                        self.cur().locals.push(LocalVar {
+                        self.cur().push_local(LocalVar {
                             sigil: VarSigil::Scalar,
                             name: lvn.clone(),
                             reg: lr,
@@ -7293,6 +7354,7 @@ impl<'a> Compiler<'a> {
                             is_cell: true,
                             no_proto_lvalue: true,
                             seq,
+                            max_end_after: 0,
                         });
                         let redo_target = self.cur().sub.ops.len() as u32;
                         self.cur().loops.push(LoopCtx {
@@ -9356,8 +9418,7 @@ impl<'a> Compiler<'a> {
             if const_status == Some(ConstLexicalStatus::Inlinable) {
                 self.subs[fid as usize].is_const_sub = true;
             }
-            let pidx = self.cur().sub.sub_protos.len() as u16;
-            self.cur().sub.sub_protos.push(fid);
+            let pidx = self.cur().push_sub_proto(fid)?;
             if !self.pending_anon_clone_warns.is_empty() {
                 self.emit_pending_anon_clone_warns_cold();
             }
@@ -9398,7 +9459,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 let vseq = self.cur().next_seq();
-                self.cur().locals.push(LocalVar {
+                self.cur().push_local(LocalVar {
                     sigil,
                     name: val_alias.clone(),
                     reg: vr,
@@ -9406,6 +9467,7 @@ impl<'a> Compiler<'a> {
                     is_cell: true,
                     no_proto_lvalue: false,
                     seq: vseq,
+                    max_end_after: 0,
                 });
                 let ir = self.cur().alloc_reg();
                 let itmp = self.cur().alloc_reg();
@@ -9413,7 +9475,7 @@ impl<'a> Compiler<'a> {
                 self.cur().sub.emit(Op::NewCell { dst: ir, init: itmp }, line);
                 self.cur().free_to(itmp);
                 let iseq = self.cur().next_seq();
-                self.cur().locals.push(LocalVar {
+                self.cur().push_local(LocalVar {
                     sigil: VarSigil::Scalar,
                     name: init_alias.clone(),
                     reg: ir,
@@ -9421,6 +9483,7 @@ impl<'a> Compiler<'a> {
                     is_cell: true,
                     no_proto_lvalue: false,
                     seq: iseq,
+                    max_end_after: 0,
                 });
                 temp_regs.push(vr);
                 temp_regs.push(ir);
@@ -9440,7 +9503,7 @@ impl<'a> Compiler<'a> {
                 self.cur().sub.emit(Op::NewCell { dst: vr, init: tmp }, line);
                 self.cur().free_to(tmp);
                 let vseq = self.cur().next_seq();
-                self.cur().locals.push(LocalVar {
+                self.cur().push_local(LocalVar {
                     sigil: VarSigil::Scalar,
                     name: alias.clone(),
                     reg: vr,
@@ -9448,6 +9511,7 @@ impl<'a> Compiler<'a> {
                     is_cell: true,
                     no_proto_lvalue: false,
                     seq: vseq,
+                    max_end_after: 0,
                 });
                 temp_regs.push(vr);
                 lexsub_binds.insert((lpkg, lshort), alias);
@@ -9460,8 +9524,7 @@ impl<'a> Compiler<'a> {
             }
             let fid = self.compile_sub_body_in_pkg_lvalue(SymId::EMPTY, pkg, pkg, body, true, is_lvalue_sub)?;
             self.subs[fid as usize].proto = clean_proto;
-            let pidx = self.cur().sub.sub_protos.len() as u16;
-            self.cur().sub.sub_protos.push(fid);
+            let pidx = self.cur().push_sub_proto(fid)?;
             if !self.pending_anon_clone_warns.is_empty() {
                 self.emit_pending_anon_clone_warns_cold();
             }
@@ -10747,6 +10810,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_expr(&mut self, expr: &Expr, ctx: Context, dst: Reg) -> Result<(), String> {
+        if let Some(ref err) = self.cur().overflow_err {
+            return Err(err.clone());
+        }
         self.compile_depth += 1;
         if self.compile_depth > 512 {
             self.compile_depth -= 1;
@@ -16230,7 +16296,7 @@ impl<'a> Compiler<'a> {
                     };
                     let res = self.compile_list_expr(rhs);
                     if !deferred.is_empty() {
-                        self.cur().locals.extend(deferred);
+                        self.cur().extend_locals(deferred);
                     }
                     res?;
                     self.cur().sub.emit(Op::ListLen { dst }, line);
@@ -16248,7 +16314,7 @@ impl<'a> Compiler<'a> {
                     }
                     let res = self.compile_expr(rhs, ctx, dst);
                     if !deferred.is_empty() {
-                        self.cur().locals.extend(deferred);
+                        self.cur().extend_locals(deferred);
                     }
                     res?;
                 }
@@ -19392,8 +19458,7 @@ impl<'a> Compiler<'a> {
         thunk.num_regs = 1;
         shrink_compiled_sub(&mut thunk);
         self.subs.push(thunk);
-        let pidx = self.cur().sub.sub_protos.len() as u16;
-        self.cur().sub.sub_protos.push(fid);
+        let pidx = self.cur().push_sub_proto(fid)?;
 
         let thunk_r = self.cur().alloc_reg();
         self.cur().sub.emit(Op::MakeClosure { dst: thunk_r, proto_idx: pidx }, line);
@@ -20750,6 +20815,12 @@ impl<'a> Compiler<'a> {
         let begin_sym = self.interner.intern("BEGIN");
         let mut sub = CompiledSub::new(begin_fid, begin_sym, pkg, self.file);
         sub.warnings_mask |= warn_flags::REDEFINE_OFF;
+        if max_reg >= u16::MAX - 3 {
+            self.cur().overflow_err.get_or_insert_with(|| {
+                "Too many registers/locals in single subroutine (> 65533)".to_owned()
+            });
+            return;
+        }
         let tmp_reg = max_reg + 1;
         let clo_reg = max_reg + 2;
         for &(r, sig) in &reg_sigils {
@@ -23008,9 +23079,14 @@ impl<'a> Compiler<'a> {
                 let env_idx = if env_descs.is_empty() {
                     u16::MAX
                 } else {
-                    let idx = self.cur().sub.eval_envs.len() as u16;
+                    let idx_usize = self.cur().sub.eval_envs.len();
+                    if idx_usize >= u16::MAX as usize {
+                        return Err(
+                            "Too many eval environments in single subroutine (> 65534)".to_owned(),
+                        );
+                    }
                     self.cur().sub.eval_envs.push(env_descs);
-                    idx
+                    idx_usize as u16
                 };
                 self.cur().sub.emit(Op::EvalString { dst, src: sr, ctx, env_idx, is_bytes }, line);
                 self.cur().free_to(sr);
@@ -23683,8 +23759,7 @@ impl<'a> Compiler<'a> {
                         line,
                     }];
                     let fid = self.compile_sub_body(SymId::EMPTY, pkg, &eval_stmts, true)?;
-                    let pidx = self.cur().sub.sub_protos.len() as u16;
-                    self.cur().sub.sub_protos.push(fid);
+                    let pidx = self.cur().push_sub_proto(fid)?;
                     let tr_was_utf8_reg = if self.cur().bytes_mode {
                         Some(self.emit_subst_bytes_encode_cold(tr, line))
                     } else {
@@ -23961,8 +24036,7 @@ impl<'a> Compiler<'a> {
                         let pkg = self.cur().package;
                         let sort_sym = self.interner.intern("__sort__");
                         let fid = self.compile_sub_body(sort_sym, pkg, stmts, true)?;
-                        let pidx = self.cur().sub.sub_protos.len() as u16;
-                        self.cur().sub.sub_protos.push(fid);
+                        let pidx = self.cur().push_sub_proto(fid)?;
                         let cr = self.cur().alloc_reg();
                         self.cur().sub.emit(Op::MakeClosure { dst: cr, proto_idx: pidx }, line);
                         self.cur().sub.emit(Op::SortList { cmp_reg: cr, dst, ctx }, line);
@@ -33316,8 +33390,13 @@ impl Compiler<'_> {
             if self.stack.len() >= 3 && remapped.iter().all(|u| !u.is_local) {
                 self.pending_parent_lexsub_binds.push((direct_fid, pkg, short, bline));
             }
-            let pidx = self.cur().sub.sub_protos.len() as u16;
-            self.cur().sub.sub_protos.push(direct_fid);
+            let pidx = match self.cur().push_sub_proto(direct_fid) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.cur().overflow_err.get_or_insert(e);
+                    return;
+                }
+            };
             let cr = self.cur().alloc_reg();
             self.cur().sub.emit(Op::MakeClosure { dst: cr, proto_idx: pidx }, line);
             let cur_eff = if self.cur().uses_warnings {
