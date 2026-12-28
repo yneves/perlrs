@@ -10311,7 +10311,42 @@ impl Vm {
             if args.len() > 2 || target.as_ref_target(&vm.heap).is_none() {
                 return Err(vm.err_at_cur("Usage: Internals::SvREADONLY(SCALAR[, ON])"));
             }
-            let id = target.as_ref_target(&vm.heap).unwrap();
+            let mut id = target.as_ref_target(&vm.heap).unwrap();
+            for _ in 0..8 {
+                let next_opt = match vm.heap.get(id) {
+                    Some(HeapObj::LvalueElem { container, key, is_hash: false }) => {
+                        let c = *container;
+                        let k = *key;
+                        if k.is_undef() {
+                            match vm.heap.get(c) {
+                                Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. }) => Some(c),
+                                Some(HeapObj::Ref(inner)) => Some(*inner),
+                                _ => None,
+                            }
+                        } else if let Some(HeapObj::Array(arr)) = vm.heap.get(c) {
+                            let mut idx = k.to_i64(&vm.heap);
+                            if idx < 0 {
+                                idx += arr.len() as i64;
+                            }
+                            if idx >= 0 {
+                                arr.get(idx as usize).and_then(|v| v.as_heap()).filter(|&eid| {
+                                    matches!(vm.heap.get(eid), Some(HeapObj::LvalueElem { .. } | HeapObj::ScalarCell(_)))
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(next_id) = next_opt {
+                    id = next_id;
+                } else {
+                    break;
+                }
+            }
             let lv_elem = match vm.heap.get(id) {
                 Some(HeapObj::LvalueElem { container, key, is_hash }) => Some((*container, *key, *is_hash)),
                 _ => None,
@@ -13979,10 +14014,10 @@ impl Vm {
                 if let Some(&uid) = self.frames[fidx].upvalues.get(idx as usize) {
                     self.invalidate_pos_cell(uid);
                     let sv = self.reg_at(base + src as usize);
-                    if !self.tied_scalars.is_empty() {
-                        self.write_cell_maybe_tied(uid, sv)?;
+                    if matches!(self.heap.get(uid), Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })) {
+                        self.write_lvalue_target(Value::from_heap(uid), sv)?;
                     } else {
-                        self.heap.cell_set(uid, sv);
+                        self.write_cell_maybe_tied(uid, sv)?;
                     }
                 }
             }
@@ -15471,6 +15506,9 @@ impl Vm {
                     }
                     if !self.deleted_array_slots.is_empty() {
                         self.deleted_array_slots.remove(&id);
+                    }
+                    if !self.elem_ref_cells.is_empty() {
+                        self.detach_all_array_elem_refs_cold(id);
                     }
                     if !self.readonly_array_elems.is_empty() {
                         self.clear_readonly_array_elems_for_array(id);
@@ -17661,15 +17699,36 @@ impl Vm {
                             match self.subs[fid].ops[cur_ip - 1] {
                                 Op::LoadCell { dst: ld, cell: c_reg } if ld == target => {
                                     if let Some(cid) = self.reg_at(base + c_reg as usize).as_heap() {
-                                        self.heap.cell_set(cid, rv);
+                                        if self.is_readonly(cid) {
+                                            self.heap.release(rv);
+                                            return Err(self.err_at("Modification of a read-only value attempted"));
+                                        }
+                                        if let Err(e) = self.write_cell_maybe_tied(cid, rv) {
+                                            self.heap.release(rv);
+                                            return Err(e);
+                                        }
                                     }
                                 }
                                 Op::LoadUpval { dst: ld, idx } if ld == target => {
                                     if let Some(&uid) = self.frames[fidx].upvalues.get(idx as usize) {
-                                        self.heap.cell_set(uid, rv);
+                                        if self.is_readonly(uid) {
+                                            self.heap.release(rv);
+                                            return Err(self.err_at("Modification of a read-only value attempted"));
+                                        }
+                                        if let Err(e) = self.write_cell_maybe_tied(uid, rv) {
+                                            self.heap.release(rv);
+                                            return Err(e);
+                                        }
                                     }
                                 }
                                 Op::LoadGlobal { dst: ld, sigil: GlobalSigil::Scalar, pkg, name } if ld == target => {
+                                    let g_ro = self.stashes.get(&(pkg, name)).is_some_and(|&gid| {
+                                        matches!(self.heap.get(gid), Some(HeapObj::Glob(g)) if g.scalar.is_some_and(|sc| self.is_readonly(sc)))
+                                    });
+                                    if g_ro {
+                                        self.heap.release(rv);
+                                        return Err(self.err_at("Modification of a read-only value attempted"));
+                                    }
                                     self.set_global_scalar(pkg, name, rv);
                                 }
                                 Op::Move { dst: ld, src } if ld == target => {
@@ -17683,11 +17742,15 @@ impl Vm {
                     } else if let Some(sc_id) = tv.as_heap().filter(|&id| matches!(self.heap.get(id), Some(HeapObj::ScalarCell(_)))) {
                         let inner = self.heap.cell_get(sc_id);
                         if inner.is_undef() {
+                            if self.is_readonly(sc_id) {
+                                return Err(self.err_at("Modification of a read-only value attempted"));
+                            }
                             let cell = self.heap.alloc_cell(Value::UNDEF);
                             let rv = self.heap.alloc_ref(cell);
                             self.heap.release_id(cell);
-                            self.heap.cell_set(sc_id, rv);
+                            let wres = self.write_cell_maybe_tied(sc_id, rv);
                             self.heap.release(rv);
+                            wres?;
                             tv = self.heap.cell_get(sc_id);
                         } else {
                             tv = inner;
@@ -23669,6 +23732,9 @@ impl Vm {
                 }
                 return Err(self.err_at("Modification of a read-only value attempted"));
             }
+            if !self.elem_ref_cells.is_empty() {
+                self.detach_all_array_elem_refs_cold(id);
+            }
             if !self.readonly_array_elems.is_empty() {
                 self.clear_readonly_array_elems_for_array(id);
             }
@@ -25656,6 +25722,7 @@ impl Vm {
                         }
                         return Err(e);
                     }
+                    let was_ro = self.is_readonly_hash_key(id, k_ref);
                     if !self.readonly_hash_keys.is_empty() {
                         self.remove_readonly_hash_key(id, self.heap.gen_of(id), k_ref.to_owned());
                     }
@@ -25762,6 +25829,9 @@ impl Vm {
                         let gen = self.heap.gen_of(id);
                         if let Some((lv_id, lv_gen)) = self.elem_ref_cells.remove(&(id, gen, khash)) {
                             self.detach_elem_ref_to_cell(lv_id, lv_gen, id, true, Some(k_ref), None, ret_val);
+                            if was_ro && self.heap.gen_of(lv_id) == lv_gen {
+                                self.set_readonly(lv_id, true);
+                            }
                         }
                     }
                     if let Some(saved) = saved_detached {
@@ -25850,14 +25920,20 @@ impl Vm {
                 } else {
                     Value::UNDEF
                 };
-                if !self.readonly_array_elems.is_empty() && idx >= 0 {
-                    self.remove_readonly_array_elem(id, self.heap.gen_of(id), idx as usize);
-                }
+                let was_ro = !self.readonly_array_elems.is_empty()
+                    && idx >= 0
+                    && self.is_readonly_array_elem(id, idx as usize);
                 if !self.elem_ref_cells.is_empty() && idx >= 0 {
                     let gen = self.heap.gen_of(id);
                     if let Some((lv_id, lv_gen)) = self.elem_ref_cells.remove(&(id, gen, idx as u64)) {
                         self.detach_elem_ref_to_cell(lv_id, lv_gen, id, false, None, Some(idx), prev);
+                        if was_ro && self.heap.gen_of(lv_id) == lv_gen {
+                            self.set_readonly(lv_id, true);
+                        }
                     }
+                }
+                if !self.readonly_array_elems.is_empty() && idx >= 0 {
+                    self.remove_readonly_array_elem(id, self.heap.gen_of(id), idx as usize);
                 }
                 if is_last && !self.deleted_array_slots.is_empty() {
                     if let Some(slots) = self.deleted_array_slots.get_mut(&id) {
@@ -27277,6 +27353,7 @@ impl Vm {
                 _ => None,
             };
             let Some(u) = elem_idx_opt else { continue };
+            let was_ro = self.is_readonly_array_elem(arr_id, u);
             let cur_val = match self.heap.get(arr_id) {
                 Some(HeapObj::Array(arr)) => arr.get(u).copied().unwrap_or(Value::UNDEF),
                 _ => Value::UNDEF,
@@ -27291,7 +27368,84 @@ impl Vm {
                 }
                 self.heap.cell_set(lv_id, eff);
             }
+            if was_ro {
+                self.set_readonly(lv_id, true);
+            }
             self.heap.release(eff);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn splice_array_elem_refs(
+        &mut self,
+        arr_id: GcId,
+        off: usize,
+        removed: &[Value],
+        ins_len: usize,
+    ) {
+        if self.elem_ref_cells.is_empty() {
+            return;
+        }
+        let gen = self.heap.gen_of(arr_id);
+        let matching: Vec<((GcId, u32, u64), (GcId, u32))> = self
+            .elem_ref_cells
+            .iter()
+            .filter(|&(&(c, cg, _), _)| c == arr_id && cg == gen)
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        if matching.is_empty() {
+            return;
+        }
+        let rem_len = removed.len();
+        let rem_end = off.saturating_add(rem_len);
+        let mut to_reinsert: Vec<((GcId, u32, u64), (GcId, u32))> = Vec::new();
+        for (key, (lv_id, lv_gen)) in matching {
+            self.elem_ref_cells.remove(&key);
+            if self.heap.gen_of(lv_id) != lv_gen {
+                continue;
+            }
+            let u_opt = match self.heap.get(lv_id) {
+                Some(HeapObj::LvalueElem { container, key: kv, is_hash: false }) if *container == arr_id => {
+                    let idx = kv.to_i64(&self.heap);
+                    if idx >= 0 { Some(idx as usize) } else { None }
+                }
+                _ => None,
+            };
+            let Some(u) = u_opt else { continue };
+            if u < off {
+                to_reinsert.push((key, (lv_id, lv_gen)));
+            } else if u < rem_end {
+                let was_ro = self.is_readonly_array_elem(arr_id, u);
+                let cur_val = removed.get(u - off).copied().unwrap_or(Value::UNDEF);
+                let eff = cur_val.deref_cell(&self.heap);
+                self.heap.retain(eff);
+                if let Some(slot) = self.heap.get_mut(lv_id) {
+                    let old = std::mem::replace(slot, HeapObj::ScalarCell(Value::UNDEF));
+                    if let HeapObj::LvalueElem { container, key: kv, .. } = old {
+                        self.heap.release_id(container);
+                        self.heap.release(kv);
+                    }
+                    self.heap.cell_set(lv_id, eff);
+                }
+                if was_ro {
+                    self.set_readonly(lv_id, true);
+                }
+                self.heap.release(eff);
+            } else {
+                let new_u = u - rem_len + ins_len;
+                if let Some(HeapObj::LvalueElem { key: kv, .. }) = self.heap.get_mut(lv_id) {
+                    let old_k = *kv;
+                    *kv = Value::from_i48_unchecked(new_u as i64);
+                    if old_k.is_heap() {
+                        self.heap.release(old_k);
+                    }
+                }
+                to_reinsert.push(((arr_id, gen, new_u as u64), (lv_id, lv_gen)));
+            }
+        }
+        for (k, v) in to_reinsert {
+            self.elem_ref_cells.insert(k, v);
         }
     }
 
@@ -30495,6 +30649,9 @@ impl Vm {
                                 slots.insert(s);
                             }
                         }
+                        if !self.elem_ref_cells.is_empty() && !removed.is_empty() {
+                            self.splice_array_elem_refs(id, new_len, &removed, 0);
+                        }
                         for rv in removed {
                             if rv.is_heap() {
                                 self.heap.release(rv);
@@ -30538,6 +30695,75 @@ impl Vm {
             return Ok(());
         }
         if kv.is_undef() && !is_hash {
+            if tv.is_undef() {
+                if let Some(f) = self.frames.last() {
+                    let fid = f.func_id as usize;
+                    let cur_ip = f.ip.saturating_sub(1);
+                    let prod_op = if cur_ip >= 2
+                        && matches!(self.subs[fid].ops[cur_ip - 1], Op::LoadUndef { dst } if dst == key)
+                    {
+                        Some(self.subs[fid].ops[cur_ip - 2])
+                    } else if cur_ip >= 1 {
+                        Some(self.subs[fid].ops[cur_ip - 1])
+                    } else {
+                        None
+                    };
+                    let fidx = self.frames.len() - 1;
+                    match prod_op {
+                        Some(Op::LoadCell { dst: ld, cell: c_reg }) if ld == target => {
+                            if let Some(cid) = self.reg_at(base + c_reg as usize).as_heap() {
+                                if self.is_readonly(cid) {
+                                    return Err(self.err_at("Modification of a read-only value attempted"));
+                                }
+                                let cell = self.heap.alloc_cell(vv);
+                                let rv = self.heap.alloc_ref(cell);
+                                self.heap.release_id(cell);
+                                let wres = self.write_cell_maybe_tied(cid, rv);
+                                self.heap.release(rv);
+                                wres?;
+                                return Ok(());
+                            }
+                        }
+                        Some(Op::LoadUpval { dst: ld, idx }) if ld == target => {
+                            if let Some(&uid) = self.frames[fidx].upvalues.get(idx as usize) {
+                                if self.is_readonly(uid) {
+                                    return Err(self.err_at("Modification of a read-only value attempted"));
+                                }
+                                let cell = self.heap.alloc_cell(vv);
+                                let rv = self.heap.alloc_ref(cell);
+                                self.heap.release_id(cell);
+                                let wres = self.write_cell_maybe_tied(uid, rv);
+                                self.heap.release(rv);
+                                wres?;
+                                return Ok(());
+                            }
+                        }
+                        Some(Op::LoadGlobal { dst: ld, sigil: GlobalSigil::Scalar, pkg, name }) if ld == target => {
+                            let g_ro = self.stashes.get(&(pkg, name)).is_some_and(|&gid| {
+                                matches!(self.heap.get(gid), Some(HeapObj::Glob(g)) if g.scalar.is_some_and(|sc| self.is_readonly(sc)))
+                            });
+                            if g_ro {
+                                return Err(self.err_at("Modification of a read-only value attempted"));
+                            }
+                            let cell = self.heap.alloc_cell(vv);
+                            let rv = self.heap.alloc_ref(cell);
+                            self.heap.release_id(cell);
+                            self.set_global_scalar(pkg, name, rv);
+                            self.heap.release(rv);
+                            return Ok(());
+                        }
+                        Some(Op::Move { dst: ld, src: s_reg }) if ld == target => {
+                            let cell = self.heap.alloc_cell(vv);
+                            let rv = self.heap.alloc_ref(cell);
+                            self.heap.release_id(cell);
+                            self.set_reg_owned(base, s_reg, rv);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(self.err_at("Can't use an undefined value as a SCALAR reference"));
+            }
             if tv.is_small_str() || matches!(tv.as_heap().and_then(|id| self.heap.get(id)), Some(HeapObj::Str(_))) {
                 let ns = tv.to_perl_string(&self.heap, &self.interner).into_owned();
                 if self.frames.last().is_some_and(|f| (f.warnings_mask & warn_flags::STRICT_REFS) != 0) {
@@ -30956,7 +31182,10 @@ impl Vm {
                 return Err(self.err_strict_ref(&ns, "SCALAR"));
             }
             let cid = self.resolve_symbolic_scalar_cell(&ns)?;
-            self.heap.cell_set(cid, vv);
+            if let Err(e) = self.write_cell_maybe_tied(cid, vv) {
+                if let Some(ov) = ov_opt { self.heap.release(ov); }
+                return Err(e);
+            }
         }
         if let Some(ov) = ov_opt { self.heap.release(ov); }
         Ok(())

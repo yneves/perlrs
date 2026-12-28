@@ -554,7 +554,7 @@ fn store_caller_fh_var_slot(vm: &mut Vm, slot: CallerFhSlot, rv: Value) {
                     .as_heap()
                     .filter(|&id| matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))))
                 {
-                    if vm.heap.cell_get(cid).is_undef() {
+                    if vm.heap.cell_get(cid).is_undef() && !vm.is_readonly(cid) {
                         vm.heap.cell_set(cid, rv);
                     }
                     vm.heap.release(rv);
@@ -729,18 +729,24 @@ fn split_pkg_sym(vm: &mut Vm, name: &str) -> (SymId, SymId) {
 }
 
 #[inline(never)]
-fn store_scalar_arg(vm: &mut Vm, dst: Value, val: Value) {
+fn store_scalar_arg(vm: &mut Vm, dst: Value, val: Value) -> VmResult<()> {
     if let Some(target) = dst.as_ref_target(&vm.heap) {
-        if matches!(vm.heap.get(target), Some(HeapObj::ScalarCell(_))) {
-            vm.heap.cell_set(target, val);
-            return;
+        if matches!(
+            vm.heap.get(target),
+            Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+        ) {
+            return vm.write_lvalue_target(Value::from_heap(target), val);
         }
     }
     if let Some(id) = dst.as_heap() {
-        if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
-            vm.heap.cell_set(id, val);
+        if matches!(
+            vm.heap.get(id),
+            Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+        ) {
+            return vm.write_lvalue_target(Value::from_heap(id), val);
         }
     }
+    Err(vm.err_at("Modification of a read-only value attempted"))
 }
 
 #[inline(never)]
@@ -1415,8 +1421,13 @@ pub fn call_builtin(
             } else {
                 None
             };
-            if shifted.is_some() && !vm.readonly_array_elems.is_empty() {
-                vm.shift_readonly_array_elems_left(id, 0, 1);
+            if let Some(sv) = shifted {
+                if !vm.elem_ref_cells.is_empty() {
+                    vm.splice_array_elem_refs(id, 0, &[sv], 0);
+                }
+                if !vm.readonly_array_elems.is_empty() {
+                    vm.shift_readonly_array_elems_left(id, 0, 1);
+                }
             }
             let shifted = match shifted {
                 Some(v) => Some(vm.deref_lvalue_consume(v)?),
@@ -4826,8 +4837,13 @@ fn call_builtin_rest(
             } else {
                 (None, 0)
             };
-            if popped.is_some() && !vm.readonly_array_elems.is_empty() {
-                vm.remove_readonly_array_elem(id, vm.heap.gen_of(id), new_len);
+            if let Some(pv) = popped {
+                if !vm.elem_ref_cells.is_empty() {
+                    vm.splice_array_elem_refs(id, new_len, &[pv], 0);
+                }
+                if !vm.readonly_array_elems.is_empty() {
+                    vm.remove_readonly_array_elem(id, vm.heap.gen_of(id), new_len);
+                }
             }
             let popped = match popped {
                 Some(v) => Some(vm.deref_lvalue_consume(v)?),
@@ -4880,8 +4896,13 @@ fn call_builtin_rest(
             } else {
                 0
             };
-            if added > 0 && !vm.readonly_array_elems.is_empty() {
-                vm.shift_readonly_array_elems_right(arr_id, 0, added);
+            if added > 0 {
+                if !vm.elem_ref_cells.is_empty() {
+                    vm.splice_array_elem_refs(arr_id, 0, &[], added);
+                }
+                if !vm.readonly_array_elems.is_empty() {
+                    vm.shift_readonly_array_elems_right(arr_id, 0, added);
+                }
             }
             if new_cap != old_cap {
                 vm.heap.record_container_delta(
@@ -4965,6 +4986,9 @@ fn call_builtin_rest(
             } else {
                 Vec::new()
             };
+            if !vm.elem_ref_cells.is_empty() {
+                vm.splice_array_elem_refs(arr_id, off, &removed, repl_len);
+            }
             if !vm.readonly_array_elems.is_empty() {
                 vm.splice_readonly_array_elems(arr_id, off, count, repl_len);
             }
@@ -6803,7 +6827,7 @@ fn call_builtin_ext(
                     }) {
                         Ok(IpcOutput::Int(rc)) => {
                             if let Some(&a3) = args.get(3) {
-                                write_lvalue_cell_str(vm, a3, raw_bytes_to_perl_str(&stat_buf));
+                                write_lvalue_cell_str(vm, a3, raw_bytes_to_perl_str(&stat_buf))?;
                             }
                             if rc == 0 {
                                 Ok(vm.heap.alloc_str("0 but true".to_owned()))
@@ -6844,7 +6868,7 @@ fn call_builtin_ext(
                     }) {
                         Ok(IpcOutput::Int(rc)) => {
                             if let Some(&a3) = args.get(3) {
-                                write_lvalue_cell_str(vm, a3, raw_bytes_to_perl_str(&buf));
+                                write_lvalue_cell_str(vm, a3, raw_bytes_to_perl_str(&buf))?;
                             }
                             if rc == 0 {
                                 Ok(vm.heap.alloc_str("0 but true".to_owned()))
@@ -9207,6 +9231,17 @@ fn builtin_recv(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.len() < 4 {
         return Ok(Value::UNDEF);
     }
+    if vm.is_lvalue_slot_readonly(args[1])
+        || !matches!(
+            args[1]
+                .as_ref_target(&vm.heap)
+                .or_else(|| args[1].as_heap())
+                .and_then(|id| vm.heap.get(id)),
+            Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+        )
+    {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
     let Some(io_id) = resolve_io_id_ext(vm, args[0]) else {
         set_os_errno(vm, 9);
         return Ok(Value::UNDEF);
@@ -9261,8 +9296,9 @@ fn builtin_recv(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     buf.truncate(n);
     let raw_sv = vm.heap.alloc_str(raw_bytes_to_perl_str(&buf));
     let sv = taint_fresh_str(vm, raw_sv);
-    store_scalar_arg(vm, args[1], sv);
+    let wres = store_scalar_arg(vm, args[1], sv);
     vm.heap.release(sv);
+    wres?;
     Ok(vm.heap.alloc_str(String::new()))
 }
 
@@ -12433,12 +12469,13 @@ fn builtin_vec(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     } else {
         nv_raw
     };
-    if let Some(cid) = tied_cid {
-        vm.write_cell_maybe_tied(cid, nv)?;
+    let wres = if let Some(cid) = tied_cid {
+        vm.write_cell_maybe_tied(cid, nv)
     } else {
-        store_scalar_arg(vm, args[0], nv);
-    }
+        store_scalar_arg(vm, args[0], nv)
+    };
     vm.heap.release(nv);
+    wres?;
     let masked = if bits == 64 {
         val
     } else {
@@ -18134,16 +18171,11 @@ fn epoch_to_tm(secs: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
 
 #[cold]
 #[inline(never)]
-fn write_lvalue_cell_str(vm: &mut Vm, cell_val: Value, s: String) {
+fn write_lvalue_cell_str(vm: &mut Vm, cell_val: Value, s: String) -> VmResult<()> {
     let new_v = vm.heap.alloc_str(s);
-    if let Some(id) = cell_val.as_ref_target(&vm.heap).or_else(|| cell_val.as_heap()) {
-        if matches!(vm.heap.get(id), Some(HeapObj::ScalarCell(_))) {
-            vm.heap.cell_set(id, new_v);
-            vm.heap.release(new_v);
-            return;
-        }
-    }
+    let res = store_scalar_arg(vm, cell_val, new_v);
     vm.heap.release(new_v);
+    res
 }
 
 #[cold]

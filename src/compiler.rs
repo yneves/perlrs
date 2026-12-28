@@ -26435,6 +26435,26 @@ impl<'a> Compiler<'a> {
                     ExprKind::Deref { sigil: VarSigil::Scalar, operand } => {
                         self.compile_expr(operand, Context::Scalar, rr)?;
                     }
+                    ExprKind::Deref { sigil: VarSigil::Hash, operand } => {
+                        let r = self.cur().alloc_reg();
+                        self.compile_expr(operand, Context::Scalar, r)?;
+                        let hr = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::Deref { dst: hr, src: r, sigil: GlobalSigil::Hash }, line);
+                        self.cur().sub.emit(Op::MakeRef { dst: rr, src: hr }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: hr }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: r }, line);
+                        self.cur().free_to(r);
+                    }
+                    ExprKind::Deref { sigil: VarSigil::Array, operand } => {
+                        let r = self.cur().alloc_reg();
+                        self.compile_expr(operand, Context::Scalar, r)?;
+                        let ar = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::Deref { dst: ar, src: r, sigil: GlobalSigil::Array }, line);
+                        self.cur().sub.emit(Op::MakeRef { dst: rr, src: ar }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: ar }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: r }, line);
+                        self.cur().free_to(r);
+                    }
                     _ => {
                         let r = self.cur().alloc_reg();
                         self.compile_expr(&args[0], Context::Scalar, r)?;
@@ -28231,6 +28251,44 @@ impl<'a> Compiler<'a> {
         self.compile_map_grep_into(is_map, block_or_expr, list, None, ctx, dst, line)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn compile_map_grep_lvalue_items_into_array_cold(
+        &mut self,
+        items: &[&Expr],
+        dst_arr: Reg,
+        line: u32,
+    ) -> Result<(), String> {
+        self.cur().sub.emit(Op::NewArray { dst: dst_arr }, line);
+        for &it in items {
+            self.cur().sub.emit(Op::ClearList, line);
+            match &it.kind {
+                ExprKind::Call { callee, args, filehandle: None }
+                    if matches!(&callee.kind, ExprKind::Bareword(w) if w == "values")
+                        && args.len() == 1
+                        && matches!(
+                            &args[0].kind,
+                            ExprKind::Var { sigil: VarSigil::Hash, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Hash, .. }
+                        ) =>
+                {
+                    self.compile_values_lvalue_list(&args[0], line)?;
+                }
+                ExprKind::Index { .. } => {
+                    self.emit_lvalue_cell_arg(it, line)?;
+                }
+                ExprKind::Var { sigil: VarSigil::Scalar, .. } => {
+                    self.compile_foreach_scalar_var_lvalue_cold(it, line)?;
+                }
+                _ => {
+                    self.compile_list_expr(it)?;
+                }
+            }
+            self.cur().sub.emit(Op::ArrayExtendList { arr: dst_arr }, line);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn compile_map_grep_into(
         &mut self,
@@ -28261,8 +28319,68 @@ impl<'a> Compiler<'a> {
                     | ExprKind::Float(_)
             ));
 
+        let range_spec = if list.len() == 1 {
+            if let ExprKind::Binary { op: BinOp::Range, lhs, rhs } = &list[0].kind {
+                if let ExprKind::Int(start_n) = lhs.kind {
+                    if (INT48_MIN..=INT48_MAX).contains(&start_n) {
+                        Some((start_n, rhs.as_ref()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut flat_items_buf: Vec<&Expr> = Vec::new();
+        for e in list {
+            collect_comma_expr_items(e, &mut flat_items_buf);
+        }
+        let is_single_array_list = list.len() == 1
+            && matches!(
+                &list[0].kind,
+                ExprKind::Var { sigil: VarSigil::Array, name } if name != "_"
+            );
+        let is_single_deref_array_list = list.len() == 1
+            && matches!(&list[0].kind, ExprKind::Deref { sigil: VarSigil::Array, .. });
+        let list_has_lvalue_alias = range_spec.is_none()
+            && !list_is_const_literal
+            && !flat_items_buf.is_empty()
+            && if is_single_array_list || is_single_deref_array_list {
+                block_or_expr_may_mutate_underscore(block_or_expr)
+            } else {
+                flat_items_buf.iter().any(|it| match &it.kind {
+                    ExprKind::Call { callee, args, filehandle: None }
+                        if matches!(&callee.kind, ExprKind::Bareword(w) if w == "values")
+                            && args.len() == 1
+                            && matches!(
+                                &args[0].kind,
+                                ExprKind::Var { sigil: VarSigil::Hash, .. }
+                                    | ExprKind::Deref { sigil: VarSigil::Hash, .. }
+                            ) =>
+                    {
+                        true
+                    }
+                    ExprKind::Index { .. } => true,
+                    ExprKind::Var { sigil: VarSigil::Scalar, name } => matches!(
+                        self.resolve_var_target(VarSigil::Scalar, name),
+                        VarResolution::Local(_, true)
+                            | VarResolution::Global(..)
+                            | VarResolution::Upvalue(_)
+                    ),
+                    _ => false,
+                })
+            };
+
         // Save $_ (pure call-free map/grep avoids SaveLocalGlobal outer bailout & LocalUndo churn!)
-        let pure_no_call = block_or_expr_is_pure_no_call(block_or_expr) && !list_is_const_literal;
+        let pure_no_call = block_or_expr_is_pure_no_call(block_or_expr)
+            && !list_is_const_literal
+            && !list_has_lvalue_alias;
         let saved_underscore_reg = if pure_no_call {
             let sr = self.cur().alloc_reg();
             self.cur().sub.emit(
@@ -28279,7 +28397,7 @@ impl<'a> Compiler<'a> {
             self.cur().sub.emit(Op::PushLocalMark, line);
             self.cur().sub.emit(
                 Op::SaveLocalGlobal {
-                    sigil: if list_is_const_literal {
+                    sigil: if list_is_const_literal || list_has_lvalue_alias {
                         GlobalSigil::Glob
                     } else {
                         GlobalSigil::Scalar
@@ -28289,24 +28407,6 @@ impl<'a> Compiler<'a> {
                 },
                 line,
             );
-            None
-        };
-
-        let range_spec = if list.len() == 1 {
-            if let ExprKind::Binary { op: BinOp::Range, lhs, rhs } = &list[0].kind {
-                if let ExprKind::Int(start_n) = lhs.kind {
-                    if (INT48_MIN..=INT48_MAX).contains(&start_n) {
-                        Some((start_n, rhs.as_ref()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
             None
         };
 
@@ -28328,7 +28428,33 @@ impl<'a> Compiler<'a> {
             let loop_start = self.cur().sub.ops.len() as u32;
             (None, None, idx_r, Some(limit_r), idx_r, loop_start, end_j)
         } else {
-            let (alias_ar, src_arr) = if list.len() == 1 {
+            let (alias_ar, src_arr) = if list_has_lvalue_alias {
+                let sa = self.cur().alloc_reg();
+                if is_single_array_list {
+                    self.cur().sub.emit(Op::ClearList, line);
+                    if let ExprKind::Var { sigil: VarSigil::Array, name: arr_name } = &list[0].kind {
+                        let ar = self.cur().alloc_reg();
+                        self.emit_load_container_at(&list[0] as *const Expr as usize, VarSigil::Array, arr_name, ar, line);
+                        self.emit_array_elem_lvalues_cold(ar, line);
+                        self.cur().free_to(ar);
+                    }
+                    self.cur().sub.emit(Op::NewArrayFromList { dst: sa }, line);
+                } else if is_single_deref_array_list {
+                    self.cur().sub.emit(Op::ClearList, line);
+                    if let ExprKind::Deref { sigil: VarSigil::Array, operand } = &list[0].kind {
+                        let tmp = self.cur().alloc_reg();
+                        self.compile_expr(operand, Context::Scalar, tmp)?;
+                        let ar = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::Deref { dst: ar, src: tmp, sigil: GlobalSigil::Array }, line);
+                        self.emit_array_elem_lvalues_cold(ar, line);
+                        self.cur().free_to(tmp);
+                    }
+                    self.cur().sub.emit(Op::NewArrayFromList { dst: sa }, line);
+                } else {
+                    self.compile_map_grep_lvalue_items_into_array_cold(&flat_items_buf, sa, line)?;
+                }
+                (None, sa)
+            } else if list.len() == 1 {
                 match &list[0].kind {
                     ExprKind::Var { sigil: VarSigil::Array, name: arr_name } if arr_name != "_" => {
                         let ar = self.cur().alloc_reg();
@@ -28386,6 +28512,19 @@ impl<'a> Compiler<'a> {
             let ref_r = self.cur().alloc_reg();
             self.cur().sub.emit(Op::Move { dst: ref_r, src: item_r }, line);
             self.cur().sub.emit(Op::MakeConstRef { dst: ref_r, kind: 3 }, line);
+            self.cur().sub.emit(
+                Op::StoreGlobal {
+                    sigil: GlobalSigil::Glob,
+                    pkg: SymId::MAIN,
+                    name: SymId::UNDERSCORE,
+                    src: ref_r,
+                },
+                line,
+            );
+            self.cur().free_to(ref_r);
+        } else if list_has_lvalue_alias {
+            let ref_r = self.cur().alloc_reg();
+            self.cur().sub.emit(Op::MakeScalarRef { dst: ref_r, src: item_r }, line);
             self.cur().sub.emit(
                 Op::StoreGlobal {
                     sigil: GlobalSigil::Glob,
@@ -28666,18 +28805,272 @@ fn collect_captured_in_stmts(stmts: &[Stmt]) -> HashSet<(VarSigil, String)> {
     collect_captured_in_stmts_with_re_eval(stmts, false)
 }
 
+fn stmt_has_sub_svreadonly(s: &Stmt, in_sub: bool) -> bool {
+    match &s.kind {
+        StmtKind::Expr(e) => expr_has_sub_svreadonly(e, in_sub),
+        StmtKind::SubDef { body, .. } => body.iter().any(|st| stmt_has_sub_svreadonly(st, true)),
+        StmtKind::Block(bs)
+        | StmtKind::PhaseBlock { body: bs, .. }
+        | StmtKind::Default { body: bs }
+        | StmtKind::Package { block: Some(bs), .. } => {
+            bs.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+        }
+        StmtKind::BlockContinue { body, continue_block } => {
+            body.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+                || continue_block.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+        }
+        StmtKind::Labeled { stmt, .. } => stmt_has_sub_svreadonly(stmt, in_sub),
+        StmtKind::If { cond, then_block, elsifs, else_block }
+        | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+            expr_has_sub_svreadonly(cond, in_sub)
+                || then_block.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+                || elsifs.iter().any(|(c, b)| {
+                    expr_has_sub_svreadonly(c, in_sub)
+                        || b.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+                })
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub)))
+        }
+        StmtKind::While { cond, body, continue_block, .. } => {
+            expr_has_sub_svreadonly(cond, in_sub)
+                || body.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+                || continue_block
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub)))
+        }
+        StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
+            init.as_deref().is_some_and(|e| expr_has_sub_svreadonly(e, in_sub))
+                || cond.as_deref().is_some_and(|e| expr_has_sub_svreadonly(e, in_sub))
+                || step.as_deref().is_some_and(|e| expr_has_sub_svreadonly(e, in_sub))
+                || body.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+                || continue_block
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub)))
+        }
+        StmtKind::Foreach { list, body, continue_block, .. } => {
+            expr_has_sub_svreadonly(list, in_sub)
+                || body.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+                || continue_block
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub)))
+        }
+        StmtKind::Given { topic: expr, body } | StmtKind::When { cond: expr, body } => {
+            expr_has_sub_svreadonly(expr, in_sub)
+                || body.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+        }
+        StmtKind::TryCatch { try_body, catch_body, .. } => {
+            try_body.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+                || catch_body.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+        }
+        _ => false,
+    }
+}
+
+fn expr_has_sub_svreadonly(e: &Expr, in_sub: bool) -> bool {
+    match &e.kind {
+        ExprKind::Call { callee, args, .. } => {
+            if in_sub
+                && matches!(
+                    &callee.kind,
+                    ExprKind::Bareword(w) if w == "Internals::SvREADONLY" || w == "SvREADONLY"
+                )
+            {
+                return true;
+            }
+            expr_has_sub_svreadonly(callee, in_sub)
+                || args.iter().any(|a| expr_has_sub_svreadonly(a, in_sub))
+        }
+        ExprKind::AnonSub { body, .. } => body.iter().any(|st| stmt_has_sub_svreadonly(st, true)),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_has_sub_svreadonly(lhs, in_sub) || expr_has_sub_svreadonly(rhs, in_sub)
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Deref { operand, .. }
+        | ExprKind::Decl { target: operand, .. }
+        | ExprKind::RefLastIdx(operand) => expr_has_sub_svreadonly(operand, in_sub),
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            expr_has_sub_svreadonly(cond, in_sub)
+                || expr_has_sub_svreadonly(then_expr, in_sub)
+                || expr_has_sub_svreadonly(else_expr, in_sub)
+        }
+        ExprKind::Index { target, index, .. } => {
+            expr_has_sub_svreadonly(target, in_sub) || expr_has_sub_svreadonly(index, in_sub)
+        }
+        ExprKind::Slice { target, indices, .. } => {
+            expr_has_sub_svreadonly(target, in_sub) || expr_has_sub_svreadonly(indices, in_sub)
+        }
+        ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
+            xs.iter().any(|x| expr_has_sub_svreadonly(x, in_sub))
+        }
+        ExprKind::MethodCall { invocant, args, .. } => {
+            expr_has_sub_svreadonly(invocant, in_sub)
+                || args.iter().any(|a| expr_has_sub_svreadonly(a, in_sub))
+        }
+        ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) => {
+            bs.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub))
+        }
+        ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+            let b = match block_or_expr {
+                BlockOrExpr::Block(bs) => bs.iter().any(|st| stmt_has_sub_svreadonly(st, in_sub)),
+                BlockOrExpr::Expr(ex) => expr_has_sub_svreadonly(ex, in_sub),
+            };
+            b || list.iter().any(|x| expr_has_sub_svreadonly(x, in_sub))
+        }
+        _ => false,
+    }
+}
+
+fn block_or_expr_may_mutate_underscore(be: &BlockOrExpr) -> bool {
+    match be {
+        BlockOrExpr::Block(bs) => bs.iter().any(stmt_may_mutate_underscore),
+        BlockOrExpr::Expr(e) => expr_may_mutate_underscore(e),
+    }
+}
+
+fn stmt_may_mutate_underscore(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Expr(e) => expr_may_mutate_underscore(e),
+        StmtKind::Block(bs)
+        | StmtKind::Default { body: bs }
+        | StmtKind::Package { block: Some(bs), .. } => bs.iter().any(stmt_may_mutate_underscore),
+        StmtKind::BlockContinue { body, continue_block } => {
+            body.iter().any(stmt_may_mutate_underscore)
+                || continue_block.iter().any(stmt_may_mutate_underscore)
+        }
+        StmtKind::Labeled { stmt, .. } => stmt_may_mutate_underscore(stmt),
+        StmtKind::If { cond, then_block, elsifs, else_block }
+        | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+            expr_may_mutate_underscore(cond)
+                || then_block.iter().any(stmt_may_mutate_underscore)
+                || elsifs
+                    .iter()
+                    .any(|(c, b)| expr_may_mutate_underscore(c) || b.iter().any(stmt_may_mutate_underscore))
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(stmt_may_mutate_underscore))
+        }
+        StmtKind::While { cond, body, continue_block, .. } => {
+            expr_may_mutate_underscore(cond)
+                || body.iter().any(stmt_may_mutate_underscore)
+                || continue_block
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(stmt_may_mutate_underscore))
+        }
+        StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
+            init.as_deref().is_some_and(expr_may_mutate_underscore)
+                || cond.as_deref().is_some_and(expr_may_mutate_underscore)
+                || step.as_deref().is_some_and(expr_may_mutate_underscore)
+                || body.iter().any(stmt_may_mutate_underscore)
+                || continue_block
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(stmt_may_mutate_underscore))
+        }
+        StmtKind::Foreach { list, body, continue_block, .. } => {
+            expr_may_mutate_underscore(list)
+                || body.iter().any(stmt_may_mutate_underscore)
+                || continue_block
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(stmt_may_mutate_underscore))
+        }
+        StmtKind::TryCatch { try_body, catch_body, .. } => {
+            try_body.iter().any(stmt_may_mutate_underscore)
+                || catch_body.iter().any(stmt_may_mutate_underscore)
+        }
+        _ => false,
+    }
+}
+
+fn expr_may_mutate_underscore(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Binary { op, lhs, rhs } => {
+            matches!(
+                op,
+                BinOp::Assign
+                    | BinOp::AddAssign
+                    | BinOp::SubAssign
+                    | BinOp::MulAssign
+                    | BinOp::DivAssign
+                    | BinOp::ModAssign
+                    | BinOp::PowAssign
+                    | BinOp::ConcatAssign
+                    | BinOp::BitAndAssign
+                    | BinOp::BitOrAssign
+                    | BinOp::BitXorAssign
+                    | BinOp::ShlAssign
+                    | BinOp::ShrAssign
+                    | BinOp::AndAssign
+                    | BinOp::OrAssign
+                    | BinOp::DefOrAssign
+                    | BinOp::RepeatAssign
+            ) || expr_may_mutate_underscore(lhs)
+                || expr_may_mutate_underscore(rhs)
+        }
+        ExprKind::Unary { op, operand } => {
+            matches!(
+                op,
+                UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec | UnOp::Ref
+            ) || expr_may_mutate_underscore(operand)
+        }
+        ExprKind::Subst { .. } | ExprKind::Translit { .. } | ExprKind::EvalBlock(_) | ExprKind::EvalStr(_) => true,
+        ExprKind::Call { callee, args, .. } => {
+            let maybe_mut = match &callee.kind {
+                ExprKind::Bareword(w) => matches!(
+                    w.as_str(),
+                    "chomp" | "chop" | "substr" | "vec" | "undef" | "open" | "opendir" | "pipe"
+                        | "read" | "sysread" | "recv" | "utf8::encode" | "utf8::decode"
+                        | "utf8::upgrade" | "utf8::downgrade" | "Encode::_utf8_on"
+                        | "Encode::_utf8_off" | "bytes::substr" | "Internals::SvREADONLY"
+                ) || !is_known_pure_builtin(w),
+                _ => true,
+            };
+            maybe_mut || args.iter().any(expr_may_mutate_underscore)
+        }
+        ExprKind::MethodCall { .. } => true,
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            expr_may_mutate_underscore(cond)
+                || expr_may_mutate_underscore(then_expr)
+                || expr_may_mutate_underscore(else_expr)
+        }
+        ExprKind::Index { target, index, .. } => {
+            expr_may_mutate_underscore(target) || expr_may_mutate_underscore(index)
+        }
+        ExprKind::Slice { target, indices, .. } => {
+            expr_may_mutate_underscore(target) || expr_may_mutate_underscore(indices)
+        }
+        ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
+            xs.iter().any(expr_may_mutate_underscore)
+        }
+        ExprKind::Deref { operand, .. } | ExprKind::Decl { target: operand, .. } => {
+            expr_may_mutate_underscore(operand)
+        }
+        ExprKind::DoBlock(bs) => bs.iter().any(stmt_may_mutate_underscore),
+        _ => false,
+    }
+}
+
+fn is_known_pure_builtin(w: &str) -> bool {
+    matches!(
+        w,
+        "length" | "ord" | "chr" | "lc" | "uc" | "lcfirst" | "ucfirst" | "fc"
+            | "abs" | "int" | "sqrt" | "sin" | "cos" | "exp" | "log" | "hex" | "oct"
+            | "defined" | "ref" | "scalar" | "index" | "rindex" | "sprintf" | "join"
+            | "quotemeta" | "reverse" | "pack" | "unpack" | "keys" | "values"
+    )
+}
+
 fn collect_captured_in_stmts_with_re_eval(
     stmts: &[Stmt],
     re_eval_active: bool,
 ) -> HashSet<(VarSigil, String)> {
     let mut captured = HashSet::new();
     let mut has_eval_str = false;
-    for s in stmts {
-        scan_stmt_for_closures(s, &mut captured);
-        if stmt_has_eval_str(s) {
-            has_eval_str = true;
+        for s in stmts {
+            scan_stmt_for_closures(s, &mut captured);
+            if stmt_has_eval_str(s) || stmt_has_sub_svreadonly(s, false) {
+                has_eval_str = true;
+            }
         }
-    }
     if !has_eval_str {
         let (mut has_re_eval, mut has_dyn_rx) = (re_eval_active, false);
         for s in stmts {

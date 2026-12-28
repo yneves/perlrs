@@ -7419,3 +7419,209 @@ if (@fail) {
         run.stdout
     );
 }
+
+#[test]
+fn final_closure_v8_r3_g141_to_g147_upval_global_inc_leaf_recv_deref_map_wrapper_and_arr_ref_shift() {
+    let code = r#"
+use strict;
+use warnings;
+use Socket;
+use Hash::Util ();
+
+my @fail;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    push @fail, "$name: got=[$got] want=[$want]" if ($got // '<undef>') ne ($want // '<undef>');
+}
+sub ok_dies {
+    my ($name, $sub, $re) = @_;
+    eval { $sub->() };
+    my $err = $@ // '';
+    push @fail, "$name: expected /$re/, got=[$err]" unless $err =~ $re;
+}
+
+# G141: Op::StoreUpval (hot & cold) must enforce Internals::SvREADONLY on captured lexicals
+{
+    my $s = "SECRET";
+    my $n = 10;
+    Internals::SvREADONLY($s, 1);
+    Internals::SvREADONLY($n, 1);
+    my $c_set  = sub { $s = "PWN" };
+    my $c_inc  = sub { $n++ };
+    my $c_cat  = sub { $s .= "X" };
+    my $c_sub  = sub { $s =~ s/S/P/ };
+    my $c_und  = sub { undef $s };
+    ok_dies("g141_upval_set", $c_set, qr/Modification of a read-only value/);
+    ok_dies("g141_upval_inc", $c_inc, qr/Modification of a read-only value/);
+    ok_dies("g141_upval_cat", $c_cat, qr/Modification of a read-only value/);
+    ok_dies("g141_upval_sub", $c_sub, qr/Modification of a read-only value/);
+    ok_dies("g141_upval_und", $c_und, qr/Modification of a read-only value/);
+    ok_eq("g141_intact", "$s|$n", "SECRET|10");
+}
+
+# G142: Fused global increment try_load_global_inc_store must enforce Internals::SvREADONLY
+{
+    our $G142_N = 10;
+    Internals::SvREADONLY($G142_N, 1);
+    my $warm = $G142_N;
+    ok_eq("g142_warm", $warm, 10);
+    ok_dies("g142_post_inc", sub { $G142_N++ }, qr/Modification of a read-only value/);
+    ok_dies("g142_pre_inc", sub { ++$G142_N }, qr/Modification of a read-only value/);
+    ok_eq("g142_intact", $G142_N, 10);
+}
+
+# G143: fast_call_method_leaf must not bypass Hash::Util::lock_hash / SvREADONLY(%$o) / SvREADONLY($o->[0])
+{
+    {
+        package G143HashObj;
+        sub new { bless { n => 10 }, shift }
+        sub inc { $_[0]->{n}++ }
+        sub add { $_[0]->{n} += $_[1] }
+        sub inc_bad { $_[0]->{missing}++ }
+        sub get_bad { $_[0]->{missing} }
+    }
+    {
+        package G143ArrObj;
+        sub new { bless [ 10 ], shift }
+        sub inc { $_[0]->[0]++ }
+    }
+    my $w = G143HashObj->new;
+    $w->inc; $w->add(1);
+    my $o = G143HashObj->new;
+    Hash::Util::lock_hash(%$o);
+    ok_dies("g143_hash_inc", sub { $o->inc }, qr/Modification of a read-only value/);
+    ok_dies("g143_hash_add", sub { $o->add(5) }, qr/Modification of a read-only value/);
+    ok_eq("g143_hash_n", $o->{n}, 10);
+
+    my $r = G143HashObj->new;
+    Internals::SvREADONLY(%$r, 1);
+    ok_dies("g143_ro_hash_inc_bad", sub { $r->inc_bad }, qr/Modification of a read-only value|Attempt to access disallowed key/);
+    ok_dies("g143_ro_hash_get_bad", sub { $r->get_bad }, qr/Attempt to access disallowed key/);
+    ok_eq("g143_ro_hash_missing", exists($r->{missing}) ? 1 : 0, 0);
+
+    my $aw = G143ArrObj->new;
+    $aw->inc;
+    my $ao = G143ArrObj->new;
+    Internals::SvREADONLY($ao->[0], 1);
+    ok_dies("g143_arr_inc", sub { $ao->inc }, qr/Modification of a read-only value/);
+    ok_eq("g143_arr_0", $ao->[0], 10);
+}
+
+# G144: recv() must enforce Internals::SvREADONLY / locked hash values / readonly array elements
+{
+    socketpair(my $s1, my $s2, PF_UNIX, SOCK_STREAM, 0) or die "socketpair: $!";
+    syswrite($s1, "PWNED1PWNED2PWNED3");
+    my $ro = "SECRET";
+    Internals::SvREADONLY($ro, 1);
+    my %h = (s => "HSEC");
+    Hash::Util::lock_hash(%h);
+    my @a = ("ASEC");
+    Internals::SvREADONLY($a[0], 1);
+    ok_dies("g144_recv_ro", sub { recv($s2, $ro, 6, 0) }, qr/Modification of a read-only value/);
+    ok_dies("g144_recv_hash", sub { recv($s2, $h{s}, 6, 0) }, qr/Modification of a read-only value/);
+    ok_dies("g144_recv_arr", sub { recv($s2, $a[0], 6, 0) }, qr/Modification of a read-only value/);
+    ok_eq("g144_intact", "$ro|$h{s}|$a[0]", "SECRET|HSEC|ASEC");
+    close $s1; close $s2;
+}
+
+# G145: Scalar-deref autovivification and undef/symbolic deref writes must enforce SvREADONLY
+{
+    my $y = undef;
+    Internals::SvREADONLY($y, 1);
+    ok_dies("g145_substr_deref_undef", sub { substr($$y, 0, 0) = "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g145_y_undef", defined($y) ? "DEF" : "UNDEF", "UNDEF");
+
+    my $x = undef;
+    Internals::SvREADONLY($x, 1);
+    ok_dies("g145_deref_strict", sub { $$x = "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g145_x_strict_undef", defined($x) ? "DEF" : "UNDEF", "UNDEF");
+
+    {
+        no strict 'refs';
+        ok_dies("g145_deref_nostrict", sub { $$x = "PWN" }, qr/Modification of a read-only value/);
+        ok_eq("g145_x_nostrict_undef", defined($x) ? "DEF" : "UNDEF", "UNDEF");
+        our $G145_SYM = "SYMSEC";
+        Internals::SvREADONLY($G145_SYM, 1);
+        my $nm = "main::G145_SYM";
+        ok_dies("g145_sym_deref", sub { $$nm = "PWN" }, qr/Modification of a read-only value/);
+        ok_eq("g145_sym_intact", $G145_SYM, "SYMSEC");
+    }
+}
+
+# G146: map/grep readonly aliasing and subroutine-wrapped Internals::SvREADONLY($_[0], 1)
+{
+    my $ro = "MSEC";
+    Internals::SvREADONLY($ro, 1);
+    my %h = (s => "HMSEC");
+    Hash::Util::lock_hash(%h);
+    my @a = ("AMSEC", "OK");
+    Internals::SvREADONLY($a[0], 1);
+
+    ok_dies("g146_map_ro", sub { my @r = map { $_ = "PWN" } ($ro) }, qr/Modification of a read-only value/);
+    ok_dies("g146_grep_ro", sub { my @r = grep { $_ = "PWN"; 1 } ($ro) }, qr/Modification of a read-only value/);
+    ok_dies("g146_map_values", sub { my @r = map { $_ = "PWN" } values %h }, qr/Modification of a read-only value/);
+    ok_dies("g146_grep_values", sub { my @r = grep { $_ = "PWN"; 1 } values %h }, qr/Modification of a read-only value/);
+    ok_dies("g146_map_helem", sub { my @r = map { $_ = "PWN" } ($h{s}) }, qr/Modification of a read-only value/);
+    ok_dies("g146_map_arr", sub { my @r = map { $_ = "PWN" } @a }, qr/Modification of a read-only value/);
+    ok_eq("g146_map_intact", "$ro|$h{s}|$a[0]", "MSEC|HMSEC|AMSEC");
+
+    sub g146_lock_it { Internals::SvREADONLY($_[0], 1) }
+    my $lex = "LSEC";
+    our $G146_GLB = "GSEC";
+    my $lex_ref = "RSEC";
+    my $rr = \$lex_ref;
+    g146_lock_it($lex);
+    g146_lock_it($G146_GLB);
+    g146_lock_it($lex_ref);
+    ok_dies("g146_wrap_lex", sub { $lex = "PWN" }, qr/Modification of a read-only value/);
+    ok_dies("g146_wrap_glb", sub { $G146_GLB = "PWN" }, qr/Modification of a read-only value/);
+    ok_dies("g146_wrap_ref", sub { $lex_ref = "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g146_wrap_intact", "$lex|$G146_GLB|$lex_ref|$$rr", "LSEC|GSEC|RSEC|RSEC");
+}
+
+# G147: References to readonly array elements stay readonly and track element identity across shift/unshift/splice
+{
+    my @a = ("SECRET", "MUT");
+    Internals::SvREADONLY($a[0], 1);
+    my $r = \$a[0];
+    shift @a;
+    ok_dies("g147_shifted_removed_ref", sub { $$r = "PWN" }, qr/Modification of a read-only value/);
+    ok_eq("g147_shifted_removed_val", "$$r|$a[0]", "SECRET|MUT");
+
+    my @b = ("A", "SECRET");
+    Internals::SvREADONLY($b[1], 1);
+    my $rb = \$b[1];
+    shift @b;
+    ok_dies("g147_shifted_kept_ref", sub { $$rb = "PWN2" }, qr/Modification of a read-only value/);
+    ok_eq("g147_shifted_kept_val", "$$rb|$b[0]", "SECRET|SECRET");
+
+    unshift @b, "HEAD";
+    ok_dies("g147_unshifted_ref", sub { $$rb = "PWN3" }, qr/Modification of a read-only value/);
+    ok_eq("g147_unshifted_val", "$$rb|$b[1]", "SECRET|SECRET");
+
+    splice @b, 0, 1;
+    ok_dies("g147_spliced_kept_ref", sub { $$rb = "PWN4" }, qr/Modification of a read-only value/);
+    splice @b, 0, 1;
+    ok_dies("g147_spliced_removed_ref", sub { $$rb = "PWN5" }, qr/Modification of a read-only value/);
+    ok_eq("g147_spliced_removed_val", $$rb, "SECRET");
+}
+
+if (@fail) {
+    print "FAIL: ", join(" | ", @fail), "\n";
+} else {
+    print "G141_TO_G147_ALL_OK\n";
+}
+"#;
+    let run = execute_captured_with_config(
+        RunConfig::default().with_eval(code),
+        b"",
+        Some(16384),
+    );
+    assert_eq!(run.exit_code, 0, "G141-G147 err={}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "G141_TO_G147_ALL_OK\n",
+        "G141-G147 failures: {}",
+        run.stdout
+    );
+}

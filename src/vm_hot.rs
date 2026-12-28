@@ -958,6 +958,10 @@ impl VmHotExt for Vm {
                             if ctx != Context::List
                                 && !next_call_lvalue
                                 && !db_sub_active
+                                && !has_stash_hashes
+                                && !has_readonly_array_elems
+                                && !has_tied_containers
+                                && max_heap_bytes == 0
                                 && method_ic16_epoch == isa_epoch
                                 && fast_call_method_leaf(
                                     heap,
@@ -1643,7 +1647,8 @@ impl VmHotExt for Vm {
                                 break Some(cur_op);
                             };
                             // Fast peek: fuse void-context `$GLOBAL++` (LoadGlobal + Inc + StoreGlobal -> 1 in-place cell inc!)
-                            if ip + 1 < ops_len
+                            if !has_readonly
+                                && ip + 1 < ops_len
                                 && matches!(ops[ip], Op::Inc { .. })
                                 && try_load_global_inc_store(ops, ip, dst, pkg, name, cid, heap, regs)
                             {
@@ -3442,7 +3447,7 @@ impl VmHotExt for Vm {
                             continue;
                         }
                         Op::StoreUpval { idx, src } => {
-                            if has_tied_scalars || !pos_map.is_empty() {
+                            if has_tied_scalars || has_readonly || !pos_map.is_empty() {
                                 break Some(cur_op);
                             }
                             if let Some(&uid) = frames[fidx].upvalues.get(idx as usize) {
