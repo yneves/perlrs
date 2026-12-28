@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T18:38:21.772Z",
-  "seq": 897,
-  "clearances": [],
+  "updatedAt": "2026-12-28T18:39:09.192Z",
+  "seq": 898,
+  "clearances": [
+    {
+      "id": "clr-cf5228f4c2a3",
+      "flightId": "fix-v9-r5-warnall",
+      "flightName": "fix-v9-r5-warnall",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/stdlib.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-28T18:39:09.192Z",
+      "initialAcquiredAtMs": 1798483149192,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-28T18:44:09.192Z",
+      "expiresAtMs": 1798483449192,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
