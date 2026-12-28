@@ -3589,3 +3589,141 @@ fn final_closure_v3_r5_pack_unpack_regex_bt_range_json_smartmatch_g63_to_g66() {
         );
     }
 }
+
+#[test]
+fn final_closure_v4_r1_miniprog_call_budget_capturebuf_spans_and_split_budgets_g67_to_g69() {
+    // G67 (P0): MiniProg CallPush/CallPop O(1) undo + cumulative nested bt_budget + s/// oom_error propagation.
+    for (label, code) in [
+        (
+            "miniprog_5000_caps_rec_subcall",
+            r#"my $s = "a" x 120; my $caps = "()" x 5000; my $ok = ($s =~ /${caps}(a(?5001)?)b/); print "OK=$ok\n";"#,
+        ),
+        (
+            "miniprog_80_nested_lookaheads",
+            r#"my $s = "a" x 15000; my $re = ("(?=a+b" x 80) . (")" x 80); my $ok = ($s =~ /$re/); print "OK=$ok\n";"#,
+        ),
+        (
+            "subst_bt_oom_400k",
+            r#"my $s = "a" x 400000; $s =~ s/(?=(.+))/x/; print "OK\n";"#,
+        ),
+        (
+            "subst_gpos_bt_oom_400k",
+            r#"my $s = "a" x 400000; pos($s) = 10; $s =~ s/\G(?=(.+))/x/; print "OK\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        // 80 nested lookaheads either aborts cleanly with OOM or exits rc=0 within budget;
+        // the 4000-cap subcall and 400k s/// MUST abort cleanly with OOM.
+        if label != "miniprog_80_nested_lookaheads" {
+            assert_ne!(run.exit_code, 0, "G67 {label} bypassed backtrack OOM limit");
+            assert!(
+                run.stderr.contains("Out of memory"),
+                "G67 {label} unexpected stderr={}",
+                run.stderr
+            );
+        }
+    }
+    // 500-cap and 2000-cap recursive regexes complete compactly without O(D^2*C) blowup.
+    for (label, caps_n) in [("500caps", 500usize), ("2000caps", 2000usize)] {
+        let code = format!(
+            r#"my $s = "a" x 120; my $caps = "()" x {caps_n}; my $ok = ($s =~ /${{caps}}(a(?{})?)b/); print "OK=", ($ok ? 1 : 0), "\n";"#,
+            caps_n + 1
+        );
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(
+            run.exit_code, 0,
+            "G67 {label} recursion should complete compactly: stderr={}",
+            run.stderr
+        );
+        assert_eq!(run.stdout, "OK=0\n");
+    }
+
+    // G68 (P0): CaptureBuf shared Rc<str> + spans keeps 200 nested captures O(1) memory,
+    // and list-context m// enforces heap budget before materializing captures.
+    for (label, code) in [
+        (
+            "match_200_nested_caps_250kb",
+            r#"my $s = "a" x 250000; my $re = ("(" x 200) . "a+" . (")" x 200); my $ok = ($s =~ /$re/); print "OK=$ok L1=", length($1), " L200=", length($200), "\n";"#,
+        ),
+        (
+            "subst_200_nested_caps_250kb",
+            r#"my $s = "a" x 250000; my $re = ("(" x 200) . "a+" . (")" x 200); my $ok = ($s =~ s/$re/x/); print "OK=$ok S=$s L1=", length($1), "\n";"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G68 {label} failed: stderr={}", run.stderr);
+        assert!(run.stdout.contains("OK=1"), "G68 {label} stdout={}", run.stdout);
+    }
+    {
+        let list_caps = r#"my $s = "a" x 400000; my $re = ("(" x 100) . "a+" . (")" x 100); my @m = ($s =~ /$re/); print scalar(@m);"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(list_caps),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G68 list-context 100x400KB captures bypassed heap budget");
+        assert!(run.stderr.contains("Out of memory"), "G68 list stderr={}", run.stderr);
+    }
+
+    // G69 (P0): Split scalar/void O(1) counting, list byte-budgeted spans, oom_error propagation, and step budgets.
+    {
+        let scalar_split_200 = r#"my $s = "a" x 250000; my $re = ("(" x 200) . "a+" . (")" x 200); my $n = scalar(split /$re/, $s); print "N=$n\n";"#;
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(scalar_split_200),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G69 scalar split 200 caps failed: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "N=201\n");
+    }
+    for (label, code) in [
+        (
+            "split_list_100_caps_400kb",
+            r#"my $s = "a" x 400000; my $re = ("(" x 100) . "a+" . (")" x 100); my @p = split /$re/, $s; print scalar(@p);"#,
+        ),
+        (
+            "split_bt_oom_400k",
+            r#"my $s = "a" x 400000; my @p = split /(?=(.+))/, $s; print scalar(@p);"#,
+        ),
+        (
+            "split_scalar_bt_oom_400k",
+            r#"my $s = "a" x 400000; my $n = scalar(split /(?=(.+))/, $s); print $n;"#,
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G69 {label} bypassed budget/oom");
+        assert!(run.stderr.contains("Out of memory"), "G69 {label} stderr={}", run.stderr);
+    }
+    for (label, code) in [
+        ("split_lit_steps", r#"my $s = "a," x 50000; my @a = split /,/, $s; print scalar(@a);"#),
+        ("split_space_steps", r#"my $s = "a " x 50000; my @a = split " ", $s; print scalar(@a);"#),
+        ("split_empty_scalar_steps", r#"my $s = "a" x 50000; my $n = scalar(split //, $s); print $n;"#),
+        ("split_void_comma_steps", r#"my $s = "a," x 50000; split /,/, $s; print "OK";"#),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.budget.max_steps = 1000;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_ne!(run.exit_code, 0, "G69 {label} bypassed max_steps=1000");
+        assert!(
+            run.stderr.contains("Execution step limit exceeded"),
+            "G69 {label} stderr={}",
+            run.stderr
+        );
+    }
+}

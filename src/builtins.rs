@@ -3720,18 +3720,24 @@ fn call_builtin_rest(
                     }
                     let text = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
                     let mut count = 0i64;
-                    for ch in text.chars() {
-                        count += 1;
-                        if ctx == Context::List {
-                            let c = count as usize;
-                            vm.check_arr_and_heap_budget(
-                                c,
-                                c.saturating_mul(std::mem::size_of::<Value>()),
-                            )?;
-                            let mut u = [0u8; 4];
-                            let enc = ch.encode_utf8(&mut u);
-                            vm.list_buf.push(unsafe { Value::from_small_bytes_unchecked(enc.as_bytes()) });
+                    if ctx != Context::List {
+                        for _ in text.chars() {
+                            vm.charge_mctx_steps(1)?;
+                            count += 1;
                         }
+                        return Ok(Value::from_i48_unchecked(count));
+                    }
+                    for ch in text.chars() {
+                        vm.charge_mctx_steps(1)?;
+                        count += 1;
+                        let c = count as usize;
+                        vm.check_arr_and_heap_budget(
+                            c,
+                            c.saturating_mul(std::mem::size_of::<Value>()),
+                        )?;
+                        let mut u = [0u8; 4];
+                        let enc = ch.encode_utf8(&mut u);
+                        vm.list_buf.push(unsafe { Value::from_small_bytes_unchecked(enc.as_bytes()) });
                     }
                     return Ok(Value::from_i48_unchecked(count));
                 }
@@ -3741,52 +3747,84 @@ fn call_builtin_rest(
                     if text.is_empty() {
                         return Ok(Value::ZERO);
                     }
-                    let mut parts: Vec<String> = Vec::new();
+                    if ctx != Context::List {
+                        let mut n_chars = 0usize;
+                        let max_needed = if limit > 0 { limit as usize } else { usize::MAX };
+                        for _ in text.chars() {
+                            vm.charge_mctx_steps(1)?;
+                            n_chars += 1;
+                            if limit > 0 && n_chars >= max_needed {
+                                break;
+                            }
+                        }
+                        let count = if limit < 0 {
+                            n_chars.saturating_add(1)
+                        } else {
+                            n_chars.saturating_add(1).min(limit as usize)
+                        };
+                        return Ok(Value::from_i48_unchecked(count as i64));
+                    }
+                    let mut spans: Vec<(usize, usize)> = Vec::new();
+                    let mut str_bytes: usize = 0;
                     if limit < 0 {
-                        for ch in text.chars() {
-                            if ctx == Context::List {
-                                let nl = parts.len().saturating_add(1);
+                        for (bi, ch) in text.char_indices() {
+                            vm.charge_mctx_steps(1)?;
+                            let nl = spans.len().saturating_add(1);
+                            vm.check_arr_and_heap_budget(
+                                nl,
+                                nl.saturating_mul(std::mem::size_of::<Value>()),
+                            )?;
+                            spans.push((bi, bi + ch.len_utf8()));
+                        }
+                        let nl = spans.len().saturating_add(1);
+                        vm.check_arr_and_heap_budget(
+                            nl,
+                            nl.saturating_mul(std::mem::size_of::<Value>()),
+                        )?;
+                        spans.push((text.len(), text.len()));
+                    } else {
+                        let lim = limit as usize;
+                        let mut char_iter = text.char_indices().peekable();
+                        while spans.len() + 1 < lim {
+                            if let Some((bi, ch)) = char_iter.next() {
+                                vm.charge_mctx_steps(1)?;
+                                let nl = spans.len().saturating_add(1);
                                 vm.check_arr_and_heap_budget(
                                     nl,
                                     nl.saturating_mul(std::mem::size_of::<Value>()),
                                 )?;
-                            }
-                            parts.push(ch.to_string());
-                        }
-                        parts.push(String::new());
-                    } else {
-                        let lim = limit as usize;
-                        let mut char_iter = text.char_indices().peekable();
-                        while parts.len() + 1 < lim {
-                            if let Some((bi, ch)) = char_iter.next() {
-                                if ctx == Context::List {
-                                    let nl = parts.len().saturating_add(1);
-                                    vm.check_arr_and_heap_budget(
-                                        nl,
-                                        nl.saturating_mul(std::mem::size_of::<Value>()),
-                                    )?;
-                                }
-                                parts.push(text[bi..bi + ch.len_utf8()].to_owned());
+                                spans.push((bi, bi + ch.len_utf8()));
                             } else {
                                 break;
                             }
                         }
                         if let Some(&(bi, _)) = char_iter.peek() {
-                            parts.push(text[bi..].to_owned());
-                        } else if parts.len() < lim {
-                            parts.push(String::new());
+                            let tail_len = text.len() - bi;
+                            if tail_len > 6 {
+                                str_bytes = str_bytes.saturating_add(tail_len);
+                            }
+                            let nl = spans.len().saturating_add(1);
+                            vm.check_arr_and_heap_budget(
+                                nl,
+                                nl.saturating_mul(std::mem::size_of::<Value>())
+                                    .saturating_add(str_bytes),
+                            )?;
+                            spans.push((bi, text.len()));
+                        } else if spans.len() < lim {
+                            spans.push((text.len(), text.len()));
                         }
                     }
-                    let count = parts.len() as i64;
-                    if ctx == Context::List {
-                        vm.check_arr_and_heap_budget(
-                            parts.len(),
-                            parts.len().saturating_mul(std::mem::size_of::<Value>()),
-                        )?;
-                        for p in parts {
-                            let sv = vm.heap.alloc_str_val(&p);
-                            vm.list_buf.push(sv);
-                        }
+                    let count = spans.len() as i64;
+                    vm.check_arr_and_heap_budget(
+                        spans.len(),
+                        spans
+                            .len()
+                            .saturating_mul(std::mem::size_of::<Value>())
+                            .saturating_add(str_bytes),
+                    )?;
+                    for (s, e) in spans {
+                        let sv = vm.heap.alloc_str_val(&text[s..e]);
+                        vm.list_buf.push(sv);
                     }
                     return Ok(Value::from_i48_unchecked(count));
                 }
@@ -3810,6 +3848,7 @@ fn call_builtin_rest(
                         let text = unsafe { std::str::from_utf8_unchecked(&stack_buf[..sl]) };
                         let mut count = 0i64;
                         for tok in text.split_whitespace() {
+                            vm.charge_mctx_steps(1)?;
                             count += 1;
                             if ctx == Context::List {
                                 let sv = vm.heap.alloc_str_val(tok);
@@ -3821,13 +3860,14 @@ fn call_builtin_rest(
                     let text = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
                     let mut count = 0i64;
                     for tok in text.split_whitespace() {
+                        vm.charge_mctx_steps(1)?;
                         count += 1;
                         if ctx == Context::List {
                             let c = count as usize;
-                            vm.check_arr_and_heap_budget(
-                                c,
-                                c.saturating_mul(std::mem::size_of::<Value>()),
-                            )?;
+                            let extra = c
+                                .saturating_mul(std::mem::size_of::<Value>())
+                                .saturating_add(if tok.len() > 6 { tok.len() } else { 0 });
+                            vm.check_arr_and_heap_budget(c, extra)?;
                             let sv = vm.heap.alloc_str_val(tok);
                             vm.list_buf.push(sv);
                         }
@@ -3838,35 +3878,187 @@ fn call_builtin_rest(
             }
 
             let text = str_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            let split_max_parts = if ctx == Context::List {
+            let (split_max_parts, split_max_str_bytes) = if ctx == Context::List {
                 if vm.heap.max_heap_bytes != 0 {
-                    let rem = vm
+                    let used = vm
                         .heap
-                        .max_heap_bytes
-                        .saturating_sub(vm.heap.estimated_heap_bytes());
-                    vm.budget
-                        .max_arr_len
-                        .min(rem / std::mem::size_of::<Value>().max(8))
+                        .estimated_heap_bytes()
+                        .saturating_add(vm.extra_vm_bytes());
+                    let rem = vm.heap.max_heap_bytes.saturating_sub(used);
+                    (
+                        vm.budget
+                            .max_arr_len
+                            .min(rem / std::mem::size_of::<Value>().max(8)),
+                        rem,
+                    )
                 } else {
-                    vm.budget.max_arr_len
+                    (vm.budget.max_arr_len, usize::MAX)
                 }
             } else {
-                usize::MAX
+                (usize::MAX, usize::MAX)
             };
 
-            let parts: Vec<Option<String>> = match pat_val {
+            if ctx != Context::List {
+                let count: usize = match pat_val {
+                    None => {
+                        if text.is_empty() {
+                            0
+                        } else {
+                            let mut c = 0usize;
+                            for _ in text.split_whitespace() {
+                                vm.charge_mctx_steps(1)?;
+                                c += 1;
+                            }
+                            c
+                        }
+                    }
+                    Some(pv) => {
+                        let is_regex_obj = pv
+                            .as_blessable_or_target(&vm.heap)
+                            .filter(|id| matches!(vm.heap.get(*id), Some(HeapObj::Regex(_))));
+                        if let Some(id) = is_regex_obj {
+                            let rx = match vm.heap.get(id) {
+                                Some(HeapObj::Regex(r)) => r.clone(),
+                                _ => unreachable!(),
+                            };
+                            if rx.has_code_eval() {
+                                vm.exec_split_with_eval_cold(Some(id), None, &rx, &text, limit)?.len()
+                            } else if rx.pattern == "^" && !rx.flags.multiline {
+                                let mut fl = rx.flags;
+                                fl.multiline = true;
+                                let mrx = vm.get_or_compile_regex_cached("^", fl)?;
+                                let mut mctx = vm.make_match_context();
+                                let c = split_regex_count(vm, &mrx, &text, limit, &mut mctx)?;
+                                if let Some(err) = mctx.oom_error.take() {
+                                    return Err(err);
+                                }
+                                if mctx.fallback_bytes_added != 0 {
+                                    vm.sync_lazy_regex_budget()?;
+                                }
+                                vm.charge_mctx_steps(mctx.budget.steps_used)?;
+                                c
+                            } else {
+                                let mut mctx = vm.make_match_context();
+                                let c = split_regex_count(vm, &rx, &text, limit, &mut mctx)?;
+                                if let Some(err) = mctx.oom_error.take() {
+                                    return Err(err);
+                                }
+                                if mctx.fallback_bytes_added != 0 {
+                                    vm.sync_lazy_regex_budget()?;
+                                }
+                                vm.charge_mctx_steps(mctx.budget.steps_used)?;
+                                c
+                            }
+                        } else {
+                            let ps = pv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                            if ps == " " {
+                                if text.is_empty() {
+                                    0
+                                } else if limit > 0 {
+                                    let trimmed = text.trim_start();
+                                    let mut c = 0usize;
+                                    let mut rem = trimmed;
+                                    while c + 1 < limit as usize {
+                                        vm.charge_mctx_steps(1)?;
+                                        if let Some(ws) = rem.find(char::is_whitespace) {
+                                            c += 1;
+                                            rem = rem[ws..].trim_start();
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if !rem.is_empty() {
+                                        c += 1;
+                                    } else if c < limit as usize
+                                        && !trimmed.is_empty()
+                                        && text.chars().last().is_some_and(char::is_whitespace)
+                                    {
+                                        c += 1;
+                                    }
+                                    c
+                                } else if limit < 0 {
+                                    let trimmed = text.trim_start();
+                                    let mut c = 0usize;
+                                    for _ in trimmed.split_whitespace() {
+                                        vm.charge_mctx_steps(1)?;
+                                        c += 1;
+                                    }
+                                    if !trimmed.is_empty()
+                                        && text.chars().last().is_some_and(char::is_whitespace)
+                                    {
+                                        c += 1;
+                                    }
+                                    c
+                                } else {
+                                    let mut c = 0usize;
+                                    for _ in text.split_whitespace() {
+                                        vm.charge_mctx_steps(1)?;
+                                        c += 1;
+                                    }
+                                    c
+                                }
+                            } else {
+                                let mut fl = crate::regex_engine::RegexFlags::default();
+                                if ps == "^" {
+                                    fl.multiline = true;
+                                }
+                                if crate::regex_vm::has_code_eval_sentinel(&ps) {
+                                    let trusted = vm.lookup_qr_interp_info(pv) == Some(false);
+                                    let allow = trusted || vm.current_frame_re_eval_hint();
+                                    vm.charge_regex_compile_steps(&ps)?;
+                                    let rx = std::rc::Rc::new(
+                                        crate::regex_engine::CompiledRegex::compile_with_eval(&ps, fl, allow)?,
+                                    );
+                                    vm.exec_split_with_eval_cold(None, Some(pv), &rx, &text, limit)?.len()
+                                } else {
+                                    let rx = vm.get_or_compile_regex_cached(&ps, fl)?;
+                                    let mut mctx = vm.make_match_context();
+                                    let c = split_regex_count(vm, &rx, &text, limit, &mut mctx)?;
+                                    if let Some(err) = mctx.oom_error.take() {
+                                        return Err(err);
+                                    }
+                                    if mctx.fallback_bytes_added != 0 {
+                                        vm.sync_lazy_regex_budget()?;
+                                    }
+                                    vm.charge_mctx_steps(mctx.budget.steps_used)?;
+                                    c
+                                }
+                            }
+                        }
+                    }
+                };
+                vm.list_buf.clear();
+                return Ok(Value::from_i48_unchecked(count as i64));
+            }
+
+            enum SplitOut {
+                Spans(Vec<Option<(usize, usize)>>),
+                Owned(Vec<Option<String>>),
+            }
+
+            let split_out: SplitOut = match pat_val {
                 None => {
                     if text.is_empty() {
-                        Vec::new()
+                        SplitOut::Spans(Vec::new())
                     } else {
+                        let base = text.as_ptr() as usize;
                         let mut res = Vec::new();
+                        let mut str_bytes: usize = 0;
                         for s in text.split_whitespace() {
+                            vm.charge_mctx_steps(1)?;
+                            if s.len() > 6 {
+                                str_bytes = str_bytes.saturating_add(s.len());
+                            }
                             if res.len() >= split_max_parts {
                                 return Err("Out of memory during array extend\n".to_owned());
                             }
-                            res.push(Some(s.to_owned()));
+                            if str_bytes > split_max_str_bytes {
+                                return Err("Out of memory: heap byte limit exceeded\n".to_owned());
+                            }
+                            let off = (s.as_ptr() as usize) - base;
+                            res.push(Some((off, off + s.len())));
                         }
-                        res
+                        SplitOut::Spans(res)
                     }
                 }
                 Some(pv) => {
@@ -3879,75 +4071,124 @@ fn call_builtin_rest(
                             _ => unreachable!(),
                         };
                         if rx.has_code_eval() {
-                            vm.exec_split_with_eval_cold(Some(id), None, &rx, &text, limit)?
+                            SplitOut::Owned(vm.exec_split_with_eval_cold(Some(id), None, &rx, &text, limit)?)
                         } else if rx.pattern == "^" && !rx.flags.multiline {
                             let mut fl = rx.flags;
                             fl.multiline = true;
                             let mrx = vm.get_or_compile_regex_cached("^", fl)?;
                             let mut mctx = vm.make_match_context();
-                            let out = split_regex_vals(&mrx, &text, limit, &mut mctx, split_max_parts)?;
+                            let out = split_regex_spans(
+                                vm,
+                                &mrx,
+                                &text,
+                                limit,
+                                &mut mctx,
+                                split_max_parts,
+                                split_max_str_bytes,
+                            )?;
+                            if let Some(err) = mctx.oom_error.take() {
+                                return Err(err);
+                            }
                             if mctx.fallback_bytes_added != 0 {
                                 vm.sync_lazy_regex_budget()?;
                             }
                             vm.charge_mctx_steps(mctx.budget.steps_used)?;
-                            out
+                            SplitOut::Spans(out)
                         } else {
                             let mut mctx = vm.make_match_context();
-                            let out = split_regex_vals(&rx, &text, limit, &mut mctx, split_max_parts)?;
+                            let out = split_regex_spans(
+                                vm,
+                                &rx,
+                                &text,
+                                limit,
+                                &mut mctx,
+                                split_max_parts,
+                                split_max_str_bytes,
+                            )?;
+                            if let Some(err) = mctx.oom_error.take() {
+                                return Err(err);
+                            }
                             if mctx.fallback_bytes_added != 0 {
                                 vm.sync_lazy_regex_budget()?;
                             }
                             vm.charge_mctx_steps(mctx.budget.steps_used)?;
-                            out
+                            SplitOut::Spans(out)
                         }
                     } else {
                         let ps = pv.to_perl_string(&vm.heap, &vm.interner).into_owned();
                         if ps == " " {
+                            let base = text.as_ptr() as usize;
+                            let mut str_bytes: usize = 0;
                             if text.is_empty() {
-                                Vec::new()
+                                SplitOut::Spans(Vec::new())
                             } else if limit > 0 {
                                 let trimmed = text.trim_start();
                                 let mut res = Vec::new();
                                 let mut rem = trimmed;
                                 while res.len() + 1 < limit as usize {
+                                    vm.charge_mctx_steps(1)?;
                                     if let Some(ws) = rem.find(char::is_whitespace) {
+                                        if ws > 6 {
+                                            str_bytes = str_bytes.saturating_add(ws);
+                                        }
                                         if res.len() >= split_max_parts {
                                             return Err("Out of memory during array extend\n".to_owned());
                                         }
-                                        res.push(Some(rem[..ws].to_owned()));
+                                        if str_bytes > split_max_str_bytes {
+                                            return Err("Out of memory: heap byte limit exceeded\n".to_owned());
+                                        }
+                                        let off = (rem.as_ptr() as usize) - base;
+                                        res.push(Some((off, off + ws)));
                                         rem = rem[ws..].trim_start();
                                     } else {
                                         break;
                                     }
                                 }
                                 if !rem.is_empty() {
-                                    res.push(Some(rem.to_owned()));
-                                } else if res.len() < limit as usize && trimmed.len() > 0 && text.chars().last().is_some_and(char::is_whitespace) {
-                                    res.push(Some(String::new()));
+                                    let off = (rem.as_ptr() as usize) - base;
+                                    res.push(Some((off, off + rem.len())));
+                                } else if res.len() < limit as usize && !trimmed.is_empty() && text.chars().last().is_some_and(char::is_whitespace) {
+                                    res.push(Some((text.len(), text.len())));
                                 }
-                                res
+                                SplitOut::Spans(res)
                             } else if limit < 0 {
                                 let trimmed = text.trim_start();
-                                let mut res: Vec<Option<String>> = Vec::new();
+                                let mut res = Vec::new();
                                 for s in trimmed.split_whitespace() {
+                                    vm.charge_mctx_steps(1)?;
+                                    if s.len() > 6 {
+                                        str_bytes = str_bytes.saturating_add(s.len());
+                                    }
                                     if res.len() >= split_max_parts {
                                         return Err("Out of memory during array extend\n".to_owned());
                                     }
-                                    res.push(Some(s.to_owned()));
+                                    if str_bytes > split_max_str_bytes {
+                                        return Err("Out of memory: heap byte limit exceeded\n".to_owned());
+                                    }
+                                    let off = (s.as_ptr() as usize) - base;
+                                    res.push(Some((off, off + s.len())));
                                 }
                                 if !trimmed.is_empty() && text.chars().last().is_some_and(char::is_whitespace) {
-                                    res.push(Some(String::new()));
+                                    res.push(Some((text.len(), text.len())));
                                 }
-                                res
+                                SplitOut::Spans(res)
                             } else {
                                 let mut res = Vec::new();
                                 for s in text.split_whitespace() {
+                                    vm.charge_mctx_steps(1)?;
+                                    if s.len() > 6 {
+                                        str_bytes = str_bytes.saturating_add(s.len());
+                                    }
                                     if res.len() >= split_max_parts {
                                         return Err("Out of memory during array extend\n".to_owned());
                                     }
-                                    res.push(Some(s.to_owned()));
+                                    if str_bytes > split_max_str_bytes {
+                                        return Err("Out of memory: heap byte limit exceeded\n".to_owned());
+                                    }
+                                    let off = (s.as_ptr() as usize) - base;
+                                    res.push(Some((off, off + s.len())));
                                 }
-                                res
+                                SplitOut::Spans(res)
                             }
                         } else {
                             let mut fl = crate::regex_engine::RegexFlags::default();
@@ -3961,16 +4202,27 @@ fn call_builtin_rest(
                                 let rx = std::rc::Rc::new(
                                     crate::regex_engine::CompiledRegex::compile_with_eval(&ps, fl, allow)?,
                                 );
-                                vm.exec_split_with_eval_cold(None, Some(pv), &rx, &text, limit)?
+                                SplitOut::Owned(vm.exec_split_with_eval_cold(None, Some(pv), &rx, &text, limit)?)
                             } else {
                                 let rx = vm.get_or_compile_regex_cached(&ps, fl)?;
                                 let mut mctx = vm.make_match_context();
-                                let out = split_regex_vals(&rx, &text, limit, &mut mctx, split_max_parts)?;
+                                let out = split_regex_spans(
+                                    vm,
+                                    &rx,
+                                    &text,
+                                    limit,
+                                    &mut mctx,
+                                    split_max_parts,
+                                    split_max_str_bytes,
+                                )?;
+                                if let Some(err) = mctx.oom_error.take() {
+                                    return Err(err);
+                                }
                                 if mctx.fallback_bytes_added != 0 {
                                     vm.sync_lazy_regex_budget()?;
                                 }
                                 vm.charge_mctx_steps(mctx.budget.steps_used)?;
-                                out
+                                SplitOut::Spans(out)
                             }
                         }
                     }
@@ -3978,25 +4230,57 @@ fn call_builtin_rest(
             };
 
             vm.list_buf.clear();
-            let count = parts.len() as i64;
-            if ctx == Context::List {
-                vm.check_arr_and_heap_budget(
-                    parts.len(),
-                    parts.len().saturating_mul(std::mem::size_of::<Value>()),
-                )?;
-                vm.list_buf
-                    .try_reserve(parts.len())
-                    .map_err(|_| "Out of memory during array extend\n".to_owned())?;
-                for p in parts {
-                    let sv = match p {
-                        Some(s) => vm.heap.alloc_str_val(&s),
-                        None => Value::UNDEF,
-                    };
-                    vm.list_buf.push(sv);
+            let count = match split_out {
+                SplitOut::Spans(spans) => {
+                    let c = spans.len() as i64;
+                    vm.check_arr_and_heap_budget(
+                        spans.len(),
+                        spans.len().saturating_mul(std::mem::size_of::<Value>()),
+                    )?;
+                    vm.list_buf
+                        .try_reserve(spans.len())
+                        .map_err(|_| "Out of memory during array extend\n".to_owned())?;
+                    for sp in spans {
+                        let sv = match sp {
+                            Some((s, e)) => {
+                                let sl = &text[s..e];
+                                if sl.len() > 6 {
+                                    vm.check_heap_budget_add(sl.len())?;
+                                }
+                                vm.heap.alloc_str_val(sl)
+                            }
+                            None => Value::UNDEF,
+                        };
+                        vm.list_buf.push(sv);
+                    }
+                    c
                 }
-                if split_tainted {
-                    taint_list_buf(vm);
+                SplitOut::Owned(parts) => {
+                    let c = parts.len() as i64;
+                    vm.check_arr_and_heap_budget(
+                        parts.len(),
+                        parts.len().saturating_mul(std::mem::size_of::<Value>()),
+                    )?;
+                    vm.list_buf
+                        .try_reserve(parts.len())
+                        .map_err(|_| "Out of memory during array extend\n".to_owned())?;
+                    for p in parts {
+                        let sv = match p {
+                            Some(s) => {
+                                if s.len() > 6 {
+                                    vm.check_heap_budget_add(s.len())?;
+                                }
+                                vm.heap.alloc_str_val(&s)
+                            }
+                            None => Value::UNDEF,
+                        };
+                        vm.list_buf.push(sv);
+                    }
+                    c
                 }
+            };
+            if split_tainted {
+                taint_list_buf(vm);
             }
             Ok(Value::from_i48_unchecked(count))
         }
@@ -21600,13 +21884,118 @@ fn arg_to_pathname(vm: &mut Vm, val: Value) -> VmResult<String> {
 }
 
 #[inline(never)]
-fn split_regex_vals(
+fn split_regex_count(
+    vm: &mut Vm,
+    rx: &crate::regex_engine::CompiledRegex,
+    text: &str,
+    limit: i64,
+    mctx: &mut crate::regex_engine::MatchContext,
+) -> VmResult<usize> {
+    if text.is_empty() {
+        return Ok(0);
+    }
+    if rx.pattern.is_empty() {
+        let mut n_chars = 0usize;
+        let max_needed = if limit > 0 { limit as usize } else { usize::MAX };
+        for _ in text.chars() {
+            vm.charge_mctx_steps(1)?;
+            n_chars += 1;
+            if limit > 0 && n_chars >= max_needed {
+                break;
+            }
+        }
+        return Ok(if limit == 0 {
+            n_chars
+        } else if limit < 0 {
+            n_chars.saturating_add(1)
+        } else {
+            n_chars.saturating_add(1).min(limit as usize)
+        });
+    }
+    let mut total_parts = 0usize;
+    let mut trailing_empty = 0usize;
+    let mut field_start = 0usize;
+    let mut search_pos = 0usize;
+    let max_parts = if limit > 0 { limit as usize } else { usize::MAX };
+
+    while total_parts + 1 < max_parts && search_pos <= text.len() {
+        vm.charge_mctx_steps(1)?;
+        if mctx.budget.is_exhausted() {
+            break;
+        }
+        let Some(m) = rx.find_from_with_ctx(text, search_pos, mctx) else {
+            if let Some(err) = mctx.oom_error.take() {
+                return Err(err);
+            }
+            break;
+        };
+        if m.full_span.0 == m.full_span.1 && m.full_span.0 == field_start {
+            if search_pos >= text.len() {
+                break;
+            }
+            search_pos += text[search_pos..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+            continue;
+        }
+        total_parts = total_parts.saturating_add(1);
+        if m.full_span.0 == field_start {
+            trailing_empty = trailing_empty.saturating_add(1);
+        } else {
+            trailing_empty = 0;
+        }
+        for cap in &m.captures {
+            vm.charge_mctx_steps(1)?;
+            total_parts = total_parts.saturating_add(1);
+            match *cap {
+                None => trailing_empty = trailing_empty.saturating_add(1),
+                Some((cs, ce)) if cs == ce => trailing_empty = trailing_empty.saturating_add(1),
+                Some(_) => trailing_empty = 0,
+            }
+        }
+        field_start = m.full_span.1;
+        if m.full_span.1 == m.full_span.0 {
+            if m.full_span.1 >= text.len() {
+                break;
+            }
+            search_pos = m.full_span.1
+                + text[m.full_span.1..]
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(1);
+        } else {
+            search_pos = m.full_span.1;
+        }
+    }
+
+    if field_start <= text.len() {
+        total_parts = total_parts.saturating_add(1);
+        if field_start == text.len() {
+            trailing_empty = trailing_empty.saturating_add(1);
+        } else {
+            trailing_empty = 0;
+        }
+    }
+
+    if limit == 0 {
+        total_parts = total_parts.saturating_sub(trailing_empty);
+    }
+    Ok(total_parts)
+}
+
+#[inline(never)]
+fn split_regex_spans(
+    vm: &mut Vm,
     rx: &crate::regex_engine::CompiledRegex,
     text: &str,
     limit: i64,
     mctx: &mut crate::regex_engine::MatchContext,
     max_parts_cap: usize,
-) -> VmResult<Vec<Option<String>>> {
+    max_str_bytes: usize,
+) -> VmResult<Vec<Option<(usize, usize)>>> {
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -21615,38 +22004,49 @@ fn split_regex_vals(
         let mut parts = Vec::new();
         let mut pos = 0usize;
         while parts.len() + 1 < max_parts && pos < text.len() {
+            vm.charge_mctx_steps(1)?;
             if parts.len() >= max_parts_cap {
                 return Err("Out of memory during array extend\n".to_owned());
             }
             let Some(ch) = text[pos..].chars().next() else {
                 break;
             };
-            parts.push(Some(ch.to_string()));
-            pos += ch.len_utf8();
+            let next = pos + ch.len_utf8();
+            parts.push(Some((pos, next)));
+            pos = next;
         }
         if pos < text.len() {
             if parts.len() >= max_parts_cap {
                 return Err("Out of memory during array extend\n".to_owned());
             }
-            parts.push(Some(text[pos..].to_owned()));
+            let tail = text.len() - pos;
+            if tail > 6 && tail > max_str_bytes {
+                return Err("Out of memory: heap byte limit exceeded\n".to_owned());
+            }
+            parts.push(Some((pos, text.len())));
         } else if limit < 0 || (limit > 0 && parts.len() < limit as usize) {
             if parts.len() >= max_parts_cap {
                 return Err("Out of memory during array extend\n".to_owned());
             }
-            parts.push(Some(String::new()));
+            parts.push(Some((text.len(), text.len())));
         }
         return Ok(parts);
     }
-    let mut parts: Vec<Option<String>> = Vec::new();
+    let mut parts: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut str_bytes: usize = 0;
     let mut field_start = 0usize;
     let mut search_pos = 0usize;
     let max_parts = if limit > 0 { limit as usize } else { usize::MAX };
 
     while parts.len() + 1 < max_parts && search_pos <= text.len() {
+        vm.charge_mctx_steps(1)?;
         if mctx.budget.is_exhausted() {
             break;
         }
         let Some(m) = rx.find_from_with_ctx(text, search_pos, mctx) else {
+            if let Some(err) = mctx.oom_error.take() {
+                return Err(err);
+            }
             break;
         };
         if m.full_span.0 == m.full_span.1 && m.full_span.0 == field_start {
@@ -21665,10 +22065,25 @@ fn split_regex_vals(
         if parts.len().saturating_add(1 + m.captures.len()) > max_parts_cap {
             return Err("Out of memory during array extend\n".to_owned());
         }
-        parts.push(Some(text[field_start..m.full_span.0].to_owned()));
+        let flen = m.full_span.0.saturating_sub(field_start);
+        if flen > 6 {
+            str_bytes = str_bytes.saturating_add(flen);
+            if str_bytes > max_str_bytes {
+                return Err("Out of memory: heap byte limit exceeded\n".to_owned());
+            }
+        }
+        parts.push(Some((field_start, m.full_span.0)));
         for cap in &m.captures {
-            if let Some((cs, ce)) = cap {
-                parts.push(Some(text[*cs..*ce].to_owned()));
+            vm.charge_mctx_steps(1)?;
+            if let Some((cs, ce)) = *cap {
+                let clen = ce.saturating_sub(cs);
+                if clen > 6 {
+                    str_bytes = str_bytes.saturating_add(clen);
+                    if str_bytes > max_str_bytes {
+                        return Err("Out of memory: heap byte limit exceeded\n".to_owned());
+                    }
+                }
+                parts.push(Some((cs, ce)));
             } else {
                 parts.push(None);
             }
@@ -21693,13 +22108,20 @@ fn split_regex_vals(
         if parts.len() >= max_parts_cap {
             return Err("Out of memory during array extend\n".to_owned());
         }
-        parts.push(Some(text[field_start..].to_owned()));
+        let tlen = text.len().saturating_sub(field_start);
+        if tlen > 6 {
+            str_bytes = str_bytes.saturating_add(tlen);
+            if str_bytes > max_str_bytes {
+                return Err("Out of memory: heap byte limit exceeded\n".to_owned());
+            }
+        }
+        parts.push(Some((field_start, text.len())));
     }
 
     if limit == 0 {
         while match parts.last() {
             Some(None) => true,
-            Some(Some(s)) => s.is_empty(),
+            Some(Some((s, e))) => s == e,
             None => false,
         } {
             parts.pop();

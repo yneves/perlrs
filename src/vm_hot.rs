@@ -11311,11 +11311,7 @@ fn fast_match_regex_op(
                     };
                     let m = re.captures_read(locs_entry, sb).is_some();
                     if m {
-                        let nc = ncaps - 1;
-                        last_captures.set_len(nc);
-                        for i in 0..nc {
-                            last_captures.set(i, locs_entry.get(i + 1).map(|(cs, ce)| &s[cs..ce]));
-                        }
+                        last_captures.set_bytes_locs(s, ncaps - 1, locs_entry);
                     }
                     Some(m)
                 }
@@ -11350,11 +11346,7 @@ fn fast_match_regex_op(
                     let locs = locs_ref.get_or_insert_with(|| re.capture_locations());
                     let m = re.captures_read(locs, s).is_some();
                     if m {
-                        let nc = ncaps - 1;
-                        last_captures.set_len(nc);
-                        for i in 0..nc {
-                            last_captures.set(i, locs.get(i + 1).map(|(cs, ce)| &s[cs..ce]));
-                        }
+                        last_captures.set_locs(s, ncaps - 1, locs);
                     }
                     Some(m)
                 }
@@ -11441,11 +11433,7 @@ fn fast_match_regex_op(
                             };
                             let ok = re.captures_read(locs, bytes).is_some();
                             if ok {
-                                let nc = ncaps - 1;
-                                last_captures.set_len(nc);
-                                for i in 0..nc {
-                                    last_captures.set(i, locs.get(i + 1).map(|(cs, ce)| &s[cs..ce]));
-                                }
+                                last_captures.set_bytes_locs(s, ncaps - 1, locs);
                             }
                             ok
                         };
@@ -11466,12 +11454,8 @@ fn fast_match_regex_op(
                         .saturating_add(mctx.budget.steps_used as u64);
                 }
                 if let Some(m) = m_opt {
-                    let nc = m.captures.len();
-                    if nc > 0 {
-                        last_captures.set_len(nc);
-                        for (i, c) in m.captures.iter().enumerate() {
-                            last_captures.set(i, c.map(|(cs, ce)| &s[cs..ce]));
-                        }
+                    if !m.captures.is_empty() {
+                        last_captures.set_spans(s, &m.captures);
                     } else {
                         last_captures.clear();
                     }
@@ -12915,11 +12899,7 @@ fn exec_match_scalar_borrowed_hot_inner(
             res
         };
         if let Some(m) = m_opt {
-            let nc = m.captures.len();
-            last_captures.set_len(nc);
-            for (i, c) in m.captures.iter().enumerate() {
-                set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
-            }
+            last_captures.set_spans(text, &m.captures);
             if uses_match_vars {
                 cap_spans_out = m.captures;
             }
@@ -13172,14 +13152,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                     };
                     if let Some(m) = m_opt {
                         let nc = ncaps.saturating_sub(1);
-                        last_captures.set_len(nc);
-                        for i in 0..nc {
-                            set_capture_in_place(
-                                last_captures,
-                                i,
-                                loc.get(i + 1).map(|(cs, ce)| &text[start + cs..start + ce]),
-                            );
-                        }
+                        last_captures.set_bytes_locs_offset(text, start, nc, loc);
                         for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                             if let Some(ref name) = name_opt {
                                 named_out.push((
@@ -13213,14 +13186,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                 };
                 if let Some(m) = re.captures_read_at(locs, bytes, start) {
                     let nc = ncaps.saturating_sub(1);
-                    last_captures.set_len(nc);
-                    for i in 0..nc {
-                        set_capture_in_place(
-                            last_captures,
-                            i,
-                            locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
-                        );
-                    }
+                    last_captures.set_bytes_locs(text, nc, locs);
                     for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                         if let Some(ref name) = name_opt {
                             named_out.push((
@@ -13246,14 +13212,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                 let locs = locs_ref.get_or_insert_with(|| re.capture_locations());
                 if let Some(m) = re.captures_read_at(locs, text, start) {
                     let nc = ncaps.saturating_sub(1);
-                    last_captures.set_len(nc);
-                    for i in 0..nc {
-                        set_capture_in_place(
-                            last_captures,
-                            i,
-                            locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
-                        );
-                    }
+                    last_captures.set_locs(text, nc, locs);
                     for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                         if let Some(ref name) = name_opt {
                             named_out.push((
@@ -13304,14 +13263,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                         let locs = locs_ref.get_or_insert_with(|| re.capture_locations());
                         if let Some(m) = re.captures_read_at(locs, text, start) {
                             let nc = ncaps.saturating_sub(1);
-                            last_captures.set_len(nc);
-                            for i in 0..nc {
-                                set_capture_in_place(
-                                    last_captures,
-                                    i,
-                                    locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
-                                );
-                            }
+                            last_captures.set_locs(text, nc, locs);
                             for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                                 if let Some(ref name) = name_opt {
                                     named_out.push((
@@ -13346,14 +13298,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                         };
                         if let Some(m) = re.captures_read_at(locs, bytes, start) {
                             let nc = ncaps.saturating_sub(1);
-                            last_captures.set_len(nc);
-                            for i in 0..nc {
-                                set_capture_in_place(
-                                    last_captures,
-                                    i,
-                                    locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
-                                );
-                            }
+                            last_captures.set_bytes_locs(text, nc, locs);
                             for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                                 if let Some(ref name) = name_opt {
                                     named_out.push((
@@ -13404,14 +13349,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                         };
                         if let Some(m) = re.captures_read_at(locs, bytes, start) {
                             let nc = ncaps.saturating_sub(1);
-                            last_captures.set_len(nc);
-                            for i in 0..nc {
-                                set_capture_in_place(
-                                    last_captures,
-                                    i,
-                                    locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]),
-                                );
-                            }
+                            last_captures.set_bytes_locs(text, nc, locs);
                             for (idx, name_opt) in rx.capture_names.iter().enumerate() {
                                 if let Some(ref name) = name_opt {
                                     named_out.push((
@@ -13511,11 +13449,7 @@ fn exec_match_scalar_borrowed_hot_inner(
             res
         };
         if let Some(m) = m_opt {
-            let nc = m.captures.len();
-            last_captures.set_len(nc);
-            for (i, c) in m.captures.iter().enumerate() {
-                set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
-            }
+            last_captures.set_spans(text, &m.captures);
             if uses_match_vars {
                 cap_spans_out = m.captures;
             }
@@ -13556,11 +13490,7 @@ fn exec_match_scalar_borrowed_hot_inner(
                     res
                 };
                 if let Some(m) = m_opt {
-                    let nc = m.captures.len();
-                    last_captures.set_len(nc);
-                    for (i, c) in m.captures.iter().enumerate() {
-                        set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
-                    }
+                    last_captures.set_spans(text, &m.captures);
                     if uses_match_vars {
                         cap_spans_out = m.captures;
                     }

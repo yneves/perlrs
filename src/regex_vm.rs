@@ -144,6 +144,8 @@ pub struct MatchContext {
     pub fallback_bytes_added: usize,
     /// Optional backtracking memory limit in bytes (0 = default 32 MiB cap).
     pub max_bt_bytes: usize,
+    /// Cumulative backtracking bytes held by active ancestor `exec_at` frames.
+    pub bt_outer_bytes: usize,
     /// Set when `MiniProg` aborts due to backtracking memory exhaustion so callers
     /// propagate a clean OOM error instead of silently returning no-match.
     pub oom_error: Option<String>,
@@ -166,6 +168,7 @@ impl Default for MatchContext {
             require_nonempty_at: None,
             fallback_bytes_added: 0,
             max_bt_bytes: 0,
+            bt_outer_bytes: 0,
             oom_error: None,
         }
     }
@@ -6724,7 +6727,28 @@ enum MiniUndo {
     MarkPosSet(usize, usize),
     MarkPosPush,
     HitG(bool),
+    CallPush,
+    CallPop(Box<MiniCallFrame>, usize),
     FullState(Box<MiniExecState>, usize),
+}
+
+#[inline]
+fn mini_call_frame_bytes(frame: &MiniCallFrame) -> usize {
+    std::mem::size_of::<MiniCallFrame>()
+        .saturating_add(frame.saved_caps.capacity().saturating_mul(std::mem::size_of::<Option<(usize, usize)>>()))
+        .saturating_add(frame.saved_pending.capacity().saturating_mul(std::mem::size_of::<usize>()))
+        .saturating_add(frame.saved_open.capacity().saturating_mul(std::mem::size_of::<usize>()))
+        .saturating_add(frame.saved_loop_counts.capacity().saturating_mul(std::mem::size_of::<usize>()))
+        .saturating_add(frame.saved_loop_pos.capacity().saturating_mul(std::mem::size_of::<usize>()))
+}
+
+#[inline]
+fn mini_call_stack_bytes(stack: &[MiniCallFrame]) -> usize {
+    let mut total = stack.len().saturating_mul(std::mem::size_of::<MiniCallFrame>());
+    for f in stack {
+        total = total.saturating_add(mini_call_frame_bytes(f));
+    }
+    total
 }
 
 #[inline]
@@ -6736,7 +6760,7 @@ fn mini_state_extra_bytes(state: &MiniExecState) -> usize {
         .saturating_add(state.loop_counts.capacity().saturating_mul(std::mem::size_of::<usize>()))
         .saturating_add(state.loop_pos.capacity().saturating_mul(std::mem::size_of::<usize>()))
         .saturating_add(state.mark_pos.capacity().saturating_mul(std::mem::size_of::<(u32, usize)>()))
-        .saturating_add(state.call_stack.capacity().saturating_mul(std::mem::size_of::<MiniCallFrame>()))
+        .saturating_add(mini_call_stack_bytes(&state.call_stack))
 }
 
 #[inline]
@@ -6745,6 +6769,7 @@ fn unwind_mini_trail(
     trail: &mut Vec<MiniUndo>,
     to_len: usize,
     trail_full_bytes: &mut usize,
+    call_stack_bytes: &mut usize,
 ) {
     while trail.len() > to_len {
         match trail.pop().unwrap() {
@@ -6766,9 +6791,26 @@ fn unwind_mini_trail(
                 state.mark_pos.pop();
             }
             MiniUndo::HitG(prev) => state.hit_g_anchor = prev,
+            MiniUndo::CallPush => {
+                if let Some(frame) = state.call_stack.pop() {
+                    *call_stack_bytes = call_stack_bytes.saturating_sub(mini_call_frame_bytes(&frame));
+                }
+            }
+            MiniUndo::CallPop(mut frame, bytes) => {
+                *trail_full_bytes = trail_full_bytes.saturating_sub(bytes);
+                std::mem::swap(&mut state.caps, &mut frame.saved_caps);
+                std::mem::swap(&mut state.pending, &mut frame.saved_pending);
+                std::mem::swap(&mut state.open_groups, &mut frame.saved_open);
+                std::mem::swap(&mut state.loop_counts, &mut frame.saved_loop_counts);
+                std::mem::swap(&mut state.loop_pos, &mut frame.saved_loop_pos);
+                std::mem::swap(&mut state.last_closed_capture, &mut frame.saved_last_closed_capture);
+                *call_stack_bytes = call_stack_bytes.saturating_add(mini_call_frame_bytes(&frame));
+                state.call_stack.push(*frame);
+            }
             MiniUndo::FullState(saved, bytes) => {
                 *trail_full_bytes = trail_full_bytes.saturating_sub(bytes);
                 *state = *saved;
+                *call_stack_bytes = mini_call_stack_bytes(&state.call_stack);
             }
         }
     }
@@ -7692,17 +7734,23 @@ impl MiniProg {
         } else {
             32 * 1024 * 1024
         };
+        let outer_bt_bytes = mctx.bt_outer_bytes;
         let mut bt_stack: Vec<MiniBtFrame> = Vec::new();
         let mut trail: Vec<MiniUndo> = Vec::new();
         let mut trail_full_bytes: usize = 0;
+        let mut call_stack_bytes: usize = mini_call_stack_bytes(&state.call_stack);
+        macro_rules! cur_bt_bytes {
+            () => {
+                outer_bt_bytes
+                    .saturating_add(bt_stack.len().saturating_mul(std::mem::size_of::<MiniBtFrame>()))
+                    .saturating_add(trail.len().saturating_mul(std::mem::size_of::<MiniUndo>()))
+                    .saturating_add(trail_full_bytes)
+                    .saturating_add(call_stack_bytes)
+            };
+        }
         macro_rules! check_bt_mem {
             () => {{
-                let used = bt_stack
-                    .len()
-                    .saturating_mul(std::mem::size_of::<MiniBtFrame>())
-                    .saturating_add(trail.len().saturating_mul(std::mem::size_of::<MiniUndo>()))
-                    .saturating_add(trail_full_bytes);
-                if used > bt_limit {
+                if cur_bt_bytes!() > bt_limit {
                     let msg = "Out of memory: regex backtrack memory limit exceeded\n".to_owned();
                     mctx.oom_error = Some(msg.clone());
                     while let Some(frame) = bt_stack.pop() {
@@ -7734,6 +7782,7 @@ impl MiniProg {
                 }
             }};
         }
+        check_bt_mem!();
         'outer: loop {
             let mut outcome = 'exec: loop {
             if !mctx.budget.charge(1) || pc >= self.code.len() {
@@ -7744,17 +7793,35 @@ impl MiniProg {
                     if state.call_stack.len() > base_call_depth
                         && state.call_stack.last().map(|f| f.group) == Some(0)
                     {
-                        save_full_state_if_bt!();
-                        let Some(frame) = state.call_stack.pop() else {
+                        let Some(mut frame) = state.call_stack.pop() else {
                             break 'exec MiniOutcome::Backtrack;
                         };
-                        state.caps = frame.saved_caps;
-                        state.pending = frame.saved_pending;
-                        state.open_groups = frame.saved_open;
-                        state.loop_counts = frame.saved_loop_counts;
-                        state.loop_pos = frame.saved_loop_pos;
-                        state.last_closed_capture = frame.saved_last_closed_capture;
-                        pc = frame.ret_pc;
+                        call_stack_bytes =
+                            call_stack_bytes.saturating_sub(mini_call_frame_bytes(&frame));
+                        let ret_pc = frame.ret_pc;
+                        if !bt_stack.is_empty() {
+                            std::mem::swap(&mut state.caps, &mut frame.saved_caps);
+                            std::mem::swap(&mut state.pending, &mut frame.saved_pending);
+                            std::mem::swap(&mut state.open_groups, &mut frame.saved_open);
+                            std::mem::swap(&mut state.loop_counts, &mut frame.saved_loop_counts);
+                            std::mem::swap(&mut state.loop_pos, &mut frame.saved_loop_pos);
+                            std::mem::swap(
+                                &mut state.last_closed_capture,
+                                &mut frame.saved_last_closed_capture,
+                            );
+                            let fb = mini_call_frame_bytes(&frame);
+                            trail_full_bytes = trail_full_bytes.saturating_add(fb);
+                            trail.push(MiniUndo::CallPop(Box::new(frame), fb));
+                            check_bt_mem!();
+                        } else {
+                            state.caps = frame.saved_caps;
+                            state.pending = frame.saved_pending;
+                            state.open_groups = frame.saved_open;
+                            state.loop_counts = frame.saved_loop_counts;
+                            state.loop_pos = frame.saved_loop_pos;
+                            state.last_closed_capture = frame.saved_last_closed_capture;
+                        }
+                        pc = ret_pc;
                         continue;
                     }
                     if let Some(target) = exact_end {
@@ -7910,17 +7977,35 @@ impl MiniProg {
                     if state.call_stack.len() > base_call_depth
                         && state.call_stack.last().map(|f| f.group) == Some(*g)
                     {
-                        save_full_state_if_bt!();
-                        let Some(frame) = state.call_stack.pop() else {
+                        let Some(mut frame) = state.call_stack.pop() else {
                             break 'exec MiniOutcome::Backtrack;
                         };
-                        state.caps = frame.saved_caps;
-                        state.pending = frame.saved_pending;
-                        state.open_groups = frame.saved_open;
-                        state.loop_counts = frame.saved_loop_counts;
-                        state.loop_pos = frame.saved_loop_pos;
-                        state.last_closed_capture = frame.saved_last_closed_capture;
-                        pc = frame.ret_pc;
+                        call_stack_bytes =
+                            call_stack_bytes.saturating_sub(mini_call_frame_bytes(&frame));
+                        let ret_pc = frame.ret_pc;
+                        if !bt_stack.is_empty() {
+                            std::mem::swap(&mut state.caps, &mut frame.saved_caps);
+                            std::mem::swap(&mut state.pending, &mut frame.saved_pending);
+                            std::mem::swap(&mut state.open_groups, &mut frame.saved_open);
+                            std::mem::swap(&mut state.loop_counts, &mut frame.saved_loop_counts);
+                            std::mem::swap(&mut state.loop_pos, &mut frame.saved_loop_pos);
+                            std::mem::swap(
+                                &mut state.last_closed_capture,
+                                &mut frame.saved_last_closed_capture,
+                            );
+                            let fb = mini_call_frame_bytes(&frame);
+                            trail_full_bytes = trail_full_bytes.saturating_add(fb);
+                            trail.push(MiniUndo::CallPop(Box::new(frame), fb));
+                            check_bt_mem!();
+                        } else {
+                            state.caps = frame.saved_caps;
+                            state.pending = frame.saved_pending;
+                            state.open_groups = frame.saved_open;
+                            state.loop_counts = frame.saved_loop_counts;
+                            state.loop_pos = frame.saved_loop_pos;
+                            state.last_closed_capture = frame.saved_last_closed_capture;
+                        }
+                        pc = ret_pc;
                     } else {
                         pc += 1;
                     }
@@ -7934,7 +8019,21 @@ impl MiniProg {
                     {
                         break 'exec MiniOutcome::Error("Infinite recursion in regex".to_owned());
                     }
-                    save_full_state_if_bt!();
+                    let est_frame = std::mem::size_of::<MiniCallFrame>()
+                        .saturating_add(state.caps.len().saturating_mul(std::mem::size_of::<Option<(usize, usize)>>()))
+                        .saturating_add(state.pending.len().saturating_mul(std::mem::size_of::<usize>()))
+                        .saturating_add(state.open_groups.len().saturating_mul(std::mem::size_of::<usize>()))
+                        .saturating_add(state.loop_counts.len().saturating_mul(std::mem::size_of::<usize>()))
+                        .saturating_add(state.loop_pos.len().saturating_mul(std::mem::size_of::<usize>()));
+                    if cur_bt_bytes!().saturating_add(est_frame) > bt_limit {
+                        let msg = "Out of memory: regex backtrack memory limit exceeded\n".to_owned();
+                        mctx.oom_error = Some(msg.clone());
+                        break 'exec MiniOutcome::Error(msg);
+                    }
+                    let cap_steps = state.caps.len() / 16;
+                    if cap_steps > 0 && !mctx.budget.charge(cap_steps) {
+                        break 'exec MiniOutcome::Backtrack;
+                    }
                     let frame = MiniCallFrame {
                         ret_pc: pc + 1,
                         group: *group,
@@ -7946,7 +8045,12 @@ impl MiniProg {
                         saved_loop_pos: state.loop_pos.clone(),
                         saved_last_closed_capture: state.last_closed_capture,
                     };
+                    call_stack_bytes = call_stack_bytes.saturating_add(mini_call_frame_bytes(&frame));
+                    if !bt_stack.is_empty() {
+                        trail.push(MiniUndo::CallPush);
+                    }
                     state.call_stack.push(frame);
+                    check_bt_mem!();
                     pc = *target_pc;
                 }
                 MiniInst::SubCallNamed(sc) => {
@@ -7964,7 +8068,21 @@ impl MiniProg {
                     {
                         break 'exec MiniOutcome::Error("Infinite recursion in regex".to_owned());
                     }
-                    save_full_state_if_bt!();
+                    let est_frame = std::mem::size_of::<MiniCallFrame>()
+                        .saturating_add(state.caps.len().saturating_mul(std::mem::size_of::<Option<(usize, usize)>>()))
+                        .saturating_add(state.pending.len().saturating_mul(std::mem::size_of::<usize>()))
+                        .saturating_add(state.open_groups.len().saturating_mul(std::mem::size_of::<usize>()))
+                        .saturating_add(state.loop_counts.len().saturating_mul(std::mem::size_of::<usize>()))
+                        .saturating_add(state.loop_pos.len().saturating_mul(std::mem::size_of::<usize>()));
+                    if cur_bt_bytes!().saturating_add(est_frame) > bt_limit {
+                        let msg = "Out of memory: regex backtrack memory limit exceeded\n".to_owned();
+                        mctx.oom_error = Some(msg.clone());
+                        break 'exec MiniOutcome::Error(msg);
+                    }
+                    let cap_steps = state.caps.len() / 16;
+                    if cap_steps > 0 && !mctx.budget.charge(cap_steps) {
+                        break 'exec MiniOutcome::Backtrack;
+                    }
                     let frame = MiniCallFrame {
                         ret_pc: pc + 1,
                         group,
@@ -7976,7 +8094,12 @@ impl MiniProg {
                         saved_loop_pos: state.loop_pos.clone(),
                         saved_last_closed_capture: state.last_closed_capture,
                     };
+                    call_stack_bytes = call_stack_bytes.saturating_add(mini_call_frame_bytes(&frame));
+                    if !bt_stack.is_empty() {
+                        trail.push(MiniUndo::CallPush);
+                    }
                     state.call_stack.push(frame);
+                    check_bt_mem!();
                     pc = *target_pc;
                 }
                 MiniInst::LoopInit(slot) => {
@@ -8375,13 +8498,26 @@ impl MiniProg {
                     pc += 1;
                 }
                 MiniInst::Lookahead { neg, end_pc } => {
+                    let tmp_bytes = mini_state_extra_bytes(state);
+                    let child_outer = cur_bt_bytes!().saturating_add(tmp_bytes);
+                    if child_outer > bt_limit {
+                        let msg = "Out of memory: regex backtrack memory limit exceeded\n".to_owned();
+                        mctx.oom_error = Some(msg.clone());
+                        break 'exec MiniOutcome::Error(msg);
+                    }
+                    let cap_steps = state.caps.len() / 16;
+                    if cap_steps > 0 && !mctx.budget.charge(cap_steps) {
+                        break 'exec MiniOutcome::Backtrack;
+                    }
                     let mut tmp = state.clone();
                     let sub_base = tmp.call_stack.len();
                     let mut sub_memo = HashSet::default();
                     let mut scratch_mark: Option<u32> = None;
                     let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
                     let pre_marks = eval_ctx_mark_len(&eval_ctx);
-                    let matched = match self.exec_at(
+                    let prev_outer = mctx.bt_outer_bytes;
+                    mctx.bt_outer_bytes = child_outer;
+                    let exec_res = self.exec_at(
                         text,
                         pc + 1,
                         pos,
@@ -8395,7 +8531,9 @@ impl MiniProg {
                         sub_base,
                         eval_ctx.as_deref_mut(),
                         None,
-                    ) {
+                    );
+                    mctx.bt_outer_bytes = prev_outer;
+                    let matched = match exec_res {
                         MiniOutcome::Error(e) => break 'exec MiniOutcome::Error(e),
                         MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => true,
                         _ => false,
@@ -8443,10 +8581,19 @@ impl MiniProg {
                         let mut scratch_mark: Option<u32> = None;
                         while cand <= max_start {
                             if text.is_char_boundary(cand) {
+                                let tmp_bytes = mini_state_extra_bytes(state);
+                                let child_outer = cur_bt_bytes!().saturating_add(tmp_bytes);
+                                if child_outer > bt_limit {
+                                    let msg = "Out of memory: regex backtrack memory limit exceeded\n".to_owned();
+                                    mctx.oom_error = Some(msg.clone());
+                                    break 'exec MiniOutcome::Error(msg);
+                                }
                                 let mut tmp = state.clone();
                                 let sub_base = tmp.call_stack.len();
                                 let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
-                                match self.exec_at(
+                                let prev_outer = mctx.bt_outer_bytes;
+                                mctx.bt_outer_bytes = child_outer;
+                                let exec_res = self.exec_at(
                                     text,
                                     pc + 1,
                                     cand,
@@ -8460,7 +8607,9 @@ impl MiniProg {
                                     sub_base,
                                     eval_ctx.as_deref_mut(),
                                     None,
-                                ) {
+                                );
+                                mctx.bt_outer_bytes = prev_outer;
+                                match exec_res {
                                     MiniOutcome::Error(e) => break 'exec MiniOutcome::Error(e),
                                     MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
                                         matched = true;
@@ -8496,7 +8645,9 @@ impl MiniProg {
                     save_full_state_if_bt!();
                     let sub_base = state.call_stack.len();
                     let mut sub_memo = HashSet::default();
-                    match self.exec_at(
+                    let prev_outer = mctx.bt_outer_bytes;
+                    mctx.bt_outer_bytes = cur_bt_bytes!();
+                    let exec_res = self.exec_at(
                         text,
                         pc + 1,
                         pos,
@@ -8510,7 +8661,10 @@ impl MiniProg {
                         sub_base,
                         eval_ctx.as_deref_mut(),
                         None,
-                    ) {
+                    );
+                    mctx.bt_outer_bytes = prev_outer;
+                    call_stack_bytes = mini_call_stack_bytes(&state.call_stack);
+                    match exec_res {
                         MiniOutcome::Matched(new_pos) | MiniOutcome::Accepted(new_pos) => {
                             pos = new_pos;
                             pc = *end_pc + 1;
@@ -8563,10 +8717,19 @@ impl MiniProg {
                             let mut cand = min_start;
                             while cand <= max_start {
                                 if text.is_char_boundary(cand) {
+                                    let tmp_bytes = mini_state_extra_bytes(state);
+                                    let child_outer = cur_bt_bytes!().saturating_add(tmp_bytes);
+                                    if child_outer > bt_limit {
+                                        let msg = "Out of memory: regex backtrack memory limit exceeded\n".to_owned();
+                                        mctx.oom_error = Some(msg.clone());
+                                        break 'exec MiniOutcome::Error(msg);
+                                    }
                                     let mut tmp = state.clone();
                                     let sub_base = tmp.call_stack.len();
                                     let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
-                                    match self.exec_at(
+                                    let prev_outer = mctx.bt_outer_bytes;
+                                    mctx.bt_outer_bytes = child_outer;
+                                    let exec_res = self.exec_at(
                                         text,
                                         pc + 1,
                                         cand,
@@ -8580,7 +8743,9 @@ impl MiniProg {
                                         sub_base,
                                         eval_ctx.as_deref_mut(),
                                         None,
-                                    ) {
+                                    );
+                                    mctx.bt_outer_bytes = prev_outer;
+                                    match exec_res {
                                         MiniOutcome::Error(e) => break 'exec MiniOutcome::Error(e),
                                         MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
                                             cond_ok = true;
@@ -8604,10 +8769,19 @@ impl MiniProg {
                             }
                         }
                     } else {
+                        let tmp_bytes = mini_state_extra_bytes(state);
+                        let child_outer = cur_bt_bytes!().saturating_add(tmp_bytes);
+                        if child_outer > bt_limit {
+                            let msg = "Out of memory: regex backtrack memory limit exceeded\n".to_owned();
+                            mctx.oom_error = Some(msg.clone());
+                            break 'exec MiniOutcome::Error(msg);
+                        }
                         let mut tmp = state.clone();
                         let sub_base = tmp.call_stack.len();
                         let mark_slot = if *neg { &mut scratch_mark } else { &mut *last_failed_mark };
-                        match self.exec_at(
+                        let prev_outer = mctx.bt_outer_bytes;
+                        mctx.bt_outer_bytes = child_outer;
+                        let exec_res = self.exec_at(
                             text,
                             pc + 1,
                             pos,
@@ -8621,7 +8795,9 @@ impl MiniProg {
                             sub_base,
                             eval_ctx.as_deref_mut(),
                             None,
-                        ) {
+                        );
+                        mctx.bt_outer_bytes = prev_outer;
+                        match exec_res {
                             MiniOutcome::Error(e) => break 'exec MiniOutcome::Error(e),
                             MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
                                 cond_ok = true;
@@ -8892,17 +9068,35 @@ impl MiniProg {
                 }
                 MiniInst::VerbAccept => {
                     if state.call_stack.len() > base_call_depth {
-                        save_full_state_if_bt!();
-                        let Some(frame) = state.call_stack.pop() else {
+                        let Some(mut frame) = state.call_stack.pop() else {
                             break 'exec MiniOutcome::Backtrack;
                         };
-                        state.caps = frame.saved_caps;
-                        state.pending = frame.saved_pending;
-                        state.open_groups = frame.saved_open;
-                        state.loop_counts = frame.saved_loop_counts;
-                        state.loop_pos = frame.saved_loop_pos;
-                        state.last_closed_capture = frame.saved_last_closed_capture;
-                        pc = frame.ret_pc;
+                        call_stack_bytes =
+                            call_stack_bytes.saturating_sub(mini_call_frame_bytes(&frame));
+                        let ret_pc = frame.ret_pc;
+                        if !bt_stack.is_empty() {
+                            std::mem::swap(&mut state.caps, &mut frame.saved_caps);
+                            std::mem::swap(&mut state.pending, &mut frame.saved_pending);
+                            std::mem::swap(&mut state.open_groups, &mut frame.saved_open);
+                            std::mem::swap(&mut state.loop_counts, &mut frame.saved_loop_counts);
+                            std::mem::swap(&mut state.loop_pos, &mut frame.saved_loop_pos);
+                            std::mem::swap(
+                                &mut state.last_closed_capture,
+                                &mut frame.saved_last_closed_capture,
+                            );
+                            let fb = mini_call_frame_bytes(&frame);
+                            trail_full_bytes = trail_full_bytes.saturating_add(fb);
+                            trail.push(MiniUndo::CallPop(Box::new(frame), fb));
+                            check_bt_mem!();
+                        } else {
+                            state.caps = frame.saved_caps;
+                            state.pending = frame.saved_pending;
+                            state.open_groups = frame.saved_open;
+                            state.loop_counts = frame.saved_loop_counts;
+                            state.loop_pos = frame.saved_loop_pos;
+                            state.last_closed_capture = frame.saved_last_closed_capture;
+                        }
+                        pc = ret_pc;
                         continue;
                     }
                     // Close all currently open capturing groups from innermost to outermost at `pos`!
@@ -9051,6 +9245,7 @@ impl MiniProg {
                                 &mut trail,
                                 trail_len as usize,
                                 &mut trail_full_bytes,
+                                &mut call_stack_bytes,
                             );
                             let track = !bt_stack.is_empty();
                             match loop_action {

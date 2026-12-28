@@ -420,7 +420,9 @@ impl PosTable {
 #[derive(Clone)]
 pub struct CaptureSlot {
     pub valid: bool,
+    pub use_span: bool,
     pub small: Value,
+    pub span: (usize, usize),
     pub buf: String,
 }
 
@@ -428,7 +430,9 @@ impl Default for CaptureSlot {
     fn default() -> Self {
         Self {
             valid: false,
+            use_span: false,
             small: Value::UNDEF,
+            span: (0, 0),
             buf: String::new(),
         }
     }
@@ -436,6 +440,7 @@ impl Default for CaptureSlot {
 
 #[derive(Clone, Default)]
 pub struct CaptureBuf {
+    pub subject: Option<Rc<str>>,
     pub slots: Vec<CaptureSlot>,
     pub len: usize,
     pub tainted: bool,
@@ -445,7 +450,14 @@ impl CaptureBuf {
     #[inline(always)]
     pub fn clear(&mut self) {
         self.len = 0;
+        self.subject = None;
         self.tainted = false;
+        for slot in &mut self.slots {
+            if slot.buf.capacity() > 64 {
+                slot.buf = String::new();
+            }
+            slot.use_span = false;
+        }
     }
 
     #[inline(always)]
@@ -453,18 +465,36 @@ impl CaptureBuf {
         if self.slots.len() < nc {
             self.slots.resize_with(nc, CaptureSlot::default);
         }
+        self.subject = None;
         self.len = nc;
         self.tainted = false;
+    }
+
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = self.subject.as_ref().map_or(0, |s| s.len()).saturating_add(
+            self.slots
+                .capacity()
+                .saturating_mul(std::mem::size_of::<CaptureSlot>()),
+        );
+        for slot in &self.slots {
+            total = total.saturating_add(slot.buf.capacity());
+        }
+        total
     }
 
     #[inline(always)]
     pub fn set(&mut self, idx: usize, slice: Option<&str>) {
         let slot = &mut self.slots[idx];
+        slot.use_span = false;
         match slice {
             Some(val) => {
                 slot.valid = true;
                 if let Some(sv) = Value::from_small_str(val) {
                     slot.small = sv;
+                    if slot.buf.capacity() > 64 {
+                        slot.buf = String::new();
+                    }
                 } else {
                     slot.small = Value::UNDEF;
                     slot.buf.clear();
@@ -478,13 +508,196 @@ impl CaptureBuf {
         }
     }
 
+    /// Populate all capture slots in O(1) memory per capture using a single shared
+    /// `Rc<str>` slice covering only the minimal bounding range of captures > 6 bytes.
+    #[inline]
+    pub fn set_spans(&mut self, text: &str, spans: &[Option<(usize, usize)>]) {
+        let nc = spans.len();
+        if nc == 0 {
+            self.clear();
+            return;
+        }
+        self.set_len(nc);
+        let mut min_s = usize::MAX;
+        let mut max_e = 0usize;
+        for c in spans {
+            if let Some((cs, ce)) = *c {
+                if ce > cs && (ce - cs) > 6 {
+                    if cs < min_s {
+                        min_s = cs;
+                    }
+                    if ce > max_e {
+                        max_e = ce;
+                    }
+                }
+            }
+        }
+        if min_s < max_e {
+            self.subject = Some(Rc::from(&text[min_s..max_e]));
+        }
+        for (i, c) in spans.iter().enumerate() {
+            let slot = &mut self.slots[i];
+            if slot.buf.capacity() > 64 {
+                slot.buf = String::new();
+            }
+            match *c {
+                Some((cs, ce)) => {
+                    slot.valid = true;
+                    let sl = &text[cs..ce];
+                    if let Some(sv) = Value::from_small_str(sl) {
+                        slot.use_span = false;
+                        slot.small = sv;
+                    } else {
+                        slot.use_span = true;
+                        slot.small = Value::UNDEF;
+                        slot.span = (cs - min_s, ce - min_s);
+                    }
+                }
+                None => {
+                    slot.valid = false;
+                    slot.use_span = false;
+                    slot.small = Value::UNDEF;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_locs(&mut self, text: &str, nc: usize, locs: &regex::CaptureLocations) {
+        if nc == 0 {
+            self.clear();
+            return;
+        }
+        self.set_len(nc);
+        let mut min_s = usize::MAX;
+        let mut max_e = 0usize;
+        for i in 0..nc {
+            if let Some((cs, ce)) = locs.get(i + 1) {
+                if ce > cs && (ce - cs) > 6 {
+                    if cs < min_s {
+                        min_s = cs;
+                    }
+                    if ce > max_e {
+                        max_e = ce;
+                    }
+                }
+            }
+        }
+        if min_s < max_e {
+            self.subject = Some(Rc::from(&text[min_s..max_e]));
+        }
+        for i in 0..nc {
+            let slot = &mut self.slots[i];
+            if slot.buf.capacity() > 64 {
+                slot.buf = String::new();
+            }
+            match locs.get(i + 1) {
+                Some((cs, ce)) => {
+                    slot.valid = true;
+                    let sl = &text[cs..ce];
+                    if let Some(sv) = Value::from_small_str(sl) {
+                        slot.use_span = false;
+                        slot.small = sv;
+                    } else {
+                        slot.use_span = true;
+                        slot.small = Value::UNDEF;
+                        slot.span = (cs - min_s, ce - min_s);
+                    }
+                }
+                None => {
+                    slot.valid = false;
+                    slot.use_span = false;
+                    slot.small = Value::UNDEF;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_bytes_locs_offset(
+        &mut self,
+        text: &str,
+        offset: usize,
+        nc: usize,
+        locs: &regex::bytes::CaptureLocations,
+    ) {
+        if nc == 0 {
+            self.clear();
+            return;
+        }
+        self.set_len(nc);
+        let mut min_s = usize::MAX;
+        let mut max_e = 0usize;
+        for i in 0..nc {
+            if let Some((cs, ce)) = locs.get(i + 1) {
+                let s = offset + cs;
+                let e = offset + ce;
+                if e > s && (e - s) > 6 {
+                    if s < min_s {
+                        min_s = s;
+                    }
+                    if e > max_e {
+                        max_e = e;
+                    }
+                }
+            }
+        }
+        if min_s < max_e {
+            self.subject = Some(Rc::from(&text[min_s..max_e]));
+        }
+        for i in 0..nc {
+            let slot = &mut self.slots[i];
+            if slot.buf.capacity() > 64 {
+                slot.buf = String::new();
+            }
+            match locs.get(i + 1) {
+                Some((cs, ce)) => {
+                    let s = offset + cs;
+                    let e = offset + ce;
+                    slot.valid = true;
+                    let sl = &text[s..e];
+                    if let Some(sv) = Value::from_small_str(sl) {
+                        slot.use_span = false;
+                        slot.small = sv;
+                    } else {
+                        slot.use_span = true;
+                        slot.small = Value::UNDEF;
+                        slot.span = (s - min_s, e - min_s);
+                    }
+                }
+                None => {
+                    slot.valid = false;
+                    slot.use_span = false;
+                    slot.small = Value::UNDEF;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_bytes_locs(&mut self, text: &str, nc: usize, locs: &regex::bytes::CaptureLocations) {
+        self.set_bytes_locs_offset(text, 0, nc, locs);
+    }
+
+    #[inline]
+    fn slot_heap_str<'a>(&'a self, slot: &'a CaptureSlot) -> &'a str {
+        if slot.use_span {
+            self.subject
+                .as_deref()
+                .and_then(|s| s.get(slot.span.0..slot.span.1))
+                .unwrap_or("")
+        } else {
+            &slot.buf
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    fn load_slot_tainted(slot: &CaptureSlot, heap: &mut Heap) -> Value {
+    fn load_slot_tainted(&self, slot: &CaptureSlot, heap: &mut Heap) -> Value {
         let s = if let Some((b, l)) = slot.small.as_small_str() {
             std::str::from_utf8(&b[..l]).unwrap_or("").to_owned()
         } else {
-            slot.buf.clone()
+            self.slot_heap_str(slot).to_owned()
         };
         let id = heap.alloc(HeapObj::Str(s));
         heap.set_tainted(id, true);
@@ -501,12 +714,12 @@ impl CaptureBuf {
             return Value::UNDEF;
         }
         if self.tainted {
-            return Self::load_slot_tainted(slot, heap);
+            return self.load_slot_tainted(slot, heap);
         }
         if !slot.small.is_undef() {
             slot.small
         } else {
-            heap.alloc_str_val(&slot.buf)
+            heap.alloc_str_val(self.slot_heap_str(slot))
         }
     }
 
@@ -514,12 +727,12 @@ impl CaptureBuf {
         for slot in self.slots[..self.len].iter().rev() {
             if slot.valid {
                 if self.tainted {
-                    return Some(Self::load_slot_tainted(slot, heap));
+                    return Some(self.load_slot_tainted(slot, heap));
                 }
                 if !slot.small.is_undef() {
                     return Some(slot.small);
                 }
-                return Some(heap.alloc_str_val(&slot.buf));
+                return Some(heap.alloc_str_val(self.slot_heap_str(slot)));
             }
         }
         None
@@ -1769,6 +1982,7 @@ impl Vm {
             .saturating_add(self.hint_snapshots_bytes)
             .saturating_add(self.once_regex_cache_bytes)
             .saturating_add(self.sub_pinned_regexes_bytes)
+            .saturating_add(self.last_captures.estimated_bytes())
     }
 
     #[cold]
@@ -18295,9 +18509,23 @@ impl Vm {
                     return Ok(Value::ONE);
                 }
                 if !m.captures.is_empty() {
+                    let nc = m.captures.len();
+                    self.check_arr_and_heap_budget(
+                        nc,
+                        nc.saturating_mul(std::mem::size_of::<Value>()),
+                    )?;
+                    self.list_buf
+                        .try_reserve(nc)
+                        .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                     for c in &m.captures {
                         let v = match c {
-                            Some((s, e)) => self.heap.alloc_str_val(&text[*s..*e]),
+                            Some((s, e)) => {
+                                let sl = &text[*s..*e];
+                                if sl.len() > 6 {
+                                    self.check_heap_budget_add(sl.len())?;
+                                }
+                                self.heap.alloc_str_val(sl)
+                            }
                             None => Value::UNDEF,
                         };
                         self.list_buf.push(v);
@@ -19668,11 +19896,7 @@ impl Vm {
             self.last_preserve_match = preserve_match;
         }
         if !m.captures.is_empty() {
-            let nc = m.captures.len();
-            self.last_captures.set_len(nc);
-            for (i, c) in m.captures.iter().enumerate() {
-                self.last_captures.set(i, c.map(|(s, e)| &text[s..e]));
-            }
+            self.last_captures.set_spans(text, &m.captures);
             if self.uses_match_vars {
                 if let Some(lp) = self.last_captures.last_valid_val(&mut self.heap) {
                     self.set_global_scalar(SymId::MAIN, SymId::LAST_PAREN, lp);
@@ -19867,6 +20091,9 @@ impl Vm {
                 }
             }
         }
+        if let Some(err) = mctx.oom_error.take() {
+            return Err(err);
+        }
         if mctx.fallback_bytes_added != 0 {
             self.sync_lazy_regex_budget()?;
         }
@@ -19999,6 +20226,9 @@ impl Vm {
             if !rx.flags.global {
                 break;
             }
+        }
+        if let Some(err) = mctx.oom_error.take() {
+            return Err(err);
         }
         if mctx.fallback_bytes_added != 0 {
             self.sync_lazy_regex_budget()?;
@@ -21510,10 +21740,13 @@ impl Vm {
                 }
                 let tok = std::str::from_utf8(&bytes[start..i]).unwrap_or("");
                 let next_len = vec.len().saturating_add(1);
-                if let Err(e) = self.check_arr_and_heap_budget(
-                    next_len,
-                    next_len.saturating_mul(std::mem::size_of::<Value>()),
-                ) {
+                let extra = next_len
+                    .saturating_mul(std::mem::size_of::<Value>())
+                    .saturating_add(if tok.len() > 6 { tok.len() } else { 0 });
+                if let Err(e) = self
+                    .charge_mctx_steps(1)
+                    .and_then(|()| self.check_arr_and_heap_budget(next_len, extra))
+                {
                     for v in vec {
                         if v.is_heap() {
                             self.heap.release(v);
@@ -21528,10 +21761,13 @@ impl Vm {
             let s = std::str::from_utf8(bytes).unwrap_or("");
             for tok in s.split_whitespace() {
                 let next_len = vec.len().saturating_add(1);
-                if let Err(e) = self.check_arr_and_heap_budget(
-                    next_len,
-                    next_len.saturating_mul(std::mem::size_of::<Value>()),
-                ) {
+                let extra = next_len
+                    .saturating_mul(std::mem::size_of::<Value>())
+                    .saturating_add(if tok.len() > 6 { tok.len() } else { 0 });
+                if let Err(e) = self
+                    .charge_mctx_steps(1)
+                    .and_then(|()| self.check_arr_and_heap_budget(next_len, extra))
+                {
                     for v in vec {
                         if v.is_heap() {
                             self.heap.release(v);
@@ -21594,11 +21830,16 @@ impl Vm {
         }
         if !sep.is_empty() {
             let mut parts: Vec<&str> = Vec::new();
+            let mut str_bytes: usize = 0;
             for p in text.split(sep.as_str()) {
+                self.charge_mctx_steps(1)?;
                 let nl = parts.len().saturating_add(1);
+                if p.len() > 6 {
+                    str_bytes = str_bytes.saturating_add(p.len());
+                }
                 self.check_arr_and_heap_budget(
                     nl,
-                    nl.saturating_mul(std::mem::size_of::<Value>()),
+                    nl.saturating_mul(std::mem::size_of::<Value>()).saturating_add(str_bytes),
                 )?;
                 parts.push(p);
             }
@@ -21612,10 +21853,12 @@ impl Vm {
         } else {
             for ch in text.chars() {
                 let nl = vec.len().saturating_add(1);
-                if let Err(e) = self.check_arr_and_heap_budget(
-                    nl,
-                    nl.saturating_mul(std::mem::size_of::<Value>()),
-                ) {
+                if let Err(e) = self.charge_mctx_steps(1).and_then(|()| {
+                    self.check_arr_and_heap_budget(
+                        nl,
+                        nl.saturating_mul(std::mem::size_of::<Value>()),
+                    )
+                }) {
                     for v in vec {
                         if v.is_heap() {
                             self.heap.release(v);
@@ -26656,6 +26899,9 @@ impl Vm {
             );
             self.last_captures = last_caps;
             let (new_opt, cnt, match_info) = res?;
+            if let Some(err) = mctx.oom_error.take() {
+                return Err(err);
+            }
             if mctx.fallback_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
@@ -28240,7 +28486,8 @@ impl Vm {
             let max_str_bytes = self.budget.max_str_bytes;
             let mut mctx = crate::regex_engine::MatchContext::new()
                 .with_utf8(default_utf8)
-                .with_locale_utf8(locale_utf8);
+                .with_locale_utf8(locale_utf8)
+                .with_max_bt_bytes(self.regex_bt_budget());
             let mut last_caps = std::mem::take(&mut self.last_captures);
             let r = exec_subst_pure_from(
                 &rx,
@@ -28255,6 +28502,9 @@ impl Vm {
             );
             self.last_captures = last_caps;
             let out = r?;
+            if let Some(err) = mctx.oom_error.take() {
+                return Err(err);
+            }
             if mctx.fallback_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
@@ -28264,7 +28514,8 @@ impl Vm {
             let max_str_bytes = self.budget.max_str_bytes;
             let mut mctx = crate::regex_engine::MatchContext::new()
                 .with_utf8(default_utf8)
-                .with_locale_utf8(locale_utf8);
+                .with_locale_utf8(locale_utf8)
+                .with_max_bt_bytes(self.regex_bt_budget());
             let mut last_caps = std::mem::take(&mut self.last_captures);
             let r = exec_subst_pure_ctx(
                 &rx,
@@ -28278,6 +28529,9 @@ impl Vm {
             );
             self.last_captures = last_caps;
             let out = r?;
+            if let Some(err) = mctx.oom_error.take() {
+                return Err(err);
+            }
             if mctx.fallback_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
@@ -39267,11 +39521,7 @@ fn exec_subst_pure_from(
     }
     let info = last_m.and_then(|m| {
         if !m.captures.is_empty() {
-            let nc = m.captures.len();
-            last_captures.set_len(nc);
-            for (i, c) in m.captures.iter().enumerate() {
-                set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
-            }
+            last_captures.set_spans(text, &m.captures);
         } else {
             last_captures.clear();
         }
@@ -39416,11 +39666,7 @@ pub fn exec_subst_pure_ctx(
                 let mut named = Vec::new();
                 if re.captures_len() > 1 {
                     if let Some(m) = rx.find_from(text, s) {
-                        let nc = m.captures.len();
-                        last_captures.set_len(nc);
-                        for (i, c) in m.captures.iter().enumerate() {
-                            set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
-                        }
+                        last_captures.set_spans(text, &m.captures);
                         named = m.named;
                     }
                 } else {
@@ -39476,11 +39722,7 @@ pub fn exec_subst_pure_ctx(
                 let mut named = Vec::new();
                 if re.captures_len() > 1 {
                     if let Some(m) = rx.find_from(text, s) {
-                        let nc = m.captures.len();
-                        last_captures.set_len(nc);
-                        for (i, c) in m.captures.iter().enumerate() {
-                            set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
-                        }
+                        last_captures.set_spans(text, &m.captures);
                         named = m.named;
                     }
                 } else {
@@ -39599,11 +39841,7 @@ pub fn exec_subst_pure_ctx(
         let info = last_full.and_then(|(s, e)| {
             let ncaps = re.captures_len();
             if ncaps > 1 {
-                let nc = ncaps - 1;
-                last_captures.set_len(nc);
-                for i in 0..nc {
-                    set_capture_in_place(last_captures, i, locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]));
-                }
+                last_captures.set_locs(text, ncaps - 1, locs);
             } else {
                 last_captures.clear();
             }
@@ -39701,11 +39939,7 @@ pub fn exec_subst_pure_ctx(
             let info = last_full.and_then(|(s, e)| {
                 let ncaps = re.captures_len();
                 if ncaps > 1 {
-                    let nc = ncaps - 1;
-                    last_captures.set_len(nc);
-                    for i in 0..nc {
-                        set_capture_in_place(last_captures, i, locs.get(i + 1).map(|(cs, ce)| &text[cs..ce]));
-                    }
+                    last_captures.set_bytes_locs(text, ncaps - 1, &locs);
                 } else {
                     last_captures.clear();
                 }
@@ -39819,11 +40053,7 @@ pub fn exec_subst_pure_ctx(
     }
     let info = last_m.and_then(|m| {
         if !m.captures.is_empty() {
-            let nc = m.captures.len();
-            last_captures.set_len(nc);
-            for (i, c) in m.captures.iter().enumerate() {
-                set_capture_in_place(last_captures, i, c.map(|(cs, ce)| &text[cs..ce]));
-            }
+            last_captures.set_spans(text, &m.captures);
         } else {
             last_captures.clear();
         }
@@ -42251,9 +42481,23 @@ impl Vm {
                     return Ok(Value::ONE);
                 }
                 if !m.captures.is_empty() {
+                    let nc = m.captures.len();
+                    self.check_arr_and_heap_budget(
+                        nc,
+                        nc.saturating_mul(std::mem::size_of::<Value>()),
+                    )?;
+                    self.list_buf
+                        .try_reserve(nc)
+                        .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                     for c in &m.captures {
                         let v = match c {
-                            Some((s, e)) => self.heap.alloc_str_val(&text[*s..*e]),
+                            Some((s, e)) => {
+                                let sl = &text[*s..*e];
+                                if sl.len() > 6 {
+                                    self.check_heap_budget_add(sl.len())?;
+                                }
+                                self.heap.alloc_str_val(sl)
+                            }
                             None => Value::UNDEF,
                         };
                         self.list_buf.push(v);
@@ -42919,6 +43163,9 @@ impl Vm {
             return Err(e);
         }
         hook.finish(count > 0, last_reg_val_id);
+        if let Some(err) = mctx.oom_error.take() {
+            return Err(err);
+        }
         if mctx.fallback_bytes_added != 0 {
             self.sync_lazy_regex_budget()?;
         }
@@ -42961,8 +43208,10 @@ impl Vm {
         let mut hook = VmReEvalHook::new(self, closures, raw_codes, raw_pkg, allow_re_eval, rx.flags, None, false)
             .with_rx_meta(rx);
         hook.owned_closures = owned;
+        let mut str_bytes: usize = 0;
         let run_res: Result<(), String> = (|| {
             while parts.len() + 1 < max_parts && search_pos <= text.len() && !mctx.budget.is_exhausted() {
+                hook.vm.charge_mctx_steps(1)?;
                 let (m_opt, _) = rx.exec_mini_with_eval_ctx(text, search_pos, &mut hook, &mut mctx)?;
                 let Some(mm) = m_opt else {
                     break;
@@ -42980,7 +43229,26 @@ impl Vm {
                         .unwrap_or(1);
                     continue;
                 }
-                parts.push(Some(text[field_start..mm.full_span.0].to_owned()));
+                let field = &text[field_start..mm.full_span.0];
+                let new_parts_len = parts.len().saturating_add(1).saturating_add(mm.captures.len());
+                if field.len() > 6 {
+                    str_bytes = str_bytes.saturating_add(field.len());
+                }
+                for cap in &mm.captures {
+                    if let Some((cs, ce)) = cap {
+                        let len = ce.saturating_sub(*cs);
+                        if len > 6 {
+                            str_bytes = str_bytes.saturating_add(len);
+                        }
+                    }
+                }
+                hook.vm.check_arr_and_heap_budget(
+                    new_parts_len,
+                    new_parts_len
+                        .saturating_mul(std::mem::size_of::<Value>())
+                        .saturating_add(str_bytes),
+                )?;
+                parts.push(Some(field.to_owned()));
                 for cap in &mm.captures {
                     if let Some((cs, ce)) = cap {
                         parts.push(Some(text[*cs..*ce].to_owned()));
@@ -43010,6 +43278,9 @@ impl Vm {
             return Err(e);
         }
         hook.finish(any_match, last_reg_val_id);
+        if let Some(err) = mctx.oom_error.take() {
+            return Err(err);
+        }
         self.charge_mctx_steps(mctx.budget.steps_used)?;
         self.drain_regex_match_warnings()?;
         if field_start <= text.len() {
