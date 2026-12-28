@@ -10433,3 +10433,215 @@ print "G36_OK\n";
     assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "G36_OK", "stderr={}", res.stderr);
 }
+
+#[test]
+fn final_closure_v11_r2_g37_to_g40_taint_inc_cg_require_deleted_import_inc_order_and_locked_stash() {
+    // G37(1): Under -T, tainted '.' in @INC must be rejected for all 12 use/no core pragmas + overload.
+    let g37_taint = r#"
+my $tainted_dot = substr($ENV{PATH} // '', 0, 0) . '.';
+my $r = "";
+for my $m (qw(strict warnings utf8 integer feature overload)) {
+    my $f = "$m.pm"; $f =~ s{::}{/}g;
+    local @INC = ($tainted_dot);
+    local $INC{$f}; delete $INC{$f};
+    eval "use $m; 1";
+    $r .= ($@ =~ /Insecure dependency/ ? "D" : "O");
+    local $INC{$f}; delete $INC{$f};
+    eval "no $m; 1";
+    $r .= ($@ =~ /Insecure dependency/ ? "D" : "O");
+}
+die "TAINT_BYPASS:$r\n" unless $r eq "DDDDDDDDDDDD";
+print "G37_TAINT_OK\n";
+"#;
+    let res = execute_captured_with_config(
+        RunConfig::default().with_taint_mode(1).with_eval(g37_taint),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G37_TAINT_OK", "stderr={}", res.stderr);
+
+    // G37(2)+(3): `use re` after deleting $INC{'re.pm'} + $re::{regexp_pattern} and `require 'Config_heavy.pl'` must hit @INC hooks.
+    let g37_hooks = r#"
+my $d = defined(&re::is_regexp) ? 1 : 0;
+delete $INC{'re.pm'};
+delete $re::{regexp_pattern};
+unshift @INC, sub { die "POLICY_DENIED:$_[1]" };
+eval "use re; 1";
+die "RE_BYPASS:$@\n" unless $@ =~ /POLICY_DENIED:re\.pm/;
+eval q{ require 'Config_heavy.pl'; 1 };
+die "CFG_BYPASS:$@\n" unless $@ =~ /POLICY_DENIED:Config_heavy\.pl/;
+print "G37_HOOKS_OK:$d\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g37_hooks), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G37_HOOKS_OK:1", "stderr={}", res.stderr);
+
+    // G38: *CORE::GLOBAL::require enforced for use/no <Mod>, core pragmas, lexical-arg use, use/no <ver>, and preserves import/unimport.
+    let g38_deny = r#"
+BEGIN { *CORE::GLOBAL::require = sub { die "CG_DENY:$_[0]" }; }
+my $r = "";
+for my $code (
+    'use POSIX;', 'no POSIX;', 'use strict;', 'no strict;',
+    'use warnings;', 'no warnings;', 'use POSIX ();', 'no POSIX ();',
+    'use 5.000;', 'no 5.000;',
+    'my $x = 1; use overload q{""} => sub { $x };'
+) {
+    eval $code;
+    $r .= ($@ =~ /CG_DENY/ ? "D" : "O");
+}
+die "CG_FAIL:$r floor=" . (defined(&POSIX::floor) ? 1 : 0) . "\n"
+    unless $r eq "DDDDDDDDDDD" && !defined(&POSIX::floor);
+print "G38_DENY_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g38_deny), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G38_DENY_OK", "stderr={}", res.stderr);
+
+    let g38_allow = r#"
+our @log;
+{
+    package G38M;
+    sub import   { push @main::log, "IMP:@_" }
+    sub unimport { push @main::log, "UNIMP:@_" }
+}
+BEGIN { *CORE::GLOBAL::require = sub { push @main::log, "REQ:$_[0]"; 1 }; }
+use G38M "a";
+no  G38M "b";
+use G38M ();
+no  G38M ();
+no 5.000;
+my $got = join(",", @log);
+my $exp = "REQ:G38M.pm,IMP:G38M a,REQ:G38M.pm,UNIMP:G38M b,REQ:G38M.pm,REQ:G38M.pm,REQ:5";
+die "CG_ALLOW_MISMATCH: got=[$got] exp=[$exp]\n" unless $got eq $exp && !exists $INC{"G38M.pm"};
+print "G38_ALLOW_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g38_allow), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G38_ALLOW_OK", "stderr={}", res.stderr);
+
+    // G39: Deleted *Mod::import does not fall through; no Mod () skips unimport; bytes respects no-op import hook; pre-installed *Mod::import preserved.
+    let g39_script = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+
+# (1) Deleted *Mod::import must NOT fall through to built-in pragma handlers or @EXPORT
+{
+    for my $m (qw(lib base parent if constant fields subs Test::More)) {
+        eval "require $m; 1" or die $@;
+        no strict 'refs';
+        delete ${"${m}::"}{import};
+    }
+    my $inc_before = scalar(@INC);
+    eval q{ use lib '/should_not_add'; };
+    ok_eq("g39_del_lib", scalar(@INC), $inc_before);
+    eval q{ package G39Del; use base 'NoBase'; use parent -norequire, 'NoPar'; use constant BAD => 1; use fields 'badf'; use subs 'bads'; use if 1, 'POSIX'; };
+    ok_eq("g39_del_isa", scalar(@G39Del::ISA), 0);
+    ok_eq("g39_del_const", defined(&G39Del::BAD) ? 1 : 0, 0);
+    ok_eq("g39_del_fields", scalar(keys %G39Del::FIELDS), 0);
+    ok_eq("g39_del_if_posix", defined(&POSIX::floor) ? 1 : 0, 0);
+    {
+        package G39PlainExp;
+        our @EXPORT = qw(secret_fn);
+        sub secret_fn { "LEAK" }
+        BEGIN { $INC{"G39PlainExp.pm"} = 1; }
+        package G39Caller;
+        use G39PlainExp;
+        main::ok_eq("g39_plain_export", defined(&G39Caller::secret_fn) ? 1 : 0, 0);
+    }
+}
+
+# (2) no Mod () skips unimport
+{
+    our @el;
+    package G39Empty;
+    sub import   { push @main::el, "I" }
+    sub unimport { push @main::el, "U" }
+    BEGIN { $INC{"G39Empty.pm"} = 1; }
+    package main;
+    use G39Empty ();
+    no  G39Empty ();
+    ok_eq("g39_empty_parens", join(",", @el), "");
+}
+
+# (3) use bytes with no-op *bytes::import hook leaves $^H & 0x08 unset
+{
+    BEGIN { $INC{"bytes.pm"} = 1; *bytes::import = sub { 1 }; }
+    our $hb;
+    use bytes;
+    BEGIN { $hb = $^H & 0x08; }
+    ok_eq("g39_bytes_hook", $hb, 0);
+}
+
+# (4) Pre-installed *Mod::import preserved on Exporter-based native modules
+{
+    our @kept;
+    for my $m (qw(B Errno File::Copy File::Path IPC::SysV POSIX Perl::OSType Scalar::Util Text::ParseWords)) {
+        no strict 'refs';
+        *{"${m}::import"} = sub { push @main::kept, $_[0] };
+        eval "use $m; 1" or die "err $m: $@";
+    }
+    ok_eq("g39_preinstalled_import", join(",", @kept), "B,Errno,File::Copy,File::Path,IPC::SysV,POSIX,Perl::OSType,Scalar::Util,Text::ParseWords");
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "G39_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g39_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G39_OK", "stderr={}", res.stderr);
+
+    // G40: @INC ordering (dir before hook), declining single hook fallback, locked %POSIX:: stash, and IO::File secondary %INC checks.
+    let g40_script = r#"
+use Hash::Util qw(lock_hash lock_keys);
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+
+# (1) @INC = ('/no_such_dir_xyz_999', sub { die 'POLICY_DENIED' }) must hit hook before native POSIX
+{
+    local @INC = ('/no_such_dir_xyz_999', sub { die "POLICY_DENIED:$_[1]" });
+    eval { require POSIX };
+    ok_eq("g40_dir_then_hook", $@ =~ /POLICY_DENIED:POSIX\.pm/ ? "D" : "O", "D");
+    ok_eq("g40_dir_then_hook_floor", defined(&POSIX::floor) ? 1 : 0, 0);
+}
+
+# (2) Locked %POSIX:: stash must block require POSIX without defining POSIX::floor or populating %INC
+{
+    Hash::Util::lock_hash(%POSIX::);
+    eval { require POSIX };
+    ok_eq("g40_locked_posix_stash", $@ ? "D" : "O", "D");
+    ok_eq("g40_locked_posix_floor", defined(&POSIX::floor) ? 1 : 0, 0);
+    ok_eq("g40_locked_posix_inc", exists($INC{"POSIX.pm"}) ? 1 : 0, 0);
+}
+
+# (3) Single declining coderef @INC falls back to native module
+{
+    my $called = 0;
+    local @INC = (sub { $called++; return; });
+    eval { require JSON::PP };
+    ok_eq("g40_declining_hook", ($@ ? "D" : "O") . ":$called:" . (defined(&JSON::PP::encode_json) ? 1 : 0), "O:1:1");
+}
+
+# (4) IO::File secondary %INC entries (IO/Handle.pm, FileHandle.pm) must respect locked %INC without leaking
+{
+    local %INC;
+    lock_keys(%INC, 'IO/File.pm');
+    eval { require IO::File };
+    ok_eq("g40_io_file_secondary_inc", $@ ? "D" : "O", "D");
+    ok_eq("g40_io_file_no_leak", exists($INC{"IO/File.pm"}) ? 1 : 0, 0);
+    ok_eq("g40_io_file_no_sub_leak", defined(&IO::File::new) ? 1 : 0, 0);
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "G40_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g40_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G40_OK", "stderr={}", res.stderr);
+}

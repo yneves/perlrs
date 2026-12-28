@@ -3789,73 +3789,17 @@ impl<'a> Compiler<'a> {
                 }
                 // Version requirement like `use v5.34;` / `use 5.012;` / `no 5.000;`
                 if let Some(ref ver) = version {
-                    let cg_pkg = self.interner.intern("CORE::GLOBAL");
-                    let has_req_override = self
-                        .known_bareword_subs
-                        .get(&cg_pkg)
-                        .is_some_and(|s| s.contains("require"));
-                    if !*negated {
-                        let pkg = self.cur().package;
-                        let begin_sym = self.interner.intern("BEGIN");
-                        let req_sym = self.interner.intern("require");
-                        let fid = self.alloc_sub(begin_sym, pkg, false);
-                        let cr = self.cur().alloc_reg();
-                        self.cur().sub.emit(
-                            Op::LoadGlobal { dst: cr, sigil: GlobalSigil::Code, pkg: cg_pkg, name: req_sym },
-                            line,
-                        );
-                        self.cur().sub.emit(Op::IsDefined { dst: cr, src: cr }, line);
-                        let j_skip = self.cur().sub.emit(Op::JumpIfFalse { cond: cr, target: 0 }, line);
-                        let vr = self.cur().alloc_reg();
-                        if let Ok(fv) = ver.parse::<f64>() {
-                            let idx = self.cur().sub.add_const_val(Value::from_f64(fv));
-                            self.cur().sub.emit(Op::LoadConst { dst: vr, idx }, line);
-                        } else {
-                            let sidx = self.cur().sub.add_const_str(ver.clone());
-                            self.cur().sub.emit(Op::LoadStr { dst: vr, idx: sidx }, line);
-                        }
-                        self.cur().sub.emit(
-                            Op::RequireModule {
-                                dst: vr,
-                                spec_reg: vr,
-                                is_bareword: 0,
-                            },
-                            line,
-                        );
-                        let pc_skip = self.cur().sub.ops.len() as u32;
-                        self.cur().sub.patch_jump(j_skip, pc_skip);
-                        self.cur().sub.emit(Op::Return { src: cr, has_val: false, from_list: false }, line);
-                        let mut fc = self.pop_func()?;
-                        fc.patch_gotos();
-                        shrink_compiled_sub(&mut fc.sub);
-                        self.subs[fid as usize] = fc.sub;
-                        self.push_begin_with_hints(fid);
-                        if has_req_override {
-                            return Ok(());
-                        }
-                    }
                     if self.compile_use_version(*negated, ver, args.is_some(), line)? {
                         return Ok(());
                     }
                 }
-                let skip_import = !*negated
-                    && matches!(args, Some(e) if matches!(&e.kind, ExprKind::List(items) if items.is_empty()));
+                let skip_import =
+                    matches!(args, Some(e) if matches!(&e.kind, ExprKind::List(items) if items.is_empty()));
                 let mod_sym = self.interner.intern(module);
                 let pkg = self.cur().package;
                 let begin_sym = self.interner.intern("BEGIN");
                 let sub_len_before = self.subs.len();
                 let fid = self.alloc_sub(begin_sym, pkg, false);
-                let cg_pkg = self.interner.intern("CORE::GLOBAL");
-                let is_core_pragma = matches!(
-                    module,
-                    "strict" | "warnings" | "feature" | "vars" | "constant" | "subs"
-                        | "utf8" | "bytes" | "integer" | "overload" | "base" | "parent"
-                        | "fields" | "mro" | "re" | "open" | "locale" | "attributes"
-                        | "experimental" | "vmsish" | "lib" | "if" | "charnames"
-                        | "sort" | "less"
-                );
-                let check_runtime_req_override = !*negated && mod_ver_expr.is_none() && !is_core_pragma;
-                let mut j_done_override: Option<usize> = None;
                 if let Some(mve) = mod_ver_expr {
                     let mr = self.cur().alloc_reg();
                     let sidx = self.cur().sub.add_const_str(module.to_owned());
@@ -3864,38 +3808,12 @@ impl<'a> Compiler<'a> {
                         Op::RequireModule {
                             dst: mr,
                             spec_reg: mr,
-                            is_bareword: 1,
+                            is_bareword: 1 | 4,
                         },
                         line,
                     );
                     self.cur().free_to(mr);
                     self.emit_module_version_check(module, mve, line)?;
-                } else if check_runtime_req_override {
-                    let req_sym = self.interner.intern("require");
-                    let cr = self.cur().alloc_reg();
-                    self.cur().sub.emit(
-                        Op::LoadGlobal { dst: cr, sigil: GlobalSigil::Code, pkg: cg_pkg, name: req_sym },
-                        line,
-                    );
-                    self.cur().sub.emit(Op::IsDefined { dst: cr, src: cr }, line);
-                    let j_no_ov = self.cur().sub.emit(Op::JumpIfFalse { cond: cr, target: 0 }, line);
-                    self.cur().free_to(cr);
-                    let mr = self.cur().alloc_reg();
-                    let pm_path = format!("{}.pm", module.replace("::", "/"));
-                    let sidx = self.cur().sub.add_const_str(pm_path);
-                    self.cur().sub.emit(Op::LoadStr { dst: mr, idx: sidx }, line);
-                    self.cur().sub.emit(
-                        Op::RequireModule {
-                            dst: mr,
-                            spec_reg: mr,
-                            is_bareword: 0,
-                        },
-                        line,
-                    );
-                    self.cur().free_to(mr);
-                    j_done_override = Some(self.cur().sub.emit(Op::Jump { target: 0 }, line));
-                    let pc_no_ov = self.cur().sub.ops.len() as u32;
-                    self.cur().sub.patch_jump(j_no_ov, pc_no_ov);
                 }
                 if skip_import {
                     if mod_ver_expr.is_none() {
@@ -3907,7 +3825,7 @@ impl<'a> Compiler<'a> {
                             Op::RequireModule {
                                 dst: mr,
                                 spec_reg: mr,
-                                is_bareword: 1 | 2,
+                                is_bareword: 1,
                             },
                             line,
                         );
@@ -3932,43 +3850,6 @@ impl<'a> Compiler<'a> {
                         },
                         line,
                     );
-                }
-                if module == "bytes" && !skip_import {
-                    let h_sym = self.interner.intern("^H");
-                    let hr = self.cur().alloc_reg();
-                    let mr = self.cur().alloc_reg();
-                    self.cur().sub.emit(
-                        Op::LoadGlobal {
-                            dst: hr,
-                            sigil: GlobalSigil::Scalar,
-                            pkg: SymId::MAIN,
-                            name: h_sym,
-                        },
-                        line,
-                    );
-                    if !*negated {
-                        let m_idx = self.cur().sub.add_const_val(Value::from_i48_unchecked(0x08));
-                        self.cur().sub.emit(Op::LoadConst { dst: mr, idx: m_idx }, line);
-                        self.cur().sub.emit(Op::BitOr { dst: hr, a: hr, b: mr }, line);
-                    } else {
-                        let m_idx = self.cur().sub.add_const_val(Value::from_i48_unchecked(!0x08i64));
-                        self.cur().sub.emit(Op::LoadConst { dst: mr, idx: m_idx }, line);
-                        self.cur().sub.emit(Op::BitAnd { dst: hr, a: hr, b: mr }, line);
-                    }
-                    self.cur().sub.emit(
-                        Op::StoreGlobal {
-                            sigil: GlobalSigil::Scalar,
-                            pkg: SymId::MAIN,
-                            name: h_sym,
-                            src: hr,
-                        },
-                        line,
-                    );
-                    self.cur().free_to(hr);
-                }
-                if let Some(jd) = j_done_override {
-                    let pc_done = self.cur().sub.ops.len() as u32;
-                    self.cur().sub.patch_jump(jd, pc_done);
                 }
                 let dummy = self.cur().alloc_reg();
                 self.cur().sub.emit(Op::LoadUndef { dst: dummy }, line);
@@ -4082,69 +3963,108 @@ impl<'a> Compiler<'a> {
         } else {
             req_ver > cur_ver
         };
-        if failed {
-            let vfmt = format!("v{}.{}.{}", major, minor, patch);
-            let prefix = if negated {
-                format!("Perls since {} too modern--this is ", vfmt)
-            } else {
-                let hint = if !is_vstring && raw_parts.len() == 2 && major == 5 && patch == 0 && minor >= 100 && minor % 10 == 0 {
-                    let guessed = if minor >= 500 && minor % 100 == 0 {
-                        minor / 100
-                    } else if minor < 500 {
-                        minor / 10
-                    } else {
-                        0
-                    };
-                    if guessed > 0 {
-                        format!(" (did you mean v5.{}.0?)", guessed)
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                };
-                format!("Perl {} required{}--this is only ", vfmt, hint)
-            };
+        let cg_pkg = self.interner.intern("CORE::GLOBAL");
+        let has_req_override = self
+            .known_bareword_subs
+            .get(&cg_pkg)
+            .is_some_and(|s| s.contains("require"));
+        // Emit a BEGIN block that checks `*CORE::GLOBAL::require` for BOTH `use <ver>` and `no <ver>`.
+        // If defined, it calls `CORE::GLOBAL::require($ver)` and skips the built-in version die;
+        // otherwise, if `failed`, it dies with the exact Perl 5 version diagnostic.
+        {
             let begin_sym = self.interner.intern("BEGIN");
+            let req_sym = self.interner.intern("require");
             let pkg = self.cur().package;
             let fid = self.alloc_sub(begin_sym, pkg, false);
-            let p_r = self.cur().alloc_reg();
-            let v_r = self.cur().alloc_reg();
-            let s_r = self.cur().alloc_reg();
-            let m_r = self.cur().alloc_reg();
-            let pidx = self.cur().sub.add_const_str(prefix);
-            let sidx = self.cur().sub.add_const_str(", stopped".to_owned());
-            let v_sym = self.interner.intern("^V");
-            self.cur().sub.emit(Op::LoadStr { dst: p_r, idx: pidx }, line);
+            let cr = self.cur().alloc_reg();
             self.cur().sub.emit(
-                Op::LoadGlobal {
-                    dst: v_r,
-                    sigil: GlobalSigil::Scalar,
-                    pkg: SymId::MAIN,
-                    name: v_sym,
+                Op::LoadGlobal { dst: cr, sigil: GlobalSigil::Code, pkg: cg_pkg, name: req_sym },
+                line,
+            );
+            self.cur().sub.emit(Op::IsDefined { dst: cr, src: cr }, line);
+            let j_no_ov = self.cur().sub.emit(Op::JumpIfFalse { cond: cr, target: 0 }, line);
+            let vr = self.cur().alloc_reg();
+            if let Ok(fv) = ver.parse::<f64>() {
+                let idx = self.cur().sub.add_const_val(Value::from_f64(fv));
+                self.cur().sub.emit(Op::LoadConst { dst: vr, idx }, line);
+            } else {
+                let sidx = self.cur().sub.add_const_str(ver.to_owned());
+                self.cur().sub.emit(Op::LoadStr { dst: vr, idx: sidx }, line);
+            }
+            self.cur().sub.emit(
+                Op::RequireModule {
+                    dst: vr,
+                    spec_reg: vr,
+                    is_bareword: 0,
                 },
                 line,
             );
-            self.cur().sub.emit(Op::Concat { dst: m_r, a: p_r, b: v_r }, line);
-            self.cur().sub.emit(Op::LoadStr { dst: s_r, idx: sidx }, line);
-            self.cur().sub.emit(Op::Concat { dst: m_r, a: m_r, b: s_r }, line);
-            self.cur().sub.emit(Op::ClearList, line);
-            self.cur().sub.emit(Op::PushList { src: m_r }, line);
-            self.cur().sub.emit(
-                Op::CallBuiltin {
-                    dst: m_r,
-                    id: BuiltinId::Die as u16,
-                    fh_reg: u16::MAX,
-                    ctx: Context::Void,
-                },
-                line,
-            );
-            self.cur().sub.emit(Op::Return { src: m_r, has_val: false, from_list: false }, line);
+            self.cur().sub.emit(Op::Return { src: cr, has_val: false, from_list: false }, line);
+            let pc_no_ov = self.cur().sub.ops.len() as u32;
+            self.cur().sub.patch_jump(j_no_ov, pc_no_ov);
+            if failed {
+                let vfmt = format!("v{}.{}.{}", major, minor, patch);
+                let prefix = if negated {
+                    format!("Perls since {} too modern--this is ", vfmt)
+                } else {
+                    let hint = if !is_vstring && raw_parts.len() == 2 && major == 5 && patch == 0 && minor >= 100 && minor % 10 == 0 {
+                        let guessed = if minor >= 500 && minor % 100 == 0 {
+                            minor / 100
+                        } else if minor < 500 {
+                            minor / 10
+                        } else {
+                            0
+                        };
+                        if guessed > 0 {
+                            format!(" (did you mean v5.{}.0?)", guessed)
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    format!("Perl {} required{}--this is only ", vfmt, hint)
+                };
+                let p_r = self.cur().alloc_reg();
+                let v_r = self.cur().alloc_reg();
+                let s_r = self.cur().alloc_reg();
+                let m_r = self.cur().alloc_reg();
+                let pidx = self.cur().sub.add_const_str(prefix);
+                let sidx = self.cur().sub.add_const_str(", stopped".to_owned());
+                let v_sym = self.interner.intern("^V");
+                self.cur().sub.emit(Op::LoadStr { dst: p_r, idx: pidx }, line);
+                self.cur().sub.emit(
+                    Op::LoadGlobal {
+                        dst: v_r,
+                        sigil: GlobalSigil::Scalar,
+                        pkg: SymId::MAIN,
+                        name: v_sym,
+                    },
+                    line,
+                );
+                self.cur().sub.emit(Op::Concat { dst: m_r, a: p_r, b: v_r }, line);
+                self.cur().sub.emit(Op::LoadStr { dst: s_r, idx: sidx }, line);
+                self.cur().sub.emit(Op::Concat { dst: m_r, a: m_r, b: s_r }, line);
+                self.cur().sub.emit(Op::ClearList, line);
+                self.cur().sub.emit(Op::PushList { src: m_r }, line);
+                self.cur().sub.emit(
+                    Op::CallBuiltin {
+                        dst: m_r,
+                        id: BuiltinId::Die as u16,
+                        fh_reg: u16::MAX,
+                        ctx: Context::Void,
+                    },
+                    line,
+                );
+            }
+            self.cur().sub.emit(Op::Return { src: cr, has_val: false, from_list: false }, line);
             let mut fc = self.pop_func()?;
             fc.patch_gotos();
             shrink_compiled_sub(&mut fc.sub);
             self.subs[fid as usize] = fc.sub;
             self.push_begin_with_hints(fid);
+        }
+        if failed || has_req_override {
             return Ok(!has_args);
         }
         if !negated {

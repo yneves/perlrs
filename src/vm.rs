@@ -1378,6 +1378,9 @@ pub struct Vm {
     pub re_sym: SymId,
     pub utf8_loaded: bool,
     pub re_loaded: bool,
+    pub bootstrapping_core_re: bool,
+    pub cg_require_done_mod: Option<SymId>,
+    pub module_reg_err: Option<String>,
     pub universal_loaded: bool,
     pub exec_name_loaded: bool,
     pub perl_ver_loaded: bool,
@@ -1656,6 +1659,9 @@ impl Vm {
             re_sym: SymId::EMPTY,
             utf8_loaded: false,
             re_loaded: false,
+            bootstrapping_core_re: false,
+            cg_require_done_mod: None,
+            module_reg_err: None,
             universal_loaded: false,
             exec_name_loaded: false,
             perl_ver_loaded: false,
@@ -11250,7 +11256,9 @@ impl Vm {
             let _ = crate::stdlib::load_module(self, "utf8", false, None, SymId::MAIN);
         } else if pkg == self.re_sym && !self.re_loaded {
             self.re_loaded = true;
+            self.bootstrapping_core_re = true;
             let _ = crate::stdlib::load_module(self, "re", false, None, SymId::MAIN);
+            self.bootstrapping_core_re = false;
         } else if pkg == SymId::UNIVERSAL && !self.universal_loaded {
             self.ensure_universal_loaded();
         } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "Internals" {
@@ -40687,14 +40695,33 @@ impl Vm {
     ) -> VmResult<()> {
         let is_bareword = (req_flags & 1) != 0;
         let bypass_override = (req_flags & 2) != 0;
+        let from_use_with_ver = (req_flags & 4) != 0;
         let raw_val = self.reg_at(base + spec_reg as usize);
         // Check `CORE::GLOBAL::require` override first (unless called as `CORE::require`)
         if !bypass_override {
             let cg_pkg = self.interner.intern("CORE::GLOBAL");
             let req_sym = self.interner.intern("require");
             if let Some(override_fn) = self.find_sub_in_pkg(cg_pkg, req_sym) {
-                self.heap.retain(raw_val);
-                let res = self.call_value(override_fn, vec![raw_val], Context::Scalar)?;
+                let (arg_v, mod_sym_opt) = if is_bareword {
+                    let mod_s = raw_val.to_perl_string(&self.heap, &self.interner).into_owned();
+                    let pm_path = format!("{}.pm", mod_s.replace("::", "/"));
+                    let ms = if from_use_with_ver {
+                        Some(self.interner.intern(&mod_s))
+                    } else {
+                        None
+                    };
+                    (self.heap.alloc_str(pm_path), ms)
+                } else {
+                    self.heap.retain(raw_val);
+                    (raw_val, None)
+                };
+                self.heap.retain(override_fn);
+                let res = self.call_value(override_fn, vec![arg_v], Context::Scalar);
+                self.heap.release(override_fn);
+                let res = res?;
+                if let Some(ms) = mod_sym_opt {
+                    self.cg_require_done_mod = Some(ms);
+                }
                 self.set_reg_owned(base, dst, res);
                 return Ok(());
             }
@@ -40851,13 +40878,6 @@ impl Vm {
                 let mod_name = stem.replace('/', "::");
                 stdlib::require_module(self, &mod_name)?;
                 self.set_reg_owned(base, dst, Value::ONE);
-            } else if spec == "Config_heavy.pl" {
-                stdlib::require_module(self, "Config")?;
-                let pv = self.heap.alloc_str("<native:Config_heavy.pl>".to_owned());
-                let set_res = self.set_inc_checked(&spec, pv);
-                self.heap.release(pv);
-                set_res?;
-                self.set_reg_owned(base, dst, Value::ONE);
             } else if self.has_inc_checked(&spec)? {
                 self.set_reg_owned(base, dst, Value::ONE);
             } else {
@@ -40919,6 +40939,13 @@ impl Vm {
                             self.restore_and_release_live_hints(saved_hints);
                             let v = res?;
                             self.set_reg_owned(base, dst, v);
+                        } else if spec == "Config_heavy.pl" {
+                            let pv = self.heap.alloc_str("<native:Config_heavy.pl>".to_owned());
+                            let set_res = self.set_inc_checked(&spec, pv);
+                            self.heap.release(pv);
+                            set_res?;
+                            stdlib::require_module(self, "Config")?;
+                            self.set_reg_owned(base, dst, Value::ONE);
                         } else {
                             return Err(self.format_require_cant_locate_error(&spec, eno));
                         }
