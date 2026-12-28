@@ -5470,43 +5470,82 @@ fn format_dump(vm: &mut Vm, v: Value, out: &mut String, indent: usize, seen: &mu
 // =========================================================================
 
 #[inline(never)]
-fn utf8_cell_str(vm: &mut Vm, v: Value) -> VmResult<String> {
+fn utf8_read_slot_val_maybe_tied(vm: &mut Vm, v: Value) -> VmResult<(Value, bool)> {
     if let Some(id) = v.as_heap() {
         match vm.heap.get(id) {
             Some(HeapObj::ScalarCell(_)) => {
                 let rv = vm.read_cell_maybe_tied(id)?;
-                let s = rv.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                vm.heap.release(rv);
-                return Ok(s);
+                return Ok((rv, true));
             }
             Some(HeapObj::LvalueElem { container, key, is_hash }) => {
                 let (container, key, is_hash) = (*container, *key, *is_hash);
+                if !is_hash {
+                    if matches!(vm.heap.get(container), Some(HeapObj::ScalarCell(_))) {
+                        let rv = vm.read_cell_maybe_tied(container)?;
+                        return Ok((rv, true));
+                    }
+                }
                 if is_hash {
                     if let Some(tie_obj) = vm.tied_hashes.get_live(container, &vm.heap) {
                         vm.heap.retain(tie_obj);
                         let res = call_tied_inc_method(vm, tie_obj, "FETCH", &[key]);
                         vm.heap.release(tie_obj);
-                        let rv = res?.unwrap_or(Value::UNDEF);
-                        let s = rv.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                        vm.heap.release(rv);
-                        return Ok(s);
+                        return Ok((res?.unwrap_or(Value::UNDEF), true));
                     }
                 } else if let Some(tie_obj) = vm.tied_arrays.get_live(container, &vm.heap) {
                     vm.heap.retain(tie_obj);
                     let res = call_tied_inc_method(vm, tie_obj, "FETCH", &[key]);
                     vm.heap.release(tie_obj);
-                    let rv = res?.unwrap_or(Value::UNDEF);
-                    let s = rv.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                    vm.heap.release(rv);
-                    return Ok(s);
+                    return Ok((res?.unwrap_or(Value::UNDEF), true));
                 }
                 let rv = su_read_slot(vm, v);
-                return Ok(rv.to_perl_string(&vm.heap, &vm.interner).into_owned());
+                if let Some(cid) = rv.as_heap() {
+                    if matches!(vm.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
+                        let tv = vm.read_cell_maybe_tied(cid)?;
+                        return Ok((tv, true));
+                    }
+                }
+                return Ok((rv, false));
             }
             _ => {}
         }
     }
-    Ok(v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+    Ok((v, false))
+}
+
+#[inline(never)]
+fn utf8_read_cell_str_tainted(vm: &mut Vm, v: Value) -> VmResult<(String, bool)> {
+    let mut tainted = vm.taint_mode != 0 && vm.is_tainted(v);
+    let (rv, owned) = utf8_read_slot_val_maybe_tied(vm, v)?;
+    if vm.taint_mode != 0 && vm.is_tainted(rv) {
+        tainted = true;
+    }
+    let s_res = if !vm.overloads.is_empty() && vm.is_overloaded(rv) {
+        vm.overload_to_perl_string_tainted_cold(rv)
+    } else {
+        Ok((rv.to_perl_string(&vm.heap, &vm.interner).into_owned(), false))
+    };
+    if owned {
+        vm.heap.release(rv);
+    }
+    let (s, ov_tainted) = s_res?;
+    tainted |= ov_tainted;
+    if tainted && vm.taint_mode != 0 {
+        vm.overload_taint_seen = true;
+    }
+    Ok((s, tainted))
+}
+
+#[inline]
+fn utf8_alloc_maybe_tainted_str(vm: &mut Vm, s: String, tainted: bool) -> Value {
+    if tainted && vm.taint_mode != 0 {
+        let sid = vm.heap.alloc(HeapObj::Str(s));
+        let nv = Value::from_heap(sid);
+        vm.mark_tainted(nv);
+        nv
+    } else {
+        vm.heap.alloc_str(s)
+    }
 }
 
 fn utf8_cell_target(vm: &Vm, v: Value) -> Option<GcId> {
@@ -5578,7 +5617,7 @@ fn utf8_identity(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
 #[inline(never)]
 fn utf8_upgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    let s = utf8_cell_str(vm, v)?;
+    let (s, was_tainted) = utf8_read_cell_str_tainted(vm, v)?;
     let byte_len = s.len() as i64;
     if v.as_heap().is_some() {
         let sid = vm.heap.alloc(HeapObj::Str(s));
@@ -5587,8 +5626,12 @@ fn utf8_upgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
         }
         let nv = Value::from_heap(sid);
         mark_utf8_str_val(vm, nv);
-        utf8_write_back(vm, v, nv)?;
+        if was_tainted && vm.taint_mode != 0 {
+            vm.mark_tainted(nv);
+        }
+        let wres = utf8_write_back(vm, v, nv);
         vm.heap.release(nv);
+        wres?;
     }
     Ok(Value::from_i48_unchecked(byte_len))
 }
@@ -5597,7 +5640,7 @@ fn utf8_upgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 fn utf8_downgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
     let fail_ok = args.get(1).copied().map(|x| x.is_truthy(&vm.heap)).unwrap_or(false);
-    let s = utf8_cell_str(vm, v)?;
+    let (s, was_tainted) = utf8_read_cell_str_tainted(vm, v)?;
     if s.chars().all(|c| (c as u32) <= 0xFF) {
         if v.as_heap().is_some() {
             let is_ascii = s.is_ascii();
@@ -5606,8 +5649,12 @@ fn utf8_downgrade(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
                 slot.header.ascii_state = if is_ascii { 1 } else { 3 };
             }
             let nv = Value::from_heap(sid);
-            utf8_write_back(vm, v, nv)?;
+            if was_tainted && vm.taint_mode != 0 {
+                vm.mark_tainted(nv);
+            }
+            let wres = utf8_write_back(vm, v, nv);
             vm.heap.release(nv);
+            wres?;
         }
         Ok(Value::ONE)
     } else if fail_ok {
@@ -5625,11 +5672,12 @@ fn utf8_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         .and_then(|id| vm.heap.get(id))
         .is_some_and(|o| matches!(o, HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. }));
     if is_lvalue_target {
-        let s = utf8_cell_str(vm, v)?;
+        let (s, was_tainted) = utf8_read_cell_str_tainted(vm, v)?;
         let encoded: String = s.as_bytes().iter().map(|&b| b as char).collect();
-        let nv = vm.heap.alloc_str(encoded);
-        utf8_write_back(vm, v, nv)?;
+        let nv = utf8_alloc_maybe_tainted_str(vm, encoded, was_tainted);
+        let wres = utf8_write_back(vm, v, nv);
         vm.heap.release(nv);
+        wres?;
         return Ok(Value::UNDEF);
     }
     // Check if invoked via `&utf8::encode` or `goto &utf8::encode` on a tied `@_` or sparse hole
@@ -5648,19 +5696,29 @@ fn utf8_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         });
     if let Some(arr_id) = args_arr_opt {
         if let Some(tie_obj) = vm.tied_arrays.get_live(arr_id, &vm.heap) {
-            let s = if !args.is_empty() && v.is_defined(&vm.heap) {
-                v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+            let (s, was_tainted) = if !args.is_empty() && v.is_defined(&vm.heap) {
+                utf8_read_cell_str_tainted(vm, v)?
             } else {
                 vm.heap.retain(tie_obj);
                 let res = call_tied_inc_method(vm, tie_obj, "FETCH", &[Value::ZERO]);
                 vm.heap.release(tie_obj);
                 let fv = res?.unwrap_or(Value::UNDEF);
-                let fs = fv.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                let mut t = vm.taint_mode != 0 && vm.is_tainted(fv);
+                let f_res = if !vm.overloads.is_empty() && vm.is_overloaded(fv) {
+                    vm.overload_to_perl_string_tainted_cold(fv)
+                } else {
+                    Ok((fv.to_perl_string(&vm.heap, &vm.interner).into_owned(), false))
+                };
                 vm.heap.release(fv);
-                fs
+                let (fs, ov_t) = f_res?;
+                t |= ov_t;
+                if t && vm.taint_mode != 0 {
+                    vm.overload_taint_seen = true;
+                }
+                (fs, t)
             };
             let encoded: String = s.as_bytes().iter().map(|&b| b as char).collect();
-            let nv = vm.heap.alloc_str(encoded);
+            let nv = utf8_alloc_maybe_tainted_str(vm, encoded, was_tainted);
             vm.heap.retain(tie_obj);
             let sres = call_tied_inc_method(vm, tie_obj, "STORE", &[Value::ZERO, nv]);
             vm.heap.release(tie_obj);
@@ -5700,7 +5758,7 @@ fn utf8_encode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 #[inline(never)]
 fn utf8_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    let s = utf8_cell_str(vm, v)?;
+    let (s, was_tainted) = utf8_read_cell_str_tainted(vm, v)?;
     let mut bytes = Vec::with_capacity(s.len());
     for c in s.chars() {
         let code = c as u32;
@@ -5720,12 +5778,16 @@ fn utf8_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                     }
                     let val = Value::from_heap(sid);
                     mark_utf8_str_val(vm, val);
+                    if was_tainted && vm.taint_mode != 0 {
+                        vm.mark_tainted(val);
+                    }
                     val
                 } else {
-                    vm.heap.alloc_str(decoded)
+                    utf8_alloc_maybe_tainted_str(vm, decoded, was_tainted)
                 };
-                utf8_write_back(vm, v, nv)?;
+                let wres = utf8_write_back(vm, v, nv);
                 vm.heap.release(nv);
+                wres?;
             }
             Ok(Value::ONE)
         }
@@ -5736,11 +5798,15 @@ fn utf8_decode(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 #[inline(never)]
 fn utf8_true(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    Ok(if is_utf8_flagged(vm, v) {
-        Value::ONE
-    } else {
-        Value::FALSE
-    })
+    let (cur, owned) = utf8_read_slot_val_maybe_tied(vm, v)?;
+    let flag = is_utf8_flagged(vm, cur);
+    if vm.taint_mode != 0 && (vm.is_tainted(v) || vm.is_tainted(cur)) {
+        vm.overload_taint_seen = true;
+    }
+    if owned {
+        vm.heap.release(cur);
+    }
+    Ok(if flag { Value::ONE } else { Value::FALSE })
 }
 
 fn utf8_valid(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
@@ -8103,97 +8169,131 @@ fn hash_util_unlock_value(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmRes
 #[inline(never)]
 fn encode_utf8_on(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    if !v.is_defined(&vm.heap) {
-        return Ok(Value::UNDEF);
-    }
-    let cur = su_read_slot(vm, v);
-    if !cur.is_defined(&vm.heap) {
-        return Ok(Value::UNDEF);
-    }
-    let was_utf8 = is_utf8_flagged(vm, cur);
-    let s = cur.to_perl_string(&vm.heap, &vm.interner).into_owned();
-    let mut malformed_reason: Option<&'static str> = None;
-    let on_str = if !was_utf8 && !s.is_ascii() {
-        let raw = perl_str_to_raw_bytes(&s, false);
-        match String::from_utf8(raw) {
-            Ok(decoded) => decoded,
-            Err(e) => {
-                malformed_reason = Some(if e.utf8_error().error_len().is_none() {
-                    "unexpected end of string"
-                } else {
-                    "unexpected continuation byte"
-                });
-                s
+    let (cur, cur_owned) = utf8_read_slot_val_maybe_tied(vm, v)?;
+    let res = (|| -> VmResult<Value> {
+        if !cur.is_defined(&vm.heap) {
+            return Ok(Value::UNDEF);
+        }
+        let was_utf8 = is_utf8_flagged(vm, cur);
+        let mut was_tainted = vm.taint_mode != 0 && (vm.is_tainted(v) || vm.is_tainted(cur));
+        let (s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(cur) {
+            vm.overload_to_perl_string_tainted_cold(cur)?
+        } else {
+            (cur.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
+        };
+        was_tainted |= ov_tainted;
+        if was_tainted && vm.taint_mode != 0 {
+            vm.overload_taint_seen = true;
+        }
+        let mut malformed_reason: Option<&'static str> = None;
+        let on_str = if !was_utf8 && !s.is_ascii() {
+            let raw = perl_str_to_raw_bytes(&s, false);
+            match String::from_utf8(raw) {
+                Ok(decoded) => decoded,
+                Err(e) => {
+                    malformed_reason = Some(if e.utf8_error().error_len().is_none() {
+                        "unexpected end of string"
+                    } else {
+                        "unexpected continuation byte"
+                    });
+                    s
+                }
+            }
+        } else {
+            s
+        };
+        let sid = vm.heap.alloc(HeapObj::Str(on_str));
+        if let Some(slot) = vm.heap.slot_mut(sid) {
+            slot.header.ascii_state = 2;
+        }
+        if let Some(reason) = malformed_reason {
+            vm.record_malformed_utf8_str_cold(sid, reason);
+        }
+        let nv = Value::from_heap(sid);
+        mark_utf8_str_val(vm, nv);
+        if was_tainted && vm.taint_mode != 0 {
+            vm.mark_tainted(nv);
+        }
+        let is_lvalue = utf8_cell_target(vm, v).is_some()
+            || v.as_heap()
+                .and_then(|id| vm.heap.get(id))
+                .is_some_and(|o| matches!(o, HeapObj::LvalueElem { .. }));
+        if is_lvalue {
+            let wres = utf8_write_back(vm, v, nv);
+            vm.heap.release(nv);
+            wres?;
+        } else {
+            vm.heap.release(nv);
+            mark_utf8_str_val(vm, cur);
+            if let (Some(reason), Some(cur_id)) = (malformed_reason, cur.as_heap()) {
+                vm.record_malformed_utf8_str_cold(cur_id, reason);
             }
         }
-    } else {
-        s
-    };
-    let sid = vm.heap.alloc(HeapObj::Str(on_str));
-    if let Some(slot) = vm.heap.slot_mut(sid) {
-        slot.header.ascii_state = 2;
+        Ok(if was_utf8 { Value::ONE } else { Value::FALSE })
+    })();
+    if cur_owned {
+        vm.heap.release(cur);
     }
-    if let Some(reason) = malformed_reason {
-        vm.record_malformed_utf8_str_cold(sid, reason);
-    }
-    let nv = Value::from_heap(sid);
-    mark_utf8_str_val(vm, nv);
-    if let Some(cid) = utf8_cell_target(vm, v) {
-        vm.write_cell_maybe_tied(cid, nv)?;
-        vm.heap.release(nv);
-    } else if v.as_heap().and_then(|id| vm.heap.get(id)).is_some_and(|o| matches!(o, HeapObj::LvalueElem { .. })) {
-        su_write_slot(vm, v, nv);
-        vm.heap.release(nv);
-    } else {
-        vm.heap.release(nv);
-        mark_utf8_str_val(vm, cur);
-        if let (Some(reason), Some(cur_id)) = (malformed_reason, cur.as_heap()) {
-            vm.record_malformed_utf8_str_cold(cur_id, reason);
-        }
-    }
-    Ok(if was_utf8 { Value::ONE } else { Value::FALSE })
+    res
 }
 
 #[cold]
 #[inline(never)]
 fn encode_utf8_off(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEF);
-    if !v.is_defined(&vm.heap) {
-        return Ok(Value::UNDEF);
+    let (cur, cur_owned) = utf8_read_slot_val_maybe_tied(vm, v)?;
+    let res = (|| -> VmResult<Value> {
+        if !cur.is_defined(&vm.heap) {
+            return Ok(Value::UNDEF);
+        }
+        let was_utf8 = is_utf8_flagged(vm, cur);
+        let mut was_tainted = vm.taint_mode != 0 && (vm.is_tainted(v) || vm.is_tainted(cur));
+        if let Some(id) = cur.as_heap() {
+            let gen = vm.heap.slot_gen(id);
+            vm.utf8_flagged.remove(&(id.0, gen));
+            vm.cold_extra.borrow_mut().glob_ref_taken.remove(&(id, gen));
+            vm.heap.set_utf8_flag(id, false);
+        }
+        let (s, ov_tainted) = if !vm.overloads.is_empty() && vm.is_overloaded(cur) {
+            vm.overload_to_perl_string_tainted_cold(cur)?
+        } else {
+            (cur.to_perl_string(&vm.heap, &vm.interner).into_owned(), false)
+        };
+        was_tainted |= ov_tainted;
+        if was_tainted && vm.taint_mode != 0 {
+            vm.overload_taint_seen = true;
+        }
+        // Turning off UTF-8 flag exposes raw UTF-8 octets as Latin-1 code points when wide/utf8-flagged
+        let off_str = if was_utf8 && !s.is_ascii() {
+            s.as_bytes().iter().map(|&b| b as char).collect::<String>()
+        } else {
+            s
+        };
+        let sid = vm.heap.alloc(HeapObj::Str(off_str));
+        if let Some(slot) = vm.heap.slot_mut(sid) {
+            slot.header.ascii_state = 4;
+        }
+        let nv = Value::from_heap(sid);
+        if was_tainted && vm.taint_mode != 0 {
+            vm.mark_tainted(nv);
+        }
+        let is_lvalue = utf8_cell_target(vm, v).is_some()
+            || v.as_heap()
+                .and_then(|id| vm.heap.get(id))
+                .is_some_and(|o| matches!(o, HeapObj::LvalueElem { .. }));
+        if is_lvalue {
+            let wres = utf8_write_back(vm, v, nv);
+            vm.heap.release(nv);
+            wres?;
+        } else {
+            vm.heap.release(nv);
+        }
+        Ok(if was_utf8 { Value::ONE } else { Value::FALSE })
+    })();
+    if cur_owned {
+        vm.heap.release(cur);
     }
-    let cur = su_read_slot(vm, v);
-    if !cur.is_defined(&vm.heap) {
-        return Ok(Value::UNDEF);
-    }
-    let was_utf8 = is_utf8_flagged(vm, cur);
-    if let Some(id) = cur.as_heap() {
-        let gen = vm.heap.slot_gen(id);
-        vm.utf8_flagged.remove(&(id.0, gen));
-        vm.cold_extra.borrow_mut().glob_ref_taken.remove(&(id, gen));
-        vm.heap.set_utf8_flag(id, false);
-    }
-    let s = cur.to_perl_string(&vm.heap, &vm.interner).into_owned();
-    // Turning off UTF-8 flag exposes raw UTF-8 octets as Latin-1 code points when wide/utf8-flagged
-    let off_str = if was_utf8 && !s.is_ascii() {
-        s.as_bytes().iter().map(|&b| b as char).collect::<String>()
-    } else {
-        s
-    };
-    let sid = vm.heap.alloc(HeapObj::Str(off_str));
-    if let Some(slot) = vm.heap.slot_mut(sid) {
-        slot.header.ascii_state = 4;
-    }
-    let nv = Value::from_heap(sid);
-    if let Some(cid) = utf8_cell_target(vm, v) {
-        vm.write_cell_maybe_tied(cid, nv)?;
-        vm.heap.release(nv);
-    } else if v.as_heap().and_then(|id| vm.heap.get(id)).is_some_and(|o| matches!(o, HeapObj::LvalueElem { .. })) {
-        su_write_slot(vm, v, nv);
-        vm.heap.release(nv);
-    } else {
-        vm.heap.release(nv);
-    }
-    Ok(if was_utf8 { Value::ONE } else { Value::FALSE })
+    res
 }
 
 #[inline(never)]
@@ -13790,7 +13890,7 @@ struct ThreadClonePacket {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 enum RetVal {
-    Inline(Value),
+    Inline { val: Value, tainted: bool },
     Node(usize),
 }
 
@@ -13805,25 +13905,30 @@ enum RetNode {
     },
     BigInt {
         val: i128,
+        tainted: bool,
         blessed: Option<String>,
     },
     ScalarCell {
         inner: RetVal,
         shared_id: Option<SharedId>,
+        tainted: bool,
         blessed: Option<String>,
     },
     Array {
         elems: Vec<RetVal>,
         shared_id: Option<SharedId>,
+        tainted: bool,
         blessed: Option<String>,
     },
     Hash {
         entries: Vec<(String, RetVal)>,
         shared_id: Option<SharedId>,
+        tainted: bool,
         blessed: Option<String>,
     },
     Ref {
         target: usize,
+        tainted: bool,
         blessed: Option<String>,
     },
     WeakRef {
@@ -13832,6 +13937,7 @@ enum RetNode {
     Regex {
         pattern: String,
         flags: RegexFlags,
+        tainted: bool,
         blessed: Option<String>,
         has_code_eval: bool,
         code_closures: Vec<(usize, bool, bool)>,
@@ -13844,6 +13950,7 @@ enum RetNode {
         func_id: u32,
         upvalues: Vec<usize>,
         pkg_name: String,
+        tainted: bool,
         blessed: Option<String>,
     },
 }
@@ -14358,7 +14465,8 @@ fn serialize_ret_val(
     nodes: &mut Vec<RetNode>,
 ) -> RetVal {
     let Some(id) = v.as_heap() else {
-        return RetVal::Inline(v);
+        let tainted = vm.taint_mode != 0 && vm.is_tainted(v);
+        return RetVal::Inline { val: v, tainted };
     };
     let idx = serialize_ret_gc_id(vm, id, visited, nodes);
     RetVal::Node(idx)
@@ -14384,26 +14492,32 @@ fn serialize_ret_gc_id(
         .heap
         .blessed(id)
         .map(|s| vm.interner.resolve(s).to_owned());
+    let node_tainted = vm.taint_mode != 0 && vm.is_tainted(Value::from_heap(id));
     let node = match vm.heap.slot(id) {
         Some(slot) => match &slot.obj {
             HeapObj::Str(s) => RetNode::Str {
                 text: s.clone(),
                 utf8: slot.header.is_utf8() || is_utf8_flagged(vm, Value::from_heap(id)),
                 vstring: slot.header.is_vstring(),
-                tainted: slot.header.is_tainted(),
+                tainted: node_tainted || slot.header.is_tainted(),
                 blessed,
             },
-            HeapObj::BigInt(n) => RetNode::BigInt { val: n.get(), blessed },
+            HeapObj::BigInt(n) => RetNode::BigInt {
+                val: n.get(),
+                tainted: node_tainted || slot.header.is_tainted(),
+                blessed,
+            },
             HeapObj::ScalarCell(inner) => {
                 let sid = shared_id_of_gc_id(vm, id);
                 let iv = if sid.is_some() {
-                    RetVal::Inline(Value::UNDEF)
+                    RetVal::Inline { val: Value::UNDEF, tainted: false }
                 } else {
                     serialize_ret_val(vm, *inner, visited, nodes)
                 };
                 RetNode::ScalarCell {
                     inner: iv,
                     shared_id: sid,
+                    tainted: node_tainted || slot.header.is_tainted(),
                     blessed,
                 }
             }
@@ -14420,6 +14534,7 @@ fn serialize_ret_gc_id(
                 RetNode::Array {
                     elems: evs,
                     shared_id: sid,
+                    tainted: node_tainted || slot.header.is_tainted(),
                     blessed,
                 }
             }
@@ -14436,12 +14551,17 @@ fn serialize_ret_gc_id(
                 RetNode::Hash {
                     entries: ents,
                     shared_id: sid,
+                    tainted: node_tainted || slot.header.is_tainted(),
                     blessed,
                 }
             }
             HeapObj::Ref(tid) => {
                 let target = serialize_ret_gc_id(vm, *tid, visited, nodes);
-                RetNode::Ref { target, blessed }
+                RetNode::Ref {
+                    target,
+                    tainted: node_tainted || slot.header.is_tainted(),
+                    blessed,
+                }
             }
             HeapObj::WeakRef(tid, gen) => {
                 let target = if vm.heap.is_alive_gen(*tid, *gen) {
@@ -14467,6 +14587,7 @@ fn serialize_ret_gc_id(
                 RetNode::Regex {
                     pattern: re.pattern.clone(),
                     flags: re.flags,
+                    tainted: node_tainted || slot.header.is_tainted(),
                     blessed,
                     has_code_eval: re.has_code_eval(),
                     code_closures,
@@ -14489,6 +14610,7 @@ fn serialize_ret_gc_id(
                     func_id: *func_id,
                     upvalues: uvs,
                     pkg_name: vm.interner.resolve(*package).to_owned(),
+                    tainted: node_tainted || slot.header.is_tainted(),
                     blessed,
                 }
             }
@@ -14496,7 +14618,7 @@ fn serialize_ret_gc_id(
                 text: String::new(),
                 utf8: false,
                 vstring: false,
-                tainted: false,
+                tainted: node_tainted || slot.header.is_tainted(),
                 blessed,
             },
         },
@@ -14689,7 +14811,7 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                     vm.heap.set_vstring(id, true);
                 }
                 if *tainted {
-                    vm.heap.set_tainted(id, true);
+                    vm.mark_tainted(Value::from_heap(id));
                 }
                 if let Some(ref b) = blessed {
                     let sym = vm.interner.intern(b);
@@ -14697,8 +14819,15 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                 }
                 id
             }
-            RetNode::BigInt { val, blessed } => {
+            RetNode::BigInt {
+                val,
+                tainted,
+                blessed,
+            } => {
                 let id = vm.heap.alloc(HeapObj::BigInt(crate::gc::PackedI128::new(*val)));
+                if *tainted {
+                    vm.mark_tainted(Value::from_heap(id));
+                }
                 if let Some(ref b) = blessed {
                     let sym = vm.interner.intern(b);
                     vm.heap.set_blessed(id, Some(sym));
@@ -14706,9 +14835,15 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                 id
             }
             RetNode::ScalarCell {
-                shared_id, blessed, ..
+                shared_id,
+                tainted,
+                blessed,
+                ..
             } => {
                 let id = vm.heap.alloc_cell(Value::UNDEF);
+                if *tainted {
+                    vm.mark_tainted(Value::from_heap(id));
+                }
                 if let Some(ref b) = blessed {
                     let sym = vm.interner.intern(b);
                     vm.heap.set_blessed(id, Some(sym));
@@ -14719,9 +14854,15 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                 id
             }
             RetNode::Array {
-                shared_id, blessed, ..
+                shared_id,
+                tainted,
+                blessed,
+                ..
             } => {
                 let id = vm.heap.alloc(HeapObj::Array(Vec::new()));
+                if *tainted {
+                    vm.mark_tainted(Value::from_heap(id));
+                }
                 if let Some(ref b) = blessed {
                     let sym = vm.interner.intern(b);
                     vm.heap.set_blessed(id, Some(sym));
@@ -14732,9 +14873,15 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                 id
             }
             RetNode::Hash {
-                shared_id, blessed, ..
+                shared_id,
+                tainted,
+                blessed,
+                ..
             } => {
                 let id = vm.heap.alloc_hash_box();
+                if *tainted {
+                    vm.mark_tainted(Value::from_heap(id));
+                }
                 if let Some(ref b) = blessed {
                     let sym = vm.interner.intern(b);
                     vm.heap.set_blessed(id, Some(sym));
@@ -14744,8 +14891,15 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                 }
                 id
             }
-            RetNode::Ref { blessed, .. } => {
+            RetNode::Ref {
+                tainted,
+                blessed,
+                ..
+            } => {
                 let id = vm.heap.alloc(HeapObj::Ref(GcId(0)));
+                if *tainted {
+                    vm.mark_tainted(Value::from_heap(id));
+                }
                 if let Some(ref b) = blessed {
                     let sym = vm.interner.intern(b);
                     vm.heap.set_blessed(id, Some(sym));
@@ -14756,6 +14910,7 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
             RetNode::Regex {
                 pattern,
                 flags,
+                tainted,
                 blessed,
                 has_code_eval,
                 ..
@@ -14770,6 +14925,9 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                     Ok(rx) => vm.heap.alloc(HeapObj::Regex(Rc::new(rx))),
                     Err(_) => vm.heap.alloc(HeapObj::Str(pattern.clone())),
                 };
+                if *tainted {
+                    vm.mark_tainted(Value::from_heap(id));
+                }
                 if let Some(ref b) = blessed {
                     let sym = vm.interner.intern(b);
                     vm.heap.set_blessed(id, Some(sym));
@@ -14786,6 +14944,7 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
             RetNode::Closure {
                 func_id,
                 pkg_name,
+                tainted,
                 blessed,
                 ..
             } => {
@@ -14800,6 +14959,9 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
                     upvalues: crate::gc::CompactGcIds::empty(),
                     package: psym,
                 });
+                if *tainted {
+                    vm.mark_tainted(Value::from_heap(id));
+                }
                 if let Some(ref b) = blessed {
                     let sym = vm.interner.intern(b);
                     vm.heap.set_blessed(id, Some(sym));
@@ -14813,7 +14975,13 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> Vec<Value> {
     // Pass 2: wire internal edges with proper retains.
     let resolve_rv = |vm: &mut Vm, rv: &RetVal, ids: &[GcId]| -> Value {
         match rv {
-            RetVal::Inline(v) => *v,
+            RetVal::Inline { val, tainted } => {
+                if *tainted && vm.taint_mode != 0 {
+                    vm.taint_value(*val)
+                } else {
+                    *val
+                }
+            }
             RetVal::Node(idx) => {
                 let id = ids[*idx];
                 vm.heap.retain_id(id);

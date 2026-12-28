@@ -6540,3 +6540,154 @@ print "G128_DERIVED=", join(',', @ok), "\n";
         assert_eq!(run.stdout, "G128_DERIVED=1,1,1,1,1,1,1,1,1,1,1\n");
     }
 }
+
+#[test]
+fn final_closure_v7_r3_thread_return_taint_and_utf8_encode_tied_overload_g129_g130() {
+    // G129 (P0): ThreadReturnPacket preserves -T taint across Regex (qr//), BigInt,
+    // Inline, Str, Ref, Array, Hash, ScalarCell, and Closure values returned via threads->join().
+    for (label, expect_err, code) in [
+        (
+            "thread_join_qr_regexp_pattern_eval",
+            "Insecure dependency in eval",
+            r#"
+use threads;
+use re qw(regexp_pattern);
+my $r = threads->create(sub {
+    my $t = substr($ENV{PATH} // '', 0, 0);
+    my $p = 'print "BYPASSED\n"' . $t;
+    qr/$p/;
+})->join();
+my ($pat) = regexp_pattern($r);
+eval $pat;
+die $@ if $@;
+"#,
+        ),
+        (
+            "thread_join_bigint_kill",
+            "Insecure dependency in kill",
+            r#"
+use threads;
+my $r = threads->create(sub { (1 << 60) + (0 * length($ENV{PATH} // '')) })->join();
+kill 0, $r;
+print "BYPASSED\n";
+"#,
+        ),
+        (
+            "thread_join_bigint_in_arrayref_kill",
+            "Insecure dependency in kill",
+            r#"
+use threads;
+my $a = threads->create(sub { [ (1 << 60) + (0 * length($ENV{PATH} // '')) ] })->join();
+kill 0, $a->[0];
+print "BYPASSED\n";
+"#,
+        ),
+        (
+            "thread_join_bigint_in_hashref_kill",
+            "Insecure dependency in kill",
+            r#"
+use threads;
+my $h = threads->create(sub { { k => (1 << 60) + (0 * length($ENV{PATH} // '')) } })->join();
+kill 0, $h->{k};
+print "BYPASSED\n";
+"#,
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G129[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(expect_err), "G129[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G130 (P0): utf8::encode/decode/upgrade/downgrade and Encode::_utf8_on/_utf8_off
+    // preserve -T taint across tied scalars/hashes/arrays/@_ and overloaded objects.
+    let pre = r#"
+use Scalar::Util qw(tainted refaddr);
+use Encode ();
+my $t0 = substr($ENV{PATH} // '', 0, 0);
+{ package TS130; sub TIESCALAR { my ($c,$v)=@_; bless \$v,$c } sub FETCH { ${$_[0]} } sub STORE { ${$_[0]}=$_[1] } }
+{ package TH130; sub TIEHASH { my ($c,$v)=@_; bless {k=>$v},$c } sub FETCH { $_[0]->{$_[1]} } sub STORE { $_[0]->{$_[1]}=$_[2] } }
+{ package TA130; sub TIEARRAY { my ($c,$v)=@_; bless [$v],$c } sub FETCH { $_[0]->[$_[1]] } sub STORE { $_[0]->[$_[1]]=$_[2] } sub FETCHSIZE { scalar @{$_[0]} } }
+{ package OvS130; our %M; use overload q{""} => sub { $M{Scalar::Util::refaddr($_[0])} }, fallback => 1; sub new { my ($c,$v)=@_; my $s=bless {},$c; $M{Scalar::Util::refaddr($s)}=$v; $s } }
+"#;
+    for (label, code) in [
+        (
+            "utf8_encode_tied_scalar_eval",
+            format!(r#"{pre} tie my $x, 'TS130', 'print "BYPASSED\n"' . $t0; utf8::encode($x); eval $x; die $@ if $@;"#),
+        ),
+        (
+            "utf8_decode_tied_scalar_eval",
+            format!(r#"{pre} tie my $x, 'TS130', 'print "BYPASSED\n"' . $t0; utf8::decode($x); eval $x; die $@ if $@;"#),
+        ),
+        (
+            "utf8_upgrade_tied_scalar_eval",
+            format!(r#"{pre} tie my $x, 'TS130', 'print "BYPASSED\n"' . $t0; utf8::upgrade($x); eval $x; die $@ if $@;"#),
+        ),
+        (
+            "utf8_downgrade_tied_scalar_eval",
+            format!(r#"{pre} tie my $x, 'TS130', 'print "BYPASSED\n"' . $t0; utf8::downgrade($x); eval $x; die $@ if $@;"#),
+        ),
+        (
+            "utf8_encode_tied_hash_eval",
+            format!(r#"{pre} tie my %h, 'TH130', 'print "BYPASSED\n"' . $t0; utf8::encode($h{{k}}); eval $h{{k}}; die $@ if $@;"#),
+        ),
+        (
+            "utf8_encode_tied_array_eval",
+            format!(r#"{pre} tie my @a, 'TA130', 'print "BYPASSED\n"' . $t0; utf8::encode($a[0]); eval $a[0]; die $@ if $@;"#),
+        ),
+        (
+            "utf8_encode_tied_args_eval",
+            format!(r#"{pre} sub run {{ local *_; tie @_, 'TA130', 'print "BYPASSED\n"' . $t0; &utf8::encode; return $_[0]; }} my $v = run(); eval $v; die $@ if $@;"#),
+        ),
+        (
+            "utf8_encode_ov_eval",
+            format!(r#"{pre} my $x = OvS130->new('print "BYPASSED\n"' . $t0); utf8::encode($x); eval $x; die $@ if $@;"#),
+        ),
+        (
+            "encode_utf8_on_tied_eval",
+            format!(r#"{pre} my $x = 'clean'; tie $x, 'TS130', 'print "BYPASSED\n"' . $t0; Encode::_utf8_on($x); eval $x; die $@ if $@;"#),
+        ),
+        (
+            "encode_utf8_off_tied_eval",
+            format!(r#"{pre} my $x = 'clean'; tie $x, 'TS130', 'print "BYPASSED\n"' . $t0; Encode::_utf8_off($x); eval $x; die $@ if $@;"#),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G130[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in eval"), "G130[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // Verify utf8::upgrade returned byte count taint and Encode::_utf8_on/_off preserve tied value (not stale backing cell).
+    {
+        let code = format!(
+            r#"{pre}
+tie my $u, 'TS130', 'dirty' . $t0;
+my $cnt = utf8::upgrade($u);
+my $c_t = tainted($cnt) ? 1 : 0;
+my $u_t = tainted($u) ? 1 : 0;
+
+my $e1 = 'clean';
+tie $e1, 'TS130', 'dirty1' . $t0;
+Encode::_utf8_on($e1);
+my $e1_ok = ($e1 eq 'dirty1' && tainted($e1)) ? 1 : 0;
+
+my $e2 = 'clean';
+tie $e2, 'TS130', 'dirty2' . $t0;
+Encode::_utf8_off($e2);
+my $e2_ok = ($e2 eq 'dirty2' && tainted($e2)) ? 1 : 0;
+
+print "G130=$cnt/$c_t/$u_t/$e1_ok/$e2_ok\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G130 detail failed: err={}", run.stderr);
+        assert_eq!(run.stdout, "G130=5/1/1/1/1\n");
+    }
+}
