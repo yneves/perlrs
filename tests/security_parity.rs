@@ -5492,3 +5492,180 @@ print "ncmp_ov=", (tainted($on <=> 10) ? 1 : 0), "\n";
         assert!(!run.stdout.contains("BYPASSED"));
     }
 }
+
+/// Regression tests closing G114 (overload `-T` taint bypass across stdlib OS and module-loading
+/// sinks: `IO::Socket::INET`, `IO::Socket::UNIX`, `File::Path`, `File::Temp`, `base`, `parent`,
+/// `if`, `Test::More::{require_ok,use_ok}`), G115 (`dbmopen`, `dbm_tiehash`, and tainted external
+/// reads in `dbm_fetch`/`dbm_firstkey`/`dbm_nextkey`/`dbm_delete`), and G116 (`Socket::pack_sockaddr_un`
+/// / `pack_sockaddr_in` / `inet_aton` overload coercion + `invoke_native_sub` overload taint propagation).
+#[test]
+fn final_closure_v6_r3_stdlib_sinks_dbm_and_socket_overload_g114_to_g116() {
+    let ov_pre = r#"
+package Ov;
+use overload q{""} => sub { ${$_[0]} }, q{0+} => sub { ${$_[0]} + 0 }, fallback => 1;
+sub new { bless \(my $x = $_[1]), $_[0] }
+package main;
+my $t0 = substr($ENV{HOME} || "/tmp", 0, 0);
+"#;
+    let tmp_dir = std::env::temp_dir().join(format!("perlrs_g114_g115_{}", std::process::id()));
+    let tmp_str = tmp_dir.to_string_lossy().into_owned();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // G114: stdlib OS and module-loading sinks reject overloaded tainted args
+    let g114_cases = vec![
+        (
+            "inet_localaddr",
+            format!(r#"{ov_pre} use IO::Socket::INET; my $o = Ov->new($t0 . "127.0.0.1"); IO::Socket::INET->new(LocalAddr => $o, LocalPort => 0, Listen => 1); print "BYPASSED";"#),
+        ),
+        (
+            "inet_listen",
+            format!(r#"{ov_pre} use IO::Socket::INET; my $o = Ov->new($t0 . "1"); IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 0, Listen => $o); print "BYPASSED";"#),
+        ),
+        (
+            "inet_peer_1arg",
+            format!(r#"{ov_pre} use IO::Socket::INET; my $o = Ov->new($t0 . "127.0.0.1:9"); IO::Socket::INET->new($o); print "BYPASSED";"#),
+        ),
+        (
+            "unix_peer",
+            format!(r#"{ov_pre} use IO::Socket::UNIX; my $o = Ov->new($t0 . "{tmp_str}/s"); IO::Socket::UNIX->new(Peer => $o); print "BYPASSED";"#),
+        ),
+        (
+            "unix_local",
+            format!(r#"{ov_pre} use IO::Socket::UNIX; my $o = Ov->new($t0 . "{tmp_str}/s"); IO::Socket::UNIX->new(Local => $o, Listen => 1); print "BYPASSED";"#),
+        ),
+        (
+            "file_path_make",
+            format!(r#"{ov_pre} use File::Path qw(make_path); my $o = Ov->new($t0 . "{tmp_str}/mk"); make_path($o); print "BYPASSED";"#),
+        ),
+        (
+            "file_path_remove",
+            format!(r#"{ov_pre} use File::Path qw(remove_tree); my $o = Ov->new($t0 . "{tmp_str}/rm"); remove_tree($o); print "BYPASSED";"#),
+        ),
+        (
+            "file_temp_dir",
+            format!(r#"{ov_pre} use File::Temp qw(tempdir); my $o = Ov->new($t0 . "/tmp"); tempdir(DIR => $o); print "BYPASSED";"#),
+        ),
+        (
+            "file_temp_file",
+            format!(r#"{ov_pre} use File::Temp qw(tempfile); my $o = Ov->new($t0 . "tmplXXXX"); tempfile($o); print "BYPASSED";"#),
+        ),
+        (
+            "base_import",
+            format!(r#"{ov_pre} require base; my $o = Ov->new($t0 . "Scalar::Util"); base->import($o); print "BYPASSED";"#),
+        ),
+        (
+            "parent_import",
+            format!(r#"{ov_pre} require parent; my $o = Ov->new($t0 . "Scalar::Util"); parent->import($o); print "BYPASSED";"#),
+        ),
+        (
+            "use_if_ov",
+            r#"BEGIN { package Ov; use overload q{""} => sub { ${$_[0]} }, fallback => 1; sub new { bless \(my $x = $_[1]), $_[0] } } use if 1, Ov->new(substr($ENV{HOME} || "/tmp", 0, 0) . "Scalar::Util"); print "BYPASSED";"#.to_owned(),
+        ),
+        (
+            "tm_require_ok",
+            format!(r#"{ov_pre} use Test::More; my $o = Ov->new($t0 . "Scalar::Util"); require_ok($o); print "BYPASSED";"#),
+        ),
+        (
+            "tm_use_ok",
+            format!(r#"{ov_pre} use Test::More; my $o = Ov->new($t0 . "Scalar::Util"); use_ok($o); print "BYPASSED";"#),
+        ),
+    ];
+    for (label, code) in g114_cases {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G114[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure "), "G114[{label}] expected Insecure error, err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+    assert!(!tmp_dir.exists(), "G114 created {tmp_str} despite -T");
+
+    // G115: dbmopen (overloaded), dbm_tiehash (plain & overloaded), and tainted dbm_fetch/keys
+    let db_path = std::env::temp_dir().join(format!("perlrs_g115_db_{}", std::process::id()));
+    let db_str = db_path.to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(format!("{db_str}.db"));
+    for (label, code) in [
+        (
+            "dbmopen_ov",
+            format!(r#"{ov_pre} my $o = Ov->new($t0 . "{db_str}"); dbmopen(my %h, $o, 0600); print "BYPASSED";"#),
+        ),
+        (
+            "dbm_tiehash_plain",
+            format!(r#"{ov_pre} dbmopen(my %init, "{db_str}_clean", 0600); untie %init; my $t = $t0 . "{db_str}"; tie(my %h, "PerlRS::DBM", $t, 0600); print "BYPASSED";"#),
+        ),
+        (
+            "dbm_tiehash_ov",
+            format!(r#"{ov_pre} dbmopen(my %init, "{db_str}_clean", 0600); untie %init; my $o = Ov->new($t0 . "{db_str}"); tie(my %h, "PerlRS::DBM", $o, 0600); print "BYPASSED";"#),
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G115[{label}] bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in dbmopen"), "G115[{label}] err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+    assert!(!std::path::Path::new(&format!("{db_str}.db")).exists(), "G115 created tainted DBM file");
+    {
+        let code = format!(
+            r#"use Scalar::Util qw(tainted);
+dbmopen(my %h, "{db_str}_clean", 0600) or die $!;
+$h{{k}} = "1+1";
+my $v = $h{{k}};
+my ($k) = keys %h;
+my $d = delete $h{{k}};
+untie %h;
+print "fetch=", (tainted($v) ? 1 : 0), " key=", (tainted($k) ? 1 : 0), " del=", (tainted($d) ? 1 : 0), "\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        let _ = std::fs::remove_file(format!("{db_str}_clean.db"));
+        assert_eq!(run.exit_code, 0, "G115 fetch probe failed: err={}", run.stderr);
+        assert_eq!(run.stdout, "fetch=1 key=1 del=1\n");
+    }
+
+    // G116: Socket::pack_sockaddr_un / pack_sockaddr_in / inet_aton coerce overloads & propagate taint
+    {
+        let code = format!(
+            r#"{ov_pre}
+use Scalar::Util qw(tainted);
+use Socket qw(pack_sockaddr_un pack_sockaddr_in inet_aton);
+my $op = Ov->new($t0 . "/tmp/perlrs_g116_s");
+my $on = Ov->new($t0 . "8080");
+my $oh = Ov->new($t0 . "127.0.0.1");
+my $un = pack_sockaddr_un($op);
+my $ip = inet_aton($oh);
+my $in_p = pack_sockaddr_in($on, inet_aton("127.0.0.1"));
+my $in_h = pack_sockaddr_in(8080, $ip);
+print "un=", (tainted($un) ? 1 : 0),
+      " ip=", (tainted($ip) ? 1 : 0),
+      " in_p=", (tainted($in_p) ? 1 : 0),
+      " in_h=", (tainted($in_h) ? 1 : 0), "\n";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G116 failed: err={}", run.stderr);
+        assert_eq!(run.stdout, "un=1 ip=1 in_p=1 in_h=1\n");
+    }
+    {
+        let code = format!(
+            r#"{ov_pre}
+use Socket;
+socket(my $s, AF_UNIX, SOCK_STREAM, 0);
+my $op = Ov->new($t0 . "/tmp/perlrs_g116_bind");
+bind($s, pack_sockaddr_un($op));
+print "BYPASSED";
+"#
+        );
+        let mut cfg = RunConfig::default().with_eval(&code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_ne!(run.exit_code, 0, "G116 bind bypassed: out={} err={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("Insecure dependency in bind"), "G116 err={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+}

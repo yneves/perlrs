@@ -19678,14 +19678,22 @@ fn builtin_dbmopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         set_os_errno(vm, 22);
         return Ok(Value::FALSE);
     };
-    let dbname = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
-    let mode = args.get(2).and_then(|v| {
-        if v.is_undef() {
-            None
-        } else {
-            Some(v.to_i64(&vm.heap) as u32)
+    let (dbname, name_t) = arg_to_pathname_tainted(vm, args[1])?;
+    let (mode, mode_t) = match args.get(2) {
+        Some(&v) if !v.is_undef() => {
+            let (f, t) = arg_to_f64_tainted(vm, v)?;
+            let m = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                f as i64 as u32
+            } else {
+                v.to_i64(&vm.heap) as u32
+            };
+            (Some(m), t)
         }
-    });
+        _ => (None, false),
+    };
+    if vm.taint_mode != 0 && (name_t || mode_t) {
+        vm.check_taint_op("dependency in dbmopen")?;
+    }
     let db = match vm.sysops.dbm_open(&dbname, mode) {
         Ok(d) => d,
         Err(e) => {
@@ -19708,11 +19716,28 @@ fn builtin_dbmopen(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
 #[cold]
 #[inline(never)]
 pub fn dbm_tiehash(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let dbname = args
-        .get(1)
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
-    let mode = args.get(2).and_then(|v| if v.is_undef() { None } else { Some(v.to_i64(&vm.heap) as u32) });
+    if vm.taint_mode != 0 && args.len() > 1 {
+        check_taint_args(vm, &args[1..], "dependency in dbmopen")?;
+    }
+    let (dbname, name_t) = match args.get(1) {
+        Some(&v) => arg_to_pathname_tainted(vm, v)?,
+        None => (String::new(), false),
+    };
+    let (mode, mode_t) = match args.get(2) {
+        Some(&v) if !v.is_undef() => {
+            let (f, t) = arg_to_f64_tainted(vm, v)?;
+            let m = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+                f as i64 as u32
+            } else {
+                v.to_i64(&vm.heap) as u32
+            };
+            (Some(m), t)
+        }
+        _ => (None, false),
+    };
+    if vm.taint_mode != 0 && (name_t || mode_t) {
+        vm.check_taint_op("dependency in dbmopen")?;
+    }
     let db = vm.sysops.dbm_open(&dbname, mode).map_err(|e| e.message)?;
     let pkg = vm.interner.intern("PerlRS::DBM");
     let obj_id = vm.heap.alloc_hash_box();
@@ -19731,7 +19756,10 @@ pub fn dbm_fetch(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
     let key = args.get(1).map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_default();
     let val = vm.dbm_stores.get(&oid).and_then(|db| db.entries.get(&key).cloned());
     Ok(match val {
-        Some(s) => vm.heap.alloc_str(s),
+        Some(s) => {
+            let sv = vm.heap.alloc_str(s);
+            taint_fresh_str(vm, sv)
+        }
         None => Value::UNDEF,
     })
 }
@@ -19766,7 +19794,10 @@ pub fn dbm_delete(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
         None
     };
     Ok(match prev {
-        Some(s) => vm.heap.alloc_str(s),
+        Some(s) => {
+            let sv = vm.heap.alloc_str(s);
+            taint_fresh_str(vm, sv)
+        }
         None => Value::UNDEF,
     })
 }
@@ -19795,7 +19826,8 @@ pub fn dbm_firstkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Va
         .unwrap_or_default();
     if let Some(first) = keys.first().cloned() {
         vm.dbm_iter_keys.insert(oid, (keys, 1));
-        Ok(vm.heap.alloc_str(first))
+        let sv = vm.heap.alloc_str(first);
+        Ok(taint_fresh_str(vm, sv))
     } else {
         vm.dbm_iter_keys.remove(&oid);
         Ok(Value::UNDEF)
@@ -19820,7 +19852,10 @@ pub fn dbm_nextkey(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
         None
     };
     match next {
-        Some(k) => Ok(vm.heap.alloc_str(k)),
+        Some(k) => {
+            let sv = vm.heap.alloc_str(k);
+            Ok(taint_fresh_str(vm, sv))
+        }
         None => {
             vm.dbm_iter_keys.remove(&oid);
             Ok(Value::UNDEF)

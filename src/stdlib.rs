@@ -686,12 +686,9 @@ fn load_module_slow(
                 }
                 let isa_id = vm.get_global_array(caller_pkg, SymId::ISA);
                 for a in import_args {
-                    let s = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let s = vm.require_untainted_str(a, "dependency in require")?;
                     if s == "-norequire" {
                         continue;
-                    }
-                    if vm.taint_mode != 0 {
-                        vm.require_untainted(a, "dependency in require")?;
                     }
                     if let Err(e) = load_module(vm, &s, false, None, caller_pkg) {
                         if e.starts_with("Insecure ") {
@@ -708,8 +705,7 @@ fn load_module_slow(
             }
             "if" => {
                 if import_args.len() >= 2 && import_args[0].is_truthy(&vm.heap) {
-                    vm.require_untainted(import_args[1], "dependency in require")?;
-                    let target = import_args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let target = vm.require_untainted_str(import_args[1], "dependency in require")?;
                     let rest = if import_args.len() > 2 {
                         Some(import_args[2..].to_vec())
                     } else {
@@ -5190,8 +5186,7 @@ fn config_non_bincompat(vm: &mut Vm, _args: Vec<Value>, ctx: Context) -> VmResul
 fn fp_make_path(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut n = 0i64;
     for a in args {
-        vm.require_untainted(a, "File::Path::make_path")?;
-        let p = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let p = vm.require_untainted_str(a, "dependency in mkdir")?;
         if vm.sysops.create_dir_all(Path::new(&p)).is_ok() {
             n += 1;
         }
@@ -5202,8 +5197,7 @@ fn fp_make_path(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 fn fp_remove_tree(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let mut n = 0i64;
     for a in args {
-        vm.require_untainted(a, "File::Path::remove_tree")?;
-        let p = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let p = vm.require_untainted_str(a, "dependency in rmdir")?;
         if vm.sysops.remove_dir_all(Path::new(&p)).is_ok() {
             n += 1;
         }
@@ -6621,10 +6615,14 @@ fn parse_ipv4_host(vm: &Vm, host: &str) -> Option<[u8; 4]> {
 }
 
 fn sock_inet_aton(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let Some(host_v) = args.first() else {
+    let Some(&host_v) = args.first() else {
         return Ok(Value::UNDEF);
     };
-    let host = host_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let host = if !vm.overloads.is_empty() && vm.is_overloaded(host_v) {
+        vm.overload_to_perl_string(host_v)?
+    } else {
+        host_v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+    };
     match parse_ipv4_host(vm, &host) {
         Some(oct) => Ok(vm.heap.alloc_str(raw_bytes_to_perl_str(&oct))),
         None => Ok(Value::UNDEF),
@@ -6632,10 +6630,14 @@ fn sock_inet_aton(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 }
 
 fn sock_inet_ntoa(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let Some(v) = args.first() else {
+    let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
-    let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let s = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+        vm.overload_to_perl_string(v)?
+    } else {
+        v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+    };
     let b = perl_str_to_raw_bytes(&s, false);
     if b.len() < 4 {
         return Ok(Value::UNDEF);
@@ -6647,8 +6649,16 @@ fn sock_pack_in(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     if args.len() < 2 {
         return Ok(Value::UNDEF);
     }
-    let port = args[0].to_i64(&vm.heap) as u16;
-    let s = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let port = if !vm.overloads.is_empty() && vm.is_overloaded(args[0]) {
+        vm.overload_to_f64(args[0])? as i64 as u16
+    } else {
+        args[0].to_i64(&vm.heap) as u16
+    };
+    let s = if !vm.overloads.is_empty() && vm.is_overloaded(args[1]) {
+        vm.overload_to_perl_string(args[1])?
+    } else {
+        args[1].to_perl_string(&vm.heap, &vm.interner).into_owned()
+    };
     let b = perl_str_to_raw_bytes(&s, false);
     let ip = if b.len() >= 4 {
         [b[0], b[1], b[2], b[3]]
@@ -6660,10 +6670,14 @@ fn sock_pack_in(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 }
 
 fn sock_unpack_in(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
-    let Some(v) = args.first() else {
+    let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
-    let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let s = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+        vm.overload_to_perl_string(v)?
+    } else {
+        v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+    };
     let b = perl_str_to_raw_bytes(&s, false);
     let Some((port, ip)) = unpack_sockaddr_in_bytes(&b) else {
         return Ok(Value::UNDEF);
@@ -6691,19 +6705,24 @@ fn sock_sockaddr_in(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Val
 }
 
 fn sock_pack_un(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let path = args
-        .first()
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
+    let path = match args.first() {
+        Some(&v) if !vm.overloads.is_empty() && vm.is_overloaded(v) => vm.overload_to_perl_string(v)?,
+        Some(&v) => v.to_perl_string(&vm.heap, &vm.interner).into_owned(),
+        None => String::new(),
+    };
     let packed = pack_sockaddr_un_bytes(&path);
     Ok(vm.heap.alloc_str(raw_bytes_to_perl_str(&packed)))
 }
 
 fn sock_unpack_un(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let Some(v) = args.first() else {
+    let Some(&v) = args.first() else {
         return Ok(Value::UNDEF);
     };
-    let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+    let s = if !vm.overloads.is_empty() && vm.is_overloaded(v) {
+        vm.overload_to_perl_string(v)?
+    } else {
+        v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+    };
     let b = perl_str_to_raw_bytes(&s, false);
     match unpack_sockaddr_un_bytes(&b) {
         Some(p) => Ok(vm.heap.alloc_str(p)),
@@ -6712,10 +6731,11 @@ fn sock_unpack_un(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Valu
 }
 
 fn sock_sockaddr_un(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
-    let s = args
-        .first()
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
+    let s = match args.first() {
+        Some(&v) if !vm.overloads.is_empty() && vm.is_overloaded(v) => vm.overload_to_perl_string(v)?,
+        Some(&v) => v.to_perl_string(&vm.heap, &vm.interner).into_owned(),
+        None => String::new(),
+    };
     if s.len() >= 2 && s.as_bytes()[0] <= 128 && s.contains('\0') {
         sock_unpack_un(vm, args, ctx)
     } else {
@@ -6790,8 +6810,7 @@ fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
 
         let rest = if args.len() > 1 { &args[1..] } else { &[] };
         if rest.len() == 1 {
-            vm.require_untainted(rest[0], "IO::Socket::INET::new")?;
-            let spec = rest[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+            let spec = vm.require_untainted_str(rest[0], "dependency in connect")?;
             let (h, p) = split_host_port(&spec);
             peer_addr = Some(h);
             peer_port = p;
@@ -6802,8 +6821,7 @@ fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                 let v = rest[i + 1];
                 match k.as_str() {
                     "LocalAddr" | "LocalHost" => {
-                        vm.require_untainted(v, "IO::Socket::INET::new")?;
-                        let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                        let s = vm.require_untainted_str(v, "dependency in bind")?;
                         let (h, p) = split_host_port(&s);
                         local_addr = Some(h);
                         if p.is_some() && local_port.is_none() {
@@ -6811,12 +6829,10 @@ fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                         }
                     }
                     "LocalPort" => {
-                        vm.require_untainted(v, "IO::Socket::INET::new")?;
-                        local_port = Some(v.to_i64(&vm.heap).max(0) as u16);
+                        local_port = Some(vm.require_untainted_i64(v, "dependency in bind")?.max(0) as u16);
                     }
                     "PeerAddr" | "PeerHost" => {
-                        vm.require_untainted(v, "IO::Socket::INET::new")?;
-                        let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                        let s = vm.require_untainted_str(v, "dependency in connect")?;
                         let (h, p) = split_host_port(&s);
                         peer_addr = Some(h);
                         if p.is_some() && peer_port.is_none() {
@@ -6824,12 +6840,11 @@ fn io_inet_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                         }
                     }
                     "PeerPort" => {
-                        vm.require_untainted(v, "IO::Socket::INET::new")?;
-                        peer_port = Some(v.to_i64(&vm.heap).max(0) as u16);
+                        peer_port = Some(vm.require_untainted_i64(v, "dependency in connect")?.max(0) as u16);
                     }
                     "Listen" => {
                         if v.is_defined(&vm.heap) {
-                            listen = Some(v.to_i64(&vm.heap));
+                            listen = Some(vm.require_untainted_i64(v, "dependency in listen")?);
                         }
                     }
                     "ReuseAddr" | "Reuse" => {
@@ -7016,8 +7031,7 @@ fn io_unix_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         let mut listen: Option<i64> = None;
         let rest = if args.len() > 1 { &args[1..] } else { &[] };
         if rest.len() == 1 {
-            vm.require_untainted(rest[0], "IO::Socket::UNIX::new")?;
-            peer = Some(rest[0].to_perl_string(&vm.heap, &vm.interner).into_owned());
+            peer = Some(vm.require_untainted_str(rest[0], "dependency in connect")?);
         } else {
             let mut i = 0;
             while i + 1 < rest.len() {
@@ -7025,16 +7039,14 @@ fn io_unix_new(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                 let v = rest[i + 1];
                 match k.as_str() {
                     "Local" => {
-                        vm.require_untainted(v, "IO::Socket::UNIX::new")?;
-                        local = Some(v.to_perl_string(&vm.heap, &vm.interner).into_owned());
+                        local = Some(vm.require_untainted_str(v, "dependency in bind")?);
                     }
                     "Peer" => {
-                        vm.require_untainted(v, "IO::Socket::UNIX::new")?;
-                        peer = Some(v.to_perl_string(&vm.heap, &vm.interner).into_owned());
+                        peer = Some(vm.require_untainted_str(v, "dependency in connect")?);
                     }
                     "Listen" => {
                         if v.is_defined(&vm.heap) {
-                            listen = Some(v.to_i64(&vm.heap));
+                            listen = Some(vm.require_untainted_i64(v, "dependency in listen")?);
                         }
                     }
                     _ => {}
@@ -7621,13 +7633,10 @@ fn tm_isa_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 }
 
 fn tm_require_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    if let Some(&a0) = args.first() {
-        vm.require_untainted(a0, "dependency in eval")?;
-    }
-    let m = args
-        .first()
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
+    let m = match args.first() {
+        Some(&a0) => vm.require_untainted_str(a0, "dependency in eval")?,
+        None => String::new(),
+    };
     let caller = vm.caller_package();
     let ok = match load_module(vm, &m, false, None, caller) {
         Ok(()) => true,
@@ -7638,13 +7647,10 @@ fn tm_require_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
 }
 
 fn tm_use_ok(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    if let Some(&a0) = args.first() {
-        vm.require_untainted(a0, "dependency in eval")?;
-    }
-    let m = args
-        .first()
-        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-        .unwrap_or_default();
+    let m = match args.first() {
+        Some(&a0) => vm.require_untainted_str(a0, "dependency in eval")?,
+        None => String::new(),
+    };
     let caller = vm.caller_package();
     let imp = if args.len() > 1 { Some(args[1..].to_vec()) } else { None };
     let ok = match load_module(vm, &m, false, imp, caller) {
@@ -8479,12 +8485,9 @@ fn base_or_parent_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResu
     let caller_pkg = vm.caller_package();
     let isa_id = vm.get_global_array(caller_pkg, SymId::ISA);
     for a in args.into_iter().skip(1) {
-        let s = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let s = vm.require_untainted_str(a, "dependency in require")?;
         if s == "-norequire" || s.is_empty() {
             continue;
-        }
-        if vm.taint_mode != 0 {
-            vm.require_untainted(a, "dependency in require")?;
         }
         if let Err(e) = load_module(vm, &s, false, None, caller_pkg) {
             if e.starts_with("Insecure ") {

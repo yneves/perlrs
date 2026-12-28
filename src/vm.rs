@@ -2514,7 +2514,65 @@ impl Vm {
         if self.is_tainted(v) {
             self.check_taint_op(what)?;
         }
+        if !self.overloads.is_empty() && self.is_overloaded(v) {
+            self.require_untainted_overload_cold(v, what)?;
+        }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn require_untainted_overload_cold(&mut self, v: Value, what: &str) -> VmResult<()> {
+        if self.find_overload(v, "\"\"").is_some() {
+            let (_, t) = self.overload_to_perl_string_tainted_cold(v)?;
+            if t {
+                self.check_taint_op(what)?;
+            }
+        } else if self.find_overload(v, "0+").is_some() {
+            let (_, t) = self.overload_to_f64_tainted(v)?;
+            if t {
+                self.check_taint_op(what)?;
+            }
+        } else if self.find_overload(v, "bool").is_some() {
+            let prev = std::mem::replace(&mut self.overload_taint_seen, false);
+            let res = self.overload_is_truthy(v);
+            let t = std::mem::replace(&mut self.overload_taint_seen, prev);
+            let _ = res?;
+            if t {
+                self.check_taint_op(what)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub fn require_untainted_str(&mut self, v: Value, what: &str) -> VmResult<String> {
+        if !self.overloads.is_empty() && self.is_overloaded(v) {
+            let (s, t) = self.overload_to_perl_string_tainted_cold(v)?;
+            if self.taint_mode != 0 && t {
+                self.check_taint_op(what)?;
+            }
+            return Ok(s);
+        }
+        if self.taint_mode != 0 && self.is_tainted(v) {
+            self.check_taint_op(what)?;
+        }
+        Ok(v.to_perl_string(&self.heap, &self.interner).into_owned())
+    }
+
+    #[inline(never)]
+    pub fn require_untainted_i64(&mut self, v: Value, what: &str) -> VmResult<i64> {
+        if !self.overloads.is_empty() && self.is_overloaded(v) {
+            let (f, t) = self.overload_to_f64_tainted(v)?;
+            if self.taint_mode != 0 && t {
+                self.check_taint_op(what)?;
+            }
+            return Ok(f as i64);
+        }
+        if self.taint_mode != 0 && self.is_tainted(v) {
+            self.check_taint_op(what)?;
+        }
+        Ok(v.to_i64(&self.heap))
     }
 
     #[inline]
@@ -7611,8 +7669,11 @@ impl Vm {
                     }
                 }
             }
-            let mut res = f(self, eff_args, ctx)?;
-            if arg0_tainted {
+            let prev_ov_taint = std::mem::replace(&mut self.overload_taint_seen, false);
+            let res_call = f(self, eff_args, ctx);
+            let call_ov_tainted = std::mem::replace(&mut self.overload_taint_seen, prev_ov_taint);
+            let mut res = res_call?;
+            if arg0_tainted || (self.taint_mode != 0 && call_ov_tainted) {
                 if let Some(&a0) = args.first() {
                     self.retaint_lvalue_arg(a0);
                 }
@@ -7701,12 +7762,14 @@ impl Vm {
         } else {
             false
         };
+        let prev_ov_taint = std::mem::replace(&mut self.overload_taint_seen, false);
         let res = f(self, call_args, ctx);
+        let call_ov_tainted = std::mem::replace(&mut self.overload_taint_seen, prev_ov_taint);
         for tv in temp_owned {
             self.heap.release(tv);
         }
         let mut rv = res?;
-        if args_tainted {
+        if args_tainted || (propagate_taint && call_ov_tainted) {
             let mut seen = HashSet::default();
             if ctx == Context::List && self.list_written {
                 for i in 0..self.list_buf.len() {
