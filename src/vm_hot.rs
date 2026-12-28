@@ -2245,6 +2245,9 @@ impl VmHotExt for Vm {
                                         bytes_capture_locs,
                                         vm_ext_state,
                                     ) {
+                                        if let Some(err) = pos_map.regex_oom_error.take() {
+                                            return Err(err);
+                                        }
                                         if pos_map.regex_steps_added != 0 {
                                             local_steps =
                                                 local_steps.saturating_add(pos_map.regex_steps_added);
@@ -2315,6 +2318,9 @@ impl VmHotExt for Vm {
                                 bytes_capture_locs,
                                 vm_ext_state,
                             ) {
+                                if let Some(err) = pos_map.regex_oom_error.take() {
+                                    return Err(err);
+                                }
                                 if pos_map.regex_steps_added != 0 {
                                     local_steps =
                                         local_steps.saturating_add(pos_map.regex_steps_added);
@@ -3188,6 +3194,9 @@ impl VmHotExt for Vm {
                                     non_destructive,
                                     max_str_bytes,
                                 );
+                                if let Some(err) = pos_map.regex_oom_error.take() {
+                                    return Err(err);
+                                }
                                 if pos_map.regex_steps_added != 0 {
                                     local_steps =
                                         local_steps.saturating_add(pos_map.regex_steps_added);
@@ -11445,8 +11454,12 @@ fn fast_match_regex_op(
                 }
                 let mut mctx = crate::regex_engine::MatchContext::new()
                     .with_utf8(pos_map.default_match_is_utf8)
-                    .with_locale_utf8(pos_map.locale_is_utf8);
+                    .with_locale_utf8(pos_map.locale_is_utf8)
+                    .with_max_bt_bytes(pos_map.max_bt_bytes);
                 let m_opt = rx.find_from_ascii_with_ctx(s, 0, Some(is_ascii), &mut mctx);
+                if let Some(err) = mctx.oom_error.take() {
+                    pos_map.regex_oom_error = Some(err);
+                }
                 if mctx.budget.steps_used != 0 {
                     pos_map.regex_steps_added = pos_map
                         .regex_steps_added
@@ -11545,7 +11558,8 @@ fn fast_subst_regex_op(
     }
     let mut mctx = crate::regex_engine::MatchContext::new()
         .with_utf8(pos_map.default_match_is_utf8)
-        .with_locale_utf8(pos_map.locale_is_utf8);
+        .with_locale_utf8(pos_map.locale_is_utf8)
+        .with_max_bt_bytes(pos_map.max_bt_bytes);
     let res = exec_subst_pure_ctx(
         rx,
         text_ref,
@@ -11556,6 +11570,9 @@ fn fast_subst_regex_op(
         &mut mctx,
         max_str_bytes,
     );
+    if let Some(err) = mctx.oom_error.take() {
+        pos_map.regex_oom_error = Some(err);
+    }
     if mctx.budget.steps_used != 0 {
         pos_map.regex_steps_added = pos_map
             .regex_steps_added
@@ -12871,6 +12888,7 @@ fn exec_match_scalar_borrowed_hot_inner(
             let mut mctx = crate::regex_engine::MatchContext::new()
                 .with_utf8(pos_map.default_match_is_utf8)
                 .with_locale_utf8(pos_map.locale_is_utf8)
+                .with_max_bt_bytes(pos_map.max_bt_bytes)
                 .with_budget(std::mem::take(&mut pos_map.g_budget));
             let res = crate::vm::find_global_nonempty_retry_cold_ctx(
                 rx,
@@ -12881,6 +12899,9 @@ fn exec_match_scalar_borrowed_hot_inner(
             );
             let steps_delta = mctx.budget.steps_used.saturating_sub(steps_before);
             pos_map.g_budget = mctx.budget;
+            if let Some(err) = mctx.oom_error.take() {
+                pos_map.regex_oom_error = Some(err);
+            }
             if steps_delta != 0 {
                 pos_map.regex_steps_added = pos_map
                     .regex_steps_added
@@ -13465,6 +13486,7 @@ fn exec_match_scalar_borrowed_hot_inner(
             let mut mctx = crate::regex_engine::MatchContext::new()
                 .with_utf8(pos_map.default_match_is_utf8)
                 .with_locale_utf8(pos_map.locale_is_utf8)
+                .with_max_bt_bytes(pos_map.max_bt_bytes)
                 .with_budget(std::mem::take(&mut pos_map.g_budget));
             let res = if has_floating_g {
                 rx.find_from_with_gpos_ctx(text, 0, start, known_ascii, &mut mctx)
@@ -13473,6 +13495,9 @@ fn exec_match_scalar_borrowed_hot_inner(
             };
             let steps_delta = mctx.budget.steps_used.saturating_sub(steps_before);
             pos_map.g_budget = mctx.budget;
+            if let Some(err) = mctx.oom_error.take() {
+                pos_map.regex_oom_error = Some(err);
+            }
             if steps_delta != 0 {
                 pos_map.regex_steps_added = pos_map
                     .regex_steps_added
@@ -13510,10 +13535,14 @@ fn exec_match_scalar_borrowed_hot_inner(
                     let mut mctx = crate::regex_engine::MatchContext::new()
                         .with_utf8(pos_map.default_match_is_utf8)
                         .with_locale_utf8(pos_map.locale_is_utf8)
+                        .with_max_bt_bytes(pos_map.max_bt_bytes)
                         .with_budget(std::mem::take(&mut pos_map.g_budget));
                     let res = crate::vm::find_nonempty_at_cold_ctx(rx, text, start, &mut mctx);
                     let steps_delta = mctx.budget.steps_used.saturating_sub(steps_before);
                     pos_map.g_budget = mctx.budget;
+                    if let Some(err) = mctx.oom_error.take() {
+                        pos_map.regex_oom_error = Some(err);
+                    }
                     if steps_delta != 0 {
                         pos_map.regex_steps_added = pos_map
                             .regex_steps_added

@@ -142,6 +142,11 @@ pub struct MatchContext {
     /// Cumulative estimated bytes allocated by lazy `Utf8Fallback` or lazy ASCII DFA
     /// upgrades during matching so callers can resync `RegexCache` and heap budgets.
     pub fallback_bytes_added: usize,
+    /// Optional backtracking memory limit in bytes (0 = default 32 MiB cap).
+    pub max_bt_bytes: usize,
+    /// Set when `MiniProg` aborts due to backtracking memory exhaustion so callers
+    /// propagate a clean OOM error instead of silently returning no-match.
+    pub oom_error: Option<String>,
 }
 
 impl Default for MatchContext {
@@ -160,6 +165,8 @@ impl Default for MatchContext {
             postponed_ends: None,
             require_nonempty_at: None,
             fallback_bytes_added: 0,
+            max_bt_bytes: 0,
+            oom_error: None,
         }
     }
 }
@@ -185,6 +192,12 @@ impl MatchContext {
     #[inline]
     pub fn with_budget(mut self, budget: RegexBudget) -> Self {
         self.budget = budget;
+        self
+    }
+
+    #[inline]
+    pub fn with_max_bt_bytes(mut self, max_bt_bytes: usize) -> Self {
+        self.max_bt_bytes = max_bt_bytes;
         self
     }
 
@@ -6699,13 +6712,74 @@ enum LoopAltAction {
     },
 }
 
+enum MiniUndo {
+    Cap(u32, Option<(usize, usize)>),
+    Pending(u32, usize),
+    OpenPush,
+    OpenRemove(usize, usize),
+    Loop(u32, usize, usize),
+    MatchStart(usize),
+    LastClosed(Option<usize>),
+    Regmark(Option<u32>),
+    MarkPosSet(usize, usize),
+    MarkPosPush,
+    HitG(bool),
+    FullState(Box<MiniExecState>, usize),
+}
+
+#[inline]
+fn mini_state_extra_bytes(state: &MiniExecState) -> usize {
+    std::mem::size_of::<MiniExecState>()
+        .saturating_add(state.caps.capacity().saturating_mul(std::mem::size_of::<Option<(usize, usize)>>()))
+        .saturating_add(state.pending.capacity().saturating_mul(std::mem::size_of::<usize>()))
+        .saturating_add(state.open_groups.capacity().saturating_mul(std::mem::size_of::<usize>()))
+        .saturating_add(state.loop_counts.capacity().saturating_mul(std::mem::size_of::<usize>()))
+        .saturating_add(state.loop_pos.capacity().saturating_mul(std::mem::size_of::<usize>()))
+        .saturating_add(state.mark_pos.capacity().saturating_mul(std::mem::size_of::<(u32, usize)>()))
+        .saturating_add(state.call_stack.capacity().saturating_mul(std::mem::size_of::<MiniCallFrame>()))
+}
+
+#[inline]
+fn unwind_mini_trail(
+    state: &mut MiniExecState,
+    trail: &mut Vec<MiniUndo>,
+    to_len: usize,
+    trail_full_bytes: &mut usize,
+) {
+    while trail.len() > to_len {
+        match trail.pop().unwrap() {
+            MiniUndo::Cap(idx, prev) => state.caps[idx as usize] = prev,
+            MiniUndo::Pending(idx, prev) => state.pending[idx as usize] = prev,
+            MiniUndo::OpenPush => {
+                state.open_groups.pop();
+            }
+            MiniUndo::OpenRemove(pos_idx, gi) => state.open_groups.insert(pos_idx, gi),
+            MiniUndo::Loop(slot, prev_cnt, prev_pos) => {
+                state.loop_counts[slot as usize] = prev_cnt;
+                state.loop_pos[slot as usize] = prev_pos;
+            }
+            MiniUndo::MatchStart(prev) => state.match_start = prev,
+            MiniUndo::LastClosed(prev) => state.last_closed_capture = prev,
+            MiniUndo::Regmark(prev) => state.regmark = prev,
+            MiniUndo::MarkPosSet(idx, prev) => state.mark_pos[idx].1 = prev,
+            MiniUndo::MarkPosPush => {
+                state.mark_pos.pop();
+            }
+            MiniUndo::HitG(prev) => state.hit_g_anchor = prev,
+            MiniUndo::FullState(saved, bytes) => {
+                *trail_full_bytes = trail_full_bytes.saturating_sub(bytes);
+                *state = *saved;
+            }
+        }
+    }
+}
+
 enum MiniBtFrame {
     Choice {
-        alt_pc: usize,
+        alt_pc: u32,
         pos: usize,
-        saved: MiniExecState,
-        pre_marks: usize,
-        memo_key: Option<(u32, u32, u64)>,
+        trail_len: u32,
+        pre_marks: u32,
         is_alt: bool,
         loop_action: LoopAltAction,
     },
@@ -7613,7 +7687,53 @@ impl MiniProg {
             return MiniOutcome::Backtrack;
         }
         let hay = text.as_bytes();
+        let bt_limit: usize = if mctx.max_bt_bytes != 0 {
+            mctx.max_bt_bytes
+        } else {
+            32 * 1024 * 1024
+        };
         let mut bt_stack: Vec<MiniBtFrame> = Vec::new();
+        let mut trail: Vec<MiniUndo> = Vec::new();
+        let mut trail_full_bytes: usize = 0;
+        macro_rules! check_bt_mem {
+            () => {{
+                let used = bt_stack
+                    .len()
+                    .saturating_mul(std::mem::size_of::<MiniBtFrame>())
+                    .saturating_add(trail.len().saturating_mul(std::mem::size_of::<MiniUndo>()))
+                    .saturating_add(trail_full_bytes);
+                if used > bt_limit {
+                    let msg = "Out of memory: regex backtrack memory limit exceeded\n".to_owned();
+                    mctx.oom_error = Some(msg.clone());
+                    while let Some(frame) = bt_stack.pop() {
+                        if let MiniBtFrame::CodeUndo {
+                            mark_len,
+                            prev_reg_val,
+                            saved_caps,
+                        } = frame
+                        {
+                            unwind_eval_marks(&mut eval_ctx, mark_len);
+                            state.last_reg_val = prev_reg_val;
+                            if let Some((caps, last_closed)) = saved_caps {
+                                state.caps = caps;
+                                state.last_closed_capture = last_closed;
+                            }
+                        }
+                    }
+                    return MiniOutcome::Error(msg);
+                }
+            }};
+        }
+        macro_rules! save_full_state_if_bt {
+            () => {{
+                if !bt_stack.is_empty() {
+                    let b = mini_state_extra_bytes(state);
+                    trail_full_bytes = trail_full_bytes.saturating_add(b);
+                    trail.push(MiniUndo::FullState(Box::new(state.clone()), b));
+                    check_bt_mem!();
+                }
+            }};
+        }
         'outer: loop {
             let mut outcome = 'exec: loop {
             if !mctx.budget.charge(1) || pc >= self.code.len() {
@@ -7624,6 +7744,7 @@ impl MiniProg {
                     if state.call_stack.len() > base_call_depth
                         && state.call_stack.last().map(|f| f.group) == Some(0)
                     {
+                        save_full_state_if_bt!();
                         let Some(frame) = state.call_stack.pop() else {
                             break 'exec MiniOutcome::Backtrack;
                         };
@@ -7681,17 +7802,19 @@ impl MiniProg {
                         } else {
                             None
                         };
-                    let saved = state.clone();
-                    let pre_marks = eval_ctx_mark_len(&eval_ctx);
+                    let pre_marks = eval_ctx_mark_len(&eval_ctx) as u32;
+                    if let Some(k) = memo_key {
+                        bt_stack.push(MiniBtFrame::FailMemo { key: k });
+                    }
                     bt_stack.push(MiniBtFrame::Choice {
-                        alt_pc: *b,
+                        alt_pc: *b as u32,
                         pos,
-                        saved,
+                        trail_len: trail.len() as u32,
                         pre_marks,
-                        memo_key,
                         is_alt: false,
                         loop_action: LoopAltAction::None,
                     });
+                    check_bt_mem!();
                     pc = *a;
                 }
                 MiniInst::AltSplit(a, b) => {
@@ -7706,45 +7829,77 @@ impl MiniProg {
                         } else {
                             None
                         };
-                    let saved = state.clone();
-                    let pre_marks = eval_ctx_mark_len(&eval_ctx);
+                    let pre_marks = eval_ctx_mark_len(&eval_ctx) as u32;
+                    if let Some(k) = memo_key {
+                        bt_stack.push(MiniBtFrame::FailMemo { key: k });
+                    }
                     bt_stack.push(MiniBtFrame::Choice {
-                        alt_pc: *b,
+                        alt_pc: *b as u32,
                         pos,
-                        saved,
+                        trail_len: trail.len() as u32,
                         pre_marks,
-                        memo_key,
                         is_alt: true,
                         loop_action: LoopAltAction::None,
                     });
+                    check_bt_mem!();
                     pc = *a;
                 }
                 MiniInst::SaveStart(g) => {
                     let gi = *g;
+                    let track = !bt_stack.is_empty();
                     if gi < state.pending.len() {
+                        if track {
+                            trail.push(MiniUndo::Pending(gi as u32, state.pending[gi]));
+                        }
                         state.pending[gi] = pos;
+                    }
+                    if track {
+                        trail.push(MiniUndo::OpenPush);
+                        check_bt_mem!();
                     }
                     state.open_groups.push(gi);
                     pc += 1;
                 }
                 MiniInst::SaveEnd(g) => {
                     let gi = *g;
+                    let track = !bt_stack.is_empty();
                     if gi < state.caps.len() {
                         let st = state.pending[gi];
+                        if track {
+                            trail.push(MiniUndo::Cap(gi as u32, state.caps[gi]));
+                        }
                         state.caps[gi] = Some((st, pos));
                         if gi >= 1 {
+                            if track {
+                                trail.push(MiniUndo::LastClosed(state.last_closed_capture));
+                            }
                             state.last_closed_capture = Some(gi - 1);
                         }
                     }
                     if let Some(p) = state.open_groups.iter().rposition(|&x| x == gi) {
+                        if track {
+                            trail.push(MiniUndo::OpenRemove(p, gi));
+                        }
                         state.open_groups.remove(p);
+                    }
+                    if track {
+                        check_bt_mem!();
                     }
                     pc += 1;
                 }
                 MiniInst::ClearCaps(lo, hi) => {
                     let end = (*hi).min(state.caps.len().saturating_sub(1));
+                    let track = !bt_stack.is_empty();
                     for idx in *lo..=end {
-                        state.caps[idx] = None;
+                        if state.caps[idx].is_some() {
+                            if track {
+                                trail.push(MiniUndo::Cap(idx as u32, state.caps[idx]));
+                            }
+                            state.caps[idx] = None;
+                        }
+                    }
+                    if track {
+                        check_bt_mem!();
                     }
                     pc += 1;
                 }
@@ -7755,6 +7910,7 @@ impl MiniProg {
                     if state.call_stack.len() > base_call_depth
                         && state.call_stack.last().map(|f| f.group) == Some(*g)
                     {
+                        save_full_state_if_bt!();
                         let Some(frame) = state.call_stack.pop() else {
                             break 'exec MiniOutcome::Backtrack;
                         };
@@ -7778,6 +7934,7 @@ impl MiniProg {
                     {
                         break 'exec MiniOutcome::Error("Infinite recursion in regex".to_owned());
                     }
+                    save_full_state_if_bt!();
                     let frame = MiniCallFrame {
                         ret_pc: pc + 1,
                         group: *group,
@@ -7807,6 +7964,7 @@ impl MiniProg {
                     {
                         break 'exec MiniOutcome::Error("Infinite recursion in regex".to_owned());
                     }
+                    save_full_state_if_bt!();
                     let frame = MiniCallFrame {
                         ret_pc: pc + 1,
                         group,
@@ -7822,6 +7980,14 @@ impl MiniProg {
                     pc = *target_pc;
                 }
                 MiniInst::LoopInit(slot) => {
+                    if !bt_stack.is_empty() {
+                        trail.push(MiniUndo::Loop(
+                            *slot as u32,
+                            state.loop_counts[*slot],
+                            state.loop_pos[*slot],
+                        ));
+                        check_bt_mem!();
+                    }
                     state.loop_counts[*slot] = 0;
                     state.loop_pos[*slot] = usize::MAX;
                     pc += 1;
@@ -7839,6 +8005,10 @@ impl MiniProg {
                     let count = state.loop_counts[*slot];
                     let last_pos = state.loop_pos[*slot];
                     if count < *min {
+                        if !bt_stack.is_empty() {
+                            trail.push(MiniUndo::Loop(*slot as u32, count, last_pos));
+                            check_bt_mem!();
+                        }
                         state.loop_counts[*slot] = count + 1;
                         state.loop_pos[*slot] = pos;
                         pc = *body_pc;
@@ -7850,8 +8020,17 @@ impl MiniProg {
                         if count == 0 {
                             if let Some((lo, hi)) = *clear_caps {
                                 let end = hi.min(state.caps.len().saturating_sub(1));
+                                let track = !bt_stack.is_empty();
                                 for idx in lo..=end {
-                                    state.caps[idx] = None;
+                                    if state.caps[idx].is_some() {
+                                        if track {
+                                            trail.push(MiniUndo::Cap(idx as u32, state.caps[idx]));
+                                        }
+                                        state.caps[idx] = None;
+                                    }
+                                }
+                                if track {
+                                    check_bt_mem!();
                                 }
                             }
                         }
@@ -7868,23 +8047,17 @@ impl MiniProg {
                     } else {
                         None
                     };
-                    let saved = state.clone();
-                    let pre_marks = eval_ctx_mark_len(&eval_ctx);
+                    let pre_marks = eval_ctx_mark_len(&eval_ctx) as u32;
+                    let trail_len = trail.len() as u32;
+                    if let Some(k) = memo_key {
+                        bt_stack.push(MiniBtFrame::FailMemo { key: k });
+                    }
                     if *lazy {
-                        if count == 0 {
-                            if let Some((lo, hi)) = *clear_caps {
-                                let end = hi.min(state.caps.len().saturating_sub(1));
-                                for idx in lo..=end {
-                                    state.caps[idx] = None;
-                                }
-                            }
-                        }
                         bt_stack.push(MiniBtFrame::Choice {
-                            alt_pc: *body_pc,
+                            alt_pc: *body_pc as u32,
                             pos,
-                            saved,
+                            trail_len,
                             pre_marks,
-                            memo_key,
                             is_alt: false,
                             loop_action: LoopAltAction::IncLoop {
                                 slot: *slot,
@@ -7892,10 +8065,20 @@ impl MiniProg {
                                 pos,
                             },
                         });
+                        if count == 0 {
+                            if let Some((lo, hi)) = *clear_caps {
+                                let end = hi.min(state.caps.len().saturating_sub(1));
+                                for idx in lo..=end {
+                                    if state.caps[idx].is_some() {
+                                        trail.push(MiniUndo::Cap(idx as u32, state.caps[idx]));
+                                        state.caps[idx] = None;
+                                    }
+                                }
+                            }
+                        }
+                        check_bt_mem!();
                         pc = *exit_pc;
                     } else {
-                        state.loop_counts[*slot] = count + 1;
-                        state.loop_pos[*slot] = pos;
                         let loop_action = if count == 0 {
                             clear_caps
                                 .map(|(lo, hi)| LoopAltAction::ClearCaps { lo, hi })
@@ -7904,14 +8087,17 @@ impl MiniProg {
                             LoopAltAction::None
                         };
                         bt_stack.push(MiniBtFrame::Choice {
-                            alt_pc: *exit_pc,
+                            alt_pc: *exit_pc as u32,
                             pos,
-                            saved,
+                            trail_len,
                             pre_marks,
-                            memo_key,
                             is_alt: false,
                             loop_action,
                         });
+                        trail.push(MiniUndo::Loop(*slot as u32, count, last_pos));
+                        check_bt_mem!();
+                        state.loop_counts[*slot] = count + 1;
+                        state.loop_pos[*slot] = pos;
                         pc = *body_pc;
                     }
                 }
@@ -8125,7 +8311,13 @@ impl MiniProg {
                     if pos != g_pos {
                         break 'exec MiniOutcome::Backtrack;
                     }
-                    state.hit_g_anchor = true;
+                    if !state.hit_g_anchor {
+                        if !bt_stack.is_empty() {
+                            trail.push(MiniUndo::HitG(false));
+                            check_bt_mem!();
+                        }
+                        state.hit_g_anchor = true;
+                    }
                     pc += 1;
                 }
                 MiniInst::AnchorAbsEnd => {
@@ -8135,6 +8327,10 @@ impl MiniProg {
                     pc += 1;
                 }
                 MiniInst::SetMatchStart => {
+                    if !bt_stack.is_empty() {
+                        trail.push(MiniUndo::MatchStart(state.match_start));
+                        check_bt_mem!();
+                    }
                     state.match_start = pos;
                     pc += 1;
                 }
@@ -8214,6 +8410,7 @@ impl MiniProg {
                             unwind_eval_marks(&mut eval_ctx, pre_marks);
                             break 'exec MiniOutcome::Backtrack;
                         }
+                        save_full_state_if_bt!();
                         state.caps = tmp.caps;
                         state.pending = tmp.pending;
                         state.last_closed_capture = tmp.last_closed_capture;
@@ -8268,6 +8465,7 @@ impl MiniProg {
                                     MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
                                         matched = true;
                                         if !*neg {
+                                            save_full_state_if_bt!();
                                             state.caps = tmp.caps;
                                             state.pending = tmp.pending;
                                             state.last_closed_capture = tmp.last_closed_capture;
@@ -8295,6 +8493,7 @@ impl MiniProg {
                     pc = *end_pc + 1;
                 }
                 MiniInst::Atomic { end_pc } => {
+                    save_full_state_if_bt!();
                     let sub_base = state.call_stack.len();
                     let mut sub_memo = HashSet::default();
                     match self.exec_at(
@@ -8386,6 +8585,7 @@ impl MiniProg {
                                         MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
                                             cond_ok = true;
                                             if !*neg {
+                                                save_full_state_if_bt!();
                                                 state.caps = tmp.caps;
                                                 state.pending = tmp.pending;
                                                 state.last_closed_capture = tmp.last_closed_capture;
@@ -8426,6 +8626,7 @@ impl MiniProg {
                             MiniOutcome::Matched(_) | MiniOutcome::Accepted(_) => {
                                 cond_ok = true;
                                 if !*neg {
+                                    save_full_state_if_bt!();
                                     state.caps = tmp.caps;
                                     state.pending = tmp.pending;
                                     state.last_closed_capture = tmp.last_closed_capture;
@@ -8551,17 +8752,18 @@ impl MiniProg {
                                             prev_reg_val,
                                             saved_caps: None,
                                         });
+                                        let cur_trail_len = trail.len() as u32;
                                         for &alt_end in rest_ends.iter().rev() {
                                             bt_stack.push(MiniBtFrame::Choice {
-                                                alt_pc: pc + 1,
+                                                alt_pc: (pc + 1) as u32,
                                                 pos: alt_end,
-                                                saved: state.clone(),
-                                                pre_marks: keep_marks,
-                                                memo_key: None,
+                                                trail_len: cur_trail_len,
+                                                pre_marks: keep_marks as u32,
                                                 is_alt: false,
                                                 loop_action: LoopAltAction::None,
                                             });
                                         }
+                                        check_bt_mem!();
                                         pc += 1;
                                         pos = first_end;
                                         continue 'exec;
@@ -8658,11 +8860,29 @@ impl MiniProg {
                     pc = target_pc;
                 }
                 MiniInst::VerbMark(idx) => {
+                    let track = !bt_stack.is_empty();
+                    if track {
+                        trail.push(MiniUndo::Regmark(state.regmark));
+                    }
                     state.regmark = Some(*idx);
-                    if let Some(entry) = state.mark_pos.iter_mut().find(|(id, _)| *id == *idx) {
+                    if let Some((entry_idx, entry)) = state
+                        .mark_pos
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(_, (id, _))| *id == *idx)
+                    {
+                        if track {
+                            trail.push(MiniUndo::MarkPosSet(entry_idx, entry.1));
+                        }
                         entry.1 = pos;
                     } else {
+                        if track {
+                            trail.push(MiniUndo::MarkPosPush);
+                        }
                         state.mark_pos.push((*idx, pos));
+                    }
+                    if track {
+                        check_bt_mem!();
                     }
                     *last_failed_mark = Some(*idx);
                     pc += 1;
@@ -8672,6 +8892,7 @@ impl MiniProg {
                 }
                 MiniInst::VerbAccept => {
                     if state.call_stack.len() > base_call_depth {
+                        save_full_state_if_bt!();
                         let Some(frame) = state.call_stack.pop() else {
                             break 'exec MiniOutcome::Backtrack;
                         };
@@ -8685,13 +8906,23 @@ impl MiniProg {
                         continue;
                     }
                     // Close all currently open capturing groups from innermost to outermost at `pos`!
+                    let track = !bt_stack.is_empty();
                     for &g in state.open_groups.iter().rev() {
                         if g < state.caps.len() {
+                            if track {
+                                trail.push(MiniUndo::Cap(g as u32, state.caps[g]));
+                            }
                             state.caps[g] = Some((state.pending[g], pos));
                             if g >= 1 {
+                                if track {
+                                    trail.push(MiniUndo::LastClosed(state.last_closed_capture));
+                                }
                                 state.last_closed_capture = Some(g - 1);
                             }
                         }
+                    }
+                    if track {
+                        check_bt_mem!();
                     }
                     if let Some((out, seen)) = collect_ends.as_deref_mut() {
                         if seen.insert(pos) {
@@ -8806,17 +9037,22 @@ impl MiniProg {
                     MiniBtFrame::Choice {
                         alt_pc,
                         pos: alt_pos,
-                        saved,
+                        trail_len,
                         pre_marks,
-                        memo_key,
                         is_alt,
                         loop_action,
                     } => {
                         let catch = matches!(outcome, MiniOutcome::Backtrack)
                             || (is_alt && matches!(outcome, MiniOutcome::Then));
                         if catch && !mctx.budget.is_exhausted() {
-                            unwind_eval_marks(&mut eval_ctx, pre_marks);
-                            *state = saved;
+                            unwind_eval_marks(&mut eval_ctx, pre_marks as usize);
+                            unwind_mini_trail(
+                                state,
+                                &mut trail,
+                                trail_len as usize,
+                                &mut trail_full_bytes,
+                            );
+                            let track = !bt_stack.is_empty();
                             match loop_action {
                                 LoopAltAction::None => {}
                                 LoopAltAction::IncLoop {
@@ -8824,20 +9060,32 @@ impl MiniProg {
                                     next_count,
                                     pos: lp,
                                 } => {
+                                    if track {
+                                        trail.push(MiniUndo::Loop(
+                                            slot as u32,
+                                            state.loop_counts[slot],
+                                            state.loop_pos[slot],
+                                        ));
+                                    }
                                     state.loop_counts[slot] = next_count;
                                     state.loop_pos[slot] = lp;
                                 }
                                 LoopAltAction::ClearCaps { lo, hi } => {
                                     let end = hi.min(state.caps.len().saturating_sub(1));
                                     for idx in lo..=end {
-                                        state.caps[idx] = None;
+                                        if state.caps[idx].is_some() {
+                                            if track {
+                                                trail.push(MiniUndo::Cap(
+                                                    idx as u32,
+                                                    state.caps[idx],
+                                                ));
+                                            }
+                                            state.caps[idx] = None;
+                                        }
                                     }
                                 }
                             }
-                            if let Some(k) = memo_key {
-                                bt_stack.push(MiniBtFrame::FailMemo { key: k });
-                            }
-                            pc = alt_pc;
+                            pc = alt_pc as usize;
                             pos = alt_pos;
                             continue 'outer;
                         }

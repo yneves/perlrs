@@ -13861,7 +13861,7 @@ fn uuencode_bytes(data: &[u8], line_bytes: usize, out: &mut Vec<u8>) {
 
 #[cold]
 #[inline(never)]
-fn uudecode_bytes(data: &[u8], pos: &mut usize) -> Vec<u8> {
+fn uudecode_bytes(data: &[u8], pos: &mut usize, max_bytes: usize) -> VmResult<Vec<u8>> {
     let mut out = Vec::new();
     let dec = |b: u8| -> u8 { (b.wrapping_sub(32)) & 0x3F };
     while *pos < data.len() {
@@ -13883,6 +13883,11 @@ fn uudecode_bytes(data: &[u8], pos: &mut usize) -> Vec<u8> {
         if count == 0 {
             continue;
         }
+        if out.len().saturating_add(count) > max_bytes {
+            return Err("Out of memory during unpack\n".to_owned());
+        }
+        out.try_reserve(count)
+            .map_err(|_| "Out of memory during unpack\n".to_owned())?;
         let mut p = 1usize;
         let mut written = 0usize;
         while written < count {
@@ -13905,7 +13910,7 @@ fn uudecode_bytes(data: &[u8], pos: &mut usize) -> Vec<u8> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[inline(never)]
@@ -14326,6 +14331,7 @@ fn perl_pack_str(vm: &mut Vm, tmpl: &str, args: &[Value]) -> VmResult<(String, b
     let mut warned_comma = false;
     let mut ai = 0usize;
     let mut group_bases = vec![0usize];
+    let mut empty_group_iters = 0usize;
     perl_pack_slice(
         vm,
         &chars,
@@ -14341,6 +14347,7 @@ fn perl_pack_str(vm: &mut Vm, tmpl: &str, args: &[Value]) -> VmResult<(String, b
         &mut group_bases,
         PackEndian::Native,
         0,
+        &mut empty_group_iters,
     )?;
     if is_utf8 {
         Ok((out_chars, true))
@@ -14377,13 +14384,16 @@ fn perl_pack_slice(
     group_bases: &mut Vec<usize>,
     group_endian: PackEndian,
     depth: usize,
+    empty_group_iters: &mut usize,
 ) -> VmResult<()> {
-    let max_depth = vm.budget.max_depth.min(100);
+    const MAX_EMPTY_GROUP_ITERS: usize = 100_000;
+    let max_depth = vm.budget.max_depth.min(64);
     if depth > max_depth {
         return Err(vm.err_at("Too deeply nested ()-groups"));
     }
     let mut i = 0usize;
     while i < chars.len() {
+        vm.charge_mctx_steps(1)?;
         let ch = chars[i];
         i += 1;
         if ch.is_ascii_whitespace() {
@@ -14418,12 +14428,14 @@ fn perl_pack_slice(
             let saved_explicit_c0 = *explicit_c0;
             if star {
                 while *ai < args.len() {
+                    vm.charge_mctx_steps(1)?;
                     let prev_ai = *ai;
                     let sub_base = if *is_utf8 { out_chars.chars().count() } else { out_bytes.len() };
                     group_bases.push(sub_base);
                     let res = perl_pack_slice(
                         vm, sub, args, ai, out_bytes, out_chars, is_utf8, u0_mode, c0_mode,
                         explicit_c0, warned_comma, group_bases, sub_endian, depth + 1,
+                        empty_group_iters,
                     );
                     group_bases.pop();
                     res?;
@@ -14432,28 +14444,34 @@ fn perl_pack_slice(
                     }
                 }
             } else {
-                const MAX_EMPTY_GROUP_ITERS: usize = 1_000_000;
                 for iter_idx in 0..count {
+                    vm.charge_mctx_steps(1)?;
                     let cur_out_len = if *is_utf8 { out_chars.len() } else { out_bytes.len() };
                     vm.check_str_budget(cur_out_len)?;
+                    vm.check_heap_budget_add(cur_out_len)?;
                     let sub_base = if *is_utf8 { out_chars.chars().count() } else { out_bytes.len() };
                     let prev_ai = *ai;
                     group_bases.push(sub_base);
                     let res = perl_pack_slice(
                         vm, sub, args, ai, out_bytes, out_chars, is_utf8, u0_mode, c0_mode,
                         explicit_c0, warned_comma, group_bases, sub_endian, depth + 1,
+                        empty_group_iters,
                     );
                     group_bases.pop();
                     res?;
                     let new_out_len = if *is_utf8 { out_chars.len() } else { out_bytes.len() };
-                    if new_out_len == cur_out_len && *ai == prev_ai && iter_idx >= MAX_EMPTY_GROUP_ITERS {
-                        return Err("Out of memory during pack\n".to_owned());
+                    if new_out_len == cur_out_len && (*ai == prev_ai || prev_ai >= args.len()) {
+                        *empty_group_iters = empty_group_iters.saturating_add(1);
+                        if *empty_group_iters > MAX_EMPTY_GROUP_ITERS {
+                            return Err("Out of memory during pack\n".to_owned());
+                        }
                     }
                     if new_out_len > cur_out_len {
                         let growth = new_out_len - cur_out_len;
                         let rem = count - iter_idx - 1;
                         if let Some(proj) = rem.checked_mul(growth).and_then(|g| new_out_len.checked_add(g)) {
                             vm.check_str_budget(proj)?;
+                            vm.check_heap_budget_add(proj)?;
                         } else {
                             return Err("Out of memory during pack\n".to_owned());
                         }
@@ -14530,6 +14548,7 @@ fn perl_pack_slice(
                     &mut item_bases,
                     group_endian,
                     depth + 1,
+                    empty_group_iters,
                 )?;
                 pfx_len = if item_utf8 {
                     item_chars.chars().count()
@@ -14573,6 +14592,7 @@ fn perl_pack_slice(
                         &mut item_bases,
                         PackEndian::Native,
                         depth + 1,
+                        empty_group_iters,
                     )?;
                 }
             }
@@ -14645,8 +14665,10 @@ fn perl_pack_slice(
         if ch == 'U' || ch == 'W' {
             if ch == 'U' && *c0_mode {
                 let limit = if star { args.len().saturating_sub(*ai) } else { count };
+                vm.charge_mctx_steps(limit.max(1))?;
                 let cur_len = if *is_utf8 { out_chars.len() } else { out_bytes.len() };
                 vm.check_str_budget(cur_len.saturating_add(limit))?;
+                vm.check_heap_budget_add(cur_len.saturating_add(limit))?;
                 for _ in 0..limit {
                     let cp = pack_arg_i128(vm, ch, args, ai)?.max(0) as u64;
                     if *is_utf8 {
@@ -14665,7 +14687,9 @@ fn perl_pack_slice(
             }
             promote_bytes_to_utf8_chars(out_bytes, out_chars, is_utf8);
             let limit = if star { args.len().saturating_sub(*ai) } else { count };
+            vm.charge_mctx_steps(limit.max(1))?;
             vm.check_str_budget(out_chars.len().saturating_add(limit))?;
+            vm.check_heap_budget_add(out_chars.len().saturating_add(limit))?;
             for _ in 0..limit {
                 let cp = pack_arg_i128(vm, ch, args, ai)?.max(0) as u64;
                 if cp <= 0x10FFFF && !(0xD800..=0xDFFF).contains(&cp) {
@@ -14702,6 +14726,8 @@ fn perl_pack_slice(
                     .checked_add(n)
                     .ok_or_else(|| "Out of memory during pack\n".to_owned())?;
                 vm.check_str_budget(proj)?;
+                vm.check_heap_budget_add(proj)?;
+                vm.charge_mctx_steps(n.div_ceil(32).max(1))?;
                 let max_copy = if ch == 'Z' && !star && n > 0 { n - 1 } else { n };
                 let take = bs.len().min(max_copy);
                 let pad = if ch == 'A' { b' ' } else { 0u8 };
@@ -14723,6 +14749,8 @@ fn perl_pack_slice(
                     .checked_add(n)
                     .ok_or_else(|| "Out of memory during pack\n".to_owned())?;
                 vm.check_str_budget(proj)?;
+                vm.check_heap_budget_add(proj)?;
+                vm.charge_mctx_steps(n.div_ceil(32).max(1))?;
                 out_chars
                     .try_reserve(n)
                     .map_err(|_| "Out of memory during pack\n".to_owned())?;
@@ -14747,6 +14775,8 @@ fn perl_pack_slice(
                     .checked_add(n)
                     .ok_or_else(|| "Out of memory during pack\n".to_owned())?;
                 vm.check_str_budget(proj)?;
+                vm.check_heap_budget_add(proj)?;
+                vm.charge_mctx_steps(n.div_ceil(32).max(1))?;
                 out_bytes
                     .try_reserve(n)
                     .map_err(|_| "Out of memory during pack\n".to_owned())?;
@@ -14808,6 +14838,8 @@ fn perl_pack_slice(
                             .checked_add(add)
                             .ok_or_else(|| "Out of memory during pack\n".to_owned())?;
                         vm.check_str_budget(proj)?;
+                        vm.check_heap_budget_add(proj)?;
+                        vm.charge_mctx_steps(add.div_ceil(32).max(1))?;
                         out_chars
                             .try_reserve(add)
                             .map_err(|_| "Out of memory during pack\n".to_owned())?;
@@ -14843,6 +14875,8 @@ fn perl_pack_slice(
             } else {
                 let add = target_u - cur_units;
                 vm.check_str_budget(target_u)?;
+                vm.check_heap_budget_add(target_u)?;
+                vm.charge_mctx_steps(add.div_ceil(32).max(1))?;
                 out_bytes
                     .try_reserve(add)
                     .map_err(|_| "Out of memory during pack\n".to_owned())?;
@@ -14898,6 +14932,10 @@ fn perl_pack_slice(
             .checked_add(est_add)
             .ok_or_else(|| "Out of memory during pack\n".to_owned())?;
         vm.check_str_budget(est_total)?;
+        vm.check_heap_budget_add(est_total)?;
+        if est_add > 0 {
+            vm.charge_mctx_steps(est_add.div_ceil(32).max(1))?;
+        }
 
         let mut tmp_bytes = Vec::new();
         let target: &mut Vec<u8> = if *is_utf8 || *u0_mode { &mut tmp_bytes } else { out_bytes };
@@ -15167,12 +15205,12 @@ fn perl_pack_slice(
                 if pad > 0 {
                     let new_len = target.len().saturating_add(pad);
                     vm.check_str_budget(new_len)?;
+                    vm.check_heap_budget_add(new_len)?;
+                    vm.charge_mctx_steps(pad.div_ceil(32).max(1))?;
                     target
                         .try_reserve(pad)
                         .map_err(|_| "Out of memory during pack\n".to_owned())?;
-                    for _ in 0..pad {
-                        target.push(0);
-                    }
+                    target.resize(new_len, 0);
                 }
             }
             'X' => {
@@ -15202,13 +15240,13 @@ fn perl_pack_slice(
                     let abs_target = gbase.saturating_add(count);
                     if abs_target > target.len() {
                         vm.check_str_budget(abs_target)?;
+                        vm.check_heap_budget_add(abs_target)?;
                         let add = abs_target - target.len();
+                        vm.charge_mctx_steps(add.div_ceil(32).max(1))?;
                         target
                             .try_reserve(add)
                             .map_err(|_| "Out of memory during pack\n".to_owned())?;
-                        for _ in 0..add {
-                            target.push(0);
-                        }
+                        target.resize(abs_target, 0);
                     } else {
                         target.truncate(abs_target);
                     }
@@ -15218,7 +15256,9 @@ fn perl_pack_slice(
                     let cur_b = out_chars.len();
                     if target_b > cur_b {
                         vm.check_str_budget(target_b)?;
+                        vm.check_heap_budget_add(target_b)?;
                         let add = target_b - cur_b;
+                        vm.charge_mctx_steps(add.div_ceil(32).max(1))?;
                         out_chars
                             .try_reserve(add)
                             .map_err(|_| "Out of memory during pack\n".to_owned())?;
@@ -15237,7 +15277,10 @@ fn perl_pack_slice(
                     let abs_target = gbase.saturating_add(count);
                     if abs_target > cur_c {
                         let add = abs_target - cur_c;
-                        vm.check_str_budget(out_chars.len().saturating_add(add))?;
+                        let proj = out_chars.len().saturating_add(add);
+                        vm.check_str_budget(proj)?;
+                        vm.check_heap_budget_add(proj)?;
+                        vm.charge_mctx_steps(add.div_ceil(32).max(1))?;
                         out_chars
                             .try_reserve(add)
                             .map_err(|_| "Out of memory during pack\n".to_owned())?;
@@ -15469,7 +15512,8 @@ fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> V
     let mut explicit_c0 = false;
     let mut warned_comma = false;
     let mut group_bases = vec![0usize];
-    perl_unpack_slice(
+    let mut empty_group_iters = 0usize;
+    if let Err(err) = perl_unpack_slice(
         vm,
         &chars,
         char_bytes,
@@ -15485,7 +15529,13 @@ fn perl_unpack_str(vm: &mut Vm, tmpl: &str, data: &str, data_is_utf8: bool) -> V
         &mut group_bases,
         PackEndian::Native,
         0,
-    )?;
+        &mut empty_group_iters,
+    ) {
+        for v in out {
+            vm.heap.release(v);
+        }
+        return Err(err);
+    }
     Ok(out)
 }
 
@@ -15649,13 +15699,16 @@ fn perl_unpack_slice(
     u0_mode: &mut bool, c0_mode: &mut bool, explicit_c0: &mut bool,
     warned_comma: &mut bool, out: &mut Vec<Value>,
     group_bases: &mut Vec<usize>, group_endian: PackEndian, depth: usize,
+    empty_group_iters: &mut usize,
 ) -> VmResult<()> {
-    let max_depth = vm.budget.max_depth.min(100);
+    const MAX_EMPTY_GROUP_ITERS: usize = 100_000;
+    let max_depth = vm.budget.max_depth.min(64);
     if depth > max_depth {
         return Err(vm.err_at("Too deeply nested ()-groups"));
     }
     let mut i = 0usize;
     while i < chars.len() {
+        vm.charge_mctx_steps(1)?;
         let ch = chars[i];
         i += 1;
         if ch.is_ascii_whitespace() {
@@ -15717,7 +15770,7 @@ fn perl_unpack_slice(
                     }
                 }
                 let mut sub_out = Vec::new();
-                perl_unpack_slice(
+                if let Err(err) = perl_unpack_slice(
                     vm,
                     &chars[sub_start..i],
                     raw_bytes,
@@ -15733,7 +15786,25 @@ fn perl_unpack_slice(
                     group_bases,
                     group_endian,
                     depth + 1,
-                )?;
+                    empty_group_iters,
+                ) {
+                    for v in sub_out {
+                        vm.heap.release(v);
+                    }
+                    return Err(err);
+                }
+                let new_len = out.len().saturating_add(1);
+                if let Err(err) = vm.charge_mctx_steps(sub_out.len().max(1)).and_then(|()| {
+                    vm.check_arr_and_heap_budget(
+                        new_len,
+                        new_len.saturating_mul(std::mem::size_of::<Value>()).saturating_add(64),
+                    )
+                }) {
+                    for v in sub_out {
+                        vm.heap.release(v);
+                    }
+                    return Err(err);
+                }
                 if lead_ch == 'u' {
                     for v in sub_out {
                         vm.heap.release(v);
@@ -15828,11 +15899,13 @@ fn perl_unpack_slice(
             let saved_explicit_c0 = *explicit_c0;
             if star {
                 while *pos < bytes.len() {
+                    vm.charge_mctx_steps(1)?;
                     let prev_pos = *pos;
                     group_bases.push(prev_pos);
                     let res = perl_unpack_slice(
                         vm, sub, raw_bytes, utf8_bytes, data_chars, data_is_utf8, pos, u0_mode,
                         c0_mode, explicit_c0, warned_comma, out, group_bases, sub_endian, depth + 1,
+                        empty_group_iters,
                     );
                     group_bases.pop();
                     res?;
@@ -15842,14 +15915,23 @@ fn perl_unpack_slice(
                 }
             } else {
                 for _ in 0..count {
+                    vm.charge_mctx_steps(1)?;
                     let sub_base = *pos;
+                    let prev_out_len = out.len();
                     group_bases.push(sub_base);
                     let res = perl_unpack_slice(
                         vm, sub, raw_bytes, utf8_bytes, data_chars, data_is_utf8, pos, u0_mode,
                         c0_mode, explicit_c0, warned_comma, out, group_bases, sub_endian, depth + 1,
+                        empty_group_iters,
                     );
                     group_bases.pop();
                     res?;
+                    if *pos == sub_base && out.len() == prev_out_len {
+                        *empty_group_iters = empty_group_iters.saturating_add(1);
+                        if *empty_group_iters > MAX_EMPTY_GROUP_ITERS {
+                            return Err("Out of memory during unpack\n".to_owned());
+                        }
+                    }
                 }
             }
             if *u0_mode != saved_u0 {
@@ -15904,7 +15986,7 @@ fn perl_unpack_slice(
                 }
             }
             let mut pfx_out = Vec::new();
-            perl_unpack_slice(
+            if let Err(err) = perl_unpack_slice(
                 vm,
                 &pfx_synth,
                 raw_bytes,
@@ -15920,7 +16002,13 @@ fn perl_unpack_slice(
                 group_bases,
                 PackEndian::Native,
                 depth + 1,
-            )?;
+                empty_group_iters,
+            ) {
+                for v in pfx_out {
+                    vm.heap.release(v);
+                }
+                return Err(err);
+            }
             let mut cur_len: Option<usize> = pfx_out.first().map(|v| {
                 let n = v.to_i64(&vm.heap);
                 n.max(0) as usize
@@ -15965,14 +16053,23 @@ fn perl_unpack_slice(
                     let saved_c0 = *c0_mode;
                     let saved_explicit_c0 = *explicit_c0;
                     for _ in 0..item_len {
+                        vm.charge_mctx_steps(1)?;
                         let sub_base = *pos;
+                        let prev_out_len = out.len();
                         group_bases.push(sub_base);
                         let res = perl_unpack_slice(
                             vm, sub, raw_bytes, utf8_bytes, data_chars, data_is_utf8, pos, u0_mode,
                             c0_mode, explicit_c0, warned_comma, out, group_bases, sub_endian, depth + 1,
+                            empty_group_iters,
                         );
                         group_bases.pop();
                         res?;
+                        if *pos == sub_base && out.len() == prev_out_len {
+                            *empty_group_iters = empty_group_iters.saturating_add(1);
+                            if *empty_group_iters > MAX_EMPTY_GROUP_ITERS {
+                                return Err("Out of memory during unpack\n".to_owned());
+                            }
+                        }
                     }
                     if *u0_mode != saved_u0 {
                         if saved_u0 {
@@ -16020,7 +16117,7 @@ fn perl_unpack_slice(
                 }
                 if has_chained_slash {
                     let mut tmp_out = Vec::new();
-                    perl_unpack_slice(
+                    if let Err(err) = perl_unpack_slice(
                         vm,
                         &synth,
                         raw_bytes,
@@ -16036,7 +16133,13 @@ fn perl_unpack_slice(
                         group_bases,
                         PackEndian::Native,
                         depth + 1,
-                    )?;
+                        empty_group_iters,
+                    ) {
+                        for v in tmp_out {
+                            vm.heap.release(v);
+                        }
+                        return Err(err);
+                    }
                     cur_len = tmp_out.first().map(|v| v.to_i64(&vm.heap).max(0) as usize);
                     for v in tmp_out {
                         vm.heap.release(v);
@@ -16059,6 +16162,7 @@ fn perl_unpack_slice(
                         group_bases,
                         PackEndian::Native,
                         depth + 1,
+                        empty_group_iters,
                     )?;
                     break;
                 }
@@ -16121,16 +16225,21 @@ fn perl_unpack_slice(
                 out.push(Value::from_i48_unchecked(off));
             }
             'a' | 'A' | 'Z' => {
-                let new_len = out.len().saturating_add(1);
-                vm.check_arr_and_heap_budget(
-                    new_len,
-                    new_len.saturating_mul(std::mem::size_of::<Value>()),
-                )?;
                 let n = if star {
                     bytes.len().saturating_sub(*pos)
                 } else {
                     count.min(bytes.len().saturating_sub(*pos))
                 };
+                let new_len = out.len().saturating_add(1);
+                vm.check_str_budget(n)?;
+                vm.check_arr_and_heap_budget(
+                    new_len,
+                    new_len
+                        .saturating_mul(std::mem::size_of::<Value>())
+                        .saturating_add(n)
+                        .saturating_add(64),
+                )?;
+                vm.charge_mctx_steps(n.div_ceil(32).max(1))?;
                 if !*u0_mode && *pos <= data_chars.len() {
                     let slice_chars = &data_chars[*pos..(*pos + n).min(data_chars.len())];
                     if ch == 'Z' && star {
@@ -16198,6 +16307,7 @@ fn perl_unpack_slice(
                 let avail = bytes.len().saturating_sub(*pos) / step;
                 let limit = if star { avail } else { count.min(avail) };
                 let target_len = out.len().saturating_add(limit);
+                vm.charge_mctx_steps(limit.max(1))?;
                 vm.check_arr_and_heap_budget(
                     target_len,
                     target_len.saturating_mul(std::mem::size_of::<Value>()),
@@ -16214,6 +16324,15 @@ fn perl_unpack_slice(
                         let Some(v) = unpack_one_int(bytes, pos, eff_ch, endian, is_bang) else {
                             break;
                         };
+                        const I48_MIN: i128 = -(1i128 << 47);
+                        const I48_MAX: i128 = (1i128 << 47) - 1;
+                        if !(I48_MIN..=I48_MAX).contains(&v) {
+                            vm.check_heap_budget_add(
+                                out.capacity()
+                                    .saturating_mul(std::mem::size_of::<Value>())
+                                    .saturating_add(64),
+                            )?;
+                        }
                         out.push(Value::from_i128(v, &mut vm.heap));
                     }
                 }
@@ -16222,6 +16341,7 @@ fn perl_unpack_slice(
                 let avail = bytes.len().saturating_sub(*pos) / 4;
                 let limit = if star { avail } else { count.min(avail) };
                 let target_len = out.len().saturating_add(limit);
+                vm.charge_mctx_steps(limit.max(1))?;
                 vm.check_arr_and_heap_budget(
                     target_len,
                     target_len.saturating_mul(std::mem::size_of::<Value>()),
@@ -16244,6 +16364,7 @@ fn perl_unpack_slice(
                 let avail = bytes.len().saturating_sub(*pos) / 8;
                 let limit = if star { avail } else { count.min(avail) };
                 let target_len = out.len().saturating_add(limit);
+                vm.charge_mctx_steps(limit.max(1))?;
                 vm.check_arr_and_heap_budget(
                     target_len,
                     target_len.saturating_mul(std::mem::size_of::<Value>()),
@@ -16267,6 +16388,7 @@ fn perl_unpack_slice(
                 if *c0_mode {
                     let mut taken = 0usize;
                     while *pos < raw_bytes.len() && (star || taken < count) {
+                        vm.charge_mctx_steps(1)?;
                         if let Some(cp) = decode_one_perl_utf8(vm, raw_bytes, pos) {
                             let nl = out.len().saturating_add(1);
                             vm.check_arr_and_heap_budget(
@@ -16282,6 +16404,7 @@ fn perl_unpack_slice(
                 } else if *u0_mode {
                     let mut taken = 0usize;
                     while *pos < utf8_bytes.len() && (star || taken < count) {
+                        vm.charge_mctx_steps(1)?;
                         if let Some(cp) = decode_one_perl_utf8(vm, utf8_bytes, pos) {
                             let nl = out.len().saturating_add(1);
                             vm.check_arr_and_heap_budget(
@@ -16297,6 +16420,7 @@ fn perl_unpack_slice(
                 } else {
                     let mut taken = 0usize;
                     while *pos < data_chars.len() && (star || taken < count) {
+                        vm.charge_mctx_steps(1)?;
                         let nl = out.len().saturating_add(1);
                         vm.check_arr_and_heap_budget(
                             nl,
@@ -16320,6 +16444,7 @@ fn perl_unpack_slice(
                 if *u0_mode {
                     let mut taken = 0usize;
                     while *pos < utf8_bytes.len() && (star || taken < count) {
+                        vm.charge_mctx_steps(1)?;
                         if let Some(cp) = decode_one_perl_utf8(vm, utf8_bytes, pos) {
                             let nl = out.len().saturating_add(1);
                             vm.check_arr_and_heap_budget(
@@ -16335,6 +16460,7 @@ fn perl_unpack_slice(
                 } else {
                     let mut taken = 0usize;
                     while *pos < data_chars.len() && (star || taken < count) {
+                        vm.charge_mctx_steps(1)?;
                         let nl = out.len().saturating_add(1);
                         vm.check_arr_and_heap_budget(
                             nl,
@@ -16355,17 +16481,35 @@ fn perl_unpack_slice(
                 }
             }
             'u' => {
-                let decoded = uudecode_bytes(bytes, pos);
+                let new_len = out.len().saturating_add(1);
+                let vec_bytes = new_len.saturating_mul(std::mem::size_of::<Value>());
+                vm.check_arr_and_heap_budget(new_len, vec_bytes)?;
+                let max_u = vm.effective_str_budget().saturating_sub(vec_bytes);
+                let decoded = uudecode_bytes(bytes, pos, max_u)?;
+                vm.charge_mctx_steps(decoded.len().div_ceil(32).max(1))?;
                 vm.check_str_budget(decoded.len())?;
                 let s = raw_bytes_to_perl_str(&decoded);
                 vm.check_str_budget(s.len())?;
+                vm.check_arr_and_heap_budget(
+                    new_len,
+                    vec_bytes.saturating_add(s.len()).saturating_add(64),
+                )?;
                 out.push(vm.heap.alloc_str(s));
             }
             'H' | 'h' => {
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 let avail_nibs = bytes.len().saturating_sub(*pos).saturating_mul(2);
                 let n = if star { avail_nibs } else { count.min(avail_nibs) };
+                let new_len = out.len().saturating_add(1);
                 vm.check_str_budget(n)?;
+                vm.check_arr_and_heap_budget(
+                    new_len,
+                    new_len
+                        .saturating_mul(std::mem::size_of::<Value>())
+                        .saturating_add(n)
+                        .saturating_add(64),
+                )?;
+                vm.charge_mctx_steps(n.div_ceil(32).max(1))?;
                 let mut hex = String::new();
                 hex.try_reserve(n)
                     .map_err(|_| "Out of memory during string extend\n".to_owned())?;
@@ -16389,7 +16533,16 @@ fn perl_unpack_slice(
             'B' | 'b' => {
                 let avail_bits = bytes.len().saturating_sub(*pos).saturating_mul(8);
                 let n = if star { avail_bits } else { count.min(avail_bits) };
+                let new_len = out.len().saturating_add(1);
                 vm.check_str_budget(n)?;
+                vm.check_arr_and_heap_budget(
+                    new_len,
+                    new_len
+                        .saturating_mul(std::mem::size_of::<Value>())
+                        .saturating_add(n)
+                        .saturating_add(64),
+                )?;
+                vm.charge_mctx_steps(n.div_ceil(32).max(1))?;
                 let mut bits = String::new();
                 bits.try_reserve(n)
                     .map_err(|_| "Out of memory during string extend\n".to_owned())?;
@@ -16415,6 +16568,7 @@ fn perl_unpack_slice(
                 let avail = bytes.len().saturating_sub(*pos) / psz;
                 let limit = if star { avail } else { count.min(avail) };
                 let target_len = out.len().saturating_add(limit);
+                vm.charge_mctx_steps(limit.max(1))?;
                 vm.check_arr_and_heap_budget(
                     target_len,
                     target_len.saturating_mul(std::mem::size_of::<Value>()),
@@ -16435,7 +16589,17 @@ fn perl_unpack_slice(
                             raw_bytes_to_perl_str(&buf[..end])
                         });
                         match s_opt {
-                            Some(s) => out.push(vm.heap.alloc_str(s)),
+                            Some(s) => {
+                                vm.check_str_budget(s.len())?;
+                                vm.check_heap_budget_add(
+                                    out.capacity()
+                                        .saturating_mul(std::mem::size_of::<Value>())
+                                        .saturating_add(s.len())
+                                        .saturating_add(64),
+                                )?;
+                                vm.charge_mctx_steps(s.len().div_ceil(32).max(1))?;
+                                out.push(vm.heap.alloc_str(s));
+                            }
                             None => out.push(Value::UNDEF),
                         }
                     }
@@ -16447,6 +16611,9 @@ fn perl_unpack_slice(
                 }
                 let psz = std::mem::size_of::<usize>();
                 if *pos + psz <= bytes.len() {
+                    let new_len = out.len().saturating_add(1);
+                    let vec_bytes = new_len.saturating_mul(std::mem::size_of::<Value>());
+                    vm.check_arr_and_heap_budget(new_len, vec_bytes)?;
                     let mut b = [0u8; std::mem::size_of::<usize>()];
                     b.copy_from_slice(&bytes[*pos..*pos + psz]);
                     *pos += psz;
@@ -16466,7 +16633,15 @@ fn perl_unpack_slice(
                             }
                         });
                         match s_opt {
-                            Some(s) => out.push(vm.heap.alloc_str(s)),
+                            Some(s) => {
+                                vm.check_str_budget(s.len())?;
+                                vm.check_arr_and_heap_budget(
+                                    new_len,
+                                    vec_bytes.saturating_add(s.len()).saturating_add(64),
+                                )?;
+                                vm.charge_mctx_steps(s.len().div_ceil(32).max(1))?;
+                                out.push(vm.heap.alloc_str(s));
+                            }
                             None => out.push(Value::UNDEF),
                         }
                     }

@@ -3412,3 +3412,180 @@ fn final_closure_v3_r4_subparser_depth_cow_metadata_and_dag_step_budgets_g60_to_
         assert_eq!(run.stdout, "OK\n");
     }
 }
+
+#[test]
+fn final_closure_v3_r5_pack_unpack_regex_bt_range_json_smartmatch_g63_to_g66() {
+    // G63 (P0): pack/unpack enforce heap/array/string budgets and --max-steps + cumulative empty-group cap.
+    for (label, code, expect_err) in [
+        (
+            "unpack_H_heap_bypass",
+            r#"my $s = "a" x 500000; my @a = unpack("(H1000000 X500000)100", $s); print scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "unpack_B_heap_bypass",
+            r#"my $s = "a" x 125000; my @a = unpack("(B1000000 X125000)100", $s); print scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "unpack_u_heap_bypass",
+            r#"my $s = ("M" . (" " x 60) . "\n") x 10000; my @a = unpack("(u X620000)100", $s); print scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "unpack_u_amp_bypass",
+            r#"my $s = "M\n" x 500000; my @a = unpack("u", $s); print scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "unpack_P_heap_bypass",
+            r#"my $buf = "a" x 500000; my $p = pack("P", $buf); my @a = unpack("(P500000 X8)100", $p); print scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "unpack_H0_void_5m",
+            r#"unpack("(H0)5000000", ""); print "OK\n";"#,
+            "Out of memory",
+        ),
+        (
+            "unpack_csum_void_5m",
+            r#"unpack("(%16x0)5000000", ""); print "OK\n";"#,
+            "Out of memory",
+        ),
+        (
+            "pack_nested_empty_groups",
+            r#"my $x = pack("(((((x0)100)100)100)100)100"); print length($x);"#,
+            "Out of memory",
+        ),
+        (
+            "unpack_empty_group_999b",
+            r#"my @a = unpack("()999999999999", ""); print scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "unpack_nested_empty_groups",
+            r#"my @a = unpack("(((((x0)100)100)100)100)100", ""); print scalar(@a);"#,
+            "Out of memory",
+        ),
+        (
+            "pack_memset_2gb_sandboxed",
+            r#"my $x = pack("(a1000000 X1000000)2000", "a"); print length($x);"#,
+            "Execution step limit exceeded",
+        ),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G63 {label} unexpectedly exited 0");
+        assert!(
+            run.stderr.contains(expect_err) || run.stderr.contains("Execution step limit exceeded") || run.stderr.contains("Out of memory"),
+            "G63 {label} unexpected stderr={}",
+            run.stderr
+        );
+    }
+    // G63 --max-steps=1000 checks on pack/unpack
+    for (label, code) in [
+        ("pack_steps_nested", r#"pack("(((((x0)100)100)100)100)100");"#),
+        ("unpack_steps_empty", r#"unpack("()999999999999", "");"#),
+        ("pack_steps_memset", r#"pack("(a1000000 X1000000)2000", "a");"#),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.budget.max_steps = 1000;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_ne!(run.exit_code, 0, "G63 {label} bypassed max_steps=1000");
+        assert!(
+            run.stderr.contains("Execution step limit exceeded"),
+            "G63 {label} stderr={}",
+            run.stderr
+        );
+    }
+
+    // G64 (P0): MiniProg undo-trail + bt_stack memory budget bounds RSS on capture-heavy & large lookahead matches.
+    {
+        let caps100 = "()".repeat(100);
+        let code = format!(r#"my $s = "a" x 30000; my $ok = ($s =~ /{caps100}(?=(.+))/); print "OK=$ok\n";"#);
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(&code),
+            b"",
+            Some(65536),
+        );
+        assert_eq!(run.exit_code, 0, "G64 100-cap lookahead should succeed compactly: stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OK=1\n");
+
+        // Backtracking stack exceeding max_bt_bytes terminates cleanly with OOM.
+        let big_bt = r#"my $s = "a" x 400000; my $ok = ($s =~ /(?=(.+))/); print "OK=$ok\n";"#;
+        let run_big = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(big_bt),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run_big.exit_code, 0, "G64 huge backtrack stack bypassed sandbox bt_limit");
+        assert!(
+            run_big.stderr.contains("Out of memory"),
+            "G64 huge backtrack stack stderr={}",
+            run_big.stderr
+        );
+    }
+
+    // G65 (P0): Op::BuildRangeList (string & BigInt) and Op::RepeatList enforce heap & step budgets.
+    for (label, code) in [
+        ("str_range_400k_aa_zz", r#"my $p = "a" x 400000; my @a = ("${p}aa" .. "${p}zz"); print scalar(@a);"#),
+        ("bigint_range_1m", r#"my @a = (1000000000000000 .. 1000000000999999); print scalar(@a);"#),
+        ("repeat_list_huge", r#"my @a = (1) x 5000000; print scalar(@a);"#),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G65 {label} bypassed sandbox heap/array budget");
+        assert!(
+            run.stderr.contains("Out of memory"),
+            "G65 {label} stderr={}",
+            run.stderr
+        );
+    }
+    {
+        let mut cfg = RunConfig::default().with_eval(r#"my $p = "a" x 10000; my @a = ("${p}aaa" .. "${p}zzz"); print scalar(@a);"#);
+        cfg.budget.max_steps = 1000;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_ne!(run.exit_code, 0, "G65 string range bypassed max_steps=1000");
+        assert!(run.stderr.contains("Execution step limit exceeded"), "stderr={}", run.stderr);
+    }
+
+    // G66 (P1): JSON::PP::decode_json and all eval_smartmatch_depth branches enforce heap & step budgets.
+    for (label, code) in [
+        ("json_500k_objs", r#"use JSON::PP; my $j = "[" . ("{}," x 500000) . "{}]"; my $x = decode_json($j); print scalar(@$x);"#),
+        ("json_150k_keys", r#"use JSON::PP; my @p = map { "\"k$_\":1" } (1..150000); my $j = "{" . join(",", @p) . "}"; my $x = decode_json($j); print scalar(keys %$x);"#),
+    ] {
+        let run = execute_captured_with_config(
+            RunConfig::sandboxed().with_eval(code),
+            b"",
+            Some(65536),
+        );
+        assert_ne!(run.exit_code, 0, "G66 {label} bypassed sandbox heap budget");
+        assert!(
+            run.stderr.contains("Out of memory") || run.stderr.contains("Execution step limit exceeded"),
+            "G66 {label} stderr={}",
+            run.stderr
+        );
+    }
+    for (label, code) in [
+        ("json_decode_steps", r#"use JSON::PP; my $j = "[" . join(",", 1..2000) . "]"; decode_json($j);"#),
+        ("sm_hash_hash_steps", r#"no warnings 'experimental::smartmatch'; my %h = map { ("k$_" => 1) } (1..2000); my %g = %h; print (%h ~~ %g ? 1 : 0);"#),
+        ("sm_arr_hash_steps", r#"no warnings 'experimental::smartmatch'; my @a = (1..2000); my %h = (z => 1); print (@a ~~ %h ? 1 : 0);"#),
+        ("sm_undef_arr_steps", r#"no warnings 'experimental::smartmatch'; my @a = (1..2000); print (undef ~~ @a ? 1 : 0);"#),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.budget.max_steps = 1000;
+        let run = execute_captured_with_config(cfg, b"", Some(65536));
+        assert_ne!(run.exit_code, 0, "G66 {label} bypassed max_steps=1000");
+        assert!(
+            run.stderr.contains("Execution step limit exceeded"),
+            "G66 {label} stderr={}",
+            run.stderr
+        );
+    }
+}

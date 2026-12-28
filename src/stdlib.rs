@@ -4572,7 +4572,8 @@ impl<'a> JsonParser<'a> {
     #[cold]
     #[inline(never)]
     fn parse_value(&mut self, vm: &mut Vm) -> VmResult<Value> {
-        let max_depth = vm.budget.max_depth;
+        vm.charge_mctx_steps(1)?;
+        let max_depth = vm.budget.max_depth.min(128);
         if self.depth >= max_depth {
             return Err("JSON nesting depth exceeded".to_owned());
         }
@@ -4582,22 +4583,33 @@ impl<'a> JsonParser<'a> {
         }
         match self.bytes[self.pos] {
             b'"' => {
-                let s = self.parse_string()?;
+                let s = self.parse_string(vm)?;
+                vm.check_str_budget(s.len())?;
+                vm.check_heap_budget_add(s.len().saturating_add(64))?;
                 Ok(vm.heap.alloc_str(s))
             }
             b'{' => {
                 self.depth += 1;
                 self.pos += 1;
                 let mut map = HashMap::new();
+                let mut map_bytes = 64usize;
                 self.skip_ws();
                 if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
                     self.pos += 1;
                 } else {
                     loop {
                         self.skip_ws();
-                        let k = self.parse_string()?;
+                        let k = match self.parse_string(vm) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                for (_, v) in map { vm.heap.release(v); }
+                                self.depth -= 1;
+                                return Err(e);
+                            }
+                        };
                         self.skip_ws();
                         if self.pos >= self.bytes.len() || self.bytes[self.pos] != b':' {
+                            for (_, v) in map { vm.heap.release(v); }
                             self.depth -= 1;
                             return Err("expected ':' in JSON object".to_owned());
                         }
@@ -4605,11 +4617,22 @@ impl<'a> JsonParser<'a> {
                         let v = match self.parse_value(vm) {
                             Ok(v) => v,
                             Err(e) => {
+                                for (_, mv) in map { vm.heap.release(mv); }
                                 self.depth -= 1;
                                 return Err(e);
                             }
                         };
-                        map.insert(k, v);
+                        let entry_bytes = k.len().saturating_add(128);
+                        map_bytes = map_bytes.saturating_add(entry_bytes);
+                        if let Err(e) = vm.check_arr_and_heap_budget(map.len() + 1, map_bytes) {
+                            vm.heap.release(v);
+                            for (_, mv) in map { vm.heap.release(mv); }
+                            self.depth -= 1;
+                            return Err(e);
+                        }
+                        if let Some(old) = map.insert(k, v) {
+                            vm.heap.release(old);
+                        }
                         self.skip_ws();
                         if self.pos < self.bytes.len() && self.bytes[self.pos] == b',' {
                             self.pos += 1;
@@ -4617,12 +4640,17 @@ impl<'a> JsonParser<'a> {
                             self.pos += 1;
                             break;
                         } else {
+                            for (_, mv) in map { vm.heap.release(mv); }
                             self.depth -= 1;
                             return Err("expected ',' or '}' in JSON object".to_owned());
                         }
                     }
                 }
                 self.depth -= 1;
+                if let Err(e) = vm.check_heap_budget_add(map_bytes.saturating_mul(2).saturating_add(128)) {
+                    for (_, mv) in map { vm.heap.release(mv); }
+                    return Err(e);
+                }
                 let hid = vm.heap.alloc_hash_from(PerlHash::from_fx_map(map));
                 let r = vm.heap.alloc_ref(hid);
                 vm.heap.release_id(hid);
@@ -4640,11 +4668,21 @@ impl<'a> JsonParser<'a> {
                         let v = match self.parse_value(vm) {
                             Ok(v) => v,
                             Err(e) => {
+                                for av in arr { vm.heap.release(av); }
                                 self.depth -= 1;
                                 return Err(e);
                             }
                         };
-                        vm.check_arr_budget(arr.len() + 1)?;
+                        let new_len = arr.len() + 1;
+                        if let Err(e) = vm.check_arr_and_heap_budget(
+                            new_len,
+                            new_len.saturating_mul(std::mem::size_of::<Value>()).saturating_add(64),
+                        ) {
+                            vm.heap.release(v);
+                            for av in arr { vm.heap.release(av); }
+                            self.depth -= 1;
+                            return Err(e);
+                        }
                         arr.push(v);
                         self.skip_ws();
                         if self.pos < self.bytes.len() && self.bytes[self.pos] == b',' {
@@ -4653,12 +4691,19 @@ impl<'a> JsonParser<'a> {
                             self.pos += 1;
                             break;
                         } else {
+                            for av in arr { vm.heap.release(av); }
                             self.depth -= 1;
                             return Err("expected ',' or ']' in JSON array".to_owned());
                         }
                     }
                 }
                 self.depth -= 1;
+                if let Err(e) = vm.check_heap_budget_add(
+                    arr.len().saturating_mul(std::mem::size_of::<Value>()).saturating_add(128),
+                ) {
+                    for av in arr { vm.heap.release(av); }
+                    return Err(e);
+                }
                 let aid = vm.heap.alloc(HeapObj::Array(arr));
                 let r = vm.heap.alloc_ref(aid);
                 vm.heap.release_id(aid);
@@ -4688,6 +4733,11 @@ impl<'a> JsonParser<'a> {
                     .map_err(|_| "invalid JSON number".to_owned())?;
                 if !ns.contains('.') && !ns.contains('e') && !ns.contains('E') {
                     if let Ok(i) = ns.parse::<i64>() {
+                        const I48_MIN: i64 = -(1i64 << 47);
+                        const I48_MAX: i64 = (1i64 << 47) - 1;
+                        if !(I48_MIN..=I48_MAX).contains(&i) {
+                            vm.check_heap_budget_add(64)?;
+                        }
                         return Ok(Value::from_i64(i, &mut vm.heap));
                     }
                 }
@@ -4697,17 +4747,22 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_string(&mut self) -> VmResult<String> {
+    fn parse_string(&mut self, vm: &mut Vm) -> VmResult<String> {
         if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'"' {
             return Err("expected '\"' in JSON".to_owned());
         }
         self.pos += 1;
+        let max_str = vm.effective_str_budget();
         let mut out = String::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             self.pos += 1;
             if b == b'"' {
+                vm.charge_mctx_steps(out.len() / 64)?;
                 return Ok(out);
+            }
+            if out.len() >= max_str {
+                return Err("Out of memory during string extend\n".to_owned());
             }
             if b == b'\\' && self.pos < self.bytes.len() {
                 let e = self.bytes[self.pos];

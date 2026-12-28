@@ -194,6 +194,10 @@ pub struct PosTable {
     pub lazy_regex_bytes_added: usize,
     /// Cumulative Tier-3 backtracking / retry regex steps pending propagation to `Vm::steps_executed`.
     pub regex_steps_added: u64,
+    /// Per-VM backtracking memory budget forwarded to `MatchContext` in hot regex paths.
+    pub max_bt_bytes: usize,
+    /// Pending regex backtracking OOM error from hot paths to be propagated to `Vm`.
+    pub regex_oom_error: Option<String>,
 }
 
 impl Default for PosTable {
@@ -209,6 +213,8 @@ impl Default for PosTable {
             locale_is_utf8: false,
             lazy_regex_bytes_added: 0,
             regex_steps_added: 0,
+            max_bt_bytes: 0,
+            regex_oom_error: None,
         }
     }
 }
@@ -3599,6 +3605,9 @@ impl Vm {
 
     #[inline]
     fn drain_pos_table_regex_steps(&mut self) -> VmResult<()> {
+        if let Some(err) = self.pos_map.regex_oom_error.take() {
+            return Err(err);
+        }
         let add = self.pos_map.regex_steps_added;
         if add != 0 {
             self.pos_map.regex_steps_added = 0;
@@ -16729,7 +16738,7 @@ impl Vm {
                     if self.pos_map.lazy_regex_bytes_added != 0 {
                         self.sync_lazy_regex_budget()?;
                     }
-                    if self.pos_map.regex_steps_added != 0 {
+                    if self.pos_map.regex_steps_added != 0 || self.pos_map.regex_oom_error.is_some() {
                         self.drain_pos_table_regex_steps()?;
                     }
                     if let Some(info) = info_opt {
@@ -17505,10 +17514,25 @@ impl Vm {
     }
 
     #[inline]
+    pub fn regex_bt_budget(&self) -> usize {
+        if self.heap.max_heap_bytes != 0 {
+            let used = self
+                .heap
+                .estimated_heap_bytes()
+                .saturating_add(self.extra_vm_bytes());
+            let rem = self.heap.max_heap_bytes.saturating_sub(used);
+            (rem / 2).max(256 * 1024).min(self.heap.max_heap_bytes / 2)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
     pub fn make_match_context(&self) -> crate::regex_engine::MatchContext {
         crate::regex_engine::MatchContext::new()
             .with_utf8(self.default_match_is_utf8)
             .with_locale_utf8(self.is_posix_locale_utf8())
+            .with_max_bt_bytes(self.regex_bt_budget())
     }
 
     #[inline]
@@ -17516,6 +17540,7 @@ impl Vm {
         self.default_match_is_utf8 = default_utf8;
         self.pos_map.default_match_is_utf8 = default_utf8;
         self.pos_map.locale_is_utf8 = self.is_posix_locale_utf8();
+        self.pos_map.max_bt_bytes = self.regex_bt_budget();
     }
 
     #[cold]
@@ -18127,6 +18152,9 @@ impl Vm {
                         self.pos_map.remove(&k);
                     }
                 }
+                if let Some(err) = mctx.oom_error.take() {
+                    return Err(err);
+                }
                 if mctx.fallback_bytes_added != 0 {
                     self.sync_lazy_regex_budget()?;
                 }
@@ -18153,6 +18181,9 @@ impl Vm {
             } else {
                 rx.find_all_with_ctx(text, &mut mctx)
             };
+            if let Some(err) = mctx.oom_error.take() {
+                return Err(err);
+            }
             if mctx.fallback_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
@@ -18232,6 +18263,9 @@ impl Vm {
             };
             let steps_delta = mctx.budget.steps_used.saturating_sub(steps_before);
             self.pos_map.g_budget = mctx.budget;
+            if let Some(err) = mctx.oom_error.take() {
+                return Err(err);
+            }
             if mctx.fallback_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
@@ -26082,7 +26116,7 @@ impl Vm {
             if self.pos_map.lazy_regex_bytes_added != 0 {
                 self.sync_lazy_regex_budget()?;
             }
-            if self.pos_map.regex_steps_added != 0 {
+            if self.pos_map.regex_steps_added != 0 || self.pos_map.regex_oom_error.is_some() {
                 self.drain_pos_table_regex_steps()?;
             }
             if matched {
@@ -30251,6 +30285,9 @@ impl Vm {
         let mut mctx = self.make_match_context();
         let hit = rx.find_from_with_ctx(&s, 0, &mut mctx).is_some();
         self.sync_pos_match_flags(true);
+        if let Some(err) = mctx.oom_error.take() {
+            return Err(err);
+        }
         if mctx.fallback_bytes_added != 0 {
             self.sync_lazy_regex_budget()?;
         }
@@ -30326,6 +30363,10 @@ impl Vm {
                         let elems = self.smartmatch_array_elems(lhs_id.unwrap())?;
                         let mut all_ok = true;
                         for &e in &elems {
+                            if let Err(err) = self.charge_mctx_steps(1) {
+                                for x in elems { self.heap.release(x); }
+                                return Err(err);
+                            }
                             self.heap.retain(e);
                             let r = self.call_value(pat, vec![e], Context::Scalar);
                             match r {
@@ -30350,6 +30391,10 @@ impl Vm {
                         let keys = self.smartmatch_hash_keys(lhs_id.unwrap())?;
                         let mut all_ok = true;
                         for &kv in &keys {
+                            if let Err(err) = self.charge_mctx_steps(1) {
+                                for x in keys { self.heap.release(x); }
+                                return Err(err);
+                            }
                             self.heap.retain(kv);
                             match self.call_value(pat, vec![kv], Context::Scalar) {
                                 Ok(r) => {
@@ -30383,6 +30428,11 @@ impl Vm {
                         let mut eq = lhs_keys.len() == rhs_keys.len();
                         if eq {
                             for &k in &lhs_keys {
+                                if let Err(err) = self.charge_mctx_steps(1) {
+                                    for x in lhs_keys { self.heap.release(x); }
+                                    for x in rhs_keys { self.heap.release(x); }
+                                    return Err(err);
+                                }
                                 match self.smartmatch_hash_exists(tid, k) {
                                     Ok(true) => {}
                                     Ok(false) => {
@@ -30405,6 +30455,10 @@ impl Vm {
                         let elems = self.smartmatch_array_elems(lhs_id.unwrap())?;
                         let mut matched = false;
                         for &e in &elems {
+                            if let Err(err) = self.charge_mctx_steps(1) {
+                                for x in elems { self.heap.release(x); }
+                                return Err(err);
+                            }
                             match self.smartmatch_hash_exists(tid, e) {
                                 Ok(true) => {
                                     matched = true;
@@ -30424,6 +30478,10 @@ impl Vm {
                         let keys = self.smartmatch_hash_keys(tid)?;
                         let mut matched = false;
                         for &kv in &keys {
+                            if let Err(err) = self.charge_mctx_steps(1) {
+                                for x in keys { self.heap.release(x); }
+                                return Err(err);
+                            }
                             match self.smartmatch_regex(&rx, topic, kv) {
                                 Ok(true) => {
                                     matched = true;
@@ -30546,7 +30604,17 @@ impl Vm {
                         return Ok(matched);
                     }
                     if topic.is_undef() {
-                        let matched = rhs_elems.iter().any(|e| e.is_undef());
+                        let mut matched = false;
+                        for &e in &rhs_elems {
+                            if let Err(err) = self.charge_mctx_steps(1) {
+                                for x in rhs_elems { self.heap.release(x); }
+                                return Err(err);
+                            }
+                            if e.is_undef() {
+                                matched = true;
+                                break;
+                            }
+                        }
                         for x in rhs_elems { self.heap.release(x); }
                         return Ok(matched);
                     }
@@ -30603,6 +30671,10 @@ impl Vm {
                         let keys = self.smartmatch_hash_keys(lhs_id.unwrap())?;
                         let mut matched = false;
                         for &kv in &keys {
+                            if let Err(err) = self.charge_mctx_steps(1) {
+                                for x in keys { self.heap.release(x); }
+                                return Err(err);
+                            }
                             match self.smartmatch_regex(&rx, pat, kv) {
                                 Ok(true) => {
                                     matched = true;
@@ -30622,6 +30694,10 @@ impl Vm {
                         let elems = self.smartmatch_array_elems(lhs_id.unwrap())?;
                         let mut matched = false;
                         for &e in &elems {
+                            if let Err(err) = self.charge_mctx_steps(1) {
+                                for x in elems { self.heap.release(x); }
+                                return Err(err);
+                            }
                             match self.smartmatch_regex(&rx, pat, e) {
                                 Ok(true) => {
                                     matched = true;
@@ -36653,7 +36729,25 @@ impl Vm {
                     .len()
                     .checked_add(count_usize)
                     .ok_or_else(|| "Out of memory during array extend\n".to_owned())?;
-                self.check_arr_budget(total_buf)?;
+                const I48_MIN: i64 = -(1i64 << 47);
+                const I48_MAX: i64 = (1i64 << 47) - 1;
+                let bigint_count: usize = if ia >= I48_MIN && ib <= I48_MAX {
+                    0
+                } else {
+                    let lo = ia.max(I48_MIN);
+                    let hi = ib.min(I48_MAX);
+                    let inline_cnt = if lo <= hi {
+                        ((hi as i128) - (lo as i128) + 1) as usize
+                    } else {
+                        0
+                    };
+                    count_usize.saturating_sub(inline_cnt)
+                };
+                let extra_bytes = total_buf
+                    .saturating_mul(std::mem::size_of::<Value>())
+                    .saturating_add(bigint_count.saturating_mul(64));
+                self.check_arr_and_heap_budget(total_buf, extra_bytes)?;
+                self.charge_mctx_steps(count_usize)?;
                 self.list_buf
                     .try_reserve(count_usize)
                     .map_err(|_| "Out of memory during array extend\n".to_owned())?;
@@ -36684,6 +36778,8 @@ impl Vm {
             return Ok(());
         }
         if !sa.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            self.check_str_budget(sa.len())?;
+            self.check_heap_budget_add(sa.len().saturating_add(64))?;
             let sv = self.heap.alloc_str(sa);
             self.list_buf.push(sv);
             return Ok(());
@@ -36691,14 +36787,24 @@ impl Vm {
         let mut cur = sa;
         let mut guard = 0usize;
         let max_str_range = self.budget.max_arr_len.min(100_000);
-        while cur.chars().count() <= sb_chars && guard < max_str_range {
+        while cur.len() <= sb_chars && guard < max_str_range {
+            self.charge_mctx_steps(1 + cur.len() / 64)?;
+            let new_len = self.list_buf.len().saturating_add(1);
+            self.check_str_budget(cur.len())?;
+            self.check_arr_and_heap_budget(
+                new_len,
+                new_len
+                    .saturating_mul(std::mem::size_of::<Value>())
+                    .saturating_add(cur.len())
+                    .saturating_add(64),
+            )?;
             let sv = self.heap.alloc_str(cur.clone());
             self.list_buf.push(sv);
             if cur == sb {
                 break;
             }
             match perl_str_inc(&cur) {
-                Some(next) if next.chars().count() <= sb_chars => cur = next,
+                Some(next) if next.len() <= sb_chars => cur = next,
                 _ => break,
             }
             guard += 1;
@@ -36739,7 +36845,38 @@ impl Vm {
         }
         if ctx == Context::List {
             if n > 0 && !items.is_empty() {
-                self.list_buf.reserve(items.len() * n);
+                let total_items = match items.len().checked_mul(n) {
+                    Some(t) => t,
+                    None => {
+                        for it in items {
+                            self.heap.release(it);
+                        }
+                        return Err("Out of memory during list repeat\n".to_owned());
+                    }
+                };
+                let wrap_extra = if dst == Reg::MAX && n > 1 {
+                    items.len().saturating_mul(128)
+                } else {
+                    0
+                };
+                let extra_bytes = total_items
+                    .saturating_mul(std::mem::size_of::<Value>())
+                    .saturating_add(wrap_extra);
+                if let Err(err) = self
+                    .check_arr_and_heap_budget(total_items, extra_bytes)
+                    .and_then(|()| self.charge_mctx_steps(total_items))
+                {
+                    for it in items {
+                        self.heap.release(it);
+                    }
+                    return Err(err);
+                }
+                if let Err(_) = self.list_buf.try_reserve(total_items) {
+                    for it in items {
+                        self.heap.release(it);
+                    }
+                    return Err("Out of memory during list repeat\n".to_owned());
+                }
                 if dst == Reg::MAX && n > 1 {
                     let mut wrapped = Vec::with_capacity(items.len());
                     for &it in &items {
@@ -36762,14 +36899,6 @@ impl Vm {
                             wrapped.push(Value::from_heap(eid));
                         }
                     }
-                    let total_items = wrapped
-                        .len()
-                        .checked_mul(n)
-                        .ok_or_else(|| "Out of memory during list repeat\n".to_owned())?;
-                    self.check_arr_budget(total_items)?;
-                    self.list_buf
-                        .try_reserve(total_items)
-                        .map_err(|_| "Out of memory during list repeat\n".to_owned())?;
                     for _ in 0..n {
                         for &w in &wrapped {
                             self.heap.retain(w);
@@ -36780,14 +36909,6 @@ impl Vm {
                         self.heap.release(w);
                     }
                 } else {
-                    let total_items = items
-                        .len()
-                        .checked_mul(n)
-                        .ok_or_else(|| "Out of memory during list repeat\n".to_owned())?;
-                    self.check_arr_budget(total_items)?;
-                    self.list_buf
-                        .try_reserve(total_items)
-                        .map_err(|_| "Out of memory during list repeat\n".to_owned())?;
                     for _ in 0..n {
                         for &it in &items {
                             self.heap.retain(it);
@@ -36814,6 +36935,8 @@ impl Vm {
                 .checked_mul(n)
                 .ok_or_else(|| "Out of memory during string repeat\n".to_owned())?;
             self.check_str_budget(total)?;
+            self.check_heap_budget_add(total.saturating_add(64))?;
+            self.charge_mctx_steps(total.div_ceil(64).max(1))?;
             let mut out = String::new();
             out.try_reserve(total)
                 .map_err(|_| "Out of memory during string repeat\n".to_owned())?;
@@ -41968,15 +42091,34 @@ impl Vm {
                 }
                 if is_global_list {
                     if !mm.captures.is_empty() {
+                        let new_cnt = list_items.len().saturating_add(mm.captures.len());
+                        hook.vm.check_arr_and_heap_budget(
+                            new_cnt,
+                            new_cnt.saturating_mul(std::mem::size_of::<Value>()),
+                        )?;
                         for c in &mm.captures {
                             let v = match c {
-                                Some((s, e)) => hook.vm.heap.alloc_str_val(&text[*s..*e]),
+                                Some((s, e)) => {
+                                    let sl = &text[*s..*e];
+                                    if sl.len() > 6 {
+                                        hook.vm.check_heap_budget_add(sl.len())?;
+                                    }
+                                    hook.vm.heap.alloc_str_val(sl)
+                                }
                                 None => Value::UNDEF,
                             };
                             list_items.push(v);
                         }
                     } else {
-                        list_items.push(hook.vm.heap.alloc_str_val(&text[mm.full_span.0..mm.full_span.1]));
+                        let new_cnt = list_items.len().saturating_add(1);
+                        let sl = &text[mm.full_span.0..mm.full_span.1];
+                        hook.vm.check_arr_and_heap_budget(
+                            new_cnt,
+                            new_cnt
+                                .saturating_mul(std::mem::size_of::<Value>())
+                                .saturating_add(sl.len()),
+                        )?;
+                        list_items.push(hook.vm.heap.alloc_str_val(sl));
                     }
                 }
                 last_match_res = Some(crate::regex_engine::MatchResult {
