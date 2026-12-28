@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T13:51:22.875Z",
-  "seq": 801,
-  "clearances": [],
+  "updatedAt": "2026-12-28T13:52:34.999Z",
+  "seq": 802,
+  "clearances": [
+    {
+      "id": "clr-47a8a2f31290",
+      "flightId": "g147-edge-fixes",
+      "flightName": "g147-edge-fixes",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-28T13:52:34.999Z",
+      "initialAcquiredAtMs": 1798465954999,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-28T13:57:34.999Z",
+      "expiresAtMs": 1798466254999,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
