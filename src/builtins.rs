@@ -707,36 +707,15 @@ fn store_fh_arg_at(vm: &mut Vm, fh_arg: Value, io_id: GcId, arg_idx: usize) -> V
 }
 
 fn split_pkg_sym_checked(vm: &mut Vm, name: &str) -> VmResult<(SymId, SymId)> {
-    if let Some(pos) = name.rfind("::") {
-        let p = &name[..pos];
-        let s = &name[pos + 2..];
-        let psym = if p.is_empty() {
-            SymId::MAIN
-        } else {
-            vm.intern_checked(p)?
-        };
-        Ok((psym, vm.intern_checked(s)?))
-    } else {
-        let cur_pkg = vm.current_package();
-        Ok((cur_pkg, vm.intern_checked(name)?))
-    }
+    let cur_pkg = vm.current_package();
+    vm.split_symref_name(name, cur_pkg)
 }
 
 #[cold]
 #[inline(never)]
 fn split_pkg_sym(vm: &mut Vm, name: &str) -> (SymId, SymId) {
-    if let Some(pos) = name.rfind("::") {
-        let p = &name[..pos];
-        let s = &name[pos + 2..];
-        let psym = if p.is_empty() {
-            SymId::MAIN
-        } else {
-            vm.interner.intern(p)
-        };
-        (psym, vm.interner.intern(s))
-    } else {
-        (vm.current_package(), vm.interner.intern(name))
-    }
+    let cur_pkg = vm.current_package();
+    vm.split_symref_name_unchecked(name, cur_pkg)
 }
 
 #[inline(never)]
@@ -834,7 +813,7 @@ fn store_lvalue_arg_maybe_tied(vm: &mut Vm, dst: Value, val: Value) -> VmResult<
             return vm.write_cell_maybe_tied(target, val);
         }
     }
-    Ok(())
+    Err(vm.err_at("Modification of a read-only value attempted"))
 }
 
 #[inline(never)]

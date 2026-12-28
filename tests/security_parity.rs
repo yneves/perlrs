@@ -9562,3 +9562,159 @@ print "ok=$ok taint=${^TAINT}\n";
     assert_eq!(tres.exit_code, 0, "stderr={}", tres.stderr);
     assert_eq!(tres.stdout.trim(), "ok=0 taint=1", "stderr={}", tres.stderr);
 }
+
+#[test]
+fn final_closure_v10_r3_g22_to_g24_ctrl_symref_readonly_caret_vars_and_re_unimport() {
+    let script = r#"
+use strict;
+use warnings;
+use Hash::Util qw(lock_hash unlock_hash);
+require re;
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    $got  = '<undef>' unless defined $got;
+    $want = '<undef>' unless defined $want;
+    if ("$got" ne "$want") {
+        warn "FAIL $name: got=[$got] want=[$want]\n";
+        $fail++;
+    }
+}
+
+# G22 (1): package-qualified control-byte symrefs on readonly match vars
+{
+    "hello world" =~ /(hello) (world)/p;
+    no strict 'refs';
+    eval { ${"main::\x0e"} = "PWN" };
+    ok_eq("g22_main_caret_n_died", $@ ? 1 : 0, 1);
+    eval { ${"::\x0e"} = "PWN" };
+    ok_eq("g22_colon_caret_n_died", $@ ? 1 : 0, 1);
+    eval { ${"main'\x0e"} = "PWN" };
+    ok_eq("g22_tick_caret_n_died", $@ ? 1 : 0, 1);
+    eval { ${"main::\x0dATCH"} = "PWN" };
+    ok_eq("g22_main_caret_match_died", $@ ? 1 : 0, 1);
+    eval { ${"main::\x10REMATCH"} = "PWN" };
+    ok_eq("g22_main_caret_prematch_died", $@ ? 1 : 0, 1);
+    eval { ${"main::\x10OSTMATCH"} = "PWN" };
+    ok_eq("g22_main_caret_postmatch_died", $@ ? 1 : 0, 1);
+}
+
+# G22 (2): control-byte hash symrefs (%{"\x08"}, %{"main::\x08"}) respect lock_hash(%^H)
+{
+    local $^H{k_v10r3} = 1;
+    lock_hash(%^H);
+    no strict 'refs';
+    ok_eq("g22_ctrl_hash_read_unqual", ${"\x08"}{k_v10r3}, 1);
+    ok_eq("g22_ctrl_hash_read_main", ${"main::\x08"}{k_v10r3}, 1);
+    eval { ${"\x08"}{bad_v10r3} = 1 };
+    ok_eq("g22_ctrl_hash_write_unqual_died", $@ ? 1 : 0, 1);
+    eval { ${"main::\x08"}{bad_v10r3} = 1 };
+    ok_eq("g22_ctrl_hash_write_main_died", $@ ? 1 : 0, 1);
+    eval { %{"\x08"} = () };
+    ok_eq("g22_ctrl_hash_assign_died", $@ ? 1 : 0, 1);
+    unlock_hash(%^H);
+}
+
+# G23 (1): ${^GLOBAL_PHASE}, $^S, ${^UNICODE}, ${^UTF8LOCALE}, ${^SAFE_LOCALES}, ${^LAST_FH}, $^V are read-only
+{
+    package V10R3GP;
+    sub TIESCALAR { bless {}, shift }
+    sub FETCH { "DESTRUCT" }
+    sub STORE { }
+    package main;
+
+    eval { ${^GLOBAL_PHASE} = "DESTRUCT" };
+    ok_eq("g23_gp_write_died", $@ ? 1 : 0, 1);
+    ok_eq("g23_gp_intact", ${^GLOBAL_PHASE}, "RUN");
+    {
+        no strict 'refs';
+        eval { local ${"\x07LOBAL_PHASE"} = "DESTRUCT" };
+        ok_eq("g23_local_symref_gp_died", $@ ? 1 : 0, 1);
+        eval { local ${"main::\x07LOBAL_PHASE"} = "DESTRUCT" };
+        ok_eq("g23_local_symref_main_gp_died", $@ ? 1 : 0, 1);
+    }
+    eval { tie ${^GLOBAL_PHASE}, "V10R3GP" };
+    ok_eq("g23_gp_tie_died", $@ ? 1 : 0, 1);
+    ok_eq("g23_gp_after_tie", ${^GLOBAL_PHASE}, "RUN");
+
+    eval { $^S = 99 };
+    ok_eq("g23_caret_s_died", $@ ? 1 : 0, 1);
+    eval { ${^UNICODE} = 99 };
+    ok_eq("g23_caret_unicode_died", $@ ? 1 : 0, 1);
+    eval { ${^UTF8LOCALE} = 99 };
+    ok_eq("g23_caret_utf8locale_died", $@ ? 1 : 0, 1);
+    eval { ${^SAFE_LOCALES} = 99 };
+    ok_eq("g23_caret_safelocales_died", $@ ? 1 : 0, 1);
+    eval { ${^LAST_FH} = 99 };
+    ok_eq("g23_caret_last_fh_died", $@ ? 1 : 0, 1);
+    eval { $^V = "v9.9.9" };
+    ok_eq("g23_caret_v_died", $@ ? 1 : 0, 1);
+}
+
+# G24: re->unimport('debug') / re->unimport('strict') respect SvREADONLY($^H, 1) and tied $^H
+{
+    re->import("debug");
+    re->import("strict");
+    Internals::SvREADONLY($^H, 1);
+    eval { re->unimport("debug") };
+    ok_eq("g24_re_unimport_debug_ro_died", $@ ? 1 : 0, 1);
+    ok_eq("g24_re_debug_still_set", $^H{"re/debug"}, 1);
+    eval { re->unimport("strict") };
+    ok_eq("g24_re_unimport_strict_ro_died", $@ ? 1 : 0, 1);
+    ok_eq("g24_re_strict_still_set", $^H{"re/strict"}, 1);
+    Internals::SvREADONLY($^H, 0);
+
+    package V10R3RoH;
+    sub TIESCALAR { my $v = $_[1]; bless \$v, $_[0] }
+    sub FETCH     { ${$_[0]} }
+    sub STORE     { die "RO_UNIMP_H\n" }
+    package main;
+    tie $^H, "V10R3RoH", $^H;
+    eval { re->unimport("debug") };
+    ok_eq("g24_re_unimport_debug_tied_died", $@ =~ /RO_UNIMP_H/ ? 1 : 0, 1);
+    eval { re->unimport("strict") };
+    ok_eq("g24_re_unimport_strict_tied_died", $@ =~ /RO_UNIMP_H/ ? 1 : 0, 1);
+    untie $^H;
+    ok_eq("g24_re_debug_intact_after_tied", $^H{"re/debug"}, 1);
+    ok_eq("g24_re_strict_intact_after_tied", $^H{"re/strict"}, 1);
+    re->unimport("debug");
+    re->unimport("strict");
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "V10_R3_CORE_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "V10_R3_CORE_OK", "stderr={}", res.stderr);
+
+    // G22 + G23 under -T: package-qualified control-byte symrefs & tie/read/sysread/ref/for on ${^TAINT}
+    let t_script = r#"
+package FakeT;
+sub TIESCALAR { bless {}, shift }
+sub FETCH { 0 }
+sub STORE { }
+package main;
+no strict 'refs';
+my $e1 = eval { ${"main::\x14AINT"} = 0; 1 } ? 1 : 0;
+my $e2 = eval { ${"::\x14AINT"} = 0; 1 } ? 1 : 0;
+my $e3 = eval { ${"main'\x14AINT"} = 0; 1 } ? 1 : 0;
+my $r_main = ${"main::\x14AINT"};
+my $t1 = eval { tie ${^TAINT}, "FakeT"; 1 } ? 1 : 0;
+my $buf = "hello";
+open my $fh, '<', \$buf or die $!;
+my $t2 = eval { read($fh, ${^TAINT}, 5); 1 } ? 1 : 0;
+my $t3 = eval { sysread($fh, ${^TAINT}, 5); 1 } ? 1 : 0;
+my $t4 = eval { my $r = \${^TAINT}; $$r = 0; 1 } ? 1 : 0;
+my $t5 = eval { for (${^TAINT}) { $_ = 0 } 1 } ? 1 : 0;
+use Symbol qw(qualify_to_ref);
+my $t6 = eval { my $r = *{"main::\x14AINT"}{SCALAR}; $$r = 0; 1 } ? 1 : 0;
+my $t7 = eval { my $g = qualify_to_ref("main::\x07LOBAL_PHASE"); ${*$g{SCALAR}} = "DESTRUCT"; 1 } ? 1 : 0;
+print "T=$e1$e2$e3:$r_main:$t1$t2$t3$t4$t5$t6$t7:${^TAINT}:${^GLOBAL_PHASE}\n";
+"#;
+    let mut tcfg = RunConfig::default().with_eval(t_script);
+    tcfg.taint_mode = 1;
+    let tres = execute_captured_with_config(tcfg, b"", Some(4096));
+    assert_eq!(tres.exit_code, 0, "stderr={}", tres.stderr);
+    assert_eq!(tres.stdout.trim(), "T=000:1:0000000:1:RUN", "stderr={}", tres.stderr);
+}

@@ -6920,28 +6920,23 @@ fn sym_qualify_to_ref(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
         }
     }
     let name = first.to_perl_string(&vm.heap, &vm.interner).into_owned();
-    let (pkg_name, sym_name) = if let Some(idx) = name.rfind("::") {
-        let p = &name[..idx];
-        let s = &name[idx + 2..];
-        (if p.is_empty() { "main".to_owned() } else { p.to_owned() }, s.to_owned())
+    let default_pkg = if let Some(pkg_v) = args.get(1) {
+        let pkg_s = pkg_v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if pkg_s.is_empty() || pkg_s == "main" {
+            SymId::MAIN
+        } else {
+            vm.intern_checked(&pkg_s)?
+        }
     } else {
-        let pkg = args
-            .get(1)
-            .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-            .unwrap_or_else(|| {
-                let sym_pkg = vm.interner.intern("Symbol");
-                let cur_pkg = vm.current_package();
-                let target = if cur_pkg == sym_pkg {
-                    vm.caller_package()
-                } else {
-                    cur_pkg
-                };
-                vm.interner.resolve(target).to_owned()
-            });
-        (pkg, name)
+        let sym_pkg = vm.interner.intern("Symbol");
+        let cur_pkg = vm.current_package();
+        if cur_pkg == sym_pkg {
+            vm.caller_package()
+        } else {
+            cur_pkg
+        }
     };
-    let pkg_sym = vm.interner.intern(&pkg_name);
-    let sym = vm.interner.intern(&sym_name);
+    let (pkg_sym, sym) = vm.split_symref_name(&name, default_pkg)?;
     vm.check_stash_new_glob_allowed(pkg_sym, sym)?;
     let gid = vm.get_or_create_glob(pkg_sym, sym);
     Ok(vm.heap.alloc_ref(gid))
@@ -18761,9 +18756,14 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
             let s = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
             match s.as_str() {
                 "debug" | "Debug" | "debugcolor" | "Debugcolor" | "DEBUG" | "DEBUGCOLOR" => {
+                    if vm.is_readonly(h_cid) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
                     hint_ops.push(("re/debug", None));
                     hint_ops.push(("re/debug_mode", None));
                     new_re_debug = Some(false);
+                    h_bits |= 0x0002_0000;
+                    h_changed = true;
                 }
                 "eval" => {
                     if vm.is_readonly(h_cid) {
@@ -18780,7 +18780,12 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                     h_changed = true;
                 }
                 "strict" => {
+                    if vm.is_readonly(h_cid) {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
                     hint_ops.push(("re/strict", None));
+                    h_bits |= 0x0002_0000;
+                    h_changed = true;
                 }
                 f if f.starts_with('/') => {
                     if vm.is_readonly(h_cid) {

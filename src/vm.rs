@@ -5560,6 +5560,9 @@ impl Vm {
         let gid = self.get_or_create_glob(pkg, name);
         if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
             if let Some(cid) = g.scalar {
+                if self.is_readonly_match_scalar_name(pkg, name) && !self.is_readonly(cid) {
+                    self.set_readonly(cid, true);
+                }
                 return cid;
             }
         }
@@ -5595,6 +5598,9 @@ impl Vm {
         let cid = self.heap.alloc_cell(init_val);
         if init_val.is_heap() {
             self.heap.release(init_val);
+        }
+        if self.is_readonly_match_scalar_name(pkg, name) {
+            self.set_readonly(cid, true);
         }
         if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
             g.scalar = Some(cid);
@@ -5993,6 +5999,9 @@ impl Vm {
             }
         } else {
             let cell_id = self.heap.alloc_cell(val);
+            if self.is_readonly_match_scalar_name(pkg, name) {
+                self.set_readonly(cell_id, true);
+            }
             if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
                 g.scalar = Some(cell_id);
             }
@@ -7772,8 +7781,22 @@ impl Vm {
             return true;
         }
         let s = self.interner.resolve(name);
-        matches!(s, "^TAINT" | "^N" | "^MATCH" | "^PREMATCH" | "^POSTMATCH")
-            || (!s.is_empty() && s != "0" && s.bytes().all(|b| b.is_ascii_digit()))
+        matches!(
+            s,
+            "^TAINT"
+                | "^N"
+                | "^MATCH"
+                | "^PREMATCH"
+                | "^POSTMATCH"
+                | "^GLOBAL_PHASE"
+                | "^S"
+                | "^UNICODE"
+                | "^UTF8LOCALE"
+                | "^SAFE_LOCALES"
+                | "^LAST_FH"
+                | "^V"
+                | "^ENCODING"
+        ) || (!s.is_empty() && s != "0" && s.bytes().all(|b| b.is_ascii_digit()))
     }
 
     #[inline(never)]
@@ -9133,37 +9156,60 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn resolve_symbolic_scalar_cell(&mut self, name_str: &str) -> VmResult<GcId> {
+    pub fn split_symref_name(&mut self, raw: &str, default_pkg: SymId) -> VmResult<(SymId, SymId)> {
         let legacy_owned;
-        let name_str = if name_str.contains('\'') && name_str.len() > 1 {
-            legacy_owned = name_str.replace('\'', "::");
+        let name_str = if raw.contains('\'') && raw.len() > 1 {
+            legacy_owned = raw.replace('\'', "::");
             legacy_owned.as_str()
         } else {
-            name_str
+            raw
         };
-        let normalized_owned;
-        let name_str = if let Some(&b0) = name_str.as_bytes().first() {
-            if (0x01..=0x1F).contains(&b0) || b0 == 0x7F {
-                let mut s = String::with_capacity(name_str.len() + 1);
-                s.push('^');
-                s.push((b0 ^ 0x40) as char);
-                s.push_str(&name_str[1..]);
-                normalized_owned = s;
-                normalized_owned.as_str()
-            } else {
-                name_str
-            }
-        } else {
-            name_str
-        };
-        let (pkg, short) = if let Some(pos) = name_str.rfind("::") {
+        if let Some(pos) = name_str.rfind("::") {
             let p = normalize_symref_pkg(&name_str[..pos]);
-            let s = &name_str[pos + 2..];
-            let psym = if p == "main" { SymId::MAIN } else { self.intern_checked(p)? };
-            (psym, self.intern_checked(s)?)
+            let s = normalize_symref_ctrl(&name_str[pos + 2..]);
+            let psym = if p == "main" {
+                SymId::MAIN
+            } else {
+                self.intern_checked(p)?
+            };
+            Ok((psym, self.intern_checked(&s)?))
         } else {
-            (SymId::MAIN, self.intern_checked(name_str)?)
+            let force_main = symref_forces_main_pkg(name_str);
+            let s = normalize_symref_ctrl(name_str);
+            let psym = if force_main { SymId::MAIN } else { default_pkg };
+            Ok((psym, self.intern_checked(&s)?))
+        }
+    }
+
+    #[inline(never)]
+    pub fn split_symref_name_unchecked(&mut self, raw: &str, default_pkg: SymId) -> (SymId, SymId) {
+        let legacy_owned;
+        let name_str = if raw.contains('\'') && raw.len() > 1 {
+            legacy_owned = raw.replace('\'', "::");
+            legacy_owned.as_str()
+        } else {
+            raw
         };
+        if let Some(pos) = name_str.rfind("::") {
+            let p = normalize_symref_pkg(&name_str[..pos]);
+            let s = normalize_symref_ctrl(&name_str[pos + 2..]);
+            let psym = if p == "main" {
+                SymId::MAIN
+            } else {
+                self.interner.intern(p)
+            };
+            (psym, self.interner.intern(&s))
+        } else {
+            let force_main = symref_forces_main_pkg(name_str);
+            let s = normalize_symref_ctrl(name_str);
+            let psym = if force_main { SymId::MAIN } else { default_pkg };
+            (psym, self.interner.intern(&s))
+        }
+    }
+
+    #[inline(never)]
+    fn resolve_symbolic_scalar_cell(&mut self, name_str: &str) -> VmResult<GcId> {
+        let (pkg, short) = self.split_symref_name(name_str, SymId::MAIN)?;
         self.check_stash_new_glob_allowed(pkg, short)?;
         if self.is_readonly_match_scalar_name(pkg, short) {
             if self.pending_match_vars.is_some() {
@@ -9173,6 +9219,18 @@ impl Vm {
             if s_name == "^TAINT" {
                 let tv = Value::from_i48_unchecked(self.taint_mode as i64);
                 self.set_global_scalar(pkg, short, tv);
+            } else if s_name == "^S" {
+                let sv = self.compute_caret_s();
+                self.set_global_scalar(pkg, short, sv);
+            } else if s_name == "^LAST_FH" {
+                let fv = self.resolve_last_fh_value();
+                self.set_global_scalar(pkg, short, fv);
+                if fv.is_heap() {
+                    self.heap.release(fv);
+                }
+            } else if s_name == "^UNICODE" {
+                let uv = Value::from_i48_unchecked(self.unicode_flags as i64);
+                self.set_global_scalar(pkg, short, uv);
             } else if !s_name.is_empty()
                 && s_name != "0"
                 && s_name.bytes().all(|b| b.is_ascii_digit())
@@ -13382,8 +13440,33 @@ impl Vm {
         match slot_name {
             "SCALAR" => {
                 let cid = if let Some(cid) = g.2 {
+                    if self.is_readonly_match_scalar_name(g.0, g.1) && !self.is_readonly(cid) {
+                        self.set_readonly(cid, true);
+                    }
                     self.heap.retain_id(cid);
                     cid
+                } else if self.is_readonly_match_scalar_name(g.0, g.1) {
+                    let s_name = self.interner.resolve(g.1);
+                    if s_name == "^TAINT" {
+                        let tv = Value::from_i48_unchecked(self.taint_mode as i64);
+                        self.set_global_scalar(g.0, g.1, tv);
+                    } else if s_name == "^S" {
+                        let sv = self.compute_caret_s();
+                        self.set_global_scalar(g.0, g.1, sv);
+                    } else if s_name == "^LAST_FH" {
+                        let fv = self.resolve_last_fh_value();
+                        self.set_global_scalar(g.0, g.1, fv);
+                        if fv.is_heap() {
+                            self.heap.release(fv);
+                        }
+                    } else if s_name == "^UNICODE" {
+                        let uv = Value::from_i48_unchecked(self.unicode_flags as i64);
+                        self.set_global_scalar(g.0, g.1, uv);
+                    }
+                    let cid2 = self.ensure_global_scalar_cell(g.0, g.1);
+                    self.set_readonly(cid2, true);
+                    self.heap.retain_id(cid2);
+                    cid2
                 } else {
                     let cid = self.heap.alloc_cell(Value::UNDEF);
                     self.heap.retain_id(cid);
@@ -13900,14 +13983,7 @@ impl Vm {
                     }
                 }
             }
-            let (tpkg, tsym) = if let Some(pos) = name_s.rfind("::") {
-                let p = &name_s[..pos];
-                let s = &name_s[pos + 2..];
-                let psym = if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) };
-                (psym, self.interner.intern(s))
-            } else {
-                (pkg, self.interner.intern(&name_s))
-            };
+            let (tpkg, tsym) = self.split_symref_name_unchecked(&name_s, pkg);
             let src_gid = self.get_or_create_glob(tpkg, tsym);
             for e in &mut self.container_ic4 { e.1 = SymId::EMPTY; }
             for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
@@ -14892,6 +14968,7 @@ impl Vm {
                         self.set_reg_owned(base, dst, v);
                     } else {
                         if !(is_caret_match_var
+                            || self.is_readonly_match_scalar_name(pkg, name)
                             || (pkg == SymId::MAIN
                                 && matches!(
                                     name,
@@ -14984,6 +15061,9 @@ impl Vm {
                             && self.interner.resolve(name).as_bytes().first() == Some(&b'^')
                         {
                             if let Some(cid) = self.get_magic_global_scalar_cell_cold(base, dst, name) {
+                                if self.is_readonly_match_scalar_name(pkg, name) {
+                                    self.set_readonly(cid, true);
+                                }
                                 self.set_reg_owned(base, dst, Value::from_heap(cid));
                                 return Ok(());
                             }
@@ -24252,13 +24332,8 @@ impl Vm {
                 return Err(self.err_at("Can't localize through a reference"));
             }
             let raw = tv.to_perl_string(&self.heap, &self.interner).into_owned();
-            let clean = raw.trim_start_matches("::");
-            let (pkg, name) = if let Some(pos) = clean.rfind("::") {
-                let p = if pos == 0 { "main" } else { &clean[..pos] };
-                (self.interner.intern(p), self.interner.intern(&clean[pos + 2..]))
-            } else {
-                (self.current_package(), self.interner.intern(clean))
-            };
+            let cur_pkg = self.current_package();
+            let (pkg, name) = self.split_symref_name(&raw, cur_pkg)?;
             let gsig = match Reg::MAX - key {
                 1 => GlobalSigil::Scalar,
                 2 => GlobalSigil::Array,
@@ -24267,6 +24342,9 @@ impl Vm {
             self.check_stash_new_glob_allowed(pkg, name)?;
             match gsig {
                 GlobalSigil::Scalar => {
+                    if self.is_readonly_match_scalar_name(pkg, name) {
+                        return Err(self.err_at("Modification of a read-only value attempted"));
+                    }
                     for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
                     let gid = self.get_or_create_glob(pkg, name);
                     let old_cid = match self.heap.get(gid) {
@@ -25609,12 +25687,8 @@ impl Vm {
                 let cur_pkg = self.frame_at(fidx).package;
                 let (gpkg, gsym) = if ns == "::" {
                     (SymId::MAIN, self.interner.intern("main::"))
-                } else if let Some(pos) = ns.rfind("::") {
-                    let p = &ns[..pos];
-                    let s = &ns[pos + 2..];
-                    (if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) }, self.interner.intern(s))
                 } else {
-                    (cur_pkg, self.interner.intern(&ns))
+                    self.split_symref_name(&ns, cur_pkg)?
                 };
                 let existed = self.stashes.contains_key(&(gpkg, gsym));
                 if !existed {
@@ -25745,15 +25819,8 @@ impl Vm {
                     self.current_line()
                 ));
             }
-            let normalized = if ns.contains('\'') { ns.replace('\'', "::") } else { ns };
             let cur_pkg = self.frame_at(fidx).package;
-            let (gpkg, gsym) = if let Some(pos) = normalized.rfind("::") {
-                let p = normalize_symref_pkg(&normalized[..pos]);
-                let s = &normalized[pos + 2..];
-                (if p == "main" { SymId::MAIN } else { self.interner.intern(p) }, self.interner.intern(s))
-            } else {
-                (cur_pkg, self.interner.intern(&normalized))
-            };
+            let (gpkg, gsym) = self.split_symref_name(&ns, cur_pkg)?;
             let out = match sigil {
                 GlobalSigil::Array => {
                     self.check_stash_new_glob_allowed(gpkg, gsym)?;
@@ -26184,14 +26251,8 @@ impl Vm {
         if strict_refs {
             return Err(self.err_at_cur_parts("Can't use string (\"", &ns, "\") as an ARRAY ref while \"strict refs\" in use"));
         }
-        let (gpkg, gsym) = if let Some(pos) = ns.rfind("::") {
-            let p = normalize_symref_pkg(&ns[..pos]);
-            let s = &ns[pos + 2..];
-            (if p == "main" { SymId::MAIN } else { self.intern_checked(p)? }, self.intern_checked(s)?)
-        } else {
-            let cur_pkg = self.frames.last().map(|f| f.package).unwrap_or(SymId::MAIN);
-            (cur_pkg, self.intern_checked(&ns)?)
-        };
+        let cur_pkg = self.frames.last().map(|f| f.package).unwrap_or(SymId::MAIN);
+        let (gpkg, gsym) = self.split_symref_name(&ns, cur_pkg)?;
         self.check_stash_new_glob_allowed(gpkg, gsym)?;
         Ok(Some(self.get_global_array(gpkg, gsym)))
     }
@@ -26569,17 +26630,8 @@ impl Vm {
         if strict_refs {
             return Err(self.err_strict_ref(&ns, "HASH"));
         }
-        let (gpkg, gsym) = if let Some(pos) = ns.rfind("::") {
-            let p = normalize_symref_pkg(&ns[..pos]);
-            let s = &ns[pos + 2..];
-            (
-                if p == "main" { SymId::MAIN } else { self.intern_checked(p)? },
-                self.intern_checked(s)?,
-            )
-        } else {
-            let cur_pkg = self.frames.last().map(|f| f.package).unwrap_or(SymId::MAIN);
-            (cur_pkg, self.intern_checked(&ns)?)
-        };
+        let cur_pkg = self.frames.last().map(|f| f.package).unwrap_or(SymId::MAIN);
+        let (gpkg, gsym) = self.split_symref_name(&ns, cur_pkg)?;
         self.check_stash_new_glob_allowed(gpkg, gsym)?;
         Ok(Some(self.get_global_hash(gpkg, gsym)))
     }
@@ -28397,18 +28449,36 @@ impl Vm {
             let cid = self.resolve_symbolic_scalar_cell(ns).ok()?;
             return Some(self.heap.cell_get(cid));
         }
-        let normalized = if ns.contains('\'') { ns.replace('\'', "::") } else { ns.to_owned() };
+        let normalized = if ns.contains('\'') && ns.len() > 1 {
+            ns.replace('\'', "::")
+        } else {
+            ns.to_owned()
+        };
         let cur_pkg = self.current_package();
         let (gpkg, gsym) = if let Some(pos) = normalized.rfind("::") {
             let p = normalize_symref_pkg(&normalized[..pos]);
-            let s = &normalized[pos + 2..];
+            let s = normalize_symref_ctrl(&normalized[pos + 2..]);
             (
                 if p == "main" { SymId::MAIN } else { self.interner.intern(p) },
-                self.interner.intern(s),
+                self.interner.intern(&s),
             )
         } else {
-            (cur_pkg, self.interner.intern(&normalized))
+            let force_main = symref_forces_main_pkg(&normalized);
+            let s = normalize_symref_ctrl(&normalized);
+            (
+                if force_main { SymId::MAIN } else { cur_pkg },
+                self.interner.intern(&s),
+            )
         };
+        if gpkg == SymId::MAIN {
+            match self.interner.resolve(gsym) {
+                "^S" => return Some(self.compute_caret_s()),
+                "^TAINT" => return Some(Value::from_i48_unchecked(self.taint_mode as i64)),
+                "^UNICODE" => return Some(Value::from_i48_unchecked(self.unicode_flags as i64)),
+                "^SAFE_LOCALES" => return Some(Value::ONE),
+                _ => {}
+            }
+        }
         let &gid = self.stashes.get(&(gpkg, gsym))?;
         let cid = match self.heap.get(gid) {
             Some(HeapObj::Glob(g)) => g.scalar?,
@@ -31163,17 +31233,15 @@ impl Vm {
                         self.current_line()
                     ));
                 }
-                let normalized = if ns.contains('\'') { ns.replace('\'', "::") } else { ns };
                 let cur_pkg = self.current_package();
-                let (gpkg, gsym) = if let Some(pos) = normalized.rfind("::") {
-                    let p = normalize_symref_pkg(&normalized[..pos]);
-                    let s = &normalized[pos + 2..];
-                    (
-                        if p == "main" { SymId::MAIN } else { self.interner.intern(p) },
-                        self.interner.intern(s),
-                    )
-                } else {
-                    (cur_pkg, self.interner.intern(&normalized))
+                let (gpkg, gsym) = match self.split_symref_name(&ns, cur_pkg) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        if let Some(ov) = ov_opt {
+                            self.heap.release(ov);
+                        }
+                        return Err(e);
+                    }
                 };
                 if let Err(e) = self.check_stash_new_glob_allowed(gpkg, gsym) {
                     if let Some(ov) = ov_opt {
@@ -43133,6 +43201,25 @@ fn normalize_symref_pkg(name: &str) -> &str {
     } else {
         norm
     }
+}
+
+#[inline]
+fn symref_forces_main_pkg(short: &str) -> bool {
+    matches!(short.as_bytes().first(), Some(&b) if (0x01..=0x1F).contains(&b) || b == 0x7F)
+}
+
+#[inline]
+fn normalize_symref_ctrl(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(&b0) = s.as_bytes().first() {
+        if (0x01..=0x1F).contains(&b0) || b0 == 0x7F {
+            let mut out = String::with_capacity(s.len() + 1);
+            out.push('^');
+            out.push((b0 ^ 0x40) as char);
+            out.push_str(&s[1..]);
+            return std::borrow::Cow::Owned(out);
+        }
+    }
+    std::borrow::Cow::Borrowed(s)
 }
 
 #[inline(never)]
