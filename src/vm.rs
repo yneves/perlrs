@@ -40696,6 +40696,7 @@ impl Vm {
         let is_bareword = (req_flags & 1) != 0;
         let bypass_override = (req_flags & 2) != 0;
         let from_use_with_ver = (req_flags & 4) != 0;
+        self.cg_require_done_mod = None;
         let raw_val = self.reg_at(base + spec_reg as usize);
         // Check `CORE::GLOBAL::require` override first (unless called as `CORE::require`)
         if !bypass_override {
@@ -40944,7 +40945,10 @@ impl Vm {
                             let set_res = self.set_inc_checked(&spec, pv);
                             self.heap.release(pv);
                             set_res?;
-                            stdlib::require_module(self, "Config")?;
+                            if let Err(e) = stdlib::require_module(self, "Config") {
+                                let _ = self.remove_inc_checked(&spec);
+                                return Err(e);
+                            }
                             self.set_reg_owned(base, dst, Value::ONE);
                         } else {
                             return Err(self.format_require_cant_locate_error(&spec, eno));

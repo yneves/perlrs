@@ -3808,7 +3808,7 @@ impl<'a> Compiler<'a> {
                         Op::RequireModule {
                             dst: mr,
                             spec_reg: mr,
-                            is_bareword: 1 | 4,
+                            is_bareword: if skip_import { 1 } else { 1 | 4 },
                         },
                         line,
                     );

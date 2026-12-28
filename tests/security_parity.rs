@@ -10505,14 +10505,16 @@ our @log;
     sub import   { push @main::log, "IMP:@_" }
     sub unimport { push @main::log, "UNIMP:@_" }
 }
-BEGIN { *CORE::GLOBAL::require = sub { push @main::log, "REQ:$_[0]"; 1 }; }
+BEGIN { $G38M::VERSION = 2.0; *CORE::GLOBAL::require = sub { push @main::log, "REQ:$_[0]"; 1 }; }
 use G38M "a";
 no  G38M "b";
 use G38M ();
 no  G38M ();
+use G38M 1.0 ();
+use G38M "c";
 no 5.000;
 my $got = join(",", @log);
-my $exp = "REQ:G38M.pm,IMP:G38M a,REQ:G38M.pm,UNIMP:G38M b,REQ:G38M.pm,REQ:G38M.pm,REQ:5";
+my $exp = "REQ:G38M.pm,IMP:G38M a,REQ:G38M.pm,UNIMP:G38M b,REQ:G38M.pm,REQ:G38M.pm,REQ:G38M.pm,REQ:G38M.pm,IMP:G38M c,REQ:5";
 die "CG_ALLOW_MISMATCH: got=[$got] exp=[$exp]\n" unless $got eq $exp && !exists $INC{"G38M.pm"};
 print "G38_ALLOW_OK\n";
 "#;

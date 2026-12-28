@@ -580,7 +580,16 @@ fn load_module_slow(
                             return Err(e);
                         }
                     };
-                    if !vm.has_inc_checked(&inc_key)? {
+                    let has_inc_already = match vm.has_inc_checked(&inc_key) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            for &v in &inc_entries {
+                                vm.heap.release(v);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if !has_inc_already {
                         vm.heap.retain(entry);
                         let set_res = vm.set_inc_checked(&inc_key, entry);
                         vm.heap.release(entry);
@@ -700,11 +709,17 @@ fn load_module_slow(
                 let set_res = vm.set_inc_checked(&inc_key, val);
                 vm.heap.release(val);
                 set_res?;
-                let _ = vm.run_source_in_file(
+                match vm.run_source_in_file(
                     "package AnyDBM_File; our @ISA = ('PerlRS::DBM'); 1;",
                     "<AnyDBM_File.pm>",
                     SymId::MAIN,
-                );
+                ) {
+                    Ok(v) => vm.heap.release(v),
+                    Err(e) => {
+                        let _ = vm.remove_inc_checked(&inc_key);
+                        return Err(e);
+                    }
+                }
                 loaded = true;
             }
             if !loaded {
@@ -915,6 +930,20 @@ fn register_native(vm: &mut Vm, pkg: SymId, name: &str, f: NativeFn, default_exp
         vm.module_reg_err = Some(e);
         return;
     }
+    if default_export {
+        if let Err(e) = vm.check_stash_write_allowed(pkg, "EXPORT") {
+            vm.module_reg_err = Some(e);
+            return;
+        }
+        let arr_id = vm.get_global_array(pkg, SymId::EXPORT);
+        if vm.is_readonly(arr_id)
+            || vm.is_readonly_match_array(arr_id)
+            || shared_is_readonly(vm, arr_id)
+        {
+            vm.module_reg_err = Some(vm.err_at("Modification of a read-only value attempted"));
+            return;
+        }
+    }
     let sym = vm.interner.intern(name);
     vm.register_native_sub(pkg, sym, f);
     if default_export {
@@ -935,6 +964,22 @@ fn register_const(vm: &mut Vm, pkg: SymId, name: &str, val: Value, default_expor
         vm.heap.release(val);
         vm.module_reg_err = Some(e);
         return;
+    }
+    if default_export {
+        if let Err(e) = vm.check_stash_write_allowed(pkg, "EXPORT") {
+            vm.heap.release(val);
+            vm.module_reg_err = Some(e);
+            return;
+        }
+        let arr_id = vm.get_global_array(pkg, SymId::EXPORT);
+        if vm.is_readonly(arr_id)
+            || vm.is_readonly_match_array(arr_id)
+            || shared_is_readonly(vm, arr_id)
+        {
+            vm.heap.release(val);
+            vm.module_reg_err = Some(vm.err_at("Modification of a read-only value attempted"));
+            return;
+        }
     }
     let sym = vm.interner.intern(name);
     vm.register_constant_sub(pkg, sym, val);
