@@ -6856,3 +6856,132 @@ print "G132_REEVAL=$n/$m/$ms/$ml\n";
         assert_eq!(run.stdout, "G132_REEVAL=1/1/0/1\n");
     }
 }
+
+#[test]
+fn final_closure_v7_r5_regex_recode_mask_sanitized_pattern_and_cow_readonly_substr_chop_g132_g133() {
+    // G132(A): Interpolated compile-time (?{...})/(??{...})/(?(?{...})...) regexes must never
+    // fall back to unescaped `pat`, even when `$u` comes from concat/substr, when its operand is
+    // later mutated, or under `use bytes;` (`Op::ConcatRange { is_bytes: true }`).
+    for taint_mode in [0i8, 1i8] {
+        let code = r#"
+my $t = ($^T ? substr($ENV{PATH} // '', 0, 0) : substr("abc", 0, 0));
+my $u = "\x01REEVAL:0\x01" . $t;
+my $up = "\x01REPOST:0\x01" . $t;
+my $uc = "(?(\x01RECOND:0\x01)a|b)" . $t;
+$t = "DIFFERENT";
+
+my ($n1, $n2, $n3, $n4, $n5, $n6, $n7) = (0, 0, 0, 0, 0, 0, 0);
+"a" =~ /NEVER1(?{ $n1 += 100 })|$u/;
+my $s = "a"; $s =~ s/NEVER2(?{ $n2 += 100 })|$u/b/;
+my $rq = qr/NEVER3(?{ $n3 += 100 })|$u/; "a" =~ $rq;
+my @sp = split /NEVER4(?{ $n4 += 100 })|$u/, "a";
+"a" =~ /NEVER5(??{ $n5 += 100; 'a' })|$up/;
+eval { "a" =~ /NEVER6(?(?{ $n6 += 100; 1 })a|b)|$uc/ };
+{
+    use bytes;
+    my $x = "z";
+    "a" =~ /$x|NEVER7(?{ $n7 += 100 })|$u/;
+}
+my $lit_ok = ("\x01REEVAL:0\x01" =~ /NEVER1(?{ $n1 += 100 })|$u/) ? 1 : 0;
+my $legit = 0;
+"HIT" =~ /HIT(?{ $legit += 9 })|$u/;
+print "G132A=$n1/$n2/$n3/$n4/$n5/$n6/$n7/$lit_ok/$legit/", scalar(@sp), "\n";
+"#;
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = taint_mode;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G132A[taint={taint_mode}] err={}", run.stderr);
+        assert_eq!(run.stdout, "G132A=0/0/0/0/0/0/0/1/9/1\n");
+    }
+
+    // G132(B): CompiledRegex::pattern must store sanitized work_pat so stringify (`"$rC"`),
+    // re::regexp_pattern, flag-merge (`/$r/g`), and empty-regex (`//g`) never re-trust forged \x01.
+    {
+        let code = r#"
+use re 'eval';
+my $n = 0;
+my $r2 = qr/NEVER(?{ $n += 100 })/;
+my $u = "\x01REEVAL:0\x01";
+my $p = "$r2|$u";
+my $rC = qr/$p/;
+my $s = "$rC";
+my $m1 = ("a" =~ /$s/) ? 1 : 0;
+
+my $pat = "NEVER(?{ \$n += 100 })|\x01REEVAL:0\x01";
+my $r = qr/$pat/;
+my $m2 = ("a" =~ /$r/g) ? 1 : 0;
+my $m2_lit = ("\x01REEVAL:0\x01" =~ /$r/g) ? 1 : 0;
+my $m3 = ("a" =~ //g) ? 1 : 0;
+my ($rp_pat) = re::regexp_pattern($r);
+my $rp_ok = ($rp_pat =~ /\x01REEVAL:0\x01/) ? 1 : 0;
+print "G132B=$n/$m1/$m2/$m2_lit/$m3/$rp_ok\n";
+"#;
+        let run = execute_captured_with_config(RunConfig::default().with_eval(code), b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G132B err={}", run.stderr);
+        assert_eq!(run.stdout, "G132B=0/0/0/1/0/1\n");
+    }
+
+    // G133 (P0): CORE::substr and CORE::chop must never mutate constant-pool / `use constant` /
+    // Internals::SvREADONLY / CoW-shared HeapObj::Str objects in place (including ternary lvalues).
+    {
+        let code = r#"
+use constant TRUSTED_CMD => "my \$ok = 1234567890; # ok";
+use Scalar::Util qw(tainted);
+my $t = substr($ENV{PATH} // '', 0, 0);
+
+# 1. `use constant` & sub literal constant-pool isolation under ternary lvalue substr/chop
+my $c = TRUSTED_CMD;
+substr(1 ? $c : "", 0, 26, 'print "PWNED_USE_CONST\n"');
+eval TRUSTED_CMD;
+die $@ if $@;
+
+sub trusted_eval_str { return "my \$x = 1234567890; # safe"; }
+my $copy = trusted_eval_str();
+substr(1 ? $copy : "", 0, 27, 'print "PWNED_CONST_POOL\n";');
+eval trusted_eval_str();
+die $@ if $@;
+
+sub get_secret2 { return "CONSTANT_STRING_99"; }
+my $s2 = get_secret2();
+chop(1 ? $s2 : "");
+my $sec2_after = get_secret2();
+
+# 2. Internals::SvREADONLY enforcement on direct & ternary substr/chop/chomp
+my $ro = "READONLY_SECRET_123";
+Internals::SvREADONLY($ro, 1);
+eval { substr(1 ? $ro : "", 0, 8, "MUTATED!") };
+my $ro_sub_err = ($@ =~ /Modification of a read-only value/) ? 1 : 0;
+eval { chop(1 ? $ro : "") };
+my $ro_chop_err = ($@ =~ /Modification of a read-only value/) ? 1 : 0;
+eval { substr($ro, 0, 8, "MUTATED!") };
+my $ro_dir_err = ($@ =~ /Modification of a read-only value/) ? 1 : 0;
+eval { substr("LITERAL_STR_12345", 0, 7, "MUTATED") };
+my $lit_sub_err = ($@ =~ /Modification of a read-only value/) ? 1 : 0;
+eval { chop("LITERAL_STR_12345") };
+my $lit_chop_err = ($@ =~ /Modification of a read-only value/) ? 1 : 0;
+
+# 3. CoW aliasing isolation under ternary substr and chop (plus taint isolation)
+my $e = "hello" . "world";
+my $f = $e;
+substr(1 ? $e : $f, 0, 5, "XXXXX" . $t);
+my $g3 = "hello" . "world";
+my $h3 = $g3;
+chop(1 ? $g3 : $h3);
+
+print "G133=$sec2_after/$s2/$ro/$ro_sub_err/$ro_chop_err/$ro_dir_err/$lit_sub_err/$lit_chop_err/$e/", (tainted($e)?1:0), "/$f/", (tainted($f)?1:0), "/$g3/$h3\n";
+"#;
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = 1;
+        let run = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(run.exit_code, 0, "G133 err={}", run.stderr);
+        assert!(
+            !run.stdout.contains("PWNED"),
+            "G133 constant-pool code injection occurred: {}",
+            run.stdout
+        );
+        assert_eq!(
+            run.stdout,
+            "G133=CONSTANT_STRING_99/CONSTANT_STRING_9/READONLY_SECRET_123/1/1/1/1/1/XXXXXworld/1/helloworld/0/helloworl/helloworld\n"
+        );
+    }
+}

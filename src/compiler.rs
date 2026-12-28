@@ -12146,6 +12146,229 @@ impl<'a> Compiler<'a> {
         self.compile_regex_interp_parts_qr_overload_cold(parts, dst, line)
     }
 
+    /// Compile an interpolated regex that carries compile-time `(?{...})` / `(??{...})` /
+    /// `(?(?{...})...)` closures into a single `Op::ConcatRange` with a compiler-owned
+    /// `lit_mask` distinguishing trusted regex literal segments (`true`) from runtime
+    /// interpolated expressions (`false`) (`SE-04`).
+    #[cold]
+    #[inline(never)]
+    fn compile_regex_interp_parts_recode(
+        &mut self,
+        parts: &[InterpPart],
+        dst: Reg,
+        line: u32,
+    ) -> Result<Vec<bool>, String> {
+        let rewritten_owned: Option<Vec<InterpPart>> = if self.has_qr_overload {
+            let mut rewritten = Vec::with_capacity(parts.len());
+            let mut quote_depth = 0u32;
+            for p in parts {
+                match p {
+                    InterpPart::CaseMode(CaseMode::QuoteMeta) => {
+                        quote_depth = quote_depth.saturating_add(1);
+                        rewritten.push(p.clone());
+                    }
+                    InterpPart::CaseMode(CaseMode::End) => {
+                        quote_depth = 0;
+                        rewritten.push(p.clone());
+                    }
+                    InterpPart::Expr(e) if quote_depth == 0 => {
+                        let is_list_interp = matches!(
+                            &e.kind,
+                            ExprKind::Var { sigil: VarSigil::Array, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Array, .. }
+                                | ExprKind::Slice { .. }
+                        );
+                        let wrapped = if is_list_interp {
+                            let resolved = Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword("overload::_resolve_qr".to_owned()),
+                                        line,
+                                    }),
+                                    args: vec![Expr {
+                                        kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "_".to_owned() },
+                                        line,
+                                    }],
+                                    filehandle: None,
+                                },
+                                line,
+                            };
+                            let mapped = Expr {
+                                kind: ExprKind::Map {
+                                    block_or_expr: BlockOrExpr::Expr(Box::new(resolved)),
+                                    list: vec![e.clone()],
+                                },
+                                line,
+                            };
+                            Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword("join".to_owned()),
+                                        line,
+                                    }),
+                                    args: vec![
+                                        Expr {
+                                            kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "\"".to_owned() },
+                                            line,
+                                        },
+                                        mapped,
+                                    ],
+                                    filehandle: None,
+                                },
+                                line,
+                            }
+                        } else {
+                            Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword("overload::_resolve_qr".to_owned()),
+                                        line,
+                                    }),
+                                    args: vec![e.clone()],
+                                    filehandle: None,
+                                },
+                                line,
+                            }
+                        };
+                        rewritten.push(InterpPart::Expr(wrapped));
+                    }
+                    _ => rewritten.push(p.clone()),
+                }
+            }
+            Some(rewritten)
+        } else {
+            None
+        };
+        let eff_parts: &[InterpPart] = rewritten_owned.as_deref().unwrap_or(parts);
+
+        enum RecodeSlot<'p> {
+            Lit(String),
+            Expr(&'p Expr),
+            CaseSpan(Vec<&'p InterpPart>),
+        }
+        let mut slots: Vec<RecodeSlot<'_>> = Vec::with_capacity(eff_parts.len());
+        let mut i = 0usize;
+        while i < eff_parts.len() {
+            match &eff_parts[i] {
+                InterpPart::Lit(s) => {
+                    if let Some(RecodeSlot::Lit(prev)) = slots.last_mut() {
+                        prev.push_str(s);
+                    } else {
+                        slots.push(RecodeSlot::Lit(s.clone()));
+                    }
+                    i += 1;
+                }
+                InterpPart::Expr(e) => {
+                    slots.push(RecodeSlot::Expr(e));
+                    i += 1;
+                }
+                InterpPart::CaseMode(m) => {
+                    let mut span = vec![&eff_parts[i]];
+                    i += 1;
+                    let is_single = matches!(m, CaseMode::UpperNext | CaseMode::LowerNext);
+                    if is_single {
+                        if i < eff_parts.len() {
+                            span.push(&eff_parts[i]);
+                            i += 1;
+                        }
+                    } else {
+                        let mut depth = 1usize;
+                        while i < eff_parts.len() && depth > 0 {
+                            match &eff_parts[i] {
+                                InterpPart::CaseMode(CaseMode::End) => {
+                                    span.push(&eff_parts[i]);
+                                    depth -= 1;
+                                    i += 1;
+                                }
+                                InterpPart::CaseMode(cm)
+                                    if !matches!(cm, CaseMode::UpperNext | CaseMode::LowerNext) =>
+                                {
+                                    span.push(&eff_parts[i]);
+                                    depth += 1;
+                                    i += 1;
+                                }
+                                _ => {
+                                    span.push(&eff_parts[i]);
+                                    i += 1;
+                                }
+                            }
+                        }
+                    }
+                    slots.push(RecodeSlot::CaseSpan(span));
+                }
+            }
+        }
+        if slots.is_empty() {
+            slots.push(RecodeSlot::Lit(String::new()));
+        }
+        let count_u16 = u16::try_from(slots.len())
+            .map_err(|_| "Too many interpolated regex segments".to_owned())?;
+        let start = self.cur().next_reg;
+        for _ in 0..slots.len() {
+            let _ = self.cur().alloc_reg();
+        }
+        if let Some(ref err) = self.cur().overflow_err {
+            return Err(err.clone());
+        }
+        let mut lit_mask = Vec::with_capacity(slots.len());
+        for (k, slot_kind) in slots.into_iter().enumerate() {
+            let slot = start + k as u16;
+            match slot_kind {
+                RecodeSlot::Lit(s) => {
+                    lit_mask.push(true);
+                    let sidx = self.add_str_const(s);
+                    self.cur().sub.emit(Op::LoadStr { dst: slot, idx: sidx }, line);
+                }
+                RecodeSlot::Expr(e) => {
+                    lit_mask.push(false);
+                    if matches!(
+                        &e.kind,
+                        ExprKind::Var { sigil: VarSigil::Array, .. }
+                            | ExprKind::Deref { sigil: VarSigil::Array, .. }
+                            | ExprKind::Slice { .. }
+                    ) {
+                        let arr_r = self.cur().alloc_reg();
+                        match &e.kind {
+                            ExprKind::Var { name, .. } => {
+                                self.emit_load_container_at(e as *const Expr as usize, VarSigil::Array, name, arr_r, line);
+                            }
+                            ExprKind::Deref { operand, .. } => {
+                                self.compile_expr(operand, Context::Scalar, arr_r)?;
+                            }
+                            ExprKind::Slice { .. } => {
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.compile_list_expr(e)?;
+                                self.cur().sub.emit(Op::NewArrayFromList { dst: arr_r }, line);
+                            }
+                            _ => unreachable!(),
+                        }
+                        self.cur().sub.emit(Op::JoinArrayWithListSep { dst: slot, arr: arr_r }, line);
+                        self.cur().free_to(arr_r);
+                    } else {
+                        self.compile_expr(e, Context::Scalar, slot)?;
+                    }
+                }
+                RecodeSlot::CaseSpan(span) => {
+                    lit_mask.push(false);
+                    let owned_span: Vec<InterpPart> = span.into_iter().cloned().collect();
+                    self.compile_interp_str(&owned_span, slot, line)?;
+                }
+            }
+        }
+        let is_bytes = self.cur().bytes_mode;
+        self.cur().sub.emit(
+            Op::ConcatRange {
+                dst,
+                start,
+                count: count_u16,
+                is_bytes,
+            },
+            line,
+        );
+        self.cur().free_to(start);
+        Ok(lit_mask)
+    }
+
     #[cold]
     #[inline(never)]
     fn compile_regex_interp_parts_qr_overload_cold(
@@ -23086,27 +23309,28 @@ impl<'a> Compiler<'a> {
         };
         if let Some(parts) = &regex.interp_parts {
             let pr = self.cur().alloc_reg();
-            if parts.len() == 1
-                && matches!(
-                    &parts[0],
-                    InterpPart::Expr(single)
-                        if !matches!(
-                            &single.kind,
-                            ExprKind::Var { sigil: VarSigil::Array, .. }
-                                | ExprKind::Deref { sigil: VarSigil::Array, .. }
-                                | ExprKind::Slice { .. }
-                        )
-                )
-            {
-                if let InterpPart::Expr(single) = &parts[0] {
-                    self.compile_expr(single, Context::Scalar, pr)?;
-                }
-            } else {
-                self.compile_regex_interp_parts(parts, pr, line)?;
-            }
             let fidx = if let Some(descs) = code_descs {
-                self.cur().sub.add_dyn_re_code_spec(regex.flags.clone(), descs)
+                let lit_mask = self.compile_regex_interp_parts_recode(parts, pr, line)?;
+                self.cur().sub.add_dyn_re_code_spec_with_mask(regex.flags.clone(), descs, &lit_mask)
             } else {
+                if parts.len() == 1
+                    && matches!(
+                        &parts[0],
+                        InterpPart::Expr(single)
+                            if !matches!(
+                                &single.kind,
+                                ExprKind::Var { sigil: VarSigil::Array, .. }
+                                    | ExprKind::Deref { sigil: VarSigil::Array, .. }
+                                    | ExprKind::Slice { .. }
+                            )
+                    )
+                {
+                    if let InterpPart::Expr(single) = &parts[0] {
+                        self.compile_expr(single, Context::Scalar, pr)?;
+                    }
+                } else {
+                    self.compile_regex_interp_parts(parts, pr, line)?;
+                }
                 self.cur().sub.add_const_str(regex.flags.clone())
             };
             self.ensure_re_eval_outer_env();
@@ -23706,18 +23930,19 @@ impl<'a> Compiler<'a> {
                         self.emit_load_scalar_var("_", tr, line);
                     }
                     let pr = self.cur().alloc_reg();
-                    if parts.len() == 1 {
-                        if let InterpPart::Expr(single) = &parts[0] {
-                            self.compile_expr(single, Context::Scalar, pr)?;
+                    let fidx = if let Some(descs) = code_descs {
+                        let lit_mask = self.compile_regex_interp_parts_recode(parts, pr, line)?;
+                        self.cur().sub.add_dyn_re_code_spec_with_mask(regex.flags.clone(), descs, &lit_mask)
+                    } else {
+                        if parts.len() == 1 {
+                            if let InterpPart::Expr(single) = &parts[0] {
+                                self.compile_expr(single, Context::Scalar, pr)?;
+                            } else {
+                                self.compile_regex_interp_parts(parts, pr, line)?;
+                            }
                         } else {
                             self.compile_regex_interp_parts(parts, pr, line)?;
                         }
-                    } else {
-                        self.compile_regex_interp_parts(parts, pr, line)?;
-                    }
-                    let fidx = if let Some(descs) = code_descs {
-                        self.cur().sub.add_dyn_re_code_spec(regex.flags.clone(), descs)
-                    } else {
                         self.cur().sub.add_const_str(regex.flags.clone())
                     };
                     self.ensure_re_eval_outer_env();
@@ -23869,10 +24094,11 @@ impl<'a> Compiler<'a> {
                     };
                     if let Some(pparts) = &subst.pattern_interp {
                         let pr = self.cur().alloc_reg();
-                        self.compile_regex_interp_parts(pparts, pr, line)?;
                         let fidx = if let Some(descs) = code_descs {
-                            self.cur().sub.add_dyn_re_code_spec(subst.flags.clone(), descs)
+                            let lit_mask = self.compile_regex_interp_parts_recode(pparts, pr, line)?;
+                            self.cur().sub.add_dyn_re_code_spec_with_mask(subst.flags.clone(), descs, &lit_mask)
                         } else {
+                            self.compile_regex_interp_parts(pparts, pr, line)?;
                             self.cur().sub.add_const_str(subst.flags.clone())
                         };
                         let Ok(fidx16) = u16::try_from(fidx) else {
@@ -23927,10 +24153,11 @@ impl<'a> Compiler<'a> {
                     }
                     if let Some(pparts) = &subst.pattern_interp {
                         let pr = self.cur().alloc_reg();
-                        self.compile_regex_interp_parts(pparts, pr, line)?;
                         let fidx = if let Some(descs) = code_descs {
-                            self.cur().sub.add_dyn_re_code_spec(subst.flags.clone(), descs)
+                            let lit_mask = self.compile_regex_interp_parts_recode(pparts, pr, line)?;
+                            self.cur().sub.add_dyn_re_code_spec_with_mask(subst.flags.clone(), descs, &lit_mask)
                         } else {
+                            self.compile_regex_interp_parts(pparts, pr, line)?;
                             self.cur().sub.add_const_str(subst.flags.clone())
                         };
                         let Ok(fidx16) = u16::try_from(fidx) else {
@@ -27259,6 +27486,32 @@ impl<'a> Compiler<'a> {
                 };
                 self.emit_lvalue_cell_arg(inner_target, line)
             }
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                let saved = if self.expr_may_clobber_list(cond) {
+                    let s = self.cur().alloc_reg();
+                    self.cur().sub.emit(Op::NewArrayFromList { dst: s }, line);
+                    Some(s)
+                } else {
+                    None
+                };
+                let cr = self.cur().alloc_reg();
+                self.compile_expr(cond, Context::Scalar, cr)?;
+                if let Some(s) = saved {
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(Op::ArrayToList { arr: s }, line);
+                    self.cur().sub.emit(Op::ClearReg { reg: s }, line);
+                }
+                let j_else = self.cur().sub.emit(Op::JumpIfFalse { cond: cr, target: 0 }, line);
+                self.cur().free_to(saved.unwrap_or(cr));
+                self.emit_lvalue_cell_arg(then_expr, line)?;
+                let j_end = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let else_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_else, else_pc);
+                self.emit_lvalue_cell_arg(else_expr, line)?;
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_end, end_pc);
+                Ok(())
+            }
             ExprKind::Var { sigil: VarSigil::Scalar, name } => {
                 match self.resolve_var_target(VarSigil::Scalar, name) {
                     VarResolution::Local(r, true) => {
@@ -28215,6 +28468,10 @@ fn mark_scalar_cell_lvalue(expr: &Expr, captured: &mut HashSet<(VarSigil, String
     match &expr.kind {
         ExprKind::Decl { target, .. } => mark_scalar_cell_lvalue(target, captured),
         ExprKind::Binary { op: BinOp::Assign, lhs, .. } => mark_scalar_cell_lvalue(lhs, captured),
+        ExprKind::Ternary { then_expr, else_expr, .. } => {
+            mark_scalar_cell_lvalue(then_expr, captured);
+            mark_scalar_cell_lvalue(else_expr, captured);
+        }
         ExprKind::List(items) => {
             for it in items {
                 mark_scalar_cell_lvalue(it, captured);

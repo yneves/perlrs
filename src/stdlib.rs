@@ -17868,14 +17868,15 @@ fn re_regexp_pattern(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
     if rx.flags.singleline { mods.push('s'); }
     if rx.flags.extended { mods.push('x'); }
     if rx.flags.preserve_match { mods.push('p'); }
+    let disp_pat = rx.display_pattern().into_owned();
     if ctx == Context::List {
         vm.list_buf.clear();
-        vm.list_buf.push(vm.heap.alloc_str(rx.pattern.clone()));
+        vm.list_buf.push(vm.heap.alloc_str(disp_pat));
         vm.list_buf.push(vm.heap.alloc_str(mods));
         vm.list_written = true;
         return Ok(Value::from_i48_unchecked(2));
     }
-    Ok(vm.heap.alloc_str(format!("(?^{}:{})", mods, rx.pattern)))
+    Ok(vm.heap.alloc_str(format!("(?^{}:{})", mods, disp_pat)))
 }
 
 #[derive(Clone)]

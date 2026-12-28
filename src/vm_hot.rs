@@ -219,6 +219,7 @@ impl VmHotExt for Vm {
                 let warn_flag_on = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
                 let next_call_lvalue = self.next_call_lvalue;
                 let has_deleted_bindings = self.has_deleted_call_bindings();
+                let has_readonly = !self.readonly_ids.is_empty();
                 let has_qr_interp_closures = self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty());
                 let mut extra_vm_bytes = if max_heap_bytes != 0 {
                     self.extra_vm_bytes()
@@ -2733,6 +2734,7 @@ impl VmHotExt for Vm {
                                 && list_buf.len() == 4
                                 && !has_overloads
                                 && !has_tied_scalars
+                                && !has_readonly
                                 && pos_map.is_empty() =>
                         {
                             if try_fast_substr_void_4arg(heap, list_buf, &sub.const_str_vals, ascii_str_cache) {
@@ -2987,6 +2989,7 @@ impl VmHotExt for Vm {
                                 && list_buf.len() <= 1
                                 && pos_map.is_empty()
                                 && !has_tied_scalars
+                                && !has_readonly
                                 && !has_overloads =>
                         {
                             if fast_chomp_builtin(heap, regs, list_buf, dst, irs_cell, nl_val, underscore_cell, ascii_str_cache) {

@@ -2460,12 +2460,34 @@ impl CompiledSub {
     /// `Op::SubstRegexDynEval`) without growing `Op` or adding fields to `CompiledSub`.
     ///
     /// Reserves a unique `rx_idx` in `regex_specs` with placeholder pattern `"\x01DYN"`
-    /// and the real `flags`, stores `subs` at `re_code_subs[rx_idx]`, and returns a
-    /// `const_strs` index containing `"\x01RECODE:{rx_idx}:{flags}"`.
+    /// (or `"\x01DYN:<01-mask>"` encoding which `Op::ConcatRange` slots are compiler-trusted
+    /// regex literal segments) and the real `flags`, stores `subs` at `re_code_subs[rx_idx]`,
+    /// and returns a `const_strs` index containing `"\x01RECODE:{rx_idx}:{flags}"`.
     #[cold]
     #[inline(never)]
     pub fn add_dyn_re_code_spec(&mut self, flags: String, subs: Vec<ReCodeSubDesc>) -> u32 {
-        let rx_idx = self.add_regex_spec("\x01DYN".to_owned(), flags.clone());
+        self.add_dyn_re_code_spec_with_mask(flags, subs, &[])
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn add_dyn_re_code_spec_with_mask(
+        &mut self,
+        flags: String,
+        subs: Vec<ReCodeSubDesc>,
+        lit_mask: &[bool],
+    ) -> u32 {
+        let spec_pat = if lit_mask.is_empty() {
+            "\x01DYN".to_owned()
+        } else {
+            let mut s = String::with_capacity(5 + lit_mask.len());
+            s.push_str("\x01DYN:");
+            for &is_lit in lit_mask {
+                s.push(if is_lit { '1' } else { '0' });
+            }
+            s
+        };
+        let rx_idx = self.add_regex_spec(spec_pat, flags.clone());
         self.set_re_code_subs(rx_idx, subs);
         self.add_const_str(format!("\x01RECODE:{}:{}", rx_idx, flags))
     }

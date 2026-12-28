@@ -1089,6 +1089,9 @@ fn write_lvalue_slot(vm: &mut Vm, slot_v: Value, new_val: Value) -> VmResult<()>
     }
     match vm.heap.get(id) {
         Some(HeapObj::ScalarCell(_)) => {
+            if vm.is_readonly(id) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             vm.heap.cell_set(id, new_val);
         }
         Some(HeapObj::LvalueElem { container, key, is_hash }) => {
@@ -2781,16 +2784,21 @@ fn call_builtin_rest(
                 Some(HeapObj::LvalueElem { .. }) => true,
                 _ => false,
             });
-            // In-place fast path when args[0] is a uniquely-owned untied ASCII HeapObj::Str (or ScalarCell holding one)
+            // In-place fast path ONLY when args[0] is a writable, non-readonly, untied ScalarCell
+            // holding a uniquely-owned (rc == 1) ASCII HeapObj::Str (SE-04 / CoW isolation).
             let inner_str_id = if arg0_is_tied || vm.taint_mode != 0 {
                 None
             } else {
-                args[0].as_heap().and_then(|id| match vm.heap.get(id) {
-                    Some(HeapObj::Str(_)) if vm.heap.rc_of(id) == 1 => Some(id),
-                    Some(HeapObj::ScalarCell(inner)) => inner
-                        .as_heap()
-                        .filter(|&sid| vm.heap.rc_of(sid) == 1 && matches!(vm.heap.get(sid), Some(HeapObj::Str(_)))),
-                    _ => None,
+                args[0].as_heap().and_then(|id| {
+                    if vm.is_readonly(id) {
+                        return None;
+                    }
+                    match vm.heap.get(id) {
+                        Some(HeapObj::ScalarCell(inner)) => inner
+                            .as_heap()
+                            .filter(|&sid| vm.heap.rc_of(sid) == 1 && matches!(vm.heap.get(sid), Some(HeapObj::Str(_)))),
+                        _ => None,
+                    }
                 })
             };
             if repl_is_ascii {
@@ -2939,23 +2947,17 @@ fn call_builtin_rest(
             };
             s.replace_range(byte_start..byte_end, repl_str);
             let res_utf8 = target_is_utf8 || repl_is_utf8 || s.chars().any(|c| (c as u32) > 0xFF);
+            let is_writable_lvalue = args[0].as_heap().is_some_and(|id| {
+                matches!(
+                    vm.heap.get(id),
+                    Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. })
+                )
+            });
+            if !is_writable_lvalue {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
             if let Some(id) = args[0].as_heap() {
                 match vm.heap.get(id) {
-                    Some(HeapObj::Str(_)) => {
-                        let oc = if let Some(HeapObj::Str(ref mut existing)) = vm.heap.get_mut(id) {
-                            let oc = existing.capacity();
-                            *existing = s;
-                            Some((oc, existing.capacity()))
-                        } else {
-                            None
-                        };
-                        if let Some((oc, nc)) = oc {
-                            vm.heap.update_str_bytes(oc, nc);
-                        }
-                        if target_tainted || (vm.taint_mode != 0 && args.iter().any(|&a| vm.is_value_tainted(a))) {
-                            vm.heap.set_tainted(id, true);
-                        }
-                    }
                     Some(HeapObj::ScalarCell(_)) | Some(HeapObj::LvalueElem { .. }) => {
                         let mut nv = if res_utf8 {
                             let sid = vm.heap.alloc(HeapObj::Str(s));
@@ -2978,7 +2980,9 @@ fn call_builtin_rest(
                         vm.heap.release(nv);
                         write_res?;
                     }
-                    _ => {}
+                    _ => {
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
+                    }
                 }
             }
             let mut slice_val = vm.heap.alloc_str(slice);
@@ -11116,6 +11120,11 @@ fn builtin_chomp_impl(vm: &mut Vm, args: &[Value], irs: &str, any_tainted: &mut 
 #[cold]
 #[inline(never)]
 fn chop_one_slot_cold(vm: &mut Vm, slot: Value, last_ch: &mut String, last_tainted: &mut bool) -> VmResult<()> {
+    if let Some(id) = slot.as_heap() {
+        if vm.is_readonly(id) {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
+    }
     let is_tied = slot.as_heap().is_some_and(|id| match vm.heap.get(id) {
         Some(HeapObj::ScalarCell(_)) => vm.get_tied_scalar(id).is_some(),
         Some(HeapObj::LvalueElem { container, is_hash, .. }) => {
@@ -11467,31 +11476,14 @@ fn builtin_chop_impl(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         }
                     }
                     Some(HeapObj::Str(_)) => {
-                        last_tainted |= vm.taint_mode != 0 && vm.is_value_tainted(a);
-                        if let Some(HeapObj::Str(ref mut existing)) = vm.heap.get_mut(id) {
-                            if let Some(c) = pop_perl_char_cold(existing) {
-                                last_ch = c;
-                            } else {
-                                last_ch.clear();
-                            }
-                        }
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
                     }
                     _ => {
-                        let mut s = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                        if let Some(c) = pop_perl_char_cold(&mut s) {
-                            last_ch = c;
-                        } else {
-                            last_ch.clear();
-                        }
+                        return Err(vm.err_at("Modification of a read-only value attempted"));
                     }
                 }
             } else {
-                let mut s = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                if let Some(c) = pop_perl_char_cold(&mut s) {
-                    last_ch = c;
-                } else {
-                    last_ch.clear();
-                }
+                return Err(vm.err_at("Modification of a read-only value attempted"));
             }
         }
     }

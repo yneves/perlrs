@@ -15758,9 +15758,9 @@ impl CompiledRegex {
         )
         .ok_or_else(|| format!("Failed to compile code-eval regex: {}", pattern))?;
         mini.mark_code_eval(raw_blocks);
-        let pat_flags = compute_pat_flags(pattern, &perl_capture_names);
+        let pat_flags = compute_pat_flags(&work_pat, &perl_capture_names);
         Ok(Self {
-            pattern: pattern.to_owned(),
+            pattern: work_pat,
             flags,
             backend: RegexBackend::Mini(Box::new(mini)),
             capture_names: perl_capture_names,
@@ -15769,6 +15769,18 @@ impl CompiledRegex {
             deferred_user_props: None,
             pat_flags,
         })
+    }
+
+    /// Recompile an existing code-eval-bearing `CompiledRegex` under updated `flags`,
+    /// preserving its already-sanitized sentinel pattern and `raw_code_blocks` (`SE-04`).
+    #[cold]
+    #[inline(never)]
+    pub fn recompile_code_eval_with_flags(&self, new_flags: RegexFlags) -> Result<Self, String> {
+        let mut rx = Self::compile_with_eval_opts(&self.pattern, new_flags, true, true)?;
+        if rx.raw_code_blocks().is_empty() && !self.raw_code_blocks().is_empty() {
+            rx.set_raw_code_blocks(self.raw_code_blocks().to_vec());
+        }
+        Ok(rx)
     }
 
     /// Compile a static pattern that may contain code-eval placeholders or raw `(?{...})` blocks.
@@ -17057,6 +17069,12 @@ impl CompiledRegex {
             i += ch.len_utf8();
         }
         std::borrow::Cow::Owned(out)
+    }
+
+    /// Return the user-visible pattern string with byte-stuffed `\x01\x01` decoded to `\x01`
+    /// and trusted `\x01REEVAL:` / `\x01REPOST:` / `\x01RECOND:` sentinels restored to `(?{...})`.
+    pub fn display_pattern(&self) -> std::borrow::Cow<'_, str> {
+        Self::restore_code_eval_sentinels(&self.pattern, self.raw_code_blocks())
     }
 
     /// Format this regex for Perl `qr/.../` display, restoring `\x01REEVAL:` / `\x01REPOST:` /

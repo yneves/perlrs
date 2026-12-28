@@ -16539,12 +16539,12 @@ impl Vm {
             Op::ConcatRange { dst, start, count, is_bytes } => {
                 let s = start as usize;
                 let c = count as usize;
-                if !is_bytes
-                    && self.is_regex_interp_dst(fid, ip, dst)
+                if self.is_regex_interp_dst(fid, ip, dst)
                     && ((!self.heap.qr_code_closures.is_empty()
                         || self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty()))
                         && (0..c).any(|i| self.val_has_qr_closures(self.reg_at(base + s + i)))
-                        || (!self.overloads.is_empty()
+                        || (!is_bytes
+                            && !self.overloads.is_empty()
                             && (0..c).any(|i| self.is_overloaded(self.reg_at(base + s + i)))))
                 {
                     let vals: Vec<Value> = (0..c).map(|i| self.reg_at(base + s + i)).collect();
@@ -19392,7 +19392,8 @@ impl Vm {
         let prev_rc = Rc::clone(prev);
         if has_eval {
             self.charge_regex_compile_steps(&pat)?;
-            Ok(CompiledRegex::compile_with_eval_opts(&pat, flags, true, true)
+            Ok(prev_rc
+                .recompile_code_eval_with_flags(flags)
                 .map(Rc::new)
                 .unwrap_or(prev_rc))
         } else {
@@ -24222,7 +24223,7 @@ impl Vm {
                     let rx_merged = if r.has_code_eval() {
                         self.charge_regex_compile_steps(&pat)?;
                         Rc::new(
-                            CompiledRegex::compile_with_eval_opts(&pat, merged, true, true)
+                            r.recompile_code_eval_with_flags(merged)
                                 .map_err(|e| self.format_regex_compile_err(e))?,
                         )
                     } else {
@@ -24254,9 +24255,7 @@ impl Vm {
                     .is_some_and(|l| !l.is_empty())
             });
             let mut qr_interp_full = self.lookup_qr_interp_full(pv, &pat);
-            if has_recode_closures
-                && (!self.heap.qr_code_closures.is_empty() || pat.as_bytes().contains(&0x01))
-            {
+            if has_recode_closures {
                 if let Some(ridx) = _recode_rx_idx {
                     if let Some((shifted, untrusted)) =
                         self.try_merge_recode_and_qr_interp_cold(fid, ip, base, pat_reg, pv, &pat, ridx)
@@ -24284,8 +24283,11 @@ impl Vm {
                     Err(msg) => return Err(self.err_at(&msg)),
                 }
             };
-            let allow_sentinels =
-                trusted_qr_eval || has_recode_closures || (qr_interp_full.is_some() && has_re_eval);
+            // Fail closed: ONLY enable sentinel parsing when `qr_interp_full` produced a
+            // sanitized `compile_pat` where every untrusted `\x01` was byte-stuffed to `\x01\x01`
+            // (never allow raw unescaped `pat` to be compiled with `allow_sentinels=true`; `SE-04`).
+            let allow_sentinels = qr_interp_full.is_some()
+                && (trusted_qr_eval || has_recode_closures || has_re_eval);
             let pat = if let Some((_, compile_pat)) = qr_interp_full {
                 compile_pat
             } else {
@@ -31523,7 +31525,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn try_fast_substr(&mut self, fid: usize, base: usize, dst: Reg, eff_ctx: Context) -> VmResult<bool> {
+    fn try_fast_substr(&mut self, _fid: usize, base: usize, dst: Reg, eff_ctx: Context) -> VmResult<bool> {
         let a0 = self.list_buf[0];
         let off_v = self.list_buf[1];
         let len_v = self.list_buf.get(2).copied();
@@ -31540,6 +31542,14 @@ impl Vm {
             Some((cid, HeapObj::ScalarCell(inner))) => (Some(cid), *inner),
             _ => (None, a0),
         };
+        if repl_v.is_some() {
+            let Some(cid) = cell_and_inner.0 else {
+                return Ok(false);
+            };
+            if self.is_readonly(cid) || self.get_tied_scalar(cid).is_some() {
+                return Ok(false);
+            }
+        }
         let mut s_sstr_buf = [0u8; 8];
         let src_info: Option<(Option<GcId>, &str)> = if let Some((b, l)) = cell_and_inner.1.as_small_str() {
             s_sstr_buf[..l].copy_from_slice(&b[..l]);
@@ -31610,12 +31620,8 @@ impl Vm {
             }
         }
         let repl_len = repl_str.len();
-        let can_mutate_in_place = str_id_opt.is_some_and(|sid| {
-            self.heap.rc_of(sid) == 1
-                || (cell_and_inner.0.is_none()
-                    && self.heap.rc_of(sid) <= 3
-                    && !self.subs[fid].const_str_vals.contains(&cell_and_inner.1))
-        });
+        let can_mutate_in_place = cell_and_inner.0.is_some()
+            && str_id_opt.is_some_and(|sid| self.heap.rc_of(sid) == 1);
         let same_len_bytes = repl_v.is_some() && repl_len == slice_len;
         let mut repl_heap_owned: Option<String> = None;
         if repl_v.is_some() && !same_len_bytes {
@@ -31679,10 +31685,6 @@ impl Vm {
                         let nv = self.heap.alloc_str(ns);
                         self.heap.cell_set(cid, nv);
                         self.heap.release(nv);
-                    } else if let Some(sid) = str_id_opt {
-                        if let Some(HeapObj::Str(ref mut existing)) = self.heap.get_mut(sid) {
-                            *existing = ns;
-                        }
                     }
                 }
             } else if let Some(ns) = repl_heap_owned {
@@ -31704,15 +31706,6 @@ impl Vm {
                         let nv = self.heap.alloc_str(ns);
                         self.heap.cell_set(cid, nv);
                         self.heap.release(nv);
-                    } else if let Some(sid) = str_id_opt {
-                        let mut updated = false;
-                        if let Some(HeapObj::Str(ref mut existing)) = self.heap.get_mut(sid) {
-                            *existing = ns;
-                            updated = true;
-                        }
-                        if updated {
-                            self.ascii_str_cache = Some((sid, self.heap.slot_gen(sid), ns_len));
-                        }
                     }
                 }
             }
@@ -41179,16 +41172,17 @@ pub fn try_fast_substr_void_4arg(
     } else {
         return false;
     };
-    let (is_cell, inner) = match a0.as_heap().and_then(|id| heap.get(id)) {
-        Some(HeapObj::ScalarCell(inner)) => (true, *inner),
-        _ => (false, a0),
+    let Some(inner) = a0.as_heap().and_then(|id| match heap.get(id) {
+        Some(HeapObj::ScalarCell(inner)) => Some(*inner),
+        _ => None,
+    }) else {
+        return false;
     };
     let Some(sid) = inner.as_heap() else {
         return false;
     };
-    let can_mutate = heap.rc_of(sid) == 1
-        || (!is_cell && heap.rc_of(sid) <= 3 && !const_str_vals.contains(&inner));
-    if !can_mutate {
+    let _ = const_str_vals;
+    if heap.rc_of(sid) != 1 {
         return false;
     }
     let sgen = heap.slot_gen(sid);
@@ -44300,109 +44294,128 @@ impl Vm {
     ) -> Option<(String, bool)> {
         let ops = &self.subs.get(fid)?.ops;
         let cur_ip = ip.saturating_sub(1).min(ops.len());
-        fn collect_parts(
-            vm: &Vm,
-            ops: &[Op],
-            fid: usize,
-            base: usize,
-            reg: Reg,
-            end_ip: usize,
-            depth: usize,
-            allow_const_lit: bool,
-            out: &mut Vec<(Value, bool)>,
-        ) -> bool {
-            if depth > 64 {
-                return false;
-            }
-            let scan_lo = end_ip.saturating_sub(256);
-            let mut prod_idx = None;
-            for j in (scan_lo..end_ip).rev() {
-                if Vm::op_writes_reg(&ops[j], reg) {
-                    prod_idx = Some(j);
+        let mut parts: Vec<(Value, bool)> = Vec::new();
+        // Direct compiler-owned `lit_mask` path: `compile_regex_interp_parts_recode` emits
+        // a single `Op::ConcatRange` immediately preceding the dynamic regex op and stores
+        // the exact literal/expr bitmask in `regex_specs[rx_idx].0` (`\x01DYN:<01-mask>`).
+        let direct_mask: Option<Vec<bool>> = self
+            .subs
+            .get(fid)
+            .and_then(|s| s.regex_specs.get(rx_idx))
+            .and_then(|(spec_pat, _)| spec_pat.strip_prefix("\x01DYN:"))
+            .map(|bits| bits.bytes().map(|b| b == b'1').collect());
+        let mut used_direct = false;
+        if let Some(ref mask) = direct_mask {
+            let scan_lo = cur_ip.saturating_sub(16);
+            for j in (scan_lo..cur_ip).rev() {
+                if let Op::ConcatRange { dst, start, count, .. } = ops[j] {
+                    if dst == pat_reg && count as usize == mask.len() {
+                        let s = start as usize;
+                        for (k, &is_lit) in mask.iter().enumerate() {
+                            parts.push((self.reg_at(base + s + k), is_lit));
+                        }
+                        used_direct = true;
+                        break;
+                    }
+                }
+                if Self::op_writes_reg(&ops[j], pat_reg) {
                     break;
                 }
             }
-            let Some(j) = prod_idx else {
-                out.push((vm.reg_at(base + reg as usize), false));
-                return false;
-            };
-            match ops[j] {
-                Op::LoadStr { dst, idx } if dst == reg => {
-                    out.push((vm.subs[fid].const_str_vals[idx as usize], allow_const_lit));
-                    false
+        }
+        if !used_direct {
+            fn collect_parts(
+                vm: &Vm,
+                ops: &[Op],
+                fid: usize,
+                base: usize,
+                reg: Reg,
+                end_ip: usize,
+                depth: usize,
+                allow_const_lit: bool,
+                out: &mut Vec<(Value, bool)>,
+            ) -> bool {
+                if depth > 64 {
+                    return false;
                 }
-                Op::Move { dst, src } if dst == reg => {
-                    let cur_v = vm.reg_at(base + reg as usize);
-                    let cur_is_qr = cur_v
-                        .as_blessable_or_target(&vm.heap)
-                        .is_some_and(|id| vm.heap.qr_code_closures.contains_key(&id))
-                        || cur_v.as_heap().is_some_and(|id| {
-                            let gen = vm.heap.slot_gen(id);
-                            vm.qr_interp_closures
-                                .as_ref()
-                                .is_some_and(|m| m.contains_key(&(id, gen)))
-                        });
-                    if cur_is_qr {
-                        out.push((cur_v, false));
-                        false
-                    } else {
-                        collect_parts(vm, ops, fid, base, src, j, depth + 1, false, out)
-                    }
-                }
-                Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name } if dst == reg => {
-                    out.push((vm.get_global_scalar(pkg, name), false));
-                    false
-                }
-                Op::LoadCell { dst, cell } if dst == reg => {
-                    let cv = vm.reg_at(base + cell as usize);
-                    out.push((cv.deref_cell(&vm.heap), false));
-                    false
-                }
-                Op::LoadUpval { dst, idx } if dst == reg => {
-                    let fidx = vm.frames.len().saturating_sub(1);
-                    let v = vm
-                        .frames
-                        .get(fidx)
-                        .and_then(|f| f.upvalues.get(idx as usize))
-                        .map(|&cid| vm.heap.cell_get(cid))
-                        .unwrap_or(Value::UNDEF);
-                    out.push((v, false));
-                    false
-                }
-                Op::Concat { dst, a, b } if dst == reg => {
-                    let c1 = collect_parts(vm, ops, fid, base, a, j, depth + 1, allow_const_lit, out);
-                    let c2 = collect_parts(vm, ops, fid, base, b, j, depth + 1, allow_const_lit, out);
-                    let _ = (c1, c2);
-                    true
-                }
-                Op::ConcatConst { dst, str_idx, src, is_suffix } if dst == reg => {
-                    let cv = vm.subs[fid].const_str_vals[str_idx as usize];
-                    if is_suffix {
-                        collect_parts(vm, ops, fid, base, src, j, depth + 1, false, out);
-                        out.push((cv, allow_const_lit));
-                    } else {
-                        out.push((cv, allow_const_lit));
-                        collect_parts(vm, ops, fid, base, src, j, depth + 1, false, out);
-                    }
-                    true
-                }
-                Op::ConcatRange { dst, start, count, is_bytes: false } if dst == reg => {
-                    let s = start as usize;
-                    let c = count as usize;
-                    for i in 0..c {
-                        collect_parts(vm, ops, fid, base, (s + i) as Reg, j, depth + 1, allow_const_lit, out);
-                    }
-                    true
-                }
-                _ => {
+                if !allow_const_lit {
                     out.push((vm.reg_at(base + reg as usize), false));
-                    false
+                    return false;
+                }
+                let scan_lo = end_ip.saturating_sub(256);
+                let mut prod_idx = None;
+                for j in (scan_lo..end_ip).rev() {
+                    if Vm::op_writes_reg(&ops[j], reg) {
+                        prod_idx = Some(j);
+                        break;
+                    }
+                }
+                let Some(j) = prod_idx else {
+                    out.push((vm.reg_at(base + reg as usize), false));
+                    return false;
+                };
+                match ops[j] {
+                    Op::LoadStr { dst, idx } if dst == reg => {
+                        out.push((vm.subs[fid].const_str_vals[idx as usize], allow_const_lit));
+                        false
+                    }
+                    Op::Move { dst, .. } if dst == reg => {
+                        out.push((vm.reg_at(base + reg as usize), false));
+                        false
+                    }
+                    Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name } if dst == reg => {
+                        out.push((vm.get_global_scalar(pkg, name), false));
+                        false
+                    }
+                    Op::LoadCell { dst, cell } if dst == reg => {
+                        let cv = vm.reg_at(base + cell as usize);
+                        out.push((cv.deref_cell(&vm.heap), false));
+                        false
+                    }
+                    Op::LoadUpval { dst, idx } if dst == reg => {
+                        let fidx = vm.frames.len().saturating_sub(1);
+                        let v = vm
+                            .frames
+                            .get(fidx)
+                            .and_then(|f| f.upvalues.get(idx as usize))
+                            .map(|&cid| vm.heap.cell_get(cid))
+                            .unwrap_or(Value::UNDEF);
+                        out.push((v, false));
+                        false
+                    }
+                    Op::Concat { dst, a, b } if dst == reg => {
+                        let _ = collect_parts(vm, ops, fid, base, a, j, depth + 1, allow_const_lit, out);
+                        let _ = collect_parts(vm, ops, fid, base, b, j, depth + 1, allow_const_lit, out);
+                        true
+                    }
+                    Op::ConcatConst { dst, str_idx, src, is_suffix } if dst == reg => {
+                        let cv = vm.subs[fid].const_str_vals[str_idx as usize];
+                        if is_suffix {
+                            out.push((vm.reg_at(base + src as usize), false));
+                            out.push((cv, allow_const_lit));
+                        } else {
+                            out.push((cv, allow_const_lit));
+                            out.push((vm.reg_at(base + src as usize), false));
+                        }
+                        true
+                    }
+                    Op::ConcatRange { dst, start, count, .. } if dst == reg => {
+                        let s = start as usize;
+                        let c = count as usize;
+                        for i in 0..c {
+                            collect_parts(vm, ops, fid, base, (s + i) as Reg, j, depth + 1, allow_const_lit, out);
+                        }
+                        true
+                    }
+                    _ => {
+                        out.push((vm.reg_at(base + reg as usize), false));
+                        false
+                    }
                 }
             }
-        }
-        let mut parts: Vec<(Value, bool)> = Vec::new();
-        if !collect_parts(self, ops, fid, base, pat_reg, cur_ip, 0, true, &mut parts) {
-            return None;
+            if !collect_parts(self, ops, fid, base, pat_reg, cur_ip, 0, true, &mut parts) {
+                return None;
+            }
         }
         let fidx = self.frames.len().checked_sub(1)?;
         let has_any_qr = parts.iter().any(|&(v, is_const_lit)| {
@@ -44417,7 +44430,7 @@ impl Vm {
                             .is_some_and(|m| m.contains_key(&(id, gen)))
                     }))
         });
-        if !has_any_qr && !pat.as_bytes().contains(&0x01) {
+        if !used_direct && !has_any_qr && !pat.as_bytes().contains(&0x01) {
             return None;
         }
         let descs_list = self
@@ -44468,7 +44481,6 @@ impl Vm {
         let mut shifted_out = String::with_capacity(pat.len());
         let mut qr_only_offset = 0usize;
         let mut untrusted = false;
-        let mut any_qr = false;
         for (v, is_const_lit) in parts {
             let qr_list = if is_const_lit {
                 None
@@ -44477,7 +44489,6 @@ impl Vm {
                     .and_then(|id| self.heap.qr_code_closures.get(&id).cloned())
             };
             if let Some(list) = qr_list {
-                any_qr = true;
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
                 let raw_shifted = Self::shift_re_eval_sentinels(&s, qr_only_offset);
                 raw_check.push_str(&raw_shifted);
@@ -44499,7 +44510,6 @@ impl Vm {
                 })
             };
             if let Some((list, ent_untrusted, _ent_raw, ent_compile)) = interp_entry {
-                any_qr = true;
                 untrusted |= ent_untrusted;
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
                 let raw_shifted = Self::shift_re_eval_sentinels(&s, qr_only_offset);
@@ -44513,7 +44523,14 @@ impl Vm {
                 }
                 continue;
             }
-            let s = v.to_perl_string(&self.heap, &self.interner);
+            let s: std::borrow::Cow<'_, str> = if !is_const_lit && !self.overloads.is_empty() && self.is_overloaded(v) {
+                match self.overload_to_perl_string(v) {
+                    Ok(os) => std::borrow::Cow::Owned(os),
+                    Err(_) => v.to_perl_string(&self.heap, &self.interner),
+                }
+            } else {
+                v.to_perl_string(&self.heap, &self.interner)
+            };
             if !is_const_lit && pattern_has_active_re_eval(&s, RegexFlags::default()) {
                 untrusted = true;
             }
@@ -44524,7 +44541,7 @@ impl Vm {
                 shifted_out.push_str(&crate::regex_vm::escape_code_eval_sentinels(&s));
             }
         }
-        if raw_check != pat || (!any_qr && shifted_out == pat) {
+        if !used_direct && raw_check != pat {
             for (cid, _, _) in merged {
                 self.heap.release_id(cid);
             }
@@ -44621,7 +44638,7 @@ impl Vm {
                     parts.push(sv);
                 }
             }
-            Op::ConcatRange { dst, start, count, is_bytes: false } if dst == pat_reg => {
+            Op::ConcatRange { dst, start, count, .. } if dst == pat_reg => {
                 let s = start as usize;
                 let c = count as usize;
                 for i in 0..c {
