@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T13:50:50.418Z",
-  "seq": 800,
-  "clearances": [
-    {
-      "id": "clr-b352461afe0d",
-      "flightId": "g143-svro-deref",
-      "flightName": "g143-svro-deref",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T13:50:50.418Z",
-      "initialAcquiredAtMs": 1798465850418,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T13:55:50.418Z",
-      "expiresAtMs": 1798466150418,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T13:51:22.875Z",
+  "seq": 801,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
