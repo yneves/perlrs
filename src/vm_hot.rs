@@ -345,7 +345,10 @@ impl VmHotExt for Vm {
                 let has_tied_containers = !self.tied_arrays.is_empty() || !self.tied_hashes.is_empty();
                 let has_hash_utf8_keys = self.hash_utf8_keys.as_ref().is_some_and(|m| !m.is_empty());
                 let has_deleted_array_slots = !self.deleted_array_slots.is_empty();
-                let has_named_captures = self.plus_hash_id != GcId(u32::MAX) || self.minus_hash_id != GcId(u32::MAX);
+                let has_named_captures = self.plus_hash_id != GcId(u32::MAX)
+                    || self.minus_hash_id != GcId(u32::MAX)
+                    || self.capture_hash_id != GcId(u32::MAX)
+                    || self.capture_all_hash_id != GcId(u32::MAX);
                 let has_dirty_named_hashes = self.named_hashes_dirty;
                 let has_dirty_capture_arr = self.caret_capture_dirty;
                 let has_stash_hashes = !self.stash_hashes.is_empty()
@@ -3849,6 +3852,8 @@ impl VmHotExt for Vm {
                             && self.os_err_hash_id == GcId(u32::MAX)
                             && self.plus_hash_id == GcId(u32::MAX)
                             && self.minus_hash_id == GcId(u32::MAX)
+                            && self.capture_hash_id == GcId(u32::MAX)
+                            && self.capture_all_hash_id == GcId(u32::MAX)
                             && !self.caret_capture_dirty
                             && fast_keys_scalar_hot(self, base, dst)
                         {
@@ -3892,6 +3897,8 @@ impl VmHotExt for Vm {
                             && self.os_err_hash_id == GcId(u32::MAX)
                             && self.plus_hash_id == GcId(u32::MAX)
                             && self.minus_hash_id == GcId(u32::MAX)
+                            && self.capture_hash_id == GcId(u32::MAX)
+                            && self.capture_all_hash_id == GcId(u32::MAX)
                             && self.readonly_hash_keys.is_empty()
                             && self.restricted_hashes.is_empty()
                             && self.readonly_ids.is_empty()
@@ -4578,6 +4585,8 @@ fn exec_outer_slow_dispatch_cold(
                 && !vm.named_hashes_populated
                 && vm.plus_hash_id == GcId(u32::MAX)
                 && vm.minus_hash_id == GcId(u32::MAX)
+                && vm.capture_hash_id == GcId(u32::MAX)
+                && vm.capture_all_hash_id == GcId(u32::MAX)
                 && vm.capture_arr_id == GcId(u32::MAX)
                 && vm.local_marks.len() <= vm.match_saved_depth =>
         {

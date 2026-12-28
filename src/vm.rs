@@ -1336,6 +1336,8 @@ pub struct Vm {
     pub sig_hash_id: GcId,
     pub plus_hash_id: GcId,
     pub minus_hash_id: GcId,
+    pub capture_hash_id: GcId,
+    pub capture_all_hash_id: GcId,
     pub named_hashes_dirty: bool,
     pub named_hashes_populated: bool,
     pub caret_capture_dirty: bool,
@@ -1612,6 +1614,8 @@ impl Vm {
             sig_hash_id: GcId(u32::MAX),
             plus_hash_id: GcId(u32::MAX),
             minus_hash_id: GcId(u32::MAX),
+            capture_hash_id: GcId(u32::MAX),
+            capture_all_hash_id: GcId(u32::MAX),
             named_hashes_dirty: false,
             named_hashes_populated: false,
             caret_capture_dirty: false,
@@ -6118,10 +6122,29 @@ impl Vm {
         self.stash_hashes.insert(hid, (pkg, gen));
             self.sync_stash_hash(pkg, hid);
         }
-        if pkg == SymId::MAIN && name == SymId::PLUS {
-            self.plus_hash_id = hid;
-        } else if pkg == SymId::MAIN && name == SymId::MINUS {
-            self.minus_hash_id = hid;
+        if pkg == SymId::MAIN {
+            if name == SymId::PLUS {
+                self.plus_hash_id = hid;
+            } else if name == SymId::MINUS {
+                self.minus_hash_id = hid;
+            } else {
+                let s = self.interner.resolve(name);
+                if s == "^CAPTURE" {
+                    if self.capture_hash_id != hid
+                        && (self.named_hashes_populated || self.last_captures.named.is_some())
+                    {
+                        self.named_hashes_dirty = true;
+                    }
+                    self.capture_hash_id = hid;
+                } else if s == "^CAPTURE_ALL" {
+                    if self.capture_all_hash_id != hid
+                        && (self.named_hashes_populated || self.last_captures.named.is_some())
+                    {
+                        self.named_hashes_dirty = true;
+                    }
+                    self.capture_all_hash_id = hid;
+                }
+            }
         }
         if pkg == SymId::MAIN && name == SymId::SIG {
             self.sig_hash_id = hid;
@@ -7756,7 +7779,16 @@ impl Vm {
 
     #[inline(never)]
     pub fn is_named_capture_hash(&self, id: GcId) -> bool {
-        id == self.plus_hash_id || id == self.minus_hash_id
+        id != GcId(u32::MAX)
+            && (id == self.plus_hash_id
+                || id == self.minus_hash_id
+                || id == self.capture_hash_id
+                || id == self.capture_all_hash_id)
+    }
+
+    #[inline(always)]
+    pub fn is_all_named_capture_hash(&self, id: GcId) -> bool {
+        id != GcId(u32::MAX) && (id == self.minus_hash_id || id == self.capture_all_hash_id)
     }
 
     #[inline(never)]
@@ -7776,7 +7808,11 @@ impl Vm {
         }
         if matches!(
             name,
-            SymId::AMP | SymId::PREMATCH | SymId::POSTMATCH | SymId::LAST_PAREN
+            SymId::AMP
+                | SymId::PREMATCH
+                | SymId::POSTMATCH
+                | SymId::LAST_PAREN
+                | SymId::PERL_VER
         ) {
             return true;
         }
@@ -8494,7 +8530,7 @@ impl Vm {
                 let is_hash = *is_hash;
                 if is_hash {
                     if self.is_named_capture_hash(container) && self.named_hashes_dirty {
-                        if container == self.plus_hash_id && self.taint_mode == 0 {
+                        if !self.is_all_named_capture_hash(container) && self.taint_mode == 0 {
                             let ks = key.to_perl_string(&self.heap, &self.interner);
                             if let Some(ref named) = self.last_captures.named {
                                 for (name, idx) in named.iter() {
@@ -8544,7 +8580,7 @@ impl Vm {
                     if key == Value::from_small_str("\x00KEYS").unwrap() {
                         if self.is_named_capture_hash(container) && self.named_hashes_dirty {
                             return Value::from_i48_unchecked(
-                                self.named_capture_keys(container == self.minus_hash_id).len() as i64,
+                                self.named_capture_keys(self.is_all_named_capture_hash(container)).len() as i64,
                             );
                         }
                         if container == self.capture_arr_id && self.caret_capture_dirty {
@@ -8635,7 +8671,7 @@ impl Vm {
             if is_hash {
                 if self.is_named_capture_hash(container) && self.named_hashes_dirty {
                     let k = key.to_perl_string(&self.heap, &self.interner).into_owned();
-                    return self.read_named_capture_key(container == self.minus_hash_id, &k);
+                    return self.read_named_capture_key(self.is_all_named_capture_hash(container), &k);
                 }
                 if let Some(tie_obj) = self.tied_hashes.get_live(container, &self.heap) {
                     return match self.call_tied_container_method(tie_obj, SymId::FETCH, &[key], Context::Scalar) {
@@ -8665,7 +8701,7 @@ impl Vm {
             } else if key == Value::from_small_str("\x00KEYS").unwrap() {
                 if self.is_named_capture_hash(container) && self.named_hashes_dirty {
                     return Ok(Value::from_i48_unchecked(
-                        self.named_capture_keys(container == self.minus_hash_id).len() as i64,
+                        self.named_capture_keys(self.is_all_named_capture_hash(container)).len() as i64,
                     ));
                 }
                 if container == self.capture_arr_id && self.caret_capture_dirty {
@@ -9157,13 +9193,8 @@ impl Vm {
 
     #[inline(never)]
     pub fn split_symref_name(&mut self, raw: &str, default_pkg: SymId) -> VmResult<(SymId, SymId)> {
-        let legacy_owned;
-        let name_str = if raw.contains('\'') && raw.len() > 1 {
-            legacy_owned = raw.replace('\'', "::");
-            legacy_owned.as_str()
-        } else {
-            raw
-        };
+        let legacy = normalize_symref_legacy_sep(raw);
+        let name_str = legacy.as_ref();
         if let Some(pos) = name_str.rfind("::") {
             let p = normalize_symref_pkg(&name_str[..pos]);
             let s = normalize_symref_ctrl(&name_str[pos + 2..]);
@@ -9183,13 +9214,8 @@ impl Vm {
 
     #[inline(never)]
     pub fn split_symref_name_unchecked(&mut self, raw: &str, default_pkg: SymId) -> (SymId, SymId) {
-        let legacy_owned;
-        let name_str = if raw.contains('\'') && raw.len() > 1 {
-            legacy_owned = raw.replace('\'', "::");
-            legacy_owned.as_str()
-        } else {
-            raw
-        };
+        let legacy = normalize_symref_legacy_sep(raw);
+        let name_str = legacy.as_ref();
         if let Some(pos) = name_str.rfind("::") {
             let p = normalize_symref_pkg(&name_str[..pos]);
             let s = normalize_symref_ctrl(&name_str[pos + 2..]);
@@ -10071,6 +10097,39 @@ impl Vm {
             self.check_hash_write_allowed(hid, key)?;
         } else {
             self.check_hash_delete_allowed(hid, key)?;
+        }
+        if let Some(tie_obj) = self.tied_hashes.get_live(hid, &self.heap) {
+            let kv = self.heap.alloc_str(key.to_owned());
+            let res = if let Some(s) = val {
+                let vv = self.heap.alloc_str(s.to_owned());
+                let r = match self.call_tied_container_method(
+                    tie_obj,
+                    SymId::STORE,
+                    &[kv, vv],
+                    Context::Void,
+                ) {
+                    Some(res) => res.map(|out| {
+                        self.heap.release(out);
+                    }),
+                    None => Ok(()),
+                };
+                self.heap.release(vv);
+                r
+            } else {
+                match self.call_tied_container_method(
+                    tie_obj,
+                    SymId::DELETE_METHOD,
+                    &[kv],
+                    Context::Void,
+                ) {
+                    Some(res) => res.map(|out| {
+                        self.heap.release(out);
+                    }),
+                    None => Ok(()),
+                }
+            };
+            self.heap.release(kv);
+            return res;
         }
         let nv = val.map(|s| self.heap.alloc_str(s.to_owned()));
         let old = if let Some(HeapObj::Hash(m)) = self.heap.get_mut(hid) {
@@ -11515,18 +11574,8 @@ impl Vm {
                         return Err(self.err_strict_ref(&raw_name, "subroutine"));
                     }
                     if !raw_name.is_empty() {
-                        let normalized = raw_name.replace('\'', "::");
                         let cur_pkg = self.current_package();
-                        let (gpkg, gsym) = if let Some(pos) = normalized.rfind("::") {
-                            let p = &normalized[..pos];
-                            let s = &normalized[pos + 2..];
-                            (
-                                if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) },
-                                self.interner.intern(s),
-                            )
-                        } else {
-                            (cur_pkg, self.interner.intern(&normalized))
-                        };
+                        let (gpkg, gsym) = self.split_symref_name_unchecked(&raw_name, cur_pkg);
                         self.ensure_builtin_pkg_loaded(gpkg);
                         if let Some(code_val) = self.find_sub_in_pkg(gpkg, gsym) {
                             if self.db_sub_active && self.should_intercept_db_sub_cold(Some((gpkg, gsym)), code_val) {
@@ -15050,7 +15099,7 @@ impl Vm {
                             | SymId::MINUS
                     ) || matches!(
                         self.interner.resolve(name),
-                        "^PREMATCH" | "^MATCH" | "^POSTMATCH" | "^N" | "^CAPTURE"
+                        "^PREMATCH" | "^MATCH" | "^POSTMATCH" | "^N" | "^CAPTURE" | "^CAPTURE_ALL"
                     ))
                 {
                     self.flush_pending_match_vars();
@@ -15826,7 +15875,7 @@ impl Vm {
                         return Ok(());
                     }
                     if self.is_named_capture_hash(id) && self.named_hashes_dirty {
-                        let len = self.named_capture_keys(id == self.minus_hash_id).len() as i64;
+                        let len = self.named_capture_keys(self.is_all_named_capture_hash(id)).len() as i64;
                         self.set_reg_owned(base, dst, Value::from_i48_unchecked(len));
                         return Ok(());
                     }
@@ -16734,7 +16783,7 @@ impl Vm {
                         }
                         if self.is_named_capture_hash(id) && self.named_hashes_dirty {
                             let k = kv.to_perl_string(&self.heap, &self.interner).into_owned();
-                            let v = match self.read_named_capture_key(id == self.minus_hash_id, &k) {
+                            let v = match self.read_named_capture_key(self.is_all_named_capture_hash(id), &k) {
                                 Ok(v) => v,
                                 Err(e) => {
                                     if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
@@ -18709,7 +18758,7 @@ impl Vm {
                         } else if for_sub_call && self.is_named_capture_hash(cid) {
                             let val = if self.named_hashes_dirty {
                                 let ks = kv.to_perl_string(&self.heap, &self.interner).into_owned();
-                                self.read_named_capture_key(cid == self.minus_hash_id, &ks)?
+                                self.read_named_capture_key(self.is_all_named_capture_hash(cid), &ks)?
                             } else {
                                 let v = if kv.is_small_str() {
                                     match self.heap.get(cid) {
@@ -20363,7 +20412,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn apply_warnings_pragma_hints(&mut self, negated: bool, args: Option<&[Value]>) {
+    fn apply_warnings_pragma_hints_strs(&mut self, negated: bool, list: &[String]) {
         const BIT_REGEX_SETS: u32 = 1 << 0;
         const BIT_UNIPROP_WILDCARDS: u32 = 1 << 1;
         const BIT_REGEXP: u32 = 1 << 2;
@@ -20387,7 +20436,6 @@ impl Vm {
             .and_then(|s| u32::from_str_radix(&s, 16).ok())
             .unwrap_or(0);
 
-        let list = args.unwrap_or(&[]);
         if list.is_empty() {
             if negated {
                 warn_off = ALL_BITS;
@@ -20399,8 +20447,7 @@ impl Vm {
             }
         } else {
             let mut mode: u8 = 0; // 0 = normal, 1 = FATAL, 2 = NONFATAL
-            for &v in list {
-                let s = v.to_perl_string(&self.heap, &self.interner).into_owned();
+            for s in list {
                 if !negated && s == "FATAL" {
                     mode = 1;
                     continue;
@@ -21662,7 +21709,7 @@ impl Vm {
                         return false;
                     }
                     let ks = kv.to_perl_string(&self.heap, &self.interner);
-                    return self.exists_named_capture_key(cid == self.minus_hash_id, &ks);
+                    return self.exists_named_capture_key(self.is_all_named_capture_hash(cid), &ks);
                 }
                 if !is_h && cid == self.capture_arr_id && self.caret_capture_dirty {
                     if !self.last_captures_tainted {
@@ -22417,20 +22464,27 @@ impl Vm {
         }
         let plus_hid = self.get_global_hash(SymId::MAIN, SymId::PLUS);
         let minus_hid = self.get_global_hash(SymId::MAIN, SymId::MINUS);
-        let mut old_plus = Vec::new();
-        if let Some(HeapObj::Hash(hm)) = self.heap.get_mut(plus_hid) {
-            let prev = std::mem::replace(hm.as_mut(), PerlHash::new());
-            old_plus = prev.into_values_vec();
+        let cap_hid = if self.capture_hash_id != GcId(u32::MAX) {
+            Some(self.capture_hash_id)
+        } else {
+            None
+        };
+        let cap_all_hid = if self.capture_all_hash_id != GcId(u32::MAX) {
+            Some(self.capture_all_hash_id)
+        } else {
+            None
+        };
+        let mut old_vals = Vec::new();
+        for hid in [Some(plus_hid), Some(minus_hid), cap_hid, cap_all_hid]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(HeapObj::Hash(hm)) = self.heap.get_mut(hid) {
+                let prev = std::mem::replace(hm.as_mut(), PerlHash::new());
+                old_vals.extend(prev.into_values_vec());
+            }
         }
-        let mut old_minus = Vec::new();
-        if let Some(HeapObj::Hash(hm)) = self.heap.get_mut(minus_hid) {
-            let prev = std::mem::replace(hm.as_mut(), PerlHash::new());
-            old_minus = prev.into_values_vec();
-        }
-        for v in old_plus {
-            self.heap.release(v);
-        }
-        for v in old_minus {
+        for v in old_vals {
             self.heap.release(v);
         }
         let Some(named) = self.last_captures.named.clone() else {
@@ -22473,8 +22527,28 @@ impl Vm {
                 } else {
                     self.heap.release(first_defined);
                 }
+                if let Some(chid) = cap_hid {
+                    self.heap.retain(first_defined);
+                    if let Some(HeapObj::Hash(hm)) = self.heap.get_mut(chid) {
+                        if let Some(prev) = hm.insert(name.clone(), first_defined) {
+                            self.heap.release(prev);
+                        }
+                    } else {
+                        self.heap.release(first_defined);
+                    }
+                }
             }
             let aref = self.heap.alloc_array_ref(vals);
+            if let Some(cahid) = cap_all_hid {
+                self.heap.retain(aref);
+                if let Some(HeapObj::Hash(hm)) = self.heap.get_mut(cahid) {
+                    if let Some(prev) = hm.insert(name.clone(), aref) {
+                        self.heap.release(prev);
+                    }
+                } else {
+                    self.heap.release(aref);
+                }
+            }
             if let Some(HeapObj::Hash(hm)) = self.heap.get_mut(minus_hid) {
                 if let Some(prev) = hm.insert(name, aref) {
                     self.heap.release(prev);
@@ -23587,7 +23661,7 @@ impl Vm {
                         }
                     } else if self.is_named_capture_hash(id) && self.named_hashes_dirty {
                         let k = idx_v.to_perl_string(&self.heap, &self.interner).into_owned();
-                        self.read_named_capture_key(id == self.minus_hash_id, &k)?
+                        self.read_named_capture_key(self.is_all_named_capture_hash(id), &k)?
                     } else {
                         let found = if idx_v.is_small_str() {
                             match self.heap.get(id) {
@@ -25142,10 +25216,11 @@ impl Vm {
         } else {
             None
         };
-        if mod_name == "warnings" {
+        let warn_arg_strs: Option<Vec<String>> = if mod_name == "warnings" {
             if let Some(ref a) = args {
+                let mut out = Vec::with_capacity(a.len());
                 for &v in a {
-                    let s = v.to_perl_string(&self.heap, &self.interner);
+                    let s = v.to_perl_string(&self.heap, &self.interner).into_owned();
                     if s.contains(',') {
                         let f = self.current_file();
                         let l = self.current_line();
@@ -25154,28 +25229,21 @@ impl Vm {
                             s, f, l, f, l
                         ));
                     }
+                    out.push(s);
                 }
+                Some(out)
+            } else {
+                Some(Vec::new())
             }
-            self.apply_warnings_pragma_hints(negated, args.as_deref());
-        }
-        if mod_name == "re" {
-            if let Some(ref a) = args {
-                for &v in a {
-                    let s = v.to_perl_string(&self.heap, &self.interner);
-                    if matches!(s.as_ref(), "debug" | "Debug" | "debugcolor") {
-                        self.re_debug = !negated;
-                        if negated {
-                            self.re_debug_last_dyn = None;
-                        }
-                    }
-                }
-            } else if negated {
-                self.re_debug = false;
-                self.re_debug_last_dyn = None;
-            }
-        }
+        } else {
+            None
+        };
         let pkg = self.frame_at(fidx).package;
-        stdlib::load_module(self, &mod_name, negated, args, pkg)
+        stdlib::load_module(self, &mod_name, negated, args, pkg)?;
+        if let Some(ref wargs) = warn_arg_strs {
+            self.apply_warnings_pragma_hints_strs(negated, wargs);
+        }
+        Ok(())
     }
 
     #[cold]
@@ -26970,7 +27038,7 @@ impl Vm {
                     }
                     if self.is_named_capture_hash(id) && self.named_hashes_dirty {
                         let k = idx_v.to_perl_string(&self.heap, &self.interner).into_owned();
-                        let item = self.read_named_capture_key(id == self.minus_hash_id, &k)?;
+                        let item = self.read_named_capture_key(self.is_all_named_capture_hash(id), &k)?;
                         self.heap.release(idx_v);
                         self.list_buf.push(item);
                         continue;
@@ -28449,28 +28517,16 @@ impl Vm {
             let cid = self.resolve_symbolic_scalar_cell(ns).ok()?;
             return Some(self.heap.cell_get(cid));
         }
-        let normalized = if ns.contains('\'') && ns.len() > 1 {
-            ns.replace('\'', "::")
-        } else {
-            ns.to_owned()
-        };
         let cur_pkg = self.current_package();
-        let (gpkg, gsym) = if let Some(pos) = normalized.rfind("::") {
-            let p = normalize_symref_pkg(&normalized[..pos]);
-            let s = normalize_symref_ctrl(&normalized[pos + 2..]);
-            (
-                if p == "main" { SymId::MAIN } else { self.interner.intern(p) },
-                self.interner.intern(&s),
-            )
-        } else {
-            let force_main = symref_forces_main_pkg(&normalized);
-            let s = normalize_symref_ctrl(&normalized);
-            (
-                if force_main { SymId::MAIN } else { cur_pkg },
-                self.interner.intern(&s),
-            )
-        };
+        let (gpkg, gsym) = self.split_symref_name_unchecked(ns, cur_pkg);
+        if self.pending_match_vars.is_some() && self.is_readonly_match_scalar_name(gpkg, gsym) {
+            self.flush_pending_match_vars();
+        }
         if gpkg == SymId::MAIN {
+            if gsym == SymId::PERL_VER {
+                let cid = self.ensure_global_scalar_cell(gpkg, gsym);
+                return Some(self.heap.cell_get(cid));
+            }
             match self.interner.resolve(gsym) {
                 "^S" => return Some(self.compute_caret_s()),
                 "^TAINT" => return Some(Value::from_i48_unchecked(self.taint_mode as i64)),
@@ -31541,7 +31597,7 @@ impl Vm {
         };
         if is_hash {
             let keys: Vec<String> = if self.is_named_capture_hash(cid) && self.named_hashes_dirty {
-                self.named_capture_keys(cid == self.minus_hash_id)
+                self.named_capture_keys(self.is_all_named_capture_hash(cid))
             } else {
                 match self.heap.get(cid) {
                     Some(HeapObj::Hash(m)) => m.keys_vec(),
@@ -34091,15 +34147,11 @@ impl Vm {
                     }
                     Some(HeapObj::Str(_)) => {
                         let s = raw_cb.to_perl_string(&self.heap, &self.interner).into_owned();
-                        let norm = s.replace('\'', "::");
-                        let (spkg, ssym, display) = if let Some(pos) = norm.rfind("::") {
-                            let p = &norm[..pos];
-                            let n = &norm[pos + 2..];
-                            let psym = if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) };
-                            (psym, self.interner.intern(n), s.clone())
+                        let (spkg, ssym) = self.split_symref_name_unchecked(&s, caller_pkg);
+                        let display = if s.contains("::") || (s.len() > 1 && s[..s.len() - 1].contains('\'')) {
+                            s.clone()
                         } else {
-                            let disp = format!("{}::{}", self.interner.resolve(caller_pkg), s);
-                            (caller_pkg, self.interner.intern(&norm), disp)
+                            format!("{}::{}", self.interner.resolve(caller_pkg), s)
                         };
                         if let Some(cv) = self.find_sub_in_pkg(spkg, ssym) {
                             cv
@@ -34132,15 +34184,11 @@ impl Vm {
                 }
             } else if raw_cb.is_small_str() {
                 let s = raw_cb.to_perl_string(&self.heap, &self.interner).into_owned();
-                let norm = s.replace('\'', "::");
-                let (spkg, ssym, display) = if let Some(pos) = norm.rfind("::") {
-                    let p = &norm[..pos];
-                    let n = &norm[pos + 2..];
-                    let psym = if p.is_empty() { SymId::MAIN } else { self.interner.intern(p) };
-                    (psym, self.interner.intern(n), s.clone())
+                let (spkg, ssym) = self.split_symref_name_unchecked(&s, caller_pkg);
+                let display = if s.contains("::") || (s.len() > 1 && s[..s.len() - 1].contains('\'')) {
+                    s.clone()
                 } else {
-                    let disp = format!("{}::{}", self.interner.resolve(caller_pkg), s);
-                    (caller_pkg, self.interner.intern(&norm), disp)
+                    format!("{}::{}", self.interner.resolve(caller_pkg), s)
                 };
                 if let Some(cv) = self.find_sub_in_pkg(spkg, ssym) {
                     cv
@@ -34956,7 +35004,7 @@ impl Vm {
     #[inline(never)]
     fn smartmatch_hash_keys(&mut self, hid: GcId) -> VmResult<Vec<Value>> {
         if self.is_named_capture_hash(hid) && self.named_hashes_dirty {
-            let keys = self.named_capture_keys(hid == self.minus_hash_id);
+            let keys = self.named_capture_keys(self.is_all_named_capture_hash(hid));
             let mut out = Vec::with_capacity(keys.len());
             for k in keys {
                 out.push(self.heap.alloc_str(k));
@@ -35007,7 +35055,7 @@ impl Vm {
             } else {
                 key.to_perl_string(&self.heap, &self.interner).into_owned()
             };
-            return Ok(self.exists_named_capture_key(hid == self.minus_hash_id, &k));
+            return Ok(self.exists_named_capture_key(self.is_all_named_capture_hash(hid), &k));
         }
         if let Some(tie_obj) = self.tied_hashes.get_live(hid, &self.heap) {
             let exists_sym = self.interner.intern("EXISTS");
@@ -42180,7 +42228,7 @@ impl Vm {
             }
             if self.is_named_capture_hash(id) && self.named_hashes_dirty {
                 let ks = self.subs[fid].const_strs[key_idx as usize].clone();
-                let v = match self.read_named_capture_key(id == self.minus_hash_id, &ks) {
+                let v = match self.read_named_capture_key(self.is_all_named_capture_hash(id), &ks) {
                     Ok(v) => v,
                     Err(e) => {
                         if let Some(ci) = cell_inner_opt { self.heap.release(ci); }
@@ -42868,7 +42916,7 @@ impl Vm {
                     b
                 } else if self.is_named_capture_hash(id) && self.named_hashes_dirty {
                     let k = kv.to_perl_string(&self.heap, &self.interner);
-                    self.exists_named_capture_key(id == self.minus_hash_id, &k)
+                    self.exists_named_capture_key(self.is_all_named_capture_hash(id), &k)
                 } else {
                     if let Some(pkg) = self.stash_hash_pkg(id) {
                         self.sync_stash_hash(pkg, id);
@@ -43206,6 +43254,28 @@ fn normalize_symref_pkg(name: &str) -> &str {
 #[inline]
 fn symref_forces_main_pkg(short: &str) -> bool {
     matches!(short.as_bytes().first(), Some(&b) if (0x01..=0x1F).contains(&b) || b == 0x7F)
+}
+
+#[inline]
+pub(crate) fn normalize_symref_legacy_sep(raw: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() <= 1 || !bytes[..bytes.len() - 1].contains(&b'\'') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len() + 4);
+    let last_idx = bytes.len() - 1;
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i < last_idx {
+        if bytes[i] == b'\'' {
+            out.push_str(&raw[seg_start..i]);
+            out.push_str("::");
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    out.push_str(&raw[seg_start..]);
+    std::borrow::Cow::Owned(out)
 }
 
 #[inline]
@@ -47297,7 +47367,7 @@ impl Vm {
         let target_is_ref = target_val.is_some_and(|tv| {
             if let Some(id) = tv.as_heap() {
                 if let Some(HeapObj::LvalueElem { container, key, is_hash: true }) = self.heap.get(id) {
-                    if *container == self.minus_hash_id && self.named_hashes_dirty {
+                    if self.is_all_named_capture_hash(*container) && self.named_hashes_dirty {
                         let ks = key.to_perl_string(&self.heap, &self.interner);
                         return self.exists_named_capture_key(true, &ks);
                     }

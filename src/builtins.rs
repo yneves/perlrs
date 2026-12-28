@@ -1430,7 +1430,7 @@ pub fn call_builtin(
                 if let Some(hid) = h.as_ref_target(&vm.heap).or_else(|| h.as_heap()) {
                     if vm.stash_hash_pkg(hid).is_none() {
                         if vm.is_named_capture_hash(hid) && vm.named_hashes_dirty {
-                            let n = vm.named_capture_keys(hid == vm.minus_hash_id).len() as i64;
+                            let n = vm.named_capture_keys(vm.is_all_named_capture_hash(hid)).len() as i64;
                             return Ok(Value::from_i48_unchecked(n));
                         }
                         vm.refresh_errno_hash_if_needed(hid);
@@ -5033,7 +5033,7 @@ fn call_builtin_rest(
                         return tied_hash_scalar_or_firstkey(vm, id, tie_obj);
                     }
                     if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
-                        let n = vm.named_capture_keys(id == vm.minus_hash_id).len() as i64;
+                        let n = vm.named_capture_keys(vm.is_all_named_capture_hash(id)).len() as i64;
                         return Ok(Value::from_i48_unchecked(n));
                     }
                     if id == vm.capture_arr_id && vm.caret_capture_dirty {
@@ -5079,7 +5079,7 @@ fn call_builtin_rest(
             }
             vm.refresh_errno_hash_if_needed(id);
             if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
-                let keys = vm.named_capture_keys(id == vm.minus_hash_id);
+                let keys = vm.named_capture_keys(vm.is_all_named_capture_hash(id));
                 let count = keys.len() as i64;
                 if ctx == Context::List {
                     vm.list_buf.clear();
@@ -5186,7 +5186,7 @@ fn call_builtin_rest(
             vm.refresh_errno_hash_if_needed(id);
             if vm.is_named_capture_hash(id) && vm.named_hashes_dirty {
                 if ctx != Context::List {
-                    let n = vm.named_capture_keys(id == vm.minus_hash_id).len() as i64;
+                    let n = vm.named_capture_keys(vm.is_all_named_capture_hash(id)).len() as i64;
                     return Ok(Value::from_i48_unchecked(n));
                 }
                 vm.flush_named_capture_hashes()?;
@@ -22612,13 +22612,8 @@ fn find_stub_sub_proto(vm: &Vm, arg: Value) -> Option<String> {
 #[cold]
 #[inline(never)]
 fn find_stub_sub_proto_by_name(vm: &Vm, name: &str) -> Option<String> {
-    let norm_owned;
-    let norm: &str = if name.contains('\'') {
-        norm_owned = name.replace('\'', "::");
-        &norm_owned
-    } else {
-        name
-    };
+    let norm = crate::vm::normalize_symref_legacy_sep(name);
+    let norm: &str = norm.as_ref();
     let (pkg, short) = if let Some(pos) = norm.rfind("::") {
         let p = &norm[..pos];
         let s = &norm[pos + 2..];

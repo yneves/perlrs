@@ -9718,3 +9718,234 @@ print "T=$e1$e2$e3:$r_main:$t1$t2$t3$t4$t5$t6$t7:${^TAINT}:${^GLOBAL_PHASE}\n";
     assert_eq!(tres.exit_code, 0, "stderr={}", tres.stderr);
     assert_eq!(tres.stdout.trim(), "T=000:1:0000000:1:RUN", "stderr={}", tres.stderr);
 }
+
+#[test]
+fn final_closure_v10_r4_g25_to_g28_apostrophe_symref_ver_capture_hashes_re_and_pragmas() {
+    let script = r#"
+use Hash::Util qw(lock_hash unlock_hash);
+
+my $fail = 0;
+sub ok_eq {
+    my ($name, $got, $want) = @_;
+    my $g = defined($got) ? "$got" : "<undef>";
+    my $w = defined($want) ? "$want" : "<undef>";
+    if ($g ne $w) {
+        warn "FAIL $name: got=[$g] want=[$w]\n";
+        $fail++;
+    }
+}
+
+# G25: Trailing apostrophe symrefs ("main::'", "::'", "main''") must resolve to read-only $'
+{
+    "hello world" =~ /hello/;
+    no strict 'refs';
+    my $e1 = eval { ${"main::'"} = "PWN1"; 1 } ? 1 : 0;
+    my $e2 = eval { ${"::'"} = "PWN2"; 1 } ? 1 : 0;
+    my $e3 = eval { ${"main''"} = "PWN3"; 1 } ? 1 : 0;
+    ok_eq("g25_e1", $e1, 0);
+    ok_eq("g25_e2", $e2, 0);
+    ok_eq("g25_e3", $e3, 0);
+    ok_eq("g25_r1", ${"main::'"}, " world");
+    ok_eq("g25_r2", ${"::'"}, " world");
+    ok_eq("g25_r3", ${"main''"}, " world");
+    ok_eq("g25_def", defined(${"main::'"}) ? 1 : 0, 1);
+}
+
+# G26: Read-only $] (PERL_VER) and %{^CAPTURE} / %{^CAPTURE_ALL}
+{
+    package V10R4FakeV;
+    sub TIESCALAR { bless {}, shift }
+    sub FETCH { 0 }
+    sub STORE { }
+    package V10R4FakeH;
+    sub TIEHASH { bless {}, shift }
+    sub FETCH { undef }
+    sub STORE { }
+    package main;
+    my $orig_ver = $];
+    my $v1 = eval { $] = 5.001; 1 } ? 1 : 0;
+    my $v2 = eval { my $r = \$]; $$r = 0; 1 } ? 1 : 0;
+    my $v3 = eval { no strict 'refs'; ${"main::]"} = 0; 1 } ? 1 : 0;
+    my $v4 = eval { tie $], "V10R4FakeV"; 1 } ? 1 : 0;
+    ok_eq("g26_ver_e1", $v1, 0);
+    ok_eq("g26_ver_e2", $v2, 0);
+    ok_eq("g26_ver_e3", $v3, 0);
+    ok_eq("g26_ver_e4", $v4, 0);
+    ok_eq("g26_ver_intact", $], $orig_ver);
+
+    "a" =~ /(?<x>a)/;
+    my $c1 = eval { ${^CAPTURE}{z} = 1; 1 } ? 1 : 0;
+    my $c2 = eval { delete ${^CAPTURE}{x}; 1 } ? 1 : 0;
+    my $c3 = eval { %{^CAPTURE} = (); 1 } ? 1 : 0;
+    my $c4 = eval { ${^CAPTURE_ALL}{z} = 1; 1 } ? 1 : 0;
+    my $c5 = eval { delete ${^CAPTURE_ALL}{x}; 1 } ? 1 : 0;
+    my $c6 = eval { %{^CAPTURE_ALL} = (); 1 } ? 1 : 0;
+    my $c7 = eval { tie %{^CAPTURE}, "V10R4FakeH"; 1 } ? 1 : 0;
+    my $c8 = eval { tie %{^CAPTURE_ALL}, "V10R4FakeH"; 1 } ? 1 : 0;
+    ok_eq("g26_cap_ro", "$c1$c2$c3$c4$c5$c6$c7$c8", "00000000");
+    ok_eq("g26_cap_val", ${^CAPTURE}{x}, "a");
+    ok_eq("g26_cap_all_val", ${^CAPTURE_ALL}{x}[0], "a");
+    ok_eq("g26_cap_keys", join(",", keys %{^CAPTURE}), "x");
+}
+
+# G27: exec_use_module_op must not flip vm.re_debug before re::import/unimport succeeds,
+# and set_live_hint_str_checked must dispatch STORE/DELETE on tied %^H.
+{
+    package V10R4RoH;
+    sub TIESCALAR { my $v = $_[1]; bless \$v, $_[0] }
+    sub FETCH { ${$_[0]} }
+    sub STORE { die "TIED_H_DIE\n" }
+    package V10R4RoMap;
+    sub TIEHASH { bless {}, shift }
+    sub FETCH { undef }
+    sub STORE { die "TIED_MAP_DIE\n" }
+    sub DELETE { die "TIED_MAP_DIE\n" }
+    sub EXISTS { 0 }
+    sub FIRSTKEY { undef }
+    sub NEXTKEY { undef }
+    package main;
+
+    require re;
+    require "open.pm";
+
+    # SvREADONLY($^H, 1) must block eval 'use re "debug";' without enabling re_debug
+    Internals::SvREADONLY($^H, 1);
+    my $r1 = eval 'use re "debug"; 1' ? 1 : 0;
+    Internals::SvREADONLY($^H, 0);
+    ok_eq("g27_use_re_dbg_ro_died", $r1, 0);
+    ok_eq("g27_re_dbg_hint_unset", defined($^H{"re/debug"}) ? 1 : 0, 0);
+
+    # Locked %^H must block eval 'use re "debug";' without enabling re_debug
+    lock_hash(%^H);
+    my $r2 = eval 'use re "debug"; 1' ? 1 : 0;
+    unlock_hash(%^H);
+    ok_eq("g27_use_re_dbg_lk_died", $r2, 0);
+
+    # Tied %^H with dying STORE/DELETE must block re->import/unimport, eval 'use re "debug"', and open->import
+    {
+        local %^H;
+        tie %^H, "V10R4RoMap";
+        my $t1 = eval { re->import("debug"); 1 } ? 1 : 0;
+        my $t2 = eval { re->import("strict"); 1 } ? 1 : 0;
+        my $t3 = eval { re->import("/i"); 1 } ? 1 : 0;
+        my $t4 = eval { re->unimport("debug"); 1 } ? 1 : 0;
+        my $t5 = eval 'use re "debug"; 1' ? 1 : 0;
+        my $t6 = eval { "open"->import(":utf8"); 1 } ? 1 : 0;
+        untie %^H;
+        ok_eq("g27_tied_hint_map", "$t1$t2$t3$t4$t5$t6", "000000");
+    }
+}
+
+# G28: Core pragmas respect SvREADONLY/tied ${^WARNING_BITS}, $^H, and locked/tied %^H
+{
+    package V10R4RoW;
+    sub TIESCALAR { my $v = $_[1]; bless \$v, $_[0] }
+    sub FETCH { ${$_[0]} }
+    sub STORE { die "TIED_W_DIE\n" }
+    package main;
+
+    require warnings;
+    require strict;
+    require utf8;
+    require integer;
+    require feature;
+    require locale;
+    require bytes;
+    require charnames;
+    require less;
+    require filetest;
+
+    # Warnings under SvREADONLY and tied ${^WARNING_BITS}
+    {
+        local ${^WARNING_BITS} = ${^WARNING_BITS};
+        Internals::SvREADONLY(${^WARNING_BITS}, 1);
+        my $w1 = eval { warnings->import("all"); 1 } ? 1 : 0;
+        my $w2 = eval { warnings->unimport("all"); 1 } ? 1 : 0;
+        my $w3 = eval 'use warnings; 1' ? 1 : 0;
+        my $w4 = eval 'no warnings; 1' ? 1 : 0;
+        Internals::SvREADONLY(${^WARNING_BITS}, 0);
+        ok_eq("g28_warn_ro", "$w1$w2$w3$w4", "0000");
+    }
+    {
+        local ${^WARNING_BITS};
+        tie ${^WARNING_BITS}, "V10R4RoW", "";
+        my $w5 = eval { warnings->import("all"); 1 } ? 1 : 0;
+        my $w6 = eval { warnings->unimport("all"); 1 } ? 1 : 0;
+        my $w7 = eval 'use warnings; 1' ? 1 : 0;
+        my $w8 = eval 'no warnings; 1' ? 1 : 0;
+        untie ${^WARNING_BITS};
+        ok_eq("g28_warn_tied", "$w5$w6$w7$w8", "0000");
+    }
+
+    # Core pragmas under SvREADONLY($^H, 1) and tied $^H
+    my @h_pragmas = (
+        sub { strict->import() },
+        sub { strict->unimport() },
+        sub { utf8->import() },
+        sub { utf8->unimport() },
+        sub { integer->import() },
+        sub { integer->unimport() },
+        sub { feature->import("say") },
+        sub { feature->unimport("say") },
+        sub { locale->import() },
+        sub { locale->unimport() },
+        sub { bytes->import() },
+        sub { bytes->unimport() },
+        sub { filetest->import("access") },
+        sub { charnames->import(":full") },
+    );
+    my $ro_res = "";
+    my $ti_res = "";
+    for my $fn (@h_pragmas) {
+        {
+            local $^H = $^H;
+            Internals::SvREADONLY($^H, 1);
+            $ro_res .= eval { $fn->(); 1 } ? "O" : "D";
+            Internals::SvREADONLY($^H, 0);
+        }
+        {
+            local $^H;
+            tie $^H, "V10R4RoH", 0;
+            $ti_res .= eval { $fn->(); 1 } ? "O" : "D";
+            untie $^H;
+        }
+    }
+    ok_eq("g28_pragmas_roH", $ro_res, "D" x scalar(@h_pragmas));
+    ok_eq("g28_pragmas_tiH", $ti_res, "D" x scalar(@h_pragmas));
+
+    # Pragmas writing %^H under locked and tied %^H
+    my @m_pragmas = (
+        sub { feature->import("say") },
+        sub { feature->unimport("say") },
+        sub { charnames->import(":full") },
+        sub { locale->import() },
+        sub { locale->unimport() },
+        sub { less->import() },
+    );
+    my $lk_res = "";
+    my $tm_res = "";
+    for my $fn (@m_pragmas) {
+        {
+            local %^H = %^H;
+            lock_hash(%^H);
+            $lk_res .= eval { $fn->(); 1 } ? "O" : "D";
+            unlock_hash(%^H);
+        }
+        {
+            local %^H;
+            tie %^H, "V10R4RoMap";
+            $tm_res .= eval { $fn->(); 1 } ? "O" : "D";
+            untie %^H;
+        }
+    }
+    ok_eq("g28_pragmas_lkH", $lk_res, "D" x scalar(@m_pragmas));
+    ok_eq("g28_pragmas_tiM", $tm_res, "D" x scalar(@m_pragmas));
+}
+
+die "FAILURES=$fail\n" if $fail;
+print "V10_R4_CORE_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "V10_R4_CORE_OK", "stderr={}", res.stderr);
+}

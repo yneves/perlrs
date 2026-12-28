@@ -334,8 +334,10 @@ fn load_module_inner(
         && inc_is_default
         && matches!(mod_name, "strict" | "warnings" | "utf8" | "integer" | "feature")
     {
-        if mod_name == "warnings" && do_import {
-            apply_warnings_reserved_hint(vm, true, args.as_deref());
+        ensure_core_pragma_registered(vm, mod_name);
+        if do_import {
+            let raw_args = args.as_deref().unwrap_or(&[]);
+            apply_core_pragma_op(vm, mod_name, true, raw_args)?;
         }
         return Ok(());
     }
@@ -372,40 +374,10 @@ fn load_module_inner(
         && inc_is_default
         && matches!(mod_name, "strict" | "warnings" | "utf8" | "integer" | "feature")
     {
-        let (inc_key, tag) = match mod_name {
-            "strict" => ("strict.pm", "<pragma:strict>"),
-            "warnings" => ("warnings.pm", "<native:warnings>"),
-            "utf8" => ("utf8.pm", "<native:utf8>"),
-            "integer" => ("integer.pm", "<pragma:integer>"),
-            "feature" => ("feature.pm", "<pragma:feature>"),
-            _ => unreachable!(),
-        };
-        if !vm.has_inc(inc_key) {
-            if mod_name == "warnings" {
-                let pkg = SymId::WARNINGS;
-                register_native(vm, pkg, "import", warnings_import, false);
-                register_native(vm, pkg, "unimport", warnings_unimport, false);
-                register_native(vm, pkg, "enabled", warnings_enabled, false);
-                register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
-                register_native(vm, pkg, "warn", warnings_warn, false);
-                register_native(vm, pkg, "warnif", warnings_warnif, false);
-            } else if mod_name == "utf8" {
-                let pkg = SymId::UTF8;
-                register_native(vm, pkg, "native_to_unicode", utf8_identity, false);
-                register_native(vm, pkg, "unicode_to_native", utf8_identity, false);
-                register_native(vm, pkg, "is_utf8", utf8_true, false);
-                register_native(vm, pkg, "upgrade", utf8_upgrade, false);
-                register_native(vm, pkg, "downgrade", utf8_downgrade, false);
-                register_native(vm, pkg, "encode", utf8_encode, false);
-                register_native(vm, pkg, "decode", utf8_decode, false);
-                register_native(vm, pkg, "valid", utf8_valid, false);
-            }
-            let val = vm.heap.alloc_str(tag.to_owned());
-            vm.set_inc(inc_key, val);
-            vm.heap.release(val);
-        }
-        if mod_name == "warnings" && do_import {
-            apply_warnings_reserved_hint(vm, false, args.as_deref());
+        ensure_core_pragma_registered(vm, mod_name);
+        if do_import {
+            let raw_args = args.as_deref().unwrap_or(&[]);
+            apply_core_pragma_op(vm, mod_name, false, raw_args)?;
         }
         return Ok(());
     }
@@ -447,6 +419,16 @@ fn load_module_slow(
         if mod_name == "mro" {
             vm.mro_c3_pkgs.remove(&caller_pkg);
             vm.bump_isa_epoch();
+        }
+        let inc_key = format!("{}.pm", mod_name.replace("::", "/"));
+        if !vm.has_inc(&inc_key) {
+            if register_native_module(vm, mod_name) {
+                let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
+                vm.set_inc(&inc_key, val);
+                vm.heap.release(val);
+            } else {
+                let _ = register_builtin_pragma_module(vm, mod_name, &inc_key);
+            }
         }
         if do_import {
             let mod_pkg = vm.interner.intern(mod_name);
@@ -878,9 +860,7 @@ fn load_module_slow(
                 }
                 return Ok(());
             }
-            "vars" | "strict" | "warnings" | "utf8" | "feature" | "integer" | "bytes"
-                | "PerlIO::scalar" | "locale" | "charnames" | "less" | "sigtrap"
-                | "encoding" | "PerlIO" | "bignum" => {
+            "vars" | "PerlIO::scalar" | "sigtrap" | "encoding" | "PerlIO" | "bignum" => {
                 return Ok(());
             }
             _ => {
@@ -1127,7 +1107,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
         "strict" | "warnings" | "utf8" | "vars" | "feature" | "integer" | "bytes"
             | "overload" | "subs" | "lib" | "base" | "parent" | "constant" | "if"
             | "mro" | "Getopt::Std" | "Getopt::Long" | "PerlIO::scalar"
-            | "locale" | "charnames" | "less" | "sigtrap" | "fields"
+            | "locale" | "charnames" | "less" | "filetest" | "sort" | "sigtrap" | "fields"
             | "attributes" | "Attribute::Handlers" | "encoding"
             | "Tie::Array" | "Tie::StdArray"
             | "Tie::Hash" | "Tie::StdHash" | "Tie::ExtraHash"
@@ -1143,6 +1123,50 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
     vm.set_inc(inc_key, val);
     vm.heap.release(val);
     match mod_name {
+        "strict" => {
+            let pkg = vm.interner.intern("strict");
+            register_native(vm, pkg, "import", strict_import, false);
+            register_native(vm, pkg, "unimport", strict_unimport, false);
+        }
+        "warnings" => {
+            let pkg = SymId::WARNINGS;
+            register_native(vm, pkg, "import", warnings_import, false);
+            register_native(vm, pkg, "unimport", warnings_unimport, false);
+            register_native(vm, pkg, "enabled", warnings_enabled, false);
+            register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
+            register_native(vm, pkg, "warn", warnings_warn, false);
+            register_native(vm, pkg, "warnif", warnings_warnif, false);
+        }
+        "integer" => {
+            let pkg = vm.interner.intern("integer");
+            register_native(vm, pkg, "import", integer_import, false);
+            register_native(vm, pkg, "unimport", integer_unimport, false);
+        }
+        "feature" => {
+            let pkg = vm.interner.intern("feature");
+            register_native(vm, pkg, "import", feature_import, false);
+            register_native(vm, pkg, "unimport", feature_unimport, false);
+        }
+        "locale" => {
+            let pkg = vm.interner.intern("locale");
+            register_native(vm, pkg, "import", locale_import, false);
+            register_native(vm, pkg, "unimport", locale_unimport, false);
+        }
+        "filetest" => {
+            let pkg = vm.interner.intern("filetest");
+            register_native(vm, pkg, "import", filetest_import, false);
+            register_native(vm, pkg, "unimport", filetest_unimport, false);
+        }
+        "less" => {
+            let pkg = vm.interner.intern("less");
+            register_native(vm, pkg, "import", less_import, false);
+            register_native(vm, pkg, "unimport", less_unimport, false);
+        }
+        "sort" => {
+            let pkg = vm.interner.intern("sort");
+            register_native(vm, pkg, "import", sort_import, false);
+            register_native(vm, pkg, "unimport", sort_unimport, false);
+        }
         "base" | "parent" => {
             let pkg = vm.interner.intern(mod_name);
             register_native(vm, pkg, "import", base_or_parent_import, false);
@@ -1153,7 +1177,8 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
         }
         "charnames" => {
             let pkg = vm.interner.intern("charnames");
-            register_native(vm, pkg, "import", warnings_noop, false);
+            register_native(vm, pkg, "import", charnames_import, false);
+            register_native(vm, pkg, "unimport", charnames_unimport, false);
             register_native(vm, pkg, "viacode", charnames_viacode, false);
             register_native(vm, pkg, "vianame", charnames_vianame, false);
             register_native(vm, pkg, "string_vianame", charnames_string_vianame, false);
@@ -2460,6 +2485,8 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             true
         }
         "bytes" => {
+            register_native(vm, pkg, "import", bytes_import, false);
+            register_native(vm, pkg, "unimport", bytes_unimport, false);
             register_native(vm, pkg, "length", bytes_length, false);
             register_native(vm, pkg, "substr", bytes_substr, false);
             register_native(vm, pkg, "chr", bytes_chr, false);
@@ -2493,6 +2520,8 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             true
         }
         "utf8" => {
+            register_native(vm, pkg, "import", utf8_import, false);
+            register_native(vm, pkg, "unimport", utf8_unimport, false);
             register_native(vm, pkg, "native_to_unicode", utf8_identity, false);
             register_native(vm, pkg, "unicode_to_native", utf8_identity, false);
             register_native(vm, pkg, "is_utf8", utf8_true, false);
@@ -6345,8 +6374,439 @@ fn apply_warnings_reserved_hint(vm: &mut Vm, negated: bool, cats: Option<&[Value
 
 #[cold]
 #[inline(never)]
+fn ensure_core_pragma_registered(vm: &mut Vm, mod_name: &str) {
+    let (inc_key, tag) = match mod_name {
+        "strict" => ("strict.pm", "<pragma:strict>"),
+        "warnings" => ("warnings.pm", "<native:warnings>"),
+        "utf8" => ("utf8.pm", "<native:utf8>"),
+        "integer" => ("integer.pm", "<pragma:integer>"),
+        "feature" => ("feature.pm", "<pragma:feature>"),
+        _ => return,
+    };
+    if vm.has_inc(inc_key) {
+        return;
+    }
+    match mod_name {
+        "strict" => {
+            let pkg = vm.interner.intern("strict");
+            register_native(vm, pkg, "import", strict_import, false);
+            register_native(vm, pkg, "unimport", strict_unimport, false);
+        }
+        "warnings" => {
+            let pkg = SymId::WARNINGS;
+            register_native(vm, pkg, "import", warnings_import, false);
+            register_native(vm, pkg, "unimport", warnings_unimport, false);
+            register_native(vm, pkg, "enabled", warnings_enabled, false);
+            register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
+            register_native(vm, pkg, "warn", warnings_warn, false);
+            register_native(vm, pkg, "warnif", warnings_warnif, false);
+        }
+        "utf8" => {
+            let pkg = SymId::UTF8;
+            register_native(vm, pkg, "import", utf8_import, false);
+            register_native(vm, pkg, "unimport", utf8_unimport, false);
+            register_native(vm, pkg, "native_to_unicode", utf8_identity, false);
+            register_native(vm, pkg, "unicode_to_native", utf8_identity, false);
+            register_native(vm, pkg, "is_utf8", utf8_true, false);
+            register_native(vm, pkg, "upgrade", utf8_upgrade, false);
+            register_native(vm, pkg, "downgrade", utf8_downgrade, false);
+            register_native(vm, pkg, "encode", utf8_encode, false);
+            register_native(vm, pkg, "decode", utf8_decode, false);
+            register_native(vm, pkg, "valid", utf8_valid, false);
+        }
+        "integer" => {
+            let pkg = vm.interner.intern("integer");
+            register_native(vm, pkg, "import", integer_import, false);
+            register_native(vm, pkg, "unimport", integer_unimport, false);
+        }
+        "feature" => {
+            let pkg = vm.interner.intern("feature");
+            register_native(vm, pkg, "import", feature_import, false);
+            register_native(vm, pkg, "unimport", feature_unimport, false);
+        }
+        _ => {}
+    }
+    let val = vm.heap.alloc_str(tag.to_owned());
+    vm.set_inc(inc_key, val);
+    vm.heap.release(val);
+}
+
+#[cold]
+#[inline(never)]
+fn pragma_update_hints_bits(vm: &mut Vm, set_bits: i64, clear_bits: i64) -> VmResult<()> {
+    let h_sym = vm.interner.intern("^H");
+    let h_cid = vm.ensure_global_scalar_cell(SymId::MAIN, h_sym);
+    if vm.is_readonly(h_cid) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
+    let mut h_bits = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
+    h_bits = (h_bits | set_bits) & !clear_bits;
+    let nv = Value::from_i64(h_bits, &mut vm.heap);
+    let res = vm.set_global_scalar_checked(SymId::MAIN, h_sym, nv);
+    vm.heap.release(nv);
+    res
+}
+
+#[cold]
+#[inline(never)]
+fn pragma_update_warning_bits(vm: &mut Vm, negated: bool, cats: Option<&[Value]>) -> VmResult<()> {
+    let wb_sym = vm.interner.intern("^WARNING_BITS");
+    let wb_cid = vm.ensure_global_scalar_cell(SymId::MAIN, wb_sym);
+    if vm.is_readonly(wb_cid) {
+        return Err(vm.err_at("Modification of a read-only value attempted"));
+    }
+    let clear_all = negated
+        && match cats {
+            None => true,
+            Some(list) if list.is_empty() => true,
+            Some(list) => list.iter().any(|&v| {
+                v.to_perl_string(&vm.heap, &vm.interner)
+                    .split(',')
+                    .any(|p| p.trim() == "all")
+            }),
+        };
+    let nv = if clear_all {
+        vm.heap.alloc_str("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_owned())
+    } else {
+        let cur = vm.get_global_scalar(SymId::MAIN, wb_sym);
+        if cur.is_defined(&vm.heap) {
+            let s = cur.to_perl_string(&vm.heap, &vm.interner).into_owned();
+            if s.is_empty() || s.bytes().all(|b| b == 0) {
+                if negated {
+                    vm.heap.alloc_str("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_owned())
+                } else {
+                    vm.heap.alloc_str("\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55".to_owned())
+                }
+            } else {
+                vm.heap.alloc_str(s)
+            }
+        } else if negated {
+            vm.heap.alloc_str("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_owned())
+        } else {
+            vm.heap.alloc_str("\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55".to_owned())
+        }
+    };
+    let res = vm.set_global_scalar_checked(SymId::MAIN, wb_sym, nv);
+    vm.heap.release(nv);
+    res
+}
+
+fn strict_bits_for_args(vm: &Vm, args: &[Value]) -> i64 {
+    if args.is_empty() {
+        return 0x0000_0002 | 0x0000_0200 | 0x0000_0400;
+    }
+    let mut bits = 0i64;
+    for &a in args {
+        match a.to_perl_string(&vm.heap, &vm.interner).as_ref() {
+            "refs" => bits |= 0x0000_0002,
+            "subs" => bits |= 0x0000_0200,
+            "vars" => bits |= 0x0000_0400,
+            _ => {}
+        }
+    }
+    if bits == 0 {
+        0x0000_0002 | 0x0000_0200 | 0x0000_0400
+    } else {
+        bits
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[Value]) -> VmResult<()> {
+    match mod_name {
+        "strict" => {
+            let bits = strict_bits_for_args(vm, raw_args);
+            if negated {
+                pragma_update_hints_bits(vm, 0, bits)
+            } else {
+                pragma_update_hints_bits(vm, bits, 0)
+            }
+        }
+        "warnings" => {
+            let cats = if raw_args.is_empty() { None } else { Some(raw_args) };
+            pragma_update_warning_bits(vm, negated, cats)?;
+            apply_warnings_reserved_hint(vm, negated, cats);
+            Ok(())
+        }
+        "utf8" => {
+            if negated {
+                pragma_update_hints_bits(vm, 0, 0x0080_0000)
+            } else {
+                pragma_update_hints_bits(vm, 0x0080_0000, 0)
+            }
+        }
+        "integer" => {
+            if negated {
+                pragma_update_hints_bits(vm, 0, 0x0000_0001)
+            } else {
+                pragma_update_hints_bits(vm, 0x0000_0001, 0)
+            }
+        }
+        "bytes" => {
+            if negated {
+                pragma_update_hints_bits(vm, 0, 0x0000_0008)
+            } else {
+                pragma_update_hints_bits(vm, 0x0000_0008, 0)
+            }
+        }
+        "filetest" => {
+            if negated {
+                pragma_update_hints_bits(vm, 0, 0x0040_0000)
+            } else {
+                pragma_update_hints_bits(vm, 0x0040_0000, 0)
+            }
+        }
+        "feature" => {
+            let h_sym = vm.interner.intern("^H");
+            let hid = vm.get_global_hash(SymId::MAIN, h_sym);
+            if vm.is_named_capture_hash(hid) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
+            let ops: Vec<(String, Option<&'static str>)> = if negated {
+                if raw_args.is_empty() {
+                    vm.get_global_hash_opt(SymId::MAIN, h_sym)
+                        .and_then(|hid| match vm.heap.get(hid) {
+                            Some(HeapObj::Hash(m)) => Some(
+                                m.keys_vec()
+                                    .into_iter()
+                                    .filter(|k| k.starts_with("feature_"))
+                                    .map(|k| (k, None))
+                                    .collect(),
+                            ),
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                } else {
+                    raw_args
+                        .iter()
+                        .map(|&a| {
+                            let name = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                            (format!("feature_{}", name.trim_start_matches(':')), None)
+                        })
+                        .collect()
+                }
+            } else if raw_args.is_empty() {
+                vec![("feature_say".to_owned(), Some("1"))]
+            } else {
+                raw_args
+                    .iter()
+                    .map(|&a| {
+                        let name = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                        (format!("feature_{}", name.trim_start_matches(':')), Some("1"))
+                    })
+                    .collect()
+            };
+            for (k, v) in &ops {
+                if v.is_some() {
+                    vm.check_hash_write_allowed(hid, k)?;
+                } else {
+                    vm.check_hash_delete_allowed(hid, k)?;
+                }
+            }
+            pragma_update_hints_bits(vm, 0x0002_0000, 0)?;
+            for (k, v) in ops {
+                vm.set_live_hint_str_checked(&k, v)?;
+            }
+            Ok(())
+        }
+        "locale" => {
+            let h_sym = vm.interner.intern("^H");
+            let hid = vm.get_global_hash(SymId::MAIN, h_sym);
+            if vm.is_named_capture_hash(hid) {
+                return Err(vm.err_at("Modification of a read-only value attempted"));
+            }
+            if negated {
+                vm.check_hash_delete_allowed(hid, "locale")?;
+                pragma_update_hints_bits(vm, 0x0002_0000, 0x0000_0004)?;
+                vm.set_live_hint_str_checked("locale", None)?;
+            } else {
+                vm.check_hash_write_allowed(hid, "locale")?;
+                pragma_update_hints_bits(vm, 0x0000_0004 | 0x0002_0000, 0)?;
+                vm.set_live_hint_str_checked("locale", Some("1"))?;
+            }
+            Ok(())
+        }
+        "charnames" => {
+            if !negated {
+                let h_sym = vm.interner.intern("^H");
+                let hid = vm.get_global_hash(SymId::MAIN, h_sym);
+                if vm.is_named_capture_hash(hid) {
+                    return Err(vm.err_at("Modification of a read-only value attempted"));
+                }
+                vm.check_hash_write_allowed(hid, "charnames_full")?;
+                pragma_update_hints_bits(vm, 0x0002_0000, 0)?;
+                vm.set_live_hint_str_checked("charnames_full", Some("1"))?;
+            }
+            Ok(())
+        }
+        "less" => {
+            if negated {
+                vm.set_live_hint_str_checked("less", None)
+            } else {
+                vm.set_live_hint_str_checked("less", Some("1"))
+            }
+        }
+        "sort" => {
+            if negated {
+                vm.set_live_hint_str_checked("sort", None)
+            } else {
+                let mode = raw_args
+                    .first()
+                    .map(|&v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                    .unwrap_or_else(|| "stable".to_owned());
+                vm.set_live_hint_str_checked("sort", Some(&mode))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn strict_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "strict", false, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn strict_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "strict", true, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn utf8_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "utf8", false, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn utf8_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "utf8", true, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn integer_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "integer", false, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn integer_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "integer", true, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn bytes_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "bytes", false, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn bytes_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "bytes", true, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn filetest_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "filetest", false, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn filetest_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "filetest", true, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn feature_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "feature", false, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn feature_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "feature", true, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn locale_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "locale", false, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn locale_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "locale", true, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn charnames_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "charnames", false, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn charnames_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "charnames", true, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn less_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "less", false, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn less_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "less", true, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn sort_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "sort", false, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn sort_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    apply_core_pragma_op(vm, "sort", true, args.get(1..).unwrap_or(&[]))?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
 fn warnings_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let cats = if args.len() > 1 { Some(&args[1..]) } else { None };
+    pragma_update_warning_bits(vm, false, cats)?;
     apply_warnings_reserved_hint(vm, false, cats);
     Ok(Value::ONE)
 }
@@ -6355,6 +6815,7 @@ fn warnings_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
 #[inline(never)]
 fn warnings_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let cats = if args.len() > 1 { Some(&args[1..]) } else { None };
+    pragma_update_warning_bits(vm, true, cats)?;
     apply_warnings_reserved_hint(vm, true, cats);
     Ok(Value::ONE)
 }
@@ -14967,6 +15428,8 @@ struct ThreadClonePacket {
     sig_hash_id: GcId,
     plus_hash_id: GcId,
     minus_hash_id: GcId,
+    capture_hash_id: GcId,
+    capture_all_hash_id: GcId,
     a_cell: GcId,
     b_cell: GcId,
     irs_cell: GcId,
@@ -15387,6 +15850,8 @@ fn snapshot_vm_for_thread(
         sig_hash_id: vm.sig_hash_id,
         plus_hash_id: vm.plus_hash_id,
         minus_hash_id: vm.minus_hash_id,
+        capture_hash_id: vm.capture_hash_id,
+        capture_all_hash_id: vm.capture_all_hash_id,
         a_cell: vm.a_cell,
         b_cell: vm.b_cell,
         irs_cell: vm.irs_cell,
@@ -15510,6 +15975,8 @@ fn restore_vm_from_clone_packet(pkt: ThreadClonePacket) -> (Vm, Option<Value>, V
     vm.sig_hash_id = pkt.sig_hash_id;
     vm.plus_hash_id = pkt.plus_hash_id;
     vm.minus_hash_id = pkt.minus_hash_id;
+    vm.capture_hash_id = pkt.capture_hash_id;
+    vm.capture_all_hash_id = pkt.capture_all_hash_id;
     vm.a_cell = pkt.a_cell;
     vm.b_cell = pkt.b_cell;
     vm.irs_cell = pkt.irs_cell;
@@ -18275,24 +18742,25 @@ fn overload_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
     let ol_pkg = vm.interner.intern("overload");
     let cur_pkg = vm.current_package();
     let caller_pkg = if cur_pkg == ol_pkg { vm.caller_package() } else { cur_pkg };
-    if args.len() <= 1 {
-        let to_remove: Vec<String> = vm
-            .overloads
+    let ops: Vec<String> = if args.len() <= 1 {
+        vm.overloads
             .keys()
             .filter(|(p, _)| *p == caller_pkg)
             .map(|(_, k)| k.clone())
-            .collect();
-        for k in to_remove {
-            if let Some(old) = vm.remove_overload(caller_pkg, k) {
-                vm.heap.release(old);
-            }
-        }
+            .collect()
     } else {
-        for &a in &args[1..] {
-            let op = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            if let Some(old) = vm.remove_overload(caller_pkg, op) {
-                vm.heap.release(old);
-            }
+        args[1..]
+            .iter()
+            .map(|&a| a.to_perl_string(&vm.heap, &vm.interner).into_owned())
+            .collect()
+    };
+    for op in &ops {
+        let stash_key = format!("({}", op);
+        vm.check_stash_write_allowed(caller_pkg, &stash_key)?;
+    }
+    for op in ops {
+        if let Some(old) = vm.remove_overload(caller_pkg, op) {
+            vm.heap.release(old);
         }
     }
     Ok(Value::ONE)
@@ -18316,6 +18784,7 @@ fn overload_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
     }
     let mut h_bits = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
     let hid = vm.get_global_hash(SymId::MAIN, h_sym);
+    let mut pending_ops: Vec<(String, Value)> = Vec::new();
     while i + 1 < args.len() {
         let cat = args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
         let handler = args[i + 1];
@@ -18326,25 +18795,7 @@ fn overload_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
                 }
                 vm.check_hash_write_allowed(hid, &cat)?;
                 h_bits |= bit | 0x0002_0000;
-                if let Some(tie_obj) = vm.tied_hashes.get_live(hid, &vm.heap) {
-                    let kv = vm.heap.alloc_str(cat);
-                    let res = call_tied_inc_method(vm, tie_obj, "STORE", &[kv, handler]);
-                    vm.heap.release(kv);
-                    if let Some(rv) = res? {
-                        vm.heap.release(rv);
-                    }
-                } else {
-                    vm.heap.retain(handler);
-                    let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
-                        m.insert(cat, handler)
-                    } else {
-                        vm.heap.release(handler);
-                        None
-                    };
-                    if let Some(ov) = old {
-                        vm.heap.release(ov);
-                    }
-                }
+                pending_ops.push((cat, handler));
             }
         }
         i += 2;
@@ -18353,6 +18804,27 @@ fn overload_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
     let res = vm.set_global_scalar_checked(SymId::MAIN, h_sym, nv);
     vm.heap.release(nv);
     res?;
+    for (cat, handler) in pending_ops {
+        if let Some(tie_obj) = vm.tied_hashes.get_live(hid, &vm.heap) {
+            let kv = vm.heap.alloc_str(cat);
+            let res = call_tied_inc_method(vm, tie_obj, "STORE", &[kv, handler]);
+            vm.heap.release(kv);
+            if let Some(rv) = res? {
+                vm.heap.release(rv);
+            }
+        } else {
+            vm.heap.retain(handler);
+            let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                m.insert(cat, handler)
+            } else {
+                vm.heap.release(handler);
+                None
+            };
+            if let Some(ov) = old {
+                vm.heap.release(ov);
+            }
+        }
+    }
     Ok(Value::ONE)
 }
 
@@ -18383,6 +18855,7 @@ fn overload_remove_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
     }
     let mut h_bits = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
     let hid = vm.get_global_hash(SymId::MAIN, h_sym);
+    let mut pending_del: Vec<String> = Vec::new();
     for cat in cats {
         if let Some(bit) = overload_const_bit(&cat) {
             if vm.is_named_capture_hash(hid) {
@@ -18390,29 +18863,32 @@ fn overload_remove_constant(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmR
             }
             vm.check_hash_delete_allowed(hid, &cat)?;
             h_bits &= !bit;
-            if let Some(tie_obj) = vm.tied_hashes.get_live(hid, &vm.heap) {
-                let kv = vm.heap.alloc_str(cat);
-                let res = call_tied_inc_method(vm, tie_obj, "DELETE", &[kv]);
-                vm.heap.release(kv);
-                if let Some(rv) = res? {
-                    vm.heap.release(rv);
-                }
-            } else {
-                let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
-                    m.remove(&cat)
-                } else {
-                    None
-                };
-                if let Some(ov) = old {
-                    vm.heap.release(ov);
-                }
-            }
+            pending_del.push(cat);
         }
     }
     let nv = Value::from_i64(h_bits, &mut vm.heap);
     let res = vm.set_global_scalar_checked(SymId::MAIN, h_sym, nv);
     vm.heap.release(nv);
     res?;
+    for cat in pending_del {
+        if let Some(tie_obj) = vm.tied_hashes.get_live(hid, &vm.heap) {
+            let kv = vm.heap.alloc_str(cat);
+            let res = call_tied_inc_method(vm, tie_obj, "DELETE", &[kv]);
+            vm.heap.release(kv);
+            if let Some(rv) = res? {
+                vm.heap.release(rv);
+            }
+        } else {
+            let old = if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+                m.remove(&cat)
+            } else {
+                None
+            };
+            if let Some(ov) = old {
+                vm.heap.release(ov);
+            }
+        }
+    }
     Ok(Value::ONE)
 }
 
@@ -18710,6 +19186,19 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         }
     }
 
+    if !hint_ops.is_empty() {
+        let hid = vm.get_global_hash(SymId::MAIN, h_sym);
+        if vm.is_named_capture_hash(hid) {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
+        for (k, v) in &hint_ops {
+            if v.is_some() {
+                vm.check_hash_write_allowed(hid, k)?;
+            } else {
+                vm.check_hash_delete_allowed(hid, k)?;
+            }
+        }
+    }
     if h_changed {
         let nv = Value::from_i64(h_bits, &mut vm.heap);
         let res = vm.set_global_scalar_checked(SymId::MAIN, h_sym, nv);
@@ -18815,6 +19304,19 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         }
     }
 
+    if !hint_ops.is_empty() {
+        let hid = vm.get_global_hash(SymId::MAIN, h_sym);
+        if vm.is_named_capture_hash(hid) {
+            return Err(vm.err_at("Modification of a read-only value attempted"));
+        }
+        for (k, v) in &hint_ops {
+            if v.is_some() {
+                vm.check_hash_write_allowed(hid, k)?;
+            } else {
+                vm.check_hash_delete_allowed(hid, k)?;
+            }
+        }
+    }
     if h_changed {
         let nv = Value::from_i64(h_bits, &mut vm.heap);
         let res = vm.set_global_scalar_checked(SymId::MAIN, h_sym, nv);
@@ -18826,6 +19328,9 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     }
     if let Some(d) = new_re_debug {
         vm.re_debug = d;
+        if !d {
+            vm.re_debug_last_dyn = None;
+        }
     }
     Ok(Value::ONE)
 }

@@ -11907,6 +11907,11 @@ impl<'a> Compiler<'a> {
             self.cur().free_to(cr);
             return Ok(());
         }
+        if (self.cur().warnings_mask & warn_flags::STRICT_REFS) == 0
+            || matches!(operand.kind, ExprKind::Str(_))
+        {
+            self.cur().sub.uses_match_vars = true;
+        }
         let r = self.cur().alloc_reg();
         self.compile_expr(operand, Context::Scalar, r)?;
         let gsig = to_global_sigil(sigil);
