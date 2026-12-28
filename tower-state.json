@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T22:45:04.338Z",
-  "seq": 980,
-  "clearances": [],
+  "updatedAt": "2026-12-28T22:46:13.573Z",
+  "seq": 981,
+  "clearances": [
+    {
+      "id": "clr-6a5a4847fd7e",
+      "flightId": "v11-r3d",
+      "flightName": "v11-r3d",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/vm.rs",
+        "tests/security_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-28T22:46:13.573Z",
+      "initialAcquiredAtMs": 1798497973573,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-28T22:51:13.573Z",
+      "expiresAtMs": 1798498273573,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
