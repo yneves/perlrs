@@ -548,6 +548,14 @@ fn load_module_slow(
                 }
                 continue;
             }
+            if !is_non_searchable && entry.is_defined(&vm.heap) && vm.taint_mode != 0 {
+                if let Err(e) = vm.require_untainted(entry, "dependency in require") {
+                    for &v in &inc_entries {
+                        vm.heap.release(v);
+                    }
+                    return Err(e);
+                }
+            }
             if !tried_native {
                 tried_native = true;
                 if register_native_module(vm, mod_name) {
@@ -5160,16 +5168,24 @@ fn cwd_getcwd(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         .current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Ok(vm.heap.alloc_str(s))
+    if vm.taint_mode != 0 {
+        Ok(vm.alloc_tainted_str_always(s))
+    } else {
+        Ok(vm.heap.alloc_str(s))
+    }
 }
 
 fn cwd_abs_path(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    if let Some(&a) = args.first() {
-        vm.require_untainted(a, "Cwd::abs_path")?;
-    }
     let p = args.first().map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned()).unwrap_or_else(|| ".".to_owned());
     match vm.sysops.canonicalize(Path::new(&p)) {
-        Ok(c) => Ok(vm.heap.alloc_str(c.to_string_lossy().into_owned())),
+        Ok(c) => {
+            let s = c.to_string_lossy().into_owned();
+            if vm.taint_mode != 0 {
+                Ok(vm.alloc_tainted_str_always(s))
+            } else {
+                Ok(vm.heap.alloc_str(s))
+            }
+        }
         Err(_) => Ok(Value::UNDEF),
     }
 }

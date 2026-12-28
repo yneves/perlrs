@@ -4487,3 +4487,180 @@ print "T=", (tainted($s) ? 1 : 0), "\n";
         assert_eq!(run.stdout, "T=1\n");
     }
 }
+
+/// Final closure (v5 R2, G84-G91): complete -T taint-mode source, propagation, and sink parity:
+/// - G84 (P0): diamond `<>` (scalar, list, -n/-p), `<<>>` (no OOB panic + tainted), and `$ARGV` taint
+/// - G85 (P0): `split(' ', $t)`, `split(/ /, $t)`, `split($sp, $t)` taint propagation
+/// - G86 (P0): `tr///`, `y///`, `tr///r`, and count-only `tr///` taint propagation
+/// - G87 (P0): `\U`, `\L`, `\u`, `\l`, `\F` case-escape interpolation taint propagation
+/// - G88 (P0): `use re 'taint'` `$&`, `` $` ``, `$'`, `$^N`, `${^MATCH}`, `${^PREMATCH}`, `${^POSTMATCH}`
+/// - G89 (P0): tainted `@INC` entries rejected by `require` and `do`
+/// - G90 (P0): `recv()` socket input tainted under `-T`
+/// - G91 (P1): `int`, `oct`, `hex`, `abs`, `ord`, `length`, `index`, `rindex`, `sqrt`, `vec`, `..`
+///   and `Cwd::getcwd`/`cwd`/`abs_path`/`realpath` taint propagation
+#[test]
+fn final_closure_v5_r2_taint_diamond_split_tr_case_matchvars_inc_recv_ops_cwd_g84_to_g91() {
+    let run_t = |code: &str, stdin: &[u8]| {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = 1;
+        execute_captured_with_config(cfg, stdin, Some(65536))
+    };
+
+    // G84: <> scalar, <> list, <<>> (no panic + tainted), and $ARGV
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+my $l1 = <>;
+my @rest = <>;
+print "S=", (tainted($l1)?1:0), " L=", (tainted($rest[0])?1:0), "\n";
+"#;
+        let run = run_t(code, b"hi\nworld\n");
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "S=1 L=1\n");
+    }
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+my $l1 = <<>>;
+print "DD=", (tainted($l1)?1:0), "\n";
+"#;
+        let run = run_t(code, b"ok\n");
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "DD=1\n");
+    }
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+@ARGV = ("-" . substr($ENV{PATH}, 0, 0));
+my $l = <>;
+print "ARGV=", (tainted($ARGV)?1:0), " L=", (tainted($l)?1:0), "\n";
+"#;
+        let run = run_t(code, b"x\n");
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "ARGV=1 L=1\n");
+    }
+
+    // G85: split(' ', $t), split(/ /, $t), split($sp, $t)
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+my $t = "a b" . substr($ENV{PATH}, 0, 0);
+my ($a1) = split(' ', $t);
+my ($a2) = split(/ /, $t);
+my $sp = ' ';
+my ($a3) = split($sp, $t);
+print "SP=", (tainted($a1)?1:0), ":", (tainted($a2)?1:0), ":", (tainted($a3)?1:0), "\n";
+"#;
+        let run = run_t(code, b"");
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "SP=1:1:1\n");
+    }
+
+    // G86: tr/// destructive, tr///r non-destructive, count-only tr///
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+my $x = "ABC" . substr($ENV{PATH}, 0, 0);
+my $c1 = ($x =~ tr/A-Z/a-z/);
+my $y = "XYZ" . substr($ENV{PATH}, 0, 0);
+my $r = ($y =~ tr/A-Z/a-z/r);
+my $c2 = ($y =~ tr/X//);
+print "TR=", (tainted($x)?1:0), ":", (tainted($c1)?1:0), ":", (tainted($r)?1:0), ":", (tainted($c2)?1:0), "\n";
+"#;
+        let run = run_t(code, b"");
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "TR=1:1:1:1\n");
+    }
+
+    // G87: \U, \L, \u, \l, \F case-escape interpolation
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+my $t = "AbC" . substr($ENV{PATH}, 0, 0);
+my @vs = ("\U$t", "\L$t", "\u$t", "\l$t", "\F$t");
+print "CASE=", join(":", map { tainted($_)?1:0 } @vs), "\n";
+"#;
+        let run = run_t(code, b"");
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "CASE=1:1:1:1:1\n");
+    }
+
+    // G88: use re 'taint' $&, $`, $', $^N, ${^MATCH}, ${^PREMATCH}, ${^POSTMATCH}
+    {
+        let code = r#"
+use re 'taint';
+use Scalar::Util qw(tainted);
+my $t = "preMIDpost" . substr($ENV{PATH}, 0, 0);
+$t =~ /(MID)/p;
+print "MV=", join(":", map { tainted($_)?1:0 } ($&, $`, $', $^N, ${^MATCH}, ${^PREMATCH}, ${^POSTMATCH})), "\n";
+"#;
+        let run = run_t(code, b"");
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "MV=1:1:1:1:1:1:1\n");
+    }
+
+    // G89: tainted @INC rejected in require & do
+    for (code, expected) in [
+        (r#"unshift @INC, "/tmp" . substr($ENV{PATH}, 0, 0); require NonExistentG89Mod; print "BYPASSED";"#, "Insecure dependency in require"),
+        (r#"unshift @INC, "/tmp" . substr($ENV{PATH}, 0, 0); do "NonExistentG89File.pl"; print "BYPASSED";"#, "Insecure dependency in do"),
+    ] {
+        let run = run_t(code, b"");
+        assert_ne!(run.exit_code, 0, "G89 bypassed -T: stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(expected), "expected '{expected}', got stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G90: socketpair recv() taint
+    #[cfg(unix)]
+    {
+        let code = r#"
+use Socket;
+use Scalar::Util qw(tainted);
+socketpair(my $r, my $w, AF_UNIX, SOCK_STREAM, PF_UNSPEC) or die $!;
+send($w, "hello", 0);
+my $buf = "";
+recv($r, $buf, 16, 0);
+print "RECV=", $buf, ":", (tainted($buf)?1:0), "\n";
+"#;
+        let run = run_t(code, b"");
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "RECV=hello:1\n");
+    }
+
+    // G91a: int/oct/hex/abs/ord/length/index/rindex/sqrt/vec/.. taint & sink blocks
+    {
+        let code = r#"
+use Scalar::Util qw(tainted);
+my $t = "10" . substr($ENV{PATH}, 0, 0);
+my $s = "abc" . substr($ENV{PATH}, 0, 0);
+my @r = (1 .. $t);
+my @vals = (int($t), oct($t), hex($t), abs($t), ord($s), length($s), index($s, "b"), rindex($s, "b"), sqrt($t), vec($s, 0, 8), $r[0]);
+print "OPS=", join(":", map { tainted($_)?1:0 } @vals), "\n";
+"#;
+        let run = run_t(code, b"");
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "OPS=1:1:1:1:1:1:1:1:1:1:1\n");
+    }
+    for (code, expected) in [
+        (r#"my $t = "999999" . substr($ENV{PATH}, 0, 0); kill(0, int($t)); print "BYPASSED";"#, "Insecure dependency in kill"),
+        (r#"my $t = "022" . substr($ENV{PATH}, 0, 0); umask(oct($t)); print "BYPASSED";"#, "Insecure dependency in umask"),
+        (r#"my $t = "0644" . substr($ENV{PATH}, 0, 0); chmod(oct($t), "/nonexistent_g91_file"); print "BYPASSED";"#, "Insecure dependency in chmod"),
+    ] {
+        let run = run_t(code, b"");
+        assert_ne!(run.exit_code, 0, "G91a sink bypassed -T: stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(expected), "expected '{expected}', got stderr={}", run.stderr);
+        assert!(!run.stdout.contains("BYPASSED"));
+    }
+
+    // G91b: Cwd::getcwd / cwd / abs_path / realpath taint
+    {
+        let code = r#"
+use Cwd qw(getcwd cwd fastgetcwd abs_path realpath);
+use Scalar::Util qw(tainted);
+print "CWD=", join(":", map { tainted($_)?1:0 } (getcwd(), cwd(), fastgetcwd(), abs_path("."), realpath("."))), "\n";
+"#;
+        let run = run_t(code, b"");
+        assert_eq!(run.exit_code, 0, "stderr={}", run.stderr);
+        assert_eq!(run.stdout, "CWD=1:1:1:1:1\n");
+    }
+}

@@ -812,6 +812,29 @@ impl CaptureBuf {
         }
         None
     }
+
+    fn last_closed_slot(&self) -> Option<usize> {
+        let mut best_span: Option<(usize, usize, usize)> = None; // (end, start, idx)
+        let mut fallback: Option<usize> = None;
+        for (i, slot) in self.slots[..self.len].iter().enumerate() {
+            if !slot.valid {
+                continue;
+            }
+            fallback = Some(i);
+            if slot.use_span {
+                let (s, e) = slot.span;
+                match best_span {
+                    None => best_span = Some((e, s, i)),
+                    Some((be, bs, bi)) => {
+                        if e > be || (e == be && (s < bs || (s == bs && i > bi))) {
+                            best_span = Some((e, s, i));
+                        }
+                    }
+                }
+            }
+        }
+        best_span.map(|(_, _, i)| i).or(fallback)
+    }
 }
 
 pub const MAX_CALL_DEPTH: usize = 131072;
@@ -1284,6 +1307,7 @@ pub struct VmRareState {
     pub once_regex_cache: HashMap<(usize, usize), Rc<CompiledRegex>>,
     pub case_buf: Vec<(Option<CaseMode>, String)>,
     pub case_buf_bytes: usize,
+    pub case_buf_tainted: bool,
     pub match_once_fired: HashSet<(SymId, usize, usize)>,
     pub last_prematch: Option<Rc<str>>,
     pub last_postmatch: Option<Rc<str>>,
@@ -17740,6 +17764,7 @@ impl Vm {
             Op::ClearCaseBuf => if let Some(ref mut r) = self.rare_state {
                 r.case_buf.clear();
                 r.case_buf_bytes = 0;
+                r.case_buf_tainted = false;
             },
             Op::PushCaseMode { mode } => {
                 self.exec_push_case_mode_op(mode);
@@ -19280,6 +19305,48 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
+    pub fn alloc_tainted_str_always(&mut self, s: String) -> Value {
+        let nid = self.heap.alloc(HeapObj::Str(s));
+        self.heap.set_tainted(nid, true);
+        Value::from_heap(nid)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn taint_all_match_vars_cold(&mut self) {
+        self.last_captures.tainted = true;
+        self.last_captures_tainted = true;
+        for sym in [
+            SymId::PREMATCH,
+            SymId::AMP,
+            SymId::POSTMATCH,
+            SymId::LAST_PAREN,
+        ] {
+            let v = self.get_global_scalar(SymId::MAIN, sym);
+            if v.is_defined(&self.heap) && !self.is_value_tainted(v) {
+                let tv = self.taint_value(v);
+                self.set_global_scalar(SymId::MAIN, sym, tv);
+                if tv.is_heap() {
+                    self.heap.release(tv);
+                }
+            }
+        }
+        for name in ["^N", "^MATCH", "^PREMATCH", "^POSTMATCH"] {
+            if let Some(sym) = self.interner.get(name) {
+                let v = self.get_global_scalar(SymId::MAIN, sym);
+                if v.is_defined(&self.heap) && !self.is_value_tainted(v) {
+                    let tv = self.taint_value(v);
+                    self.set_global_scalar(SymId::MAIN, sym, tv);
+                    if tv.is_heap() {
+                        self.heap.release(tv);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     pub fn check_taint_op(&mut self, what: &str) -> VmResult<()> {
         if self.taint_mode > 0 {
             return Err(format!(
@@ -20208,17 +20275,32 @@ impl Vm {
         let (s, e) = pm.full_span;
         let s = s.min(text.len());
         let e = e.min(text.len()).max(s);
+        let cap_tainted = self.taint_mode != 0
+            && (self.last_captures_tainted || self.last_captures.tainted);
         let (amp, pre_v, post_v) = {
             let r = self.rare_mut();
             r.last_prematch = opt_rc_str(&text[..s]);
             r.last_match = opt_rc_str(&text[s..e]);
             r.last_postmatch = opt_rc_str(&text[e..]);
             let r = self.rare_state.as_deref().unwrap();
-            (
-                self.heap.alloc_str_slice(r.last_match.as_deref().unwrap_or("")),
-                self.heap.alloc_str_slice(r.last_prematch.as_deref().unwrap_or("")),
-                self.heap.alloc_str_slice(r.last_postmatch.as_deref().unwrap_or("")),
-            )
+            let ms = r.last_match.as_deref().unwrap_or("");
+            let ps = r.last_prematch.as_deref().unwrap_or("");
+            let qs = r.last_postmatch.as_deref().unwrap_or("");
+            if cap_tainted {
+                let a = self.heap.alloc(HeapObj::Str(ms.to_owned()));
+                self.heap.set_tainted(a, true);
+                let p = self.heap.alloc(HeapObj::Str(ps.to_owned()));
+                self.heap.set_tainted(p, true);
+                let q = self.heap.alloc(HeapObj::Str(qs.to_owned()));
+                self.heap.set_tainted(q, true);
+                (Value::from_heap(a), Value::from_heap(p), Value::from_heap(q))
+            } else {
+                (
+                    self.heap.alloc_str_slice(ms),
+                    self.heap.alloc_str_slice(ps),
+                    self.heap.alloc_str_slice(qs),
+                )
+            }
         };
         self.set_global_scalar(SymId::MAIN, SymId::AMP, amp);
         if amp.is_heap() { self.heap.release(amp); }
@@ -20253,13 +20335,27 @@ impl Vm {
         let m_sym = self.interner.intern("^MATCH");
         let post_sym = self.interner.intern("^POSTMATCH");
         if preserve {
-            let pv = self.heap.alloc_str(pre.to_owned());
+            let cap_tainted = self.taint_mode != 0
+                && (self.last_captures_tainted || self.last_captures.tainted);
+            let pv = if cap_tainted {
+                self.alloc_tainted_str_always(pre.to_owned())
+            } else {
+                self.heap.alloc_str(pre.to_owned())
+            };
             self.set_global_scalar(SymId::MAIN, pre_sym, pv);
             self.heap.release(pv);
-            let mv = self.heap.alloc_str(m.to_owned());
+            let mv = if cap_tainted {
+                self.alloc_tainted_str_always(m.to_owned())
+            } else {
+                self.heap.alloc_str(m.to_owned())
+            };
             self.set_global_scalar(SymId::MAIN, m_sym, mv);
             self.heap.release(mv);
-            let qv = self.heap.alloc_str(post.to_owned());
+            let qv = if cap_tainted {
+                self.alloc_tainted_str_always(post.to_owned())
+            } else {
+                self.heap.alloc_str(post.to_owned())
+            };
             self.set_global_scalar(SymId::MAIN, post_sym, qv);
             self.heap.release(qv);
         } else {
@@ -20619,12 +20715,24 @@ impl Vm {
             .fast_dot_closed_capture
             .take()
             .or_else(take_fast_dot_closed_capture)
-            .or_else(crate::regex_engine::last_closed_capture_slot);
-        let n_val = if let Some(slot) = closed_slot {
+            .or_else(crate::regex_engine::last_closed_capture_slot)
+            .or_else(|| self.last_captures.last_closed_slot());
+        let mut n_val = if let Some(slot) = closed_slot {
             self.last_captures.load_val(slot, &mut self.heap)
         } else {
             Value::UNDEF
         };
+        if self.taint_mode != 0
+            && (self.last_captures_tainted || self.last_captures.tainted)
+            && n_val.is_defined(&self.heap)
+            && !self.is_value_tainted(n_val)
+        {
+            let tv = self.taint_value(n_val);
+            if n_val.is_heap() {
+                self.heap.release(n_val);
+            }
+            n_val = tv;
+        }
         if self.caret_n_cell != GcId(u32::MAX)
             && matches!(self.heap.get(self.caret_n_cell), Some(HeapObj::ScalarCell(_)))
         {
@@ -22479,6 +22587,7 @@ impl Vm {
     #[inline(never)]
     fn exec_push_case_text_op(&mut self, base: usize, src: Reg) -> VmResult<()> {
         let v = self.reg_at(base + src as usize);
+        let v_tainted = self.taint_mode != 0 && self.is_tainted(v);
         let s = if !self.overloads.is_empty() && self.is_overloaded(v) {
             self.overload_to_perl_string(v)?
         } else {
@@ -22493,11 +22602,15 @@ impl Vm {
             if let Some(ref mut r) = self.rare_state {
                 r.case_buf.clear();
                 r.case_buf_bytes = 0;
+                r.case_buf_tainted = false;
             }
             return Err(e);
         }
         let r = self.rare_mut();
         r.case_buf_bytes = new_total;
+        if v_tainted {
+            r.case_buf_tainted = true;
+        }
         r.case_buf.push((None, s));
         Ok(())
     }
@@ -27257,6 +27370,9 @@ impl Vm {
                     std::mem::swap(s, &mut tmp);
                 }
                 if got? {
+                    if self.taint_mode != 0 {
+                        self.heap.set_tainted(sid, true);
+                    }
                     return Ok(());
                 } else {
                     if self.heap.cell_get(self.lineno_cell).is_undef() {
@@ -27268,7 +27384,11 @@ impl Vm {
             }
             let mut line = self.heap.take_scratch_str();
             let v = if self.read_argv_line_into(&mut line)? {
-                self.heap.alloc_str(line)
+                if self.taint_mode != 0 {
+                    self.alloc_tainted_str_always(line)
+                } else {
+                    self.heap.alloc_str(line)
+                }
             } else {
                 if self.heap.cell_get(self.lineno_cell).is_undef() {
                     self.heap.cell_set(self.lineno_cell, Value::ZERO);
@@ -27351,7 +27471,12 @@ impl Vm {
                         }
                         return Err(e);
                     }
-                    lines.push(self.heap.alloc_str(l));
+                    let sv = if self.taint_mode != 0 {
+                        self.alloc_tainted_str_always(l)
+                    } else {
+                        self.heap.alloc_str(l)
+                    };
+                    lines.push(sv);
                 }
                 let n = lines.len() as i64;
                 self.list_buf = lines;
@@ -27371,6 +27496,9 @@ impl Vm {
                             std::mem::swap(s, &mut tmp);
                         }
                         if got? {
+                            if self.taint_mode != 0 {
+                                self.heap.set_tainted(sid, true);
+                            }
                             return Ok(());
                         } else {
                             self.set_reg_owned(base, dst, Value::UNDEF);
@@ -27379,7 +27507,11 @@ impl Vm {
                     }
                     let mut line = String::with_capacity(64);
                     let v = if self.read_argv_line_into(&mut line)? {
-                        self.heap.alloc_str(line)
+                        if self.taint_mode != 0 {
+                            self.alloc_tainted_str_always(line)
+                        } else {
+                            self.heap.alloc_str(line)
+                        }
                     } else {
                         Value::UNDEF
                     };
@@ -27387,7 +27519,13 @@ impl Vm {
                     return Ok(());
                 }
                 let v = match self.read_argv_record_mode(irs.as_deref(), double_diamond)? {
-                    Some(l) => self.heap.alloc_str(l),
+                    Some(l) => {
+                        if self.taint_mode != 0 {
+                            self.alloc_tainted_str_always(l)
+                        } else {
+                            self.heap.alloc_str(l)
+                        }
+                    }
                     None => Value::UNDEF,
                 };
                 self.set_reg_owned(base, dst, v);
@@ -29536,6 +29674,7 @@ impl Vm {
         non_destructive: bool,
     ) -> VmResult<()> {
         let tv_in = self.reg_at(base + target as usize);
+        let in_tainted = self.taint_mode != 0 && self.is_tainted(tv_in);
         let f = RegexFlags::from_str(&self.subs[fid].const_strs[flags_str as usize]);
         let replace_empty = self.sub_at(fid).const_strs[replace_str as usize].is_empty();
         // Fast zero-allocation count-only path (`$s =~ tr/a-z//` or `$s =~ tr/0-9//c`):
@@ -29555,11 +29694,16 @@ impl Vm {
             if target_out != target {
                 self.set_reg(base, target_out, tv_in);
             }
-            let rv = if negated {
+            let mut rv = if negated {
                 if count == 0 { Value::ONE } else { self.heap.alloc_str_val("") }
             } else {
                 Value::from_i48_unchecked(count as i64)
             };
+            if in_tainted {
+                let trv = self.taint_value(rv);
+                if rv.is_heap() { self.heap.release(rv); }
+                rv = trv;
+            }
             self.set_reg_owned(base, dst, rv);
             return Ok(());
         }
@@ -29582,16 +29726,25 @@ impl Vm {
             let pkey = self.resolve_pos_key(fidx, cur_ip, target, tv_in);
             self.pos_map.remove(&pkey);
         }
-        let tv = self.heap.alloc_str(new_text);
+        let tv = if in_tainted {
+            self.alloc_tainted_str_always(new_text)
+        } else {
+            self.heap.alloc_str(new_text)
+        };
         self.set_reg_owned(base, target_out, tv);
         if non_destructive {
             self.set_reg(base, dst, tv);
         } else {
-            let rv = if negated {
+            let mut rv = if negated {
                 if count == 0 { Value::ONE } else { self.heap.alloc_str_val("") }
             } else {
                 Value::from_i48_unchecked(count as i64)
             };
+            if in_tainted {
+                let trv = self.taint_value(rv);
+                if rv.is_heap() { self.heap.release(rv); }
+                rv = trv;
+            }
             self.set_reg_owned(base, dst, rv);
         }
         Ok(())
@@ -29608,6 +29761,7 @@ impl Vm {
         base: usize,
     ) -> VmResult<()> {
         if bid == BuiltinId::Split && ctx == Context::List && self.list_buf.len() == 2
+            && self.taint_mode == 0
             && self.exec_split_space_builtin_op(dst, base)
         {
             return Ok(());
@@ -30023,23 +30177,88 @@ impl Vm {
         ) {
             self.ascii_str_cache = None;
         }
-        let mut join_tainted = false;
-        let mut substr_tainted = false;
+        let mut derived_tainted = false;
         let mut substr_arg0: Option<Value> = None;
         if self.taint_mode != 0 {
             self.seed_taint_env_if_needed();
-            let any_arg_tainted = args.iter().any(|&v| self.is_value_tainted(v));
-            if bid == BuiltinId::Join && any_arg_tainted {
-                self.taint_latch = true;
-                join_tainted = true;
+            if self.named_hashes_dirty || self.caret_capture_dirty {
+                self.sync_underscore_lazy_capture()?;
             }
-            if bid == BuiltinId::Substr && any_arg_tainted {
-                substr_tainted = true;
-                if args.len() >= 4 {
-                    let a0 = args[0];
-                    self.heap.retain(a0);
-                    substr_arg0 = Some(a0);
-                }
+            let any_arg_tainted = args.iter().any(|&v| self.is_tainted(v));
+            let implicit_us_tainted = (args.is_empty()
+                && matches!(
+                    bid,
+                    BuiltinId::Int
+                        | BuiltinId::Oct
+                        | BuiltinId::Hex
+                        | BuiltinId::Abs
+                        | BuiltinId::Ord
+                        | BuiltinId::Chr
+                        | BuiltinId::Length
+                        | BuiltinId::Sqrt
+                        | BuiltinId::Sin
+                        | BuiltinId::Cos
+                        | BuiltinId::Exp
+                        | BuiltinId::Log
+                        | BuiltinId::Lc
+                        | BuiltinId::Uc
+                        | BuiltinId::Lcfirst
+                        | BuiltinId::Ucfirst
+                        | BuiltinId::Fc
+                        | BuiltinId::Quotemeta
+                        | BuiltinId::Split
+                        | BuiltinId::Chomp
+                        | BuiltinId::Chop
+                )
+                || (bid == BuiltinId::Split && args.len() < 2))
+                && self.is_tainted(self.get_global_scalar(SymId::MAIN, SymId::UNDERSCORE));
+            let input_tainted = any_arg_tainted || implicit_us_tainted;
+            if bid == BuiltinId::Join && input_tainted {
+                self.taint_latch = true;
+            }
+            if input_tainted
+                && matches!(
+                    bid,
+                    BuiltinId::Join
+                        | BuiltinId::Substr
+                        | BuiltinId::Split
+                        | BuiltinId::Int
+                        | BuiltinId::Oct
+                        | BuiltinId::Hex
+                        | BuiltinId::Abs
+                        | BuiltinId::Ord
+                        | BuiltinId::Chr
+                        | BuiltinId::Length
+                        | BuiltinId::Index
+                        | BuiltinId::Rindex
+                        | BuiltinId::Sqrt
+                        | BuiltinId::Sin
+                        | BuiltinId::Cos
+                        | BuiltinId::Exp
+                        | BuiltinId::Log
+                        | BuiltinId::Atan2
+                        | BuiltinId::Vec
+                        | BuiltinId::Lc
+                        | BuiltinId::Uc
+                        | BuiltinId::Lcfirst
+                        | BuiltinId::Ucfirst
+                        | BuiltinId::Fc
+                        | BuiltinId::Quotemeta
+                        | BuiltinId::Reverse
+                        | BuiltinId::Sprintf
+                        | BuiltinId::Pack
+                        | BuiltinId::Unpack
+                        | BuiltinId::Crypt
+                        | BuiltinId::Chomp
+                        | BuiltinId::Chop
+                )
+            {
+                derived_tainted = true;
+            }
+            if bid == BuiltinId::Substr && any_arg_tainted && args.len() >= 4 {
+                let a0 = args[0];
+                self.heap.retain(a0);
+                substr_arg0 = Some(a0);
             }
             if bid == BuiltinId::Kill && (any_arg_tainted || self.taint_latch) {
                 self.taint_latch = false;
@@ -30147,12 +30366,24 @@ impl Vm {
             self.heap.release(a0);
         }
         let mut val = res?;
-        if (join_tainted || substr_tainted) && val.is_defined(&self.heap) && !self.is_value_tainted(val) {
+        if derived_tainted && val.is_defined(&self.heap) && !self.is_value_tainted(val) {
             let tv = self.taint_value(val);
             if val.is_heap() {
                 self.heap.release(val);
             }
             val = tv;
+        }
+        if derived_tainted && eff_ctx == Context::List && is_list_builtin(bid) {
+            for i in 0..self.list_buf.len() {
+                let item = self.list_buf[i];
+                if item.is_defined(&self.heap) && !self.is_value_tainted(item) {
+                    let tv = self.taint_value(item);
+                    if item.is_heap() {
+                        self.heap.release(item);
+                    }
+                    self.list_buf[i] = tv;
+                }
+            }
         }
         if let Some(isa_id) = isa_mutated_id {
             self.on_isa_mutated(isa_id)?;
@@ -34153,6 +34384,10 @@ impl Vm {
     ) {
         let (_, _, cap_tainted) = self.regex_taint_flags_cold(fidx, tv, pat_opt, rx);
         self.last_captures.tainted = cap_tainted;
+        self.last_captures_tainted = cap_tainted;
+        if cap_tainted {
+            self.taint_all_match_vars_cold();
+        }
         if cap_tainted && ctx == Context::List {
             for i in 0..self.list_buf.len() {
                 let v = self.list_buf[i];
@@ -36390,6 +36625,7 @@ impl Vm {
         p: &str,
         search_dirs: bool,
         set_in_hook: bool,
+        taint_op: &str,
     ) -> VmResult<Result<(String, String, Option<Value>), i32>> {
         let inc_entries = self.read_inc_array_for_do()?;
         let mut last_errno: Option<i32> = None;
@@ -36465,6 +36701,14 @@ impl Vm {
             }
             if !search_dirs || !entry.is_defined(&self.heap) {
                 continue;
+            }
+            if self.taint_mode != 0 {
+                if let Err(e) = self.require_untainted(entry, taint_op) {
+                    for &v in &inc_entries {
+                        self.heap.release(v);
+                    }
+                    return Err(e);
+                }
             }
             let dir = entry.to_perl_string(&self.heap, &self.interner).into_owned();
             if dir.is_empty() {
@@ -36567,10 +36811,13 @@ impl Vm {
                     Ok(bytes) => Ok((decode_perl_source_bytes(&bytes), p.clone(), None)),
                     Err(e) => {
                         let direct_eno = e.errno();
-                        match self.search_inc_for_file(path_val, &p, false, false) {
+                        match self.search_inc_for_file(path_val, &p, false, false, "dependency in do") {
                             Ok(Ok(hit)) => Ok(hit),
                             Ok(Err(_)) => Err(direct_eno),
                             Err(hook_err) => {
+                                if hook_err.starts_with("Insecure ") {
+                                    return Err(hook_err);
+                                }
                                 let ev = self.heap.alloc_str(hook_err);
                                 self.set_global_scalar(SymId::MAIN, SymId::EVAL_ERR, ev);
                                 self.heap.release(ev);
@@ -36582,9 +36829,12 @@ impl Vm {
                 }
             }
         } else {
-            match self.search_inc_for_file(path_val, &p, !is_ref, false) {
+            match self.search_inc_for_file(path_val, &p, !is_ref, false, "dependency in do") {
                 Ok(res) => res,
                 Err(hook_err) => {
+                    if hook_err.starts_with("Insecure ") {
+                        return Err(hook_err);
+                    }
                     let ev = self.heap.alloc_str(hook_err);
                     self.set_global_scalar(SymId::MAIN, SymId::EVAL_ERR, ev);
                     self.heap.release(ev);
@@ -36783,7 +37033,7 @@ impl Vm {
                 self.set_reg_owned(base, dst, v);
                 return Ok(());
             }
-            match self.search_inc_for_file(raw_val, &spec, false, true)? {
+            match self.search_inc_for_file(raw_val, &spec, false, true, "dependency in require")? {
                 Ok((src, file_name, hook_entry)) => {
                     if let Some(entry) = hook_entry {
                         if !self.has_inc(&spec) {
@@ -36838,7 +37088,7 @@ impl Vm {
             } else if self.has_inc(&spec) {
                 self.set_reg_owned(base, dst, Value::ONE);
             } else {
-                match self.search_inc_for_file(raw_val, &spec, true, true)? {
+                match self.search_inc_for_file(raw_val, &spec, true, true, "dependency in require")? {
                     Ok((src, file_name, hook_entry)) => {
                         if let Some(entry) = hook_entry {
                             if !self.has_inc(&spec) {
@@ -37102,9 +37352,14 @@ impl Vm {
                 }
                 return true;
             };
+            let pv_tainted = self.taint_mode != 0 && self.is_tainted(pv_raw);
             let path = pv_raw.to_perl_string(&self.heap, &self.interner).into_owned();
             self.heap.release(pv_raw);
-            let pv = self.heap.alloc_str(path.clone());
+            let pv = if pv_tainted {
+                self.alloc_tainted_str_always(path.clone())
+            } else {
+                self.heap.alloc_str(path.clone())
+            };
             self.set_global_scalar(SymId::MAIN, SymId::ARGV, pv);
             self.heap.release(pv);
             if path == "-" {
@@ -37487,9 +37742,14 @@ impl Vm {
                 return Ok(None);
             };
 
+            let pv_tainted = self.taint_mode != 0 && self.is_tainted(pv_raw);
             let path = pv_raw.to_perl_string(&self.heap, &self.interner).into_owned();
             self.heap.release(pv_raw);
-            let pv = self.heap.alloc_str(path.clone());
+            let pv = if pv_tainted {
+                self.alloc_tainted_str_always(path.clone())
+            } else {
+                self.heap.alloc_str(path.clone())
+            };
             self.set_global_scalar(SymId::MAIN, SymId::ARGV, pv);
             self.heap.release(pv);
 
@@ -37902,6 +38162,7 @@ impl Vm {
             }
             v.looks_like_number(&self.heap)
         };
+        let range_tainted = self.taint_mode != 0 && (self.is_tainted(a) || self.is_tainted(b));
         let a_num = str_is_num(a);
         let b_num = str_is_num(b);
         let use_numeric = (a_num && b_num) || (a.is_undef() && b_num) || (a_num && b.is_undef());
@@ -37943,7 +38204,14 @@ impl Vm {
                     .try_reserve(count_usize)
                     .map_err(|_| "Out of memory during array extend\n".to_owned())?;
                 for n in ia..=ib {
-                    self.list_buf.push(Value::from_i64(n, &mut self.heap));
+                    let v = Value::from_i64(n, &mut self.heap);
+                    if range_tainted {
+                        let tv = self.taint_value(v);
+                        if v.is_heap() { self.heap.release(v); }
+                        self.list_buf.push(tv);
+                    } else {
+                        self.list_buf.push(v);
+                    }
                 }
             }
             return Ok(());
@@ -37964,14 +38232,22 @@ impl Vm {
             return Ok(());
         }
         if sa.is_empty() {
-            let sv = self.heap.alloc_str_val("");
+            let sv = if range_tainted {
+                self.alloc_tainted_str_always(String::new())
+            } else {
+                self.heap.alloc_str_val("")
+            };
             self.list_buf.push(sv);
             return Ok(());
         }
         if !sa.bytes().all(|c| c.is_ascii_alphanumeric()) {
             self.check_str_budget(sa.len())?;
             self.check_heap_budget_add(sa.len().saturating_add(64))?;
-            let sv = self.heap.alloc_str(sa);
+            let sv = if range_tainted {
+                self.alloc_tainted_str_always(sa)
+            } else {
+                self.heap.alloc_str(sa)
+            };
             self.list_buf.push(sv);
             return Ok(());
         }
@@ -37989,7 +38265,11 @@ impl Vm {
                     .saturating_add(cur.len())
                     .saturating_add(64),
             )?;
-            let sv = self.heap.alloc_str(cur.clone());
+            let sv = if range_tainted {
+                self.alloc_tainted_str_always(cur.clone())
+            } else {
+                self.heap.alloc_str(cur.clone())
+            };
             self.list_buf.push(sv);
             if cur == sb {
                 break;
@@ -38204,12 +38484,13 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn exec_apply_case_modes_op(&mut self, base: usize, dst: Reg) -> VmResult<()> {
-        let buf = self
+        let (buf, buf_tainted) = self
             .rare_state
             .as_deref_mut()
             .map(|r| {
                 r.case_buf_bytes = 0;
-                std::mem::take(&mut r.case_buf)
+                let t = std::mem::replace(&mut r.case_buf_tainted, false);
+                (std::mem::take(&mut r.case_buf), t)
             })
             .unwrap_or_default();
         let has_case_mode = buf.iter().any(|(m, _)| m.is_some());
@@ -38236,16 +38517,17 @@ impl Vm {
         self.check_str_budget(out.len())?;
         self.check_heap_budget_add(out.capacity())?;
         let mut sv = self.heap.alloc_str(out);
-        if self.taint_mode != 0 && has_case_mode {
-            let in_locale = self.cur_use_locale()
-                || self
-                    .frames
-                    .len()
-                    .checked_sub(1)
-                    .and_then(|fi| self.frame_hint_slot(fi))
-                    .and_then(|sl| self.hint_snapshots.get(sl as usize))
-                    .is_some_and(|(b, _)| (*b & 0x04) != 0);
-            if in_locale {
+        if self.taint_mode != 0 {
+            let in_locale = has_case_mode
+                && (self.cur_use_locale()
+                    || self
+                        .frames
+                        .len()
+                        .checked_sub(1)
+                        .and_then(|fi| self.frame_hint_slot(fi))
+                        .and_then(|sl| self.hint_snapshots.get(sl as usize))
+                        .is_some_and(|(b, _)| (*b & 0x04) != 0));
+            if buf_tainted || in_locale {
                 let tsv = self.taint_value(sv);
                 if sv.is_heap() { self.heap.release(sv); }
                 sv = tsv;

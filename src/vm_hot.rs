@@ -2964,7 +2964,7 @@ impl VmHotExt for Vm {
                             }
                             continue;
                         }
-                        Op::BuildRangeList { lhs, rhs } => {
+                        Op::BuildRangeList { lhs, rhs } if self.taint_mode == 0 => {
                             if fast_build_range_list(regs, list_buf, lhs, rhs) {
                                 continue;
                             }
@@ -7006,24 +7006,7 @@ fn taint_subst_target_loc_cold(vm: &mut Vm, loc: SubstTargetLoc) {
 #[cold]
 #[inline(never)]
 fn taint_match_vars_cold(vm: &mut Vm) {
-    if !vm.uses_match_vars {
-        return;
-    }
-    for sym in [
-        SymId::PREMATCH,
-        SymId::AMP,
-        SymId::POSTMATCH,
-        SymId::LAST_PAREN,
-    ] {
-        let v = vm.get_global_scalar(SymId::MAIN, sym);
-        if !v.is_undef() && !vm.is_value_tainted(v) {
-            let tv = vm.taint_value(v);
-            vm.set_global_scalar(SymId::MAIN, sym, tv);
-            if tv.is_heap() {
-                vm.heap.release(tv);
-            }
-        }
-    }
+    vm.taint_all_match_vars_cold();
 }
 
 #[cold]
@@ -7740,7 +7723,9 @@ fn taint_op_dst_if_inputs_tainted_cold(vm: &Vm, base: usize, op: Op) -> Option<R
                 None
             }
         }
-        Op::Readline { dst, fh_reg, ctx } if ctx != Context::List && fh_reg != u16::MAX => {
+        Op::Readline { dst, fh_reg, ctx }
+            if ctx != Context::List && fh_reg != u16::MAX && fh_reg != u16::MAX - 1 =>
+        {
             let fv = vm.reg_at(base + fh_reg as usize);
             let is_external_io = fv
                 .as_ref_target(&vm.heap)

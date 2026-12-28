@@ -8809,7 +8809,8 @@ fn builtin_recv(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         return Ok(Value::UNDEF);
     };
     buf.truncate(n);
-    let sv = vm.heap.alloc_str(raw_bytes_to_perl_str(&buf));
+    let raw_sv = vm.heap.alloc_str(raw_bytes_to_perl_str(&buf));
+    let sv = taint_fresh_str(vm, raw_sv);
     store_scalar_arg(vm, args[1], sv);
     vm.heap.release(sv);
     Ok(vm.heap.alloc_str(String::new()))
