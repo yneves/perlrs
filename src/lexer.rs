@@ -190,6 +190,8 @@ pub struct Lexer {
     begin_overload_const: Option<(OverloadConstKind, bool)>,
     last_multiline_str: Option<(char, u32, u32, String)>,
     const_subs: Vec<String>,
+    declared_subs_lex: Vec<String>,
+    saw_feature_fc: bool,
     pending_bareword_diags: Vec<String>,
     in_attr_list: bool,
     expect_attr_param_body: bool,
@@ -256,6 +258,8 @@ impl Lexer {
             begin_overload_const: None,
             last_multiline_str: None,
             const_subs: Vec::new(),
+            declared_subs_lex: Vec::new(),
+            saw_feature_fc: false,
             pending_bareword_diags: Vec::new(),
             in_attr_list: false,
             expect_attr_param_body: false,
@@ -333,6 +337,48 @@ impl Lexer {
             let is_eof = tok.kind == TokenKind::Eof;
             if is_eof && !self.pending_heredocs.is_empty() {
                 self.collect_heredocs()?;
+            }
+            if !self.saw_feature_fc {
+                let n = self.tokens.len();
+                if n >= 1
+                    && matches!(&self.tokens[n - 1].kind, TokenKind::Ident(w) if w == "use")
+                {
+                    match &tok.kind {
+                        TokenKind::Ident(w)
+                            if matches!(w.as_str(), "feature" | "experimental") =>
+                        {
+                            self.saw_feature_fc = true;
+                        }
+                        TokenKind::Ident(w)
+                            if w.starts_with('v')
+                                && w[1..].parse::<u32>().is_ok_and(|maj| maj > 5) =>
+                        {
+                            self.saw_feature_fc = true;
+                        }
+                        TokenKind::Float(f) if *f >= 5.016 => {
+                            self.saw_feature_fc = true;
+                        }
+                        TokenKind::VStr(vs) => {
+                            let mut it = vs.chars();
+                            let maj = it.next().map(|c| c as u32).unwrap_or(0);
+                            let min = it.next().map(|c| c as u32).unwrap_or(0);
+                            if maj > 5 || (maj == 5 && min >= 16) {
+                                self.saw_feature_fc = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if n >= 3
+                    && matches!(&self.tokens[n - 3].kind, TokenKind::Ident(w) if w == "use")
+                    && matches!(&self.tokens[n - 2].kind, TokenKind::Ident(w) if w == "v5")
+                    && matches!(self.tokens[n - 1].kind, TokenKind::Dot)
+                {
+                    match &tok.kind {
+                        TokenKind::Int(m) if *m >= 16 => self.saw_feature_fc = true,
+                        TokenKind::Float(f) if *f >= 16.0 => self.saw_feature_fc = true,
+                        _ => {}
+                    }
+                }
             }
             self.tokens.push(tok);
             if is_eof {
@@ -2897,6 +2943,14 @@ impl Lexer {
 
         if word == "package" && !after_arrow {
             self.const_subs.clear();
+            self.declared_subs_lex.clear();
+        }
+        if self.prev_word.as_deref() == Some("sub")
+            && !after_arrow
+            && !word.contains("::")
+            && !self.declared_subs_lex.iter().any(|s| s == &word)
+        {
+            self.declared_subs_lex.push(word.clone());
         }
         if word == "utf8" {
             if self.prev_word.as_deref() == Some("use") {
@@ -3037,7 +3091,12 @@ impl Lexer {
                 | "ok" | "is" | "isnt" | "like" | "unlike" | "cmp_ok" | "pass" | "fail" | "diag" | "note"
         ) || (word == "fc"
             && (!self.const_subs.iter().any(|s| s == "fc")
-                || self.fc_slash_looks_like_regex()));
+                || self.fc_slash_looks_like_regex()))
+            || (!after_arrow
+                && !after_sub
+                && word != "fc"
+                && self.declared_subs_lex.iter().any(|s| s == &word)
+                && !self.const_subs.iter().any(|s| s == &word));
 
         Ok(TokenKind::Ident(word))
     }
@@ -3046,6 +3105,9 @@ impl Lexer {
     /// to decide whether a following `/` is a regex literal (`/A/, "\n"`, `/ 2 /, "\n"`, `/A/ . "X"`,
     /// multiline `/a\nb/x`) vs division or defined-or (`/ 2`, `/ 2 / 5`, `/ 2, $s =~ /a/`, `// +1`).
     fn fc_slash_looks_like_regex(&self) -> bool {
+        if !self.saw_feature_fc {
+            return false;
+        }
         let chars = &self.chars;
         let mut i = self.pos;
         while i < chars.len() && matches!(chars[i], ' ' | '\t') {
@@ -3185,18 +3247,65 @@ impl Lexer {
         {
             return false;
         }
-        // Reject single-char regex body like `fc / 2, /./` where `/` immediately follows
-        // an operator-looking char after whitespace/comma/semicolon/open-paren.
+        // Reject when the candidate closing `/` is actually the opening `/` of a later
+        // regex on the same line (e.g. `fc / 2, /^a/`, `/.*$/`, `/eq/`, `/==/`,
+        // `fc / 2 + /^a/`, `my $v = fc / 2; foo /^a/;`, `fc / 2, /x eq y/`).
+        let close_preceded_by_term_opener = last_semi_pos.is_some()
+            || (p > slash_pos + 1
+                && matches!(
+                    chars[p - 1],
+                    ',' | ';' | '(' | '{' | '[' | '=' | '~' | '+' | '-' | '*' | '%' | '&' | '|'
+                        | '?' | ':'
+                ));
+        if close_preceded_by_term_opener {
+            let mut k = close_pos + 1;
+            let mut slash_cnt = 0usize;
+            let mut in_cls2 = false;
+            while k < chars.len() && !matches!(chars[k], '\n' | '\r') {
+                if chars[k] == '\\' {
+                    k += 2;
+                    continue;
+                }
+                if chars[k] == '[' && !in_cls2 {
+                    in_cls2 = true;
+                } else if chars[k] == ']' && in_cls2 {
+                    in_cls2 = false;
+                } else if chars[k] == '/' && !in_cls2 {
+                    slash_cnt += 1;
+                } else if chars[k] == '#' && !in_cls2 && slash_cnt % 2 == 1 {
+                    break;
+                }
+                k += 1;
+            }
+            if slash_cnt % 2 == 1 {
+                return false;
+            }
+        }
         if !ate_flags
             && i < chars.len()
-            && chars[i] != '/'
-            && chars.get(i + 1) == Some(&'/')
-            && (close_pos > slash_pos + 1
-                && (matches!(chars[close_pos - 1], ' ' | '\t')
-                    || (p > slash_pos + 1
-                        && matches!(chars[p - 1], ',' | ';' | '(' | '{' | '=' | '~'))))
+            && !matches!(
+                chars[i],
+                ' ' | '\t' | '\n' | '\r' | ';' | ',' | ')' | ']' | '}' | '#'
+            )
+            && (close_preceded_by_term_opener
+                || (close_pos > slash_pos + 1 && matches!(chars[close_pos - 1], ' ' | '\t')))
         {
-            return false;
+            let mut k = i;
+            while k < chars.len()
+                && !matches!(
+                    chars[k],
+                    ' ' | '\t' | '\n' | '\r' | ';' | ',' | ')' | ']' | '}' | '#'
+                )
+            {
+                if chars[k] == '\\' {
+                    k += 2;
+                    continue;
+                }
+                if chars[k] == '/' {
+                    return false;
+                }
+                k += 1;
+            }
         }
         while i < chars.len() && matches!(chars[i], ' ' | '\t') {
             i += 1;
@@ -3206,8 +3315,8 @@ impl Lexer {
         }
         match chars[i] {
             '\n' | '\r' | ';' | ',' | ')' | ']' | '}' | ':' | '?' | '.' | '&'
-            | '|' | '=' | '!' | '<' | '>' | '+' | '-' | '*' | '%' | '^' | '#'
-            | '/' => true,
+            | '|' | '=' | '<' | '>' | '+' | '-' | '*' | '%' | '^' | '#' | '/' => true,
+            '!' => matches!(chars.get(i + 1), Some('=' | '~')),
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let mut kw = String::new();
                 while i < chars.len()
