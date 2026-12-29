@@ -422,9 +422,7 @@ impl Lexer {
                         TokenKind::RBrace => {
                             self.in_use_constant_hash -= 1;
                         }
-                        TokenKind::FatArrow | TokenKind::Comma
-                            if self.in_use_constant_hash == 1 && n >= 1 =>
-                        {
+                        TokenKind::FatArrow if self.in_use_constant_hash == 1 && n >= 1 => {
                             if let TokenKind::Ident(cname) | TokenKind::Str(cname) =
                                 &self.tokens[n - 1].kind
                             {

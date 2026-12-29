@@ -44859,6 +44859,11 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
             }
             ExprKind::Decl { kind: DeclKind::State, target, typed_pkg }
                 if !matches!(target.kind, ExprKind::List(_))
+                    && !matches!(
+                        &target.kind,
+                        ExprKind::Bareword(b)
+                            if b.starts_with("\x00pkg:") || b.starts_with("\x00autoq:")
+                    )
                     && typed_pkg.as_deref() != Some("\x00bare_state")
                     && typed_pkg.as_deref() != Some("\x00bare_state_args")
                     && typed_pkg.as_deref() != Some("\x00indirect_block")
