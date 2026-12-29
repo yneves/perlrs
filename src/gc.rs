@@ -647,8 +647,18 @@ pub fn split_perlio_layers(spec: &str) -> Vec<&str> {
 
 /// Validates whether an encoding name in `:encoding(...)` is a recognized standard encoding.
 pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
-    let norm: String = raw_enc
-        .trim()
+    let trimmed = raw_enc.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("--")
+        || trimmed.contains("-_")
+        || trimmed.contains("_-")
+    {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("utf-8-strict") {
+        return true;
+    }
+    let norm: String = trimmed
         .to_ascii_lowercase()
         .chars()
         .filter(|c| *c != '_' && *c != '-' && *c != ' ')
@@ -659,7 +669,6 @@ pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
     matches!(
         norm.as_str(),
         "utf8"
-            | "utf8strict"
             | "ascii"
             | "usascii"
             | "asciictrl"
@@ -719,12 +728,8 @@ pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
             | "euckr"
             | "gbk"
             | "gb2312"
-            | "gb18030"
             | "big5"
             | "big5eten"
-            | "raw"
-            | "bytes"
-            | "locale"
             | "iso2022jp"
             | "7bitjis"
             | "mimeheader"

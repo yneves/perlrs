@@ -689,12 +689,15 @@ pub struct CompiledProgram {
     pub num_hint_slots: u32,
     pub has_svreadonly: bool,
     pub deferred_strict_errors: Vec<(u32, i64, Option<(SymId, u8, SymId)>, String)>,
-    pub deferred_feature_checks: Vec<(u32, String, String)>,
+    pub deferred_feature_checks: Vec<(u32, String, Option<(SymId, SymId)>, String)>,
     pub pragma_bytes_call_pcs: Vec<(u32, u32)>,
     pub pragma_nobytes_op_pcs: Vec<(u32, u32)>,
     pub pragma_noint_op_pcs: Vec<(u32, u32)>,
     pub pragma_nobitwise_op_pcs: Vec<(u32, u32)>,
     pub pragma_nofc_call_pcs: Vec<(u32, u32)>,
+    pub pragma_fc_call_pcs: Vec<(u32, u32, SymId)>,
+    pub pragma_say_call_pcs: Vec<(u32, u32, SymId)>,
+    pub pragma_nostate_call_pcs: Vec<(u32, u32, SymId, Context)>,
     pub begin_pre_warn_masks: Vec<u32>,
 }
 
@@ -759,12 +762,16 @@ pub struct Compiler<'a> {
     bareword_fh_ptrs: HashSet<usize>,
     vars_declared: HashSet<(SymId, VarSigil, String)>,
     deferred_strict_errors: Vec<(u32, i64, Option<(SymId, u8, SymId)>, String)>,
-    deferred_feature_checks: Vec<(u32, String, String)>,
+    deferred_feature_checks: Vec<(u32, String, Option<(SymId, SymId)>, String)>,
     pragma_bytes_call_pcs: Vec<(u32, u32)>,
     pragma_nobytes_op_pcs: Vec<(u32, u32)>,
     pragma_noint_op_pcs: Vec<(u32, u32)>,
     pragma_nobitwise_op_pcs: Vec<(u32, u32)>,
     pragma_nofc_call_pcs: Vec<(u32, u32)>,
+    pragma_fc_call_pcs: Vec<(u32, u32, SymId)>,
+    pragma_say_call_pcs: Vec<(u32, u32, SymId)>,
+    pragma_nostate_call_pcs: Vec<(u32, u32, SymId, Context)>,
+    paren_say_lines: HashSet<u32>,
     begin_pre_warn_masks: Vec<u32>,
     compile_fatal_errors: Vec<String>,
     pub compile_warnings: Vec<String>,
@@ -855,6 +862,10 @@ impl<'a> Compiler<'a> {
             pragma_noint_op_pcs: Vec::new(),
             pragma_nobitwise_op_pcs: Vec::new(),
             pragma_nofc_call_pcs: Vec::new(),
+            pragma_fc_call_pcs: Vec::new(),
+            pragma_say_call_pcs: Vec::new(),
+            pragma_nostate_call_pcs: Vec::new(),
+            paren_say_lines: HashSet::new(),
             begin_pre_warn_masks: Vec::new(),
             compile_fatal_errors: Vec::new(),
             compile_warnings: Vec::new(),
@@ -1511,6 +1522,7 @@ impl<'a> Compiler<'a> {
         initial_pkg: SymId,
         initial_warnings: bool,
     ) -> Result<CompiledProgram, String> {
+        self.paren_say_lines = prog.paren_say_lines.clone();
         if !self.emit_debug_lines && ast_mentions_caret_p(&prog.stmts) {
             self.emit_debug_lines = true;
         }
@@ -1630,6 +1642,9 @@ impl<'a> Compiler<'a> {
             pragma_noint_op_pcs: self.pragma_noint_op_pcs,
             pragma_nobitwise_op_pcs: self.pragma_nobitwise_op_pcs,
             pragma_nofc_call_pcs: self.pragma_nofc_call_pcs,
+            pragma_fc_call_pcs: self.pragma_fc_call_pcs,
+            pragma_say_call_pcs: self.pragma_say_call_pcs,
+            pragma_nostate_call_pcs: self.pragma_nostate_call_pcs,
             begin_pre_warn_masks: self.begin_pre_warn_masks,
         })
     }
@@ -1709,6 +1724,7 @@ impl<'a> Compiler<'a> {
         if eval_env.len() > u16::MAX as usize {
             return Err("Too many lexical variables captured by eval (> 65535)".to_owned());
         }
+        self.paren_say_lines = prog.paren_say_lines.clone();
         if !self.emit_debug_lines && ast_mentions_caret_p(&prog.stmts) {
             self.emit_debug_lines = true;
         }
@@ -1850,6 +1866,9 @@ impl<'a> Compiler<'a> {
             pragma_noint_op_pcs: self.pragma_noint_op_pcs,
             pragma_nobitwise_op_pcs: self.pragma_nobitwise_op_pcs,
             pragma_nofc_call_pcs: self.pragma_nofc_call_pcs,
+            pragma_fc_call_pcs: self.pragma_fc_call_pcs,
+            pragma_say_call_pcs: self.pragma_say_call_pcs,
+            pragma_nostate_call_pcs: self.pragma_nostate_call_pcs,
             begin_pre_warn_masks: self.begin_pre_warn_masks,
         })
     }
@@ -9132,7 +9151,20 @@ impl<'a> Compiler<'a> {
             ExprKind::Binary { op: BinOp::Repeat, lhs, .. } if is_list_repeat_lhs(lhs) => {
                 self.compile_list_expr_repeat_cold(expr, line)?;
             }
-            ExprKind::Decl { kind, target } => {
+            ExprKind::Decl { kind, target }
+                if !(*kind == DeclKind::State
+                    && matches!(
+                        target.kind,
+                        ExprKind::List(ref items)
+                            if items.is_empty()
+                                || items.iter().any(|it| !matches!(
+                                    it.kind,
+                                    ExprKind::Var { .. }
+                                        | ExprKind::Undef
+                                        | ExprKind::Unary { op: UnOp::Ref, .. }
+                                ))
+                    )) =>
+            {
                 self.compile_list_decl(*kind, target, line)?;
             }
             ExprKind::Binary { op: op @ (BinOp::And | BinOp::Or | BinOp::DefOr), lhs, rhs } => {
@@ -11322,6 +11354,55 @@ impl<'a> Compiler<'a> {
                 self.cur().free_to(r);
             }
             ExprKind::Decl { kind, target } => {
+                if *kind == DeclKind::State {
+                    if let ExprKind::List(items) = &target.kind {
+                        if items.is_empty() {
+                            let cur_pkg = self.cur().package;
+                            self.cur().sub.emit(Op::ClearList, line);
+                            let pc = self.cur().sub.ops.len() as u32;
+                            let sid = self.cur().sub.id;
+                            self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            self.pragma_nostate_call_pcs.push((sid, pc, cur_pkg, ctx));
+                            return Ok(());
+                        }
+                        if items.iter().any(|it| {
+                            !matches!(
+                                it.kind,
+                                ExprKind::Var { .. }
+                                    | ExprKind::Undef
+                                    | ExprKind::Unary { op: UnOp::Ref, .. }
+                            )
+                        }) {
+                            let cur_pkg = self.cur().package;
+                            let state_sym = self.interner.intern("state");
+                            self.compile_list_args(items, line)?;
+                            self.emit_call_named_or_closure_lexsub(
+                                cur_pkg, state_sym, false, ctx, dst, line,
+                            );
+                            return Ok(());
+                        }
+                        if self.cur().saw_use_feature_state {
+                            let cur_pkg = self.cur().package;
+                            let state_sym = self.interner.intern("state");
+                            let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                            let sid = self.cur().sub.id;
+                            self.pragma_nostate_call_pcs.push((sid, j_has_state as u32, cur_pkg, ctx));
+                            self.compile_list_args(items, line)?;
+                            self.emit_call_named_or_closure_lexsub(
+                                cur_pkg, state_sym, false, ctx, dst, line,
+                            );
+                            let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                            let decl_pc = self.cur().sub.ops.len() as u32;
+                            self.cur().sub.patch_jump(j_has_state, decl_pc);
+                            let prev_checks = self.deferred_feature_checks.len();
+                            self.compile_decl(*kind, target, dst, line)?;
+                            self.deferred_feature_checks.truncate(prev_checks);
+                            let end_pc = self.cur().sub.ops.len() as u32;
+                            self.cur().sub.patch_jump(j_done, end_pc);
+                            return Ok(());
+                        }
+                    }
+                }
                 self.compile_decl(*kind, target, dst, line)?;
             }
             ExprKind::List(items) => {
@@ -13351,6 +13432,7 @@ impl<'a> Compiler<'a> {
                         self.deferred_feature_checks.push((
                             self.active_hint_slot,
                             "feature_state".to_owned(),
+                            None,
                             msg,
                         ));
                     }
@@ -13816,6 +13898,7 @@ impl<'a> Compiler<'a> {
                 self.deferred_feature_checks.push((
                     self.active_hint_slot,
                     "feature_bitwise".to_owned(),
+                    None,
                     msg,
                 ));
                 let r = self.cur().alloc_reg();
@@ -17157,6 +17240,7 @@ impl<'a> Compiler<'a> {
                                     self.deferred_feature_checks.push((
                                         self.active_hint_slot,
                                         "feature_bitwise".to_owned(),
+                                        None,
                                         msg,
                                     ));
                                 }
@@ -17254,6 +17338,7 @@ impl<'a> Compiler<'a> {
                             self.deferred_feature_checks.push((
                                 self.active_hint_slot,
                                 "feature_bitwise".to_owned(),
+                                None,
                                 msg,
                             ));
                         }
@@ -17606,6 +17691,7 @@ impl<'a> Compiler<'a> {
                 self.deferred_feature_checks.push((
                     self.active_hint_slot,
                     "feature_bitwise".to_owned(),
+                    None,
                     msg,
                 ));
                 match op {
@@ -18332,6 +18418,7 @@ impl<'a> Compiler<'a> {
                         self.deferred_feature_checks.push((
                             self.active_hint_slot,
                             "feature_state".to_owned(),
+                            None,
                             msg,
                         ));
                     }
@@ -25061,7 +25148,9 @@ impl<'a> Compiler<'a> {
                             return Ok(());
                         }
                         "say" if !args.is_empty() => {
-                            if self.cur().saw_use_feature_say {
+                            let cur_pkg = self.cur().package;
+                            let say_sym = self.interner.intern("say");
+                            if self.cur().saw_use_feature_say && !self.paren_say_lines.contains(&line) {
                                 let msg = format!(
                                     "String found where operator expected at {} line {}, near \"say\"\n",
                                     self.current_file, line
@@ -25069,12 +25158,16 @@ impl<'a> Compiler<'a> {
                                 self.deferred_feature_checks.push((
                                     self.active_hint_slot,
                                     "feature_say".to_owned(),
+                                    Some((cur_pkg, say_sym)),
                                     msg,
                                 ));
                             }
                             self.next_call_is_lvalue = false;
                             self.compile_list_args(args, line)?;
                             self.emit_print_nonempty_guard_cold(args, line);
+                            let call_pc = self.cur().sub.ops.len() as u32;
+                            let sid = self.cur().sub.id;
+                            self.pragma_say_call_pcs.push((sid, call_pc, cur_pkg));
                             self.cur().sub.emit(
                                 Op::CallBuiltin {
                                     dst,
@@ -25869,7 +25962,17 @@ impl<'a> Compiler<'a> {
                                 && args.len() == 1
                                 && matches!(&args[0].kind, ExprKind::Binary { op: BinOp::Comma, .. }))))
                 {
-                    return Err(self.err_at_line_parts("Too many arguments for ", name, "", line));
+                    if bid == BuiltinId::Fc && name == "fc" && self.cur().saw_use_feature_fc {
+                        let msg = self.err_at_line_parts("Too many arguments for ", name, "", line);
+                        self.deferred_feature_checks.push((
+                            self.active_hint_slot,
+                            "!feature_fc".to_owned(),
+                            None,
+                            msg,
+                        ));
+                    } else {
+                        return Err(self.err_at_line_parts("Too many arguments for ", name, "", line));
+                    }
                 }
                 if bid == BuiltinId::Readpipe && filehandle.is_none() {
                     let cr = self.cur().alloc_reg();
@@ -26405,7 +26508,8 @@ impl<'a> Compiler<'a> {
                                     &first.kind,
                                     ExprKind::Var { sigil: VarSigil::Scalar, .. }
                                         | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
-                                        | ExprKind::ArrayRef(_)
+                                        | ExprKind::Decl { .. }
+            | ExprKind::ArrayRef(_)
                                         | ExprKind::HashRef(_)
                                         | ExprKind::Index { .. }
                                         | ExprKind::Call { .. }
@@ -26459,7 +26563,8 @@ impl<'a> Compiler<'a> {
                                     | ExprKind::Var { sigil: VarSigil::Scalar, .. }
                                     | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
                                     | ExprKind::Qr(_)
-                                    | ExprKind::ArrayRef(_)
+                                    | ExprKind::Decl { .. }
+            | ExprKind::ArrayRef(_)
                                     | ExprKind::HashRef(_)
                                     | ExprKind::Index { .. }
                                     | ExprKind::Call { .. }
@@ -26809,27 +26914,37 @@ impl<'a> Compiler<'a> {
                     }
                 }
 
-                if bid == BuiltinId::Say && self.cur().saw_use_feature_say && name == "say" {
-                    let msg = format!(
-                        "String found where operator expected at {} line {}, near \"say\"\n",
-                        self.current_file, line
-                    );
-                    self.deferred_feature_checks.push((
-                        self.active_hint_slot,
-                        "feature_say".to_owned(),
-                        msg,
-                    ));
+                let cur_pkg = self.cur().package;
+                if bid == BuiltinId::Say && name == "say" {
+                    let say_sym = self.interner.intern("say");
+                    if self.cur().saw_use_feature_say
+                        && (fh_reg != u16::MAX || !self.paren_say_lines.contains(&line))
+                    {
+                        let msg = format!(
+                            "String found where operator expected at {} line {}, near \"say\"\n",
+                            self.current_file, line
+                        );
+                        self.deferred_feature_checks.push((
+                            self.active_hint_slot,
+                            "feature_say".to_owned(),
+                            if fh_reg == u16::MAX {
+                                Some((cur_pkg, say_sym))
+                            } else {
+                                None
+                            },
+                            msg,
+                        ));
+                    }
+                    if fh_reg == u16::MAX {
+                        let call_pc = self.cur().sub.ops.len() as u32;
+                        let sid = self.cur().sub.id;
+                        self.pragma_say_call_pcs.push((sid, call_pc, cur_pkg));
+                    }
                 }
-                if bid == BuiltinId::Fc && self.cur().saw_use_feature_fc && name == "fc" {
-                    let msg = format!(
-                        "String found where operator expected at {} line {}, near \"fc\"\n",
-                        self.current_file, line
-                    );
-                    self.deferred_feature_checks.push((
-                        self.active_hint_slot,
-                        "feature_fc".to_owned(),
-                        msg,
-                    ));
+                if bid == BuiltinId::Fc && name == "fc" && fh_reg == u16::MAX {
+                    let call_pc = self.cur().sub.ops.len() as u32;
+                    let sid = self.cur().sub.id;
+                    self.pragma_fc_call_pcs.push((sid, call_pc, cur_pkg));
                 }
                 if !self.cur().bytes_mode
                     && self.cur().sub.uses_bytes
@@ -28666,6 +28781,7 @@ impl<'a> Compiler<'a> {
                         && matches!(w.as_str(), "length" | "ord" | "chr"))
             }
             ExprKind::Deref { sigil, operand: e } => *sigil == VarSigil::Hash || self.expr_may_clobber_list(e),
+            ExprKind::Decl { kind: DeclKind::State, .. } => true,
             ExprKind::UndefTarget(e)
             | ExprKind::RefLastIdx(e)
             | ExprKind::Unary { operand: e, .. }
@@ -31637,46 +31753,12 @@ fn is_pragma_module(module: &str) -> bool {
 }
 
 #[inline(never)]
-fn extract_use_module_version_arg(expr: &Expr, is_pragma: bool) -> Option<(f64, String, bool)> {
+fn extract_use_module_version_arg(expr: &Expr, _is_pragma: bool) -> Option<(f64, String, bool)> {
     match &expr.kind {
         ExprKind::Float(f) => Some((*f, format!("{}", f), false)),
         ExprKind::Int(i) => Some((*i as f64, format!("{}", i), false)),
         ExprKind::VStr(s) if !s.is_empty() => {
             let parts: Vec<u32> = s.chars().map(|c| c as u32).collect();
-            let mut num = 0.0f64;
-            let mut div = 1.0f64;
-            for &p in &parts {
-                num += (p as f64) / div;
-                div *= 1000.0;
-            }
-            let disp = match parts.len() {
-                1 => format!("v{}.0.0", parts[0]),
-                2 => format!("v{}.{}.0", parts[0], parts[1]),
-                _ => {
-                    let joined: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
-                    format!("v{}", joined.join("."))
-                }
-            };
-            Some((num, disp, true))
-        }
-        ExprKind::Str(s) if !s.is_empty() => {
-            let parts: Vec<u32> = s.chars().map(|c| c as u32).collect();
-            let all_ver_range = parts.iter().all(|&p| p < 1000);
-            let has_non_ascii_alpha = s.chars().any(|c| !c.is_ascii() && c.is_alphabetic());
-            let looks_like_vstr = if !all_ver_range || has_non_ascii_alpha {
-                false
-            } else if is_pragma {
-                parts.len() >= 2
-                    && parts.len() <= 4
-                    && s.chars().any(|c| (c as u32) < 0x20)
-            } else {
-                parts.len() >= 2
-                    && parts.len() <= 4
-                    && s.chars().any(|c| !c.is_ascii_alphanumeric() && c != '_' && c != ':' && c != '-' && c != '.')
-            };
-            if !looks_like_vstr {
-                return None;
-            }
             let mut num = 0.0f64;
             let mut div = 1.0f64;
             for &p in &parts {
@@ -36847,6 +36929,7 @@ mod re_code_tests {
             has_format: false,
             has_tie_or_overload: false,
             needs_phase_lexical_scan: false,
+            paren_say_lines: std::collections::HashSet::new(),
         }
     }
 

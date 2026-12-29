@@ -1336,6 +1336,9 @@ fn export_symbols_inner(
         Ok(res_vals)
     };
     let match_export_regex = |pat_str: &str, allowed_set: &HashSet<String>| -> VmResult<Vec<String>> {
+        if pat_str.is_empty() {
+            return Ok(Vec::new());
+        }
         let rx = crate::regex_engine::CompiledRegex::compile(
             pat_str,
             crate::regex_engine::RegexFlags::default(),
@@ -1351,15 +1354,14 @@ fn export_symbols_inner(
     };
 
     let mut effective_names: Vec<String> = Vec::with_capacity(names.len() + 1);
-    if depth == 0 && names.first().is_some_and(|s| s.trim().starts_with('!')) {
+    if depth == 0 && names.first().is_some_and(|s| s.starts_with('!')) {
         effective_names.push(":DEFAULT".to_owned());
     }
     effective_names.extend(names);
 
     let mut to_export: Vec<String> = Vec::new();
 
-    for raw_n in effective_names {
-        let n = raw_n.trim().to_owned();
+    for n in effective_names {
         if let Some(neg) = n.strip_prefix('!') {
             let neg_syms: Vec<String> = if neg == ":DEFAULT" {
                 default_exports.clone()
@@ -1852,6 +1854,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native_if_absent(vm, pkg, "_enabled_at", warnings_enabled_at, false);
             register_native_if_absent(vm, pkg, "warn", warnings_warn, false);
             register_native_if_absent(vm, pkg, "warnif", warnings_warnif, false);
+            populate_warnings_bits_hash(vm);
         }
         "vars" => {
             let pkg = vm.interner.intern("vars");
@@ -3326,6 +3329,7 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
             register_native(vm, pkg, "warn", warnings_warn, false);
             register_native(vm, pkg, "warnif", warnings_warnif, false);
+            populate_warnings_bits_hash(vm);
             true
         }
         "mro" => {
@@ -7321,6 +7325,7 @@ fn ensure_core_pragma_registered(vm: &mut Vm, mod_name: &str) -> VmResult<()> {
             register_native_if_absent(vm, pkg, "_enabled_at", warnings_enabled_at, false);
             register_native_if_absent(vm, pkg, "warn", warnings_warn, false);
             register_native_if_absent(vm, pkg, "warnif", warnings_warnif, false);
+            populate_warnings_bits_hash(vm);
         }
         "utf8" => {
             let pkg = SymId::UTF8;
@@ -7372,43 +7377,207 @@ fn pragma_update_hints_bits(vm: &mut Vm, set_bits: i64, clear_bits: i64) -> VmRe
 
 #[cold]
 #[inline(never)]
+fn warnings_category_bits(cat: &str) -> [u8; 19] {
+    let mut b = [0u8; 19];
+    match cat {
+        "all" | "default" => b.fill(0x55),
+        "closure" => b[0] |= 0x04,
+        "deprecated" => b[0] |= 0x10,
+        "exiting" => b[0] |= 0x40,
+        "glob" => b[1] |= 0x01,
+        "io" => {
+            b[1] |= 0x54;
+            b[2] |= 0x55;
+            b[14] |= 0x04;
+        }
+        "closed" => b[1] |= 0x10,
+        "exec" => b[1] |= 0x40,
+        "layer" => b[2] |= 0x01,
+        "newline" => b[2] |= 0x04,
+        "pipe" => b[2] |= 0x10,
+        "unopened" => b[2] |= 0x40,
+        "misc" => b[3] |= 0x01,
+        "numeric" => b[3] |= 0x04,
+        "once" => b[3] |= 0x10,
+        "overflow" => b[3] |= 0x40,
+        "pack" => b[4] |= 0x01,
+        "portable" => b[4] |= 0x04,
+        "recursion" => b[4] |= 0x10,
+        "redefine" => b[4] |= 0x40,
+        "regexp" => b[5] |= 0x01,
+        "severe" => {
+            b[5] |= 0x54;
+            b[6] |= 0x05;
+        }
+        "debugging" => b[5] |= 0x10,
+        "inplace" => b[5] |= 0x40,
+        "internal" => b[6] |= 0x01,
+        "malloc" => b[6] |= 0x04,
+        "signal" => b[6] |= 0x10,
+        "substr" => b[6] |= 0x40,
+        "syntax" => {
+            b[7] |= 0x55;
+            b[8] |= 0x55;
+            b[9] |= 0x15;
+            b[11] |= 0x40;
+        }
+        "ambiguous" => b[7] |= 0x04,
+        "bareword" => b[7] |= 0x10,
+        "digit" => b[7] |= 0x40,
+        "parenthesis" => b[8] |= 0x01,
+        "precedence" => b[8] |= 0x04,
+        "printf" => b[8] |= 0x10,
+        "prototype" => b[8] |= 0x40,
+        "qw" => b[9] |= 0x01,
+        "reserved" => b[9] |= 0x04,
+        "semicolon" => b[9] |= 0x10,
+        "taint" => b[9] |= 0x40,
+        "threads" => b[10] |= 0x01,
+        "uninitialized" => b[10] |= 0x04,
+        "unpack" => b[10] |= 0x10,
+        "untie" => b[10] |= 0x40,
+        "utf8" => {
+            b[11] |= 0x01;
+            b[12] |= 0x15;
+        }
+        "void" => b[11] |= 0x04,
+        "imprecision" => b[11] |= 0x10,
+        "illegalproto" => b[11] |= 0x40,
+        "experimental" => {
+            b[12] |= 0x40;
+            b[13] |= 0x55;
+            b[14] |= 0x51;
+            b[15] |= 0x15;
+            b[16] |= 0x50;
+            b[17] |= 0x51;
+            b[18] |= 0x15;
+        }
+        s if s.starts_with("experimental::") => {
+            b[12] |= 0x40;
+        }
+        _ => {}
+    }
+    b
+}
+
+#[cold]
+#[inline(never)]
+fn populate_warnings_bits_hash(vm: &mut Vm) {
+    let bits_sym = vm.interner.intern("Bits");
+    let hid = vm.get_global_hash(SymId::WARNINGS, bits_sym);
+    if vm.is_readonly(hid)
+        || vm.is_hash_restricted(hid)
+        || vm.tied_hashes.contains_live(hid, &vm.heap)
+    {
+        return;
+    }
+    let already_populated = matches!(vm.heap.get(hid), Some(HeapObj::Hash(m)) if m.get("all").is_some());
+    if already_populated {
+        return;
+    }
+    const CATS: &[&str] = &[
+        "all", "default", "closure", "deprecated", "exiting", "glob", "io", "closed", "exec",
+        "layer", "newline", "pipe", "unopened", "misc", "numeric", "once", "overflow", "pack",
+        "portable", "recursion", "redefine", "regexp", "severe", "debugging", "inplace",
+        "internal", "malloc", "signal", "substr", "syntax", "ambiguous", "bareword", "digit",
+        "parenthesis", "precedence", "printf", "prototype", "qw", "reserved", "semicolon",
+        "taint", "threads", "uninitialized", "unpack", "untie", "utf8", "void", "imprecision",
+        "illegalproto", "experimental",
+    ];
+    let mut pairs: Vec<(String, Value)> = Vec::with_capacity(CATS.len());
+    for &c in CATS {
+        let bits = warnings_category_bits(c);
+        let s: String = bits.iter().map(|&x| x as char).collect();
+        let v = vm.heap.alloc_str(s);
+        pairs.push((c.to_owned(), v));
+    }
+    let mut old_vals = Vec::new();
+    if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(hid) {
+        for (k, v) in pairs {
+            if let Some(old) = m.insert(k, v) {
+                old_vals.push(old);
+            }
+        }
+    } else {
+        for (_, v) in pairs {
+            vm.heap.release(v);
+        }
+    }
+    for ov in old_vals {
+        vm.heap.release(ov);
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn pragma_update_warning_bits(vm: &mut Vm, negated: bool, cats: Option<&[Value]>) -> VmResult<()> {
     let wb_sym = vm.interner.intern("^WARNING_BITS");
     let wb_cid = vm.ensure_global_scalar_cell(SymId::MAIN, wb_sym);
     if vm.is_readonly(wb_cid) {
         return Err(vm.err_at("Modification of a read-only value attempted"));
     }
-    let clear_all = negated
-        && match cats {
-            None => true,
-            Some(list) if list.is_empty() => true,
-            Some(list) => list.iter().any(|&v| {
-                v.to_perl_string(&vm.heap, &vm.interner)
-                    .split(',')
-                    .any(|p| p.trim() == "all")
-            }),
-        };
-    let nv = if clear_all {
-        vm.heap.alloc_str("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_owned())
-    } else {
-        let cur = vm.get_global_scalar(SymId::MAIN, wb_sym);
-        if cur.is_defined(&vm.heap) {
-            let s = cur.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            if s.is_empty() || s.bytes().all(|b| b == 0) {
-                if negated {
-                    vm.heap.alloc_str("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_owned())
-                } else {
-                    vm.heap.alloc_str("\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55".to_owned())
-                }
-            } else {
-                vm.heap.alloc_str(s)
-            }
-        } else if negated {
-            vm.heap.alloc_str("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_owned())
-        } else {
-            vm.heap.alloc_str("\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55".to_owned())
+    let mut cur_bytes = [0u8; 19];
+    let cur = vm.get_global_scalar(SymId::MAIN, wb_sym);
+    if cur.is_defined(&vm.heap) {
+        let s = cur.to_perl_string(&vm.heap, &vm.interner);
+        for (idx, ch) in s.chars().take(19).enumerate() {
+            cur_bytes[idx] = ch as u8;
         }
-    };
+    }
+    let mut is_fatal = false;
+    let mut is_nonfatal = false;
+    let mut target_bits = [0u8; 19];
+    let mut any_cat = false;
+    if let Some(list) = cats {
+        for &v in list {
+            let s = v.to_perl_string(&vm.heap, &vm.interner);
+            for part in s.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if p == "FATAL" {
+                    is_fatal = true;
+                    is_nonfatal = false;
+                    continue;
+                }
+                if p == "NONFATAL" {
+                    is_nonfatal = true;
+                    is_fatal = false;
+                    continue;
+                }
+                any_cat = true;
+                let cb = warnings_category_bits(p);
+                for i in 0..19 {
+                    target_bits[i] |= cb[i];
+                }
+            }
+        }
+    }
+    if !any_cat {
+        target_bits.fill(0x55);
+    }
+    if negated {
+        for i in 0..19 {
+            let clear = target_bits[i] | (target_bits[i] << 1);
+            cur_bytes[i] &= !clear;
+        }
+    } else if is_fatal {
+        for i in 0..19 {
+            cur_bytes[i] |= target_bits[i] | (target_bits[i] << 1);
+        }
+    } else if is_nonfatal {
+        for i in 0..19 {
+            cur_bytes[i] |= target_bits[i];
+            cur_bytes[i] &= !(target_bits[i] << 1);
+        }
+    } else {
+        for i in 0..19 {
+            cur_bytes[i] |= target_bits[i];
+        }
+    }
+    let out_s: String = cur_bytes.iter().map(|&b| b as char).collect();
+    let nv = vm.heap.alloc_str(out_s);
     let res = vm.set_global_scalar_checked(SymId::MAIN, wb_sym, nv);
     vm.heap.release(nv);
     res
@@ -9725,25 +9894,37 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
         if key == ":std" {
             set_std = true;
             i += 1;
-        } else if matches!(key.as_str(), "IN" | "OUT" | "IO") && i + 1 < args.len() {
-            let val = args[i + 1].to_perl_string(&vm.heap, &vm.interner).into_owned();
-            if key == "IN" || key == "IO" {
-                vm.set_live_hint_str_checked("open<", Some(&val))?;
-                in_layer = Some(val.clone());
+        } else if matches!(key.as_str(), "IN" | "OUT" | "IO") {
+            if i + 1 < args.len() {
+                let val = args[i + 1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                if key == "IN" || key == "IO" {
+                    vm.set_live_hint_str_checked("open<", Some(&val))?;
+                    in_layer = Some(val.clone());
+                }
+                if key == "OUT" || key == "IO" {
+                    vm.set_live_hint_str_checked("open>", Some(&val))?;
+                    out_layer = Some(val);
+                }
+                i += 2;
+            } else {
+                i += 1;
             }
-            if key == "OUT" || key == "IO" {
-                vm.set_live_hint_str_checked("open>", Some(&val))?;
-                out_layer = Some(val);
-            }
-            i += 2;
-        } else if key.starts_with(':') {
+        } else if key == ":utf8"
+            || key == ":locale"
+            || (key.starts_with(":encoding(")
+                && key.ends_with(')')
+                && !key[10..key.len() - 1].contains(')'))
+        {
             vm.set_live_hint_str_checked("open<", Some(&key))?;
             vm.set_live_hint_str_checked("open>", Some(&key))?;
             in_layer = Some(key.clone());
             out_layer = Some(key);
             i += 1;
         } else {
-            i += 1;
+            return Err(vm.err_at(&format!(
+                "Unknown PerlIO layer class '{}' (need IN, OUT or IO)",
+                key
+            )));
         }
     }
     if set_std {

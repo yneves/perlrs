@@ -12168,3 +12168,185 @@ print "G5_G6_V13R2_OK\n";
     assert_eq!(res.exit_code, 0, "g5_g6 stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "G5_G6_V13R2_OK");
 }
+
+#[test]
+fn final_closure_v13_r3_g7_to_g11_strict_subs_open_warnings_features_exporter_vstr() {
+    // G7: strict 'subs' must reject barewords even when a sub of the same name is defined later
+    let g7 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+my $a = eval q{ package G7A; use strict; my $x = foo; sub foo { 42 } 1 } ? 1 : 0;
+my $b = eval q{ package G7B; BEGIN { require strict; strict->import("subs"); } my $x = foo; sub foo { 42 } 1 } ? 1 : 0;
+my $c = eval q{ package G7C; use strict "subs"; my $x = bar; { sub bar { 1 } } 1 } ? 1 : 0;
+my $d = eval q{ package G7D; use strict; my $x = foo; sub foo () { 42 } 1 } ? 1 : 0;
+my $e = eval q{ package G7E; use strict; sub foo { 42 } my $x = foo; $x } // -1;
+my $f = eval q{ package G7F; use strict; BEGIN { *foo = sub { 43 }; } my $x = foo; $x } // -1;
+ok_eq("g7_strict_subs_later_sub", "$a:$b:$c:$d:$e:$f", "0:0:0:0:42:43");
+die "FAILURES=$fail\n" if $fail;
+print "G7_V13R3_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g7), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g7 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G7_V13R3_OK");
+
+    // G8: :encoding(...) reject raw/bytes/locale/gb18030/utf---8 + use open invalid layer-class croaks
+    let g8 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+my @r;
+push @r, (do { no warnings; open(my $fh, '<:encoding(raw)', '/dev/null') ? 1 : 0 });
+push @r, (do { no warnings; open(my $fh, '<:encoding(bytes)', '/dev/null') ? 1 : 0 });
+push @r, (do { no warnings; open(my $fh, '<:encoding(locale)', '/dev/null') ? 1 : 0 });
+push @r, (do { no warnings; open(my $fh, '<:encoding(gb18030)', '/dev/null') ? 1 : 0 });
+push @r, (do { no warnings; open(my $fh, '<:encoding(utf---8)', '/dev/null') ? 1 : 0 });
+push @r, (do { no warnings; open(my $fh, '<:encoding(utf-8-strict)', '/dev/null') ? 1 : 0 });
+push @r, (eval q{ use open ":bogus"; 1 } ? 1 : 0);
+push @r, (eval q{ use open ":std", ":via(NoSuch)"; 1 } ? 1 : 0);
+push @r, (eval q{ use open ":std", ":via(Foo::Bar"; 1 } ? 1 : 0);
+push @r, (eval q{ use open ":std", ":encoding(utf8)junk"; 1 } ? 1 : 0);
+push @r, (eval q{ use open ":std", ":raw"; 1 } ? 1 : 0);
+push @r, (eval q{ use open "FOO", ":utf8"; 1 } ? 1 : 0);
+push @r, (eval q{ use open ":std", ":utf8"; 1 } ? 1 : 0);
+push @r, (eval q{ use open ":encoding(utf8)"; 1 } ? 1 : 0);
+ok_eq("g8_encoding_and_open_classes", join(":", @r), "0:0:0:0:0:1:0:0:0:0:0:0:1:1");
+die "FAILURES=$fail\n" if $fail;
+print "G8_V13R3_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g8), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g8 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G8_V13R3_OK");
+
+    // G9: live ${^WARNING_BITS} multi-pragma/selective/custom overrides + feature fc/say/state overrides
+    let g9 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    require warnings;
+    local *warnings::unimport = sub {};
+    my $w = 0;
+    local $SIG{__WARN__} = sub { $w++ if $_[0] =~ /numeric/; };
+    eval q{
+        use warnings 'numeric';
+        no warnings 'numeric';
+        use warnings 'uninitialized';
+        my $n = "abc" + 1;
+        sub g9_multi { my $k = "def" + 1; }
+        g9_multi();
+    };
+    ok_eq("g9_multi_pragma_noop_unimport", "$w", "2");
+}
+{
+    require warnings;
+    my $orig = \&warnings::import;
+    local *warnings::import = sub { return if $_[1] && $_[1] eq 'numeric'; $orig->(@_); };
+    my $w = 0;
+    local $SIG{__WARN__} = sub { $w++ if $_[0] =~ /numeric/; };
+    eval q{
+        use warnings 'uninitialized';
+        use warnings 'numeric';
+        my $n = "abc" + 1;
+    };
+    ok_eq("g9_selective_warnings_import", "$w", "0");
+}
+{
+    require warnings;
+    my $orig = \&warnings::unimport;
+    local *warnings::unimport = sub { return if $_[1] && $_[1] eq 'uninitialized'; $orig->(@_); };
+    my ($wn, $wu) = (0, 0);
+    local $SIG{__WARN__} = sub { $wn++ if $_[0] =~ /numeric/; $wu++ if $_[0] =~ /uninitialized/; };
+    eval q{
+        use warnings;
+        no warnings 'numeric';
+        no warnings 'uninitialized';
+        my $a = "abc" + 1;
+        my $u; my $b = $u + 1;
+    };
+    ok_eq("g9_selective_warnings_unimport", "$wn:$wu", "0:1");
+}
+{
+    require warnings;
+    local *warnings::unimport = sub { ${^WARNING_BITS} |= $warnings::Bits{uninitialized}; };
+    my $wu = 0;
+    local $SIG{__WARN__} = sub { $wu++ if $_[0] =~ /uninitialized/; };
+    eval q{
+        no warnings 'numeric';
+        my $u; my $b = $u + 1;
+    };
+    ok_eq("g9_custom_unimport_wb_write", "$wu", "1");
+}
+{
+    require feature;
+    local *feature::import = sub {};
+    my $r_fc = eval q{ package G9FC; use feature 'fc'; sub fc { "CUSTOM_FC" } fc("A") } // "ERR:$@";
+    my $r_fc_unp = eval q{ package G9FCU; use feature 'fc'; sub fc { "CUSTOM_FC:" . join("|", @_) } fc "A", "B" } // "ERR:$@";
+    my $r_say = eval q{ package G9SAY; use feature 'say'; sub say { "CUSTOM_SAY:" . $_[0] } say("hi") } // "ERR:$@";
+    my $r_st = eval q{ package G9ST; use feature 'state'; sub state { "CUSTOM_STATE" } state() } // "ERR:$@";
+    my $r_st2 = eval q{ package G9ST2; use feature 'state'; sub state { "CUSTOM_STATE:" . $_[0] } state("x") } // "ERR:$@";
+    my $r_st3 = eval q{ package G9ST3; use feature 'state'; sub state { "CUSTOM_STATE:" . $_[0] } my $x = 9; state($x) } // "ERR:$@";
+    my $r_st_err = eval q{ package G9STE; use feature 'state'; my $x = 9; state($x) } ? 1 : ($@ =~ /Undefined subroutine/ ? 2 : 0);
+    my $r_core = eval q{ no feature 'fc'; CORE::fc("ABC") } // "ERR:$@";
+    my $r_open_in = eval q{ use open "IN"; "OPEN_IN_OK" } // "ERR:$@";
+    ok_eq("g9_feature_fc_say_state_noop", "$r_fc|$r_fc_unp|$r_say|$r_st|$r_st2|$r_st3|$r_st_err|$r_core|$r_open_in", "CUSTOM_FC|CUSTOM_FC:A|B|CUSTOM_SAY:hi|CUSTOM_STATE|CUSTOM_STATE:x|CUSTOM_STATE:9|2|abc|OPEN_IN_OK");
+}
+{
+    my $fc_err = eval q{ use feature 'fc'; fc("a", "b") } ? 1 : ($@ =~ /Too many arguments for fc/ ? 2 : 0);
+    ok_eq("g9_feature_fc_too_many_args", "$fc_err", "2");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G9_V13R3_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g9), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g9 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G9_V13R3_OK");
+
+    // G10 & G11: Exporter no whitespace trim, empty '//' regex, and short 2-4 char import strings not misclassified as v-strings
+    let g10_g11 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    package G10M;
+    require Exporter;
+    our @ISA = ('Exporter');
+    our @EXPORT = ('a', 'f');
+    our @EXPORT_OK = ('$x', '@arr', '%h', 'foo', 'bar');
+    our %EXPORT_TAGS = (all => ['a', 'f', 'foo']);
+    our $x = 77;
+    our @arr = (1, 2);
+    our %h = (k => 9);
+    sub a { 1 }
+    sub f { 2 }
+    sub foo { 3 }
+    sub bar { 4 }
+    $INC{"G10M.pm"} = 1;
+}
+my @r;
+push @r, (eval q{ package G10U1; use G10M " :all "; 1 } ? 1 : 0);
+push @r, (eval q{ package G10U2; use G10M " foo "; 1 } ? 1 : 0);
+push @r, (eval q{ package G10U3; use G10M " !foo "; 1 } ? 1 : 0);
+push @r, (eval q{ package G10U4; G10M->import("//"); (defined(&foo) ? 1 : 0) . ':' . (defined(&bar) ? 1 : 0) } // "ERR");
+push @r, (eval q{ package G11U1; use G10M q($x); $x } // "ERR");
+push @r, (eval q{ package G11U2; use G10M "!a"; (defined(&a)?1:0) . ':' . f() } // "ERR");
+push @r, (eval q{ package G11U3; use G10M "&f"; f() } // "ERR");
+push @r, (eval q{ package G11U4; use G10M "/./"; (foo() + bar()) } // "ERR");
+push @r, (eval q{ package G11U5; use G10M q(@arr); scalar(@arr) } // "ERR");
+push @r, (eval q{ package G11U6; use G10M q(%h); $h{k} } // "ERR");
+ok_eq("g10_g11_exporter_trim_empty_rx_short_args", join("|", @r), "0|0|0|0:0|77|0:2|2|7|2|9");
+die "FAILURES=$fail\n" if $fail;
+print "G10_G11_V13R3_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g10_g11), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g10_g11 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G10_G11_V13R3_OK");
+}

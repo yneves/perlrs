@@ -5284,6 +5284,19 @@ impl Vm {
         } else {
             HashSet::new()
         };
+        let needed_sub_checks: Vec<(u32, SymId, SymId)> = compiled
+            .deferred_strict_errors
+            .iter()
+            .filter_map(|(s, _, vc, _)| {
+                vc.and_then(|(p, sig, sym)| if sig == b'&' { Some((*s, p, sym)) } else { None })
+            })
+            .collect();
+        let mut subs_defined_at_slot: HashSet<(u32, SymId, SymId)> = HashSet::default();
+        for &(slot_s, spkg, ssym) in &needed_sub_checks {
+            if slot_s == 0 && self.find_sub_in_pkg(spkg, ssym).is_some() {
+                subs_defined_at_slot.insert((0, spkg, ssym));
+            }
+        }
         let named_subs = compiled.named_subs;
         for &(spkg, sname, fid, bidx, sline) in &named_subs {
             if bidx == 0 {
@@ -5340,34 +5353,22 @@ impl Vm {
             let mut scope_stack: Vec<(i64, Vec<(String, Value)>)> = Vec::new();
             let mut wb_scope_stack: Vec<Value> = Vec::new();
             let mut ran_begins = false;
-            let mut noop_warn_mask_stack: Vec<Option<u32>> = vec![None];
+            let mut wb_override_active_stack: Vec<bool> = vec![false];
             let mut noop_bitwise_stack: Vec<bool> = vec![false];
             let mut warn_noop_restore_masks: HashMap<u32, u32> = HashMap::default();
             let mut bitwise_noop_slots: HashSet<u32> = HashSet::default();
             let mut last_snapshot_slot: Option<u32> = None;
+            let mut pending_pre_named_subs: Option<HashSet<(SymId, SymId)>> = None;
             let needed_vars_slots: HashSet<u32> = compiled
                 .deferred_strict_errors
                 .iter()
                 .filter(|(_, _, vc, _)| vc.is_some_and(|(_, sig, _)| sig != b'&'))
                 .map(|(s, _, _, _)| *s)
                 .collect();
-            let needed_sub_checks: Vec<(u32, SymId, SymId)> = compiled
-                .deferred_strict_errors
-                .iter()
-                .filter_map(|(s, _, vc, _)| {
-                    vc.and_then(|(p, sig, sym)| if sig == b'&' { Some((*s, p, sym)) } else { None })
-                })
-                .collect();
             let mut vars_imported_at_slot: HashMap<u32, HashSet<(SymId, u8, SymId)>> =
                 HashMap::default();
-            let mut subs_defined_at_slot: HashSet<(u32, SymId, SymId)> = HashSet::default();
             if needed_vars_slots.contains(&0) {
                 vars_imported_at_slot.insert(0, self.vars_imported.clone());
-            }
-            for &(slot_s, spkg, ssym) in &needed_sub_checks {
-                if slot_s == 0 && self.find_sub_in_pkg(spkg, ssym).is_some() {
-                    subs_defined_at_slot.insert((0, spkg, ssym));
-                }
             }
             let feature_sym_hint = self.interner.intern("feature");
             for ev in compiled.hint_events {
@@ -5379,8 +5380,8 @@ impl Vm {
                             scope_stack.push((0, Vec::new()));
                         }
                         wb_scope_stack.push(self.snapshot_live_warning_bits());
-                        let cur_wm = noop_warn_mask_stack.last().copied().unwrap_or(None);
-                        noop_warn_mask_stack.push(cur_wm);
+                        let cur_ov = wb_override_active_stack.last().copied().unwrap_or(false);
+                        wb_override_active_stack.push(cur_ov);
                         let cur_bw = noop_bitwise_stack.last().copied().unwrap_or(false);
                         noop_bitwise_stack.push(cur_bw);
                     }
@@ -5393,8 +5394,8 @@ impl Vm {
                         if let Some(saved_wb) = wb_scope_stack.pop() {
                             self.restore_and_release_warning_bits(saved_wb);
                         }
-                        if noop_warn_mask_stack.len() > 1 {
-                            noop_warn_mask_stack.pop();
+                        if wb_override_active_stack.len() > 1 {
+                            wb_override_active_stack.pop();
                         }
                         if noop_bitwise_stack.len() > 1 {
                             noop_bitwise_stack.pop();
@@ -5432,15 +5433,22 @@ impl Vm {
                         if needed_vars_slots.contains(&slot) {
                             vars_imported_at_slot.insert(slot, self.vars_imported.clone());
                         }
+                        let pre_named_opt = pending_pre_named_subs.take();
                         for &(slot_s, spkg, ssym) in &needed_sub_checks {
-                            if slot_s == slot && self.find_sub_in_pkg(spkg, ssym).is_some() {
-                                subs_defined_at_slot.insert((slot, spkg, ssym));
+                            if slot_s == slot {
+                                let is_def = if let Some(ref pre_set) = pre_named_opt {
+                                    pre_set.contains(&(spkg, ssym))
+                                } else {
+                                    self.find_sub_in_pkg(spkg, ssym).is_some()
+                                };
+                                if is_def {
+                                    subs_defined_at_slot.insert((slot, spkg, ssym));
+                                }
                             }
                         }
-                        if let Some(restore_mask) =
-                            noop_warn_mask_stack.last().copied().flatten()
-                        {
-                            warn_noop_restore_masks.insert(hint_base + slot, restore_mask);
+                        if wb_override_active_stack.last().copied().unwrap_or(false) {
+                            let live_mask = self.decode_live_warning_bits_mask();
+                            warn_noop_restore_masks.insert(hint_base + slot, live_mask);
                         }
                         if noop_bitwise_stack.last().copied().unwrap_or(false) {
                             bitwise_noop_slots.insert(hint_base + slot);
@@ -5613,20 +5621,6 @@ impl Vm {
                                 });
                                 (uw, nw, uf)
                             };
-                            let prev_warn_off = if is_no_warnings_begin {
-                                self.get_live_hint_str("__perlrs_warn_off")
-                            } else {
-                                None
-                            };
-                            let prev_wb_bytes = if is_use_warnings_begin || is_no_warnings_begin {
-                                if prev_wb.is_defined(&self.heap) {
-                                    Some(prev_wb.to_perl_string(&self.heap, &self.interner).into_owned())
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
                             let prev_wimp_seq = self.warnings_import_seq;
                             let prev_wunimp_seq = self.warnings_unimport_seq;
                             let saved_cg_done = self.cg_require_done_mod.take();
@@ -5639,68 +5633,26 @@ impl Vm {
                             };
                             let wb_cleared = (after_wb != prev_wb || begin_writes_wb) && after_wb_empty;
                             if is_use_warnings_begin {
-                                let is_noop = if self.warnings_import_seq == prev_wimp_seq {
-                                    let after_wb_bytes = if after_wb.is_defined(&self.heap) {
-                                        Some(after_wb.to_perl_string(&self.heap, &self.interner).into_owned())
-                                    } else {
-                                        None
-                                    };
-                                    after_wb_bytes == prev_wb_bytes || after_wb_empty
-                                } else {
-                                    false
-                                };
-                                if let Some(top) = noop_warn_mask_stack.last_mut() {
-                                    if is_noop {
-                                        if top.is_none() {
-                                            let pre_mask = compiled
-                                                .begin_pre_warn_masks
-                                                .get(i)
-                                                .copied()
-                                                .unwrap_or(0)
-                                                & !HINT_WARN_BITS_LOOP;
-                                            let restore = if after_wb_empty {
-                                                pre_mask & crate::bytecode::warn_flags::SPECIAL_BITS
-                                            } else {
-                                                pre_mask
-                                            };
-                                            *top = Some(restore);
-                                        }
-                                    } else {
-                                        *top = None;
+                                let overridden = self.warnings_import_seq == prev_wimp_seq
+                                    || self.is_warnings_pragma_overridden(false);
+                                if overridden {
+                                    if let Some(top) = wb_override_active_stack.last_mut() {
+                                        *top = true;
                                     }
                                 }
                             }
                             if is_no_warnings_begin {
-                                let is_noop = if self.warnings_unimport_seq == prev_wunimp_seq {
-                                    let after_wb_bytes = if after_wb.is_defined(&self.heap) {
-                                        Some(after_wb.to_perl_string(&self.heap, &self.interner).into_owned())
-                                    } else {
-                                        None
-                                    };
-                                    after_wb_bytes == prev_wb_bytes
-                                        && self.get_live_hint_str("__perlrs_warn_off") == prev_warn_off
-                                } else {
-                                    false
-                                };
-                                if let Some(top) = noop_warn_mask_stack.last_mut() {
-                                    if is_noop {
-                                        if top.is_none() {
-                                            let pre_mask = compiled
-                                                .begin_pre_warn_masks
-                                                .get(i)
-                                                .copied()
-                                                .unwrap_or(0)
-                                                & !HINT_WARN_BITS_LOOP;
-                                            let restore = if after_wb_empty {
-                                                pre_mask & crate::bytecode::warn_flags::SPECIAL_BITS
-                                            } else {
-                                                pre_mask
-                                            };
-                                            *top = Some(restore);
-                                        }
-                                    } else {
-                                        *top = None;
+                                let overridden = self.warnings_unimport_seq == prev_wunimp_seq
+                                    || self.is_warnings_pragma_overridden(true);
+                                if overridden {
+                                    if let Some(top) = wb_override_active_stack.last_mut() {
+                                        *top = true;
                                     }
+                                }
+                            }
+                            if begin_writes_wb && !is_use_warnings_begin && !is_no_warnings_begin {
+                                if let Some(top) = wb_override_active_stack.last_mut() {
+                                    *top = true;
                                 }
                             }
                             if is_use_feature_begin {
@@ -5752,6 +5704,21 @@ impl Vm {
                         if abort_remaining_begins && !is_unitcheck {
                             continue;
                         }
+                        if !needed_sub_checks.is_empty() {
+                            let mut pre_set: HashSet<(SymId, SymId)> = HashSet::default();
+                            for &(_, spkg, ssym) in &needed_sub_checks {
+                                if self.find_sub_in_pkg(spkg, ssym).is_some() {
+                                    pre_set.insert((spkg, ssym));
+                                }
+                            }
+                            pending_pre_named_subs = Some(pre_set);
+                        }
+                        let wb_ov_now = wb_override_active_stack.last().copied().unwrap_or(false);
+                        let live_mask_now = if wb_ov_now {
+                            Some(self.decode_live_warning_bits_mask())
+                        } else {
+                            None
+                        };
                         for &(spkg, sname, fid, bidx, sline) in &named_subs {
                             if bidx == i + 1 {
                                 let sks = self.interner.resolve(sname).to_owned();
@@ -5759,9 +5726,7 @@ impl Vm {
                                 if fid == u32::MAX {
                                     self.declare_perl_sub_stub(spkg, sname);
                                 } else {
-                                    if let Some(restore_mask_now) =
-                                        noop_warn_mask_stack.last().copied().flatten()
-                                    {
+                                    if let Some(restore_mask_now) = live_mask_now {
                                         if let Some(sub) = self.subs.get_mut((fid + offset) as usize) {
                                             let is_proto_stub = sub.ops.len() == 1
                                                 && matches!(
@@ -5840,16 +5805,25 @@ impl Vm {
                 }
             }
             if pending_phase_abort.is_none() && !compiled.deferred_feature_checks.is_empty() {
-                for (slot, feat_key, msg) in &compiled.deferred_feature_checks {
+                for (slot, feat_key, sub_fallback, msg) in &compiled.deferred_feature_checks {
+                    if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
+                        if self.find_sub_in_pkg(fpkg, fsym).is_some() {
+                            continue;
+                        }
+                    }
+                    let (invert, raw_key) = match feat_key.strip_prefix('!') {
+                        Some(k) => (true, k),
+                        None => (false, feat_key.as_str()),
+                    };
                     let active = self
                         .hint_snapshots
                         .get((hint_base + *slot) as usize)
                         .is_some_and(|(_, m)| {
                             m.iter().any(|(k, v)| {
-                                k == feat_key && v.is_truthy(&self.heap)
+                                k == raw_key && v.is_truthy(&self.heap)
                             })
                         });
-                    if !active {
+                    if if invert { active } else { !active } {
                         return Err(msg.clone());
                     }
                 }
@@ -5913,6 +5887,24 @@ impl Vm {
                 .iter()
                 .map(|&(sid, pc)| (sid + offset, pc))
                 .collect();
+            let pragma_fc_pcs: std::collections::HashMap<(u32, u32), SymId> = compiled
+                .pragma_fc_call_pcs
+                .iter()
+                .map(|&(sid, pc, p)| ((sid + offset, pc), p))
+                .collect();
+            let pragma_say_pcs: std::collections::HashMap<(u32, u32), SymId> = compiled
+                .pragma_say_call_pcs
+                .iter()
+                .map(|&(sid, pc, p)| ((sid + offset, pc), p))
+                .collect();
+            let pragma_nostate_pcs: std::collections::HashMap<(u32, u32), (SymId, Context)> = compiled
+                .pragma_nostate_call_pcs
+                .iter()
+                .map(|&(sid, pc, p, c)| ((sid + offset, pc), (p, c)))
+                .collect();
+            let fc_sym_hint = self.interner.intern("fc");
+            let say_sym_hint = self.interner.intern("say");
+            let state_sym_hint = self.interner.intern("state");
             const HINT_WARN_BITS: u32 = crate::bytecode::warn_flags::UNICODE_STRINGS
                 | crate::bytecode::warn_flags::LOCALE
                 | crate::bytecode::warn_flags::STRICT_REFS;
@@ -5947,11 +5939,13 @@ impl Vm {
                     let Some(s) = slot else {
                         continue;
                     };
-                    let (h_bits, has_bw, has_fc) =
-                        self.hint_snapshots.get(s as usize).map_or((0, false, false), |(b, m)| {
+                    let (h_bits, has_bw, has_fc, has_say, has_state) =
+                        self.hint_snapshots.get(s as usize).map_or((0, false, false, false, false), |(b, m)| {
                             let bw = m.iter().any(|(k, v)| k == "feature_bitwise" && v.is_truthy(&self.heap));
                             let fc = m.iter().any(|(k, v)| k == "feature_fc" && v.is_truthy(&self.heap));
-                            (*b, bw, fc)
+                            let say = m.iter().any(|(k, v)| k == "feature_say" && v.is_truthy(&self.heap));
+                            let st = m.iter().any(|(k, v)| k == "feature_state" && v.is_truthy(&self.heap));
+                            (*b, bw, fc, say, st)
                         });
                     let no_int = (h_bits & 0x0001) == 0;
                     let no_bytes = (h_bits & 0x0008) == 0;
@@ -5983,6 +5977,50 @@ impl Vm {
                                 fh_reg: u16::MAX,
                                 ctx: *ctx,
                             };
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg, ctx }
+                            if !has_fc
+                                && *id == BuiltinId::Fc as u16
+                                && *fh_reg == u16::MAX
+                                && pragma_fc_pcs.contains_key(&(sub.id, pc_u32)) =>
+                        {
+                            let fpkg = pragma_fc_pcs[&(sub.id, pc_u32)];
+                            *op = Op::CallNamed {
+                                dst: *dst,
+                                pkg: fpkg,
+                                name: fc_sym_hint,
+                                ctx: *ctx,
+                            };
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg, ctx }
+                            if !has_say
+                                && *id == BuiltinId::Say as u16
+                                && *fh_reg == u16::MAX
+                                && pragma_say_pcs.contains_key(&(sub.id, pc_u32)) =>
+                        {
+                            let spkg = pragma_say_pcs[&(sub.id, pc_u32)];
+                            *op = Op::CallNamed {
+                                dst: *dst,
+                                pkg: spkg,
+                                name: say_sym_hint,
+                                ctx: *ctx,
+                            };
+                        }
+                        Op::LoadUndef { dst }
+                            if !has_state && pragma_nostate_pcs.contains_key(&(sub.id, pc_u32)) =>
+                        {
+                            let (spkg, sctx) = pragma_nostate_pcs[&(sub.id, pc_u32)];
+                            *op = Op::CallNamed {
+                                dst: *dst,
+                                pkg: spkg,
+                                name: state_sym_hint,
+                                ctx: sctx,
+                            };
+                        }
+                        Op::Jump { .. }
+                            if !has_state && pragma_nostate_pcs.contains_key(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::Nop;
                         }
                         Op::BitOrNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
                             *op = Op::BitOr { dst: *dst, a: *a, b: *b };
@@ -10777,6 +10815,106 @@ impl Vm {
     }
 
     #[inline(never)]
+    fn is_warnings_pragma_overridden(&mut self, negated: bool) -> bool {
+        let method = self
+            .interner
+            .intern(if negated { "unimport" } else { "import" });
+        match self.find_sub_in_pkg(SymId::WARNINGS, method) {
+            Some(v) => v.as_heap().is_none_or(|id| {
+                !matches!(
+                    self.heap.get(id),
+                    Some(HeapObj::Closure { func_id, .. }) if (*func_id & 0x8000_0000) != 0
+                )
+            }),
+            None => true,
+        }
+    }
+
+    #[inline(never)]
+    fn decode_live_warning_bits_mask(&mut self) -> u32 {
+        use crate::bytecode::warn_flags;
+        let wb_sym = self.interner.intern("^WARNING_BITS");
+        let cur = self.get_global_scalar(SymId::MAIN, wb_sym);
+        let mut b = [0u8; 19];
+        if cur.is_defined(&self.heap) {
+            let s = cur.to_perl_string(&self.heap, &self.interner);
+            for (idx, ch) in s.chars().take(19).enumerate() {
+                b[idx] = ch as u8;
+            }
+        }
+        let mut mask = 0u32;
+        if (b[0] & 0xC0) != 0 {
+            mask |= warn_flags::EXITING;
+        }
+        if (b[0] & 0x30) != 0 {
+            mask |= warn_flags::DEPRECATED;
+        }
+        if (b[1] & 0xFC) != 0 || b[2] != 0 || (b[14] & 0x0C) != 0 {
+            mask |= warn_flags::IO;
+        }
+        if (b[3] & 0x03) != 0 {
+            mask |= warn_flags::MISC;
+        }
+        if (b[3] & 0x0C) != 0 {
+            mask |= warn_flags::NUMERIC;
+        }
+        if (b[3] & 0x30) != 0 {
+            mask |= warn_flags::ONCE;
+        }
+        if (b[4] & 0xC0) != 0 {
+            mask |= warn_flags::REDEFINE;
+        }
+        if (b[5] & 0x03) != 0 {
+            mask |= warn_flags::REGEXP;
+        }
+        if b[7] != 0 || b[8] != 0 || (b[9] & 0x3F) != 0 || (b[11] & 0xC0) != 0 {
+            mask |= warn_flags::SYNTAX;
+        }
+        if (b[7] & 0x0C) != 0 {
+            mask |= warn_flags::AMBIGUOUS;
+        }
+        if (b[7] & 0xC0) != 0 {
+            mask |= warn_flags::DIGIT;
+        }
+        if (b[8] & 0xC0) != 0 {
+            mask |= warn_flags::PROTOTYPE;
+        }
+        if (b[9] & 0xC0) != 0 {
+            mask |= warn_flags::TAINT;
+        }
+        if (b[10] & 0x0C) != 0 {
+            mask |= warn_flags::UNINITIALIZED;
+        }
+        if (b[11] & 0x03) != 0 || (b[12] & 0x3F) != 0 {
+            mask |= warn_flags::UTF8;
+        }
+        if (b[11] & 0x0C) != 0 {
+            mask |= warn_flags::VOID;
+        }
+        if (b[11] & 0x30) != 0 {
+            mask |= warn_flags::IMPRECISION;
+        }
+        if (b[11] & 0xC0) != 0 {
+            mask |= warn_flags::ILLEGALPROTO;
+        }
+        if let Some(off_bits) = self
+            .get_live_hint_str("__perlrs_warn_off")
+            .and_then(|s| u32::from_str_radix(&s, 16).ok())
+        {
+            if (off_bits & (1 << 7)) != 0 && (mask & warn_flags::UTF8) == 0 {
+                mask |= warn_flags::UTF8_OFF;
+            }
+            if (off_bits & (1 << 0)) != 0 {
+                mask |= warn_flags::REGEX_SETS_OFF;
+            }
+            if (off_bits & (1 << 1)) != 0 {
+                mask |= warn_flags::UNIPROP_WILDCARDS_OFF;
+            }
+        }
+        mask
+    }
+
+    #[inline(never)]
     pub fn snapshot_live_warning_bits(&mut self) -> Value {
         let wb_sym = self.interner.intern("^WARNING_BITS");
         let cur = self.get_global_scalar(SymId::MAIN, wb_sym);
@@ -11042,6 +11180,7 @@ impl Vm {
                 has_format: false,
                 has_tie_or_overload: false,
                 needs_phase_lexical_scan: true,
+                paren_say_lines: std::collections::HashSet::new(),
             };
             let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
             let mut bcomp = Compiler::new(&mut self.interner, file_name);
@@ -42677,6 +42816,7 @@ impl Vm {
             has_format: false,
             has_tie_or_overload: false,
             needs_phase_lexical_scan: false,
+            paren_say_lines: std::collections::HashSet::new(),
         };
         let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
         let mut compiler = Compiler::new(&mut self.interner, eval_name);
@@ -50966,6 +51106,9 @@ mod re_eval_lane4_tests {
             pragma_noint_op_pcs: Vec::new(),
             pragma_nobitwise_op_pcs: Vec::new(),
             pragma_nofc_call_pcs: Vec::new(),
+            pragma_fc_call_pcs: Vec::new(),
+            pragma_say_call_pcs: Vec::new(),
+            pragma_nostate_call_pcs: Vec::new(),
             begin_pre_warn_masks: Vec::new(),
         };
         let (off, _) = vm

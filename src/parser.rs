@@ -86,6 +86,7 @@ pub struct Parser<'a> {
     defined_formats: HashSet<String>,
     declared_packages: Rc<HashSet<String>>,
     typed_my_classes: Vec<(String, String, u32, usize)>,
+    paren_say_lines: HashSet<u32>,
     typed_var_types: HashMap<String, (String, usize)>,
     begin_count: usize,
     pending_begin_stmts: Vec<Stmt>,
@@ -265,6 +266,7 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::new(HashSet::new()),
             typed_my_classes: Vec::new(),
+            paren_say_lines: HashSet::new(),
             typed_var_types: HashMap::new(),
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
@@ -413,6 +415,7 @@ impl<'a> Parser<'a> {
             has_format,
             has_tie_or_overload,
             needs_phase_lexical_scan,
+            paren_say_lines: parser.paren_say_lines,
         })
     }
 
@@ -460,6 +463,7 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::new(HashSet::new()),
             typed_my_classes: Vec::new(),
+            paren_say_lines: HashSet::new(),
             typed_var_types: HashMap::new(),
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
@@ -3159,7 +3163,7 @@ impl<'a> Parser<'a> {
                 _ => unreachable!(),
             };
             Some(Expr {
-                kind: ExprKind::Str(v),
+                kind: ExprKind::VStr(v),
                 line: vline,
             })
         } else if self.at(&TokenKind::LParen) {
@@ -6182,7 +6186,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr {
                     kind: ExprKind::Call {
                         callee: Box::new(Expr {
-                            kind: ExprKind::Bareword("fc".to_owned()),
+                            kind: ExprKind::Bareword("CORE::fc".to_owned()),
                             line,
                         }),
                         args,
@@ -6548,6 +6552,7 @@ impl<'a> Parser<'a> {
                 let word = if word == "CORE::evalbytes"
                     || word == "CORE::require"
                     || word == "CORE::fc"
+                    || word == "CORE::say"
                     || word == "CORE::dump"
                     || word == "CORE::not"
                 {
@@ -7820,12 +7825,15 @@ impl<'a> Parser<'a> {
                 self.parse_word_kw_cold("break", line)
             }
             "sort" => self.parse_word_sort_cold(line),
-            "print" | "say" | "printf" => {
+            "print" | "say" | "CORE::say" | "printf" => {
                 let has_paren = self.at(&TokenKind::LParen);
                 let mut filehandle = None;
                 let args = if has_paren {
                     self.bump();
                     if self.eat(&TokenKind::RParen) {
+                        if word == "say" {
+                            self.paren_say_lines.insert(line);
+                        }
                         Vec::new()
                     } else {
                         // Check `print($fh @args)` or `print(STDERR "hi")`
@@ -7843,6 +7851,9 @@ impl<'a> Parser<'a> {
                             flatten_comma(self.parse_expr(0)?)
                         };
                         self.expect_token(&TokenKind::RParen, "')'")?;
+                        if word == "say" && filehandle.is_none() {
+                            self.paren_say_lines.insert(line);
+                        }
                         args
                     }
                 } else if self.starts_list_arg() {
@@ -10363,6 +10374,7 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::clone(&self.declared_packages),
             typed_my_classes: Vec::new(),
+            paren_say_lines: HashSet::new(),
             typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),
@@ -10462,6 +10474,7 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::clone(&self.declared_packages),
             typed_my_classes: Vec::new(),
+            paren_say_lines: HashSet::new(),
             typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),

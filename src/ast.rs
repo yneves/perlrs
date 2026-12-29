@@ -180,6 +180,7 @@ pub struct Program {
     pub has_format: bool,
     pub has_tie_or_overload: bool,
     pub needs_phase_lexical_scan: bool,
+    pub paren_say_lines: std::collections::HashSet<u32>,
 }
 
 #[derive(Clone, Debug)]
