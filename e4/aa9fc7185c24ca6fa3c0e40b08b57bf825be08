@@ -1,0 +1,17 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-final-v17-r5-state-list-ctx",
+  "clearanceId": "clr-e3ae1c452da8",
+  "commitSha": "e4aa9fc7185c24ca6fa3c0e40b08b57bf825be08",
+  "treeSha": "f2f132cbc130092ae324f449b7099f06d49e4fe5",
+  "zones": [
+    "src/compiler.rs",
+    "tests/security_parity_pragmas.rs"
+  ],
+  "mapHash": "4912a1598689dff54cef0a14846e4e051a5443bf66fbfec40a3b0dae6e94587f",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-29T18:55:42.000Z"
+}
