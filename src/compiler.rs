@@ -35052,6 +35052,14 @@ impl<'a> Compiler<'a> {
                     } else if ctx == Context::List {
                         self.cur().sub.emit(Op::ClearList, line);
                         self.compile_list_expr(&args[1])?;
+                        let tmp = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::NewArrayFromList { dst: tmp }, line);
+                        self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                        self.cur().sub.emit(Op::PopListTo { dst }, line);
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: tmp }, line);
+                        self.cur().free_to(tmp);
                     } else {
                         self.compile_expr(&args[1], ctx, dst)?;
                     }
@@ -35117,6 +35125,14 @@ impl<'a> Compiler<'a> {
                         if ctx == Context::List {
                             self.cur().sub.emit(Op::ClearList, line);
                             self.compile_list_expr(&args[2])?;
+                            let tmp = self.cur().alloc_reg();
+                            self.cur().sub.emit(Op::NewArrayFromList { dst: tmp }, line);
+                            self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                            self.cur().sub.emit(Op::PopListTo { dst }, line);
+                            self.cur().sub.emit(Op::ClearList, line);
+                            self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                            self.cur().sub.emit(Op::ClearReg { reg: tmp }, line);
+                            self.cur().free_to(tmp);
                         } else {
                             self.compile_expr(&args[2], ctx, dst)?;
                         }
