@@ -5497,7 +5497,7 @@ impl<'a> Parser<'a> {
                                             Expr {
                                                 kind: ExprKind::Var {
                                                     sigil: VarSigil::Glob,
-                                                    name: n.to_string(),
+                                                    name: format!("main::{}", n),
                                                 },
                                                 line,
                                             },
@@ -5521,7 +5521,7 @@ impl<'a> Parser<'a> {
                                                         lhs: Box::new(Expr {
                                                             kind: ExprKind::Var {
                                                                 sigil: VarSigil::Glob,
-                                                                name: ip.to_owned(),
+                                                                name: format!("main::{}", ip),
                                                             },
                                                             line,
                                                         }),
@@ -5536,7 +5536,7 @@ impl<'a> Parser<'a> {
                                                 Expr {
                                                     kind: ExprKind::Var {
                                                         sigil: VarSigil::Glob,
-                                                        name: raw_f,
+                                                        name: format!("main::{}", raw_f),
                                                     },
                                                     line,
                                                 }
@@ -9683,13 +9683,28 @@ impl<'a> Parser<'a> {
         let is_decl_ref = ref_count > 0 || list_has_ref;
         let defer_state_no_declrefs =
             kind == DeclKind::State && is_decl_ref && !self.feature_declared_refs;
+        let mut defer_state_bad_var_err: Option<String> = None;
         // Validate package-qualified variable names in `my`/`our`/`state`
         if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State)
             && !defer_state_no_declrefs
         {
-            validate_decl_var_names(kind, &target, &self.current_file, line, self.in_eval)?;
+            if let Err(err_msg) =
+                validate_decl_var_names(kind, &target, &self.current_file, line, self.in_eval)
+            {
+                if kind == DeclKind::State
+                    && typed_decl_cls.is_none()
+                    && self.is_declared_sub("state")
+                {
+                    defer_state_bad_var_err = Some(err_msg);
+                } else {
+                    return Err(err_msg);
+                }
+            }
         }
-        if matches!(kind, DeclKind::My | DeclKind::State) && !defer_state_no_declrefs {
+        if matches!(kind, DeclKind::My | DeclKind::State)
+            && !defer_state_no_declrefs
+            && defer_state_bad_var_err.is_none()
+        {
             record_lexical_scalars(&target, &mut self.lexical_scalars);
             record_lexical_hashes(&target, &mut self.lexical_hashes);
             record_lexical_arrays(&target, &mut self.lexical_arrays);
@@ -9720,8 +9735,16 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
-        // Parse and validate optional variable attributes like `my $x :shared` / `my $y :Attr(foo)`
-        let var_attrs = if self.at(&TokenKind::Colon) || self.at(&TokenKind::ColonEq) {
+        // Parse and validate optional variable attributes like `my $x :shared` / `my $y :Attr(foo)`.
+        // Do not swallow a ternary `:` (e.g. `1 ? state \$x : "no"` or `1 ? state $_ : "no"`).
+        let can_have_var_attrs = !defer_state_no_declrefs
+            && defer_state_bad_var_err.is_none()
+            && (kind != DeclKind::State
+                || matches!(target.kind, ExprKind::Var { .. } | ExprKind::List(_)))
+            && (self.at(&TokenKind::ColonEq)
+                || (self.at(&TokenKind::Colon)
+                    && matches!(self.peek_at(1).kind, TokenKind::Ident(_) | TokenKind::Colon)));
+        let var_attrs = if can_have_var_attrs {
             let mut _dummy_proto = None;
             let (_, attrs) = self.parse_attrs(&mut _dummy_proto, false, None, false)?;
             attrs
@@ -9921,6 +9944,16 @@ impl<'a> Parser<'a> {
                     kind: DeclKind::State,
                     target: Box::new(ref_expr),
                     typed_pkg: Some("\x00state_no_declrefs".into()),
+                },
+                line,
+            });
+        }
+        if let Some(err_msg) = defer_state_bad_var_err {
+            return Ok(Expr {
+                kind: ExprKind::Decl {
+                    kind: DeclKind::State,
+                    target: Box::new(t),
+                    typed_pkg: Some(format!("\x00state_bad_var:{err_msg}").into_boxed_str()),
                 },
                 line,
             });

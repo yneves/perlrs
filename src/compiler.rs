@@ -12888,12 +12888,18 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Decl { kind, target, typed_pkg } => {
                 if *kind == DeclKind::State {
-                    if typed_pkg.as_deref() == Some("\x00state_no_declrefs") {
-                        if !self.cur().saw_use_feature_state {
-                            return Err(format!(
+                    if let Some(deferred_err_msg) = typed_pkg.as_deref().and_then(|tp| {
+                        if tp == "\x00state_no_declrefs" {
+                            Some(format!(
                                 "The experimental declared_refs feature is not enabled at {} line {}.\n",
                                 self.current_file, line
-                            ));
+                            ))
+                        } else {
+                            tp.strip_prefix("\x00state_bad_var:").map(str::to_owned)
+                        }
+                    }) {
+                        if !self.cur().saw_use_feature_state {
+                            return Err(deferred_err_msg);
                         }
                         let cur_pkg = self.cur().package;
                         let state_sym = self.interner.intern("state");
@@ -12954,10 +12960,7 @@ impl<'a> Compiler<'a> {
                             cur_slot,
                             "!feature_state".to_owned(),
                             None,
-                            format!(
-                                "The experimental declared_refs feature is not enabled at {} line {}.\n",
-                                self.current_file, line
-                            ),
+                            deferred_err_msg,
                         ));
                         self.cur().sub.emit(Op::LoadUndef { dst }, line);
                         let end_pc = self.cur().sub.ops.len() as u32;
@@ -44980,7 +44983,9 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
             }
             ExprKind::Decl { kind: DeclKind::State, target, typed_pkg }
                 if !top
-                    && typed_pkg.as_deref() == Some("\x00state_no_declrefs")
+                    && typed_pkg.as_deref().is_some_and(|tp| {
+                        tp == "\x00state_no_declrefs" || tp.starts_with("\x00state_bad_var:")
+                    })
                     && !matches!(target.kind, ExprKind::List(_)) =>
             {
                 Some((None, (**target).clone()))
@@ -44996,6 +45001,9 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
                     && typed_pkg.as_deref() != Some("\x00bare_state_args")
                     && typed_pkg.as_deref() != Some("\x00indirect_block")
                     && typed_pkg.as_deref() != Some("\x00state_no_declrefs")
+                    && !typed_pkg
+                        .as_deref()
+                        .is_some_and(|tp| tp.starts_with("\x00state_bad_var:"))
                     && (typed_pkg.is_some() || !top) =>
             {
                 Some((typed_pkg.as_deref(), (**target).clone()))

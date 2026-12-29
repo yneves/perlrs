@@ -5013,6 +5013,21 @@ fn final_closure_v18_r1_g21_to_g23_lexer_dual_fc_state_declrefs() {
             format!("{OVR}use feature \"state\"; sub state ($) {{ \"<$_[0]>\" }} print state not 0, \"\\n\";"),
             "<>",
         ),
+        (
+            "g22_3_pkg_star_float_main_glob",
+            format!("{OVR}package Foo; use feature \"fc\"; sub fc () {{ undef }} sub i {{ \"N=\" . scalar(@_) . \":$_[0]\" }} print fc //i * 2.5;"),
+            "N=1:*main::25",
+        ),
+        (
+            "g23_3_tern_ref_colon",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<${{$_[0]}}>\" }} my $x = 42; print (1 ? state \\$x : \"no\");"),
+            "<42>",
+        ),
+        (
+            "g23_1_map_state_underscore",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ defined($_[0]) ? \"<$_[0]>\" : \"U\" }} my @a = map {{ state $_ // \"F\" }} (undef, 1, undef); print join(\"|\", @a);"),
+            "U|<1>|U",
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
         assert_eq!(r.exit_code, 0, "{label} failed: stderr={}", r.stderr);
@@ -5064,11 +5079,17 @@ fn final_closure_v18_r1_g21_to_g23_lexer_dual_fc_state_declrefs() {
             "g23_4_act_not_err",
             "use feature \"state\"; sub state ($) { 1 } print state not 0;".to_owned(),
         ),
+        (
+            "g23_1_act_state_underscore_err",
+            "use feature \"state\"; sub state ($) { 1 } my @a = map { state $_ } (1);".to_owned(),
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
         assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
         assert!(
-            !r.stderr.contains("fc_proto0_dual") && !r.stderr.contains("state_no_declrefs"),
+            !r.stderr.contains("fc_proto0_dual")
+                && !r.stderr.contains("state_no_declrefs")
+                && !r.stderr.contains("state_bad_var"),
             "internal sentinel leaked in stderr for {label}: {:?}",
             r.stderr
         );
