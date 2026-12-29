@@ -5173,9 +5173,14 @@ fn final_closure_v18_r2_g1_to_g5_list_sc_declrefs_fc_lexer() {
             "A|B|1\n",
         ),
         (
+            "g1_sub_return_short_circuit_list",
+            format!(r#"{OVR}use feature "state"; sub state ($) {{ $_[0] }} sub f {{ local $_ = shift; state $_ && ("A", "B") }} print join("|", f(0), f(1)), "\n";"#),
+            "0|A|B\n",
+        ),
+        (
             "g2_ovr_ref_of_state_ref",
-            format!(r#"{OVR}use feature "state"; sub state ($) {{ "S:" . ${{$_[0]}} }} my $x = 7; my $r = \state \$x; my @l = (\state \$x); print $$r, "|", ${{$l[0]}}, "\n";"#),
-            "S:7|S:7\n",
+            format!(r#"{OVR}use feature "state"; sub state ($) {{ "S:" . ${{$_[0]}} }} my $x = 7; my $r = \state \$x; my @l = (1, \state \$x, 2); print $$r, "|", $l[0], "|", ${{$l[1]}}, "|", $l[2], "\n";"#),
+            "S:7|1|S:7|2\n",
         ),
         (
             "g2_ovr_assign_lvalue_unary",
@@ -5239,8 +5244,8 @@ fn final_closure_v18_r2_g1_to_g5_list_sc_declrefs_fc_lexer() {
         ),
         (
             "g5_ovr_versioned_use_constant",
-            format!(r#"{OVR}use constant 1.03 {{ fc => 12 }}; use feature "fc"; print fc / 2, "|"; package Q {{ use constant 1.03 fc => 18; use feature "fc"; print fc / 2, "|"; }} package R {{ use constant v1.03 {{ fc => 20 }}; use feature "fc"; print fc / 2, "\n"; }}"#),
-            "6|9|10\n",
+            format!(r#"{OVR}use constant 1.03 {{ fc => 12 }}; use feature "fc"; print fc / 2, "|"; package Q {{ use constant 1.03 fc => 18; use feature "fc"; print fc / 2, "|"; }} package R {{ use constant v1.03 {{ fc => 20 }}; use feature "fc"; print fc / 2, "|"; }} package S {{ use constant 1.03 +{{ fc => 24 }}; use feature "fc"; print fc / 3, "\n"; }}"#),
+            "6|9|10|8\n",
         ),
         (
             "g5_m_closes_regex_semi_and_eq",
@@ -5349,6 +5354,10 @@ fn final_closure_v18_r2_g1_to_g5_list_sc_declrefs_fc_lexer() {
         (
             "g2_active_typed_state_foo_ref_assign_no_refalias",
             r#"use feature "state"; package Foo {} my $x = 42; my $y = 99; state Foo \$x = \$y;"#.to_owned(),
+        ),
+        (
+            "g2_ovr_typed_state_foo_ref_assign_no_refalias",
+            format!(r#"{OVR}use feature "state"; my $box = 0; package Foo {{ sub state :lvalue {{ $box }} }} my $x = 5; state Foo \$x = 88;"#),
         ),
         (
             "g2_active_ref_of_state_no_declrefs",

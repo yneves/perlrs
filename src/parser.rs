@@ -3182,6 +3182,15 @@ impl<'a> Parser<'a> {
                 kind: ExprKind::VStr(v),
                 line: vline,
             })
+        } else if version.is_none()
+            && matches!(
+                self.peek().kind,
+                TokenKind::Float(_) | TokenKind::Int(_) | TokenKind::VStr(_)
+            )
+            && matches!(self.peek_at(1).kind, TokenKind::Plus)
+            && matches!(self.peek_at(2).kind, TokenKind::LBrace)
+        {
+            Some(self.parse_primary()?)
         } else if self.at(&TokenKind::LParen) {
             let e = self.parse_expr(0)?;
             Some(match e.kind {

@@ -4964,6 +4964,12 @@ impl<'a> Compiler<'a> {
                 ) || matches!(
                     &e.kind,
                     ExprKind::Binary { op: BinOp::Assign, lhs, .. } if is_list_like_lvalue(lhs)
+                ) || matches!(
+                    &e.kind,
+                    ExprKind::Binary {
+                        op: BinOp::And | BinOp::LowAnd | BinOp::Or | BinOp::LowOr | BinOp::DefOr,
+                        ..
+                    } if expr_is_list_capable(e)
                 )
         );
         if last_rt_idx.is_some() && self.cur().warn_undef_return {
@@ -21736,14 +21742,17 @@ impl<'a> Compiler<'a> {
         if saw_state {
             if extract_typed_state_pkg_outer(expr)
                 .is_some_and(|(cls, _)| cls.is_some() || !state_is_unary_or_zero)
-                || extract_state_ref_for_list(expr).is_some()
+                || extract_state_ref_for_list(expr)
+                    .is_some_and(|(cls, _)| cls.is_some() || !state_is_unary_or_zero)
                 || matches!(
                     &expr.kind,
                     ExprKind::Binary { op, rhs, .. }
                         if is_assign_binop(*op)
                             && (extract_state_for_assign_rhs(rhs)
                                 .is_some_and(|(cls, _)| cls.is_some() || !state_is_unary_or_zero)
-                                || extract_state_ref_for_list(rhs).is_some())
+                                || extract_state_ref_for_list(rhs).is_some_and(|(cls, _)| {
+                                    cls.is_some() || !state_is_unary_or_zero
+                                }))
                 )
             {
                 return true;
@@ -27795,19 +27804,40 @@ impl<'a> Compiler<'a> {
                             self.pragma_nostate_call_pcs
                                 .push((sid, j_has_state as u32, cur_pkg, ctx));
                             if let Some(cls) = typed_cls.as_ref() {
-                                let meth_expr = Expr {
-                                    kind: ExprKind::MethodCall {
-                                        invocant: Box::new(Expr {
-                                            kind: ExprKind::Str(cls.clone()),
-                                            line,
-                                        }),
-                                        method: MethodName::Static("state".to_owned()),
-                                        args: vec![target.as_ref().clone()],
-                                        super_call: false,
-                                    },
-                                    line,
-                                };
-                                self.compile_assign(&meth_expr, rhs, ctx, dst, line)?;
+                                if !self.cur().saw_use_feature_refaliasing {
+                                    self.deferred_feature_checks.push((
+                                        cur_slot,
+                                        "feature_state".to_owned(),
+                                        None,
+                                        format!(
+                                            "Experimental aliasing via reference not enabled at {} line {}.\n",
+                                            self.current_file, line
+                                        ),
+                                    ));
+                                    self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                } else {
+                                    let assign_arg = Expr {
+                                        kind: ExprKind::Binary {
+                                            op: BinOp::Assign,
+                                            lhs: target.clone(),
+                                            rhs: Box::new(rhs.clone()),
+                                        },
+                                        line,
+                                    };
+                                    let meth_expr = Expr {
+                                        kind: ExprKind::MethodCall {
+                                            invocant: Box::new(Expr {
+                                                kind: ExprKind::Str(cls.clone()),
+                                                line,
+                                            }),
+                                            method: MethodName::Static("state".to_owned()),
+                                            args: vec![assign_arg],
+                                            super_call: false,
+                                        },
+                                        line,
+                                    };
+                                    self.compile_expr(&meth_expr, ctx, dst)?;
+                                }
                             } else if self.lvalue_subs.contains(&(cur_pkg, state_sym)) {
                                 let pkg_name = self.interner.resolve(cur_pkg).to_owned();
                                 let lv_call = Expr {
@@ -27876,19 +27906,40 @@ impl<'a> Compiler<'a> {
                             self.pragma_nostate_call_pcs
                                 .push((sid, j_has_state as u32, cur_pkg, ctx));
                             if let Some(cls) = typed_cls.as_ref() {
-                                let meth_expr = Expr {
-                                    kind: ExprKind::MethodCall {
-                                        invocant: Box::new(Expr {
-                                            kind: ExprKind::Str(cls.clone()),
-                                            line,
-                                        }),
-                                        method: MethodName::Static("state".to_owned()),
-                                        args: vec![target.as_ref().clone()],
-                                        super_call: false,
-                                    },
-                                    line,
-                                };
-                                self.compile_assign(&meth_expr, rhs, ctx, dst, line)?;
+                                if !self.cur().saw_use_feature_refaliasing {
+                                    self.deferred_feature_checks.push((
+                                        cur_slot,
+                                        "feature_state".to_owned(),
+                                        None,
+                                        format!(
+                                            "Experimental aliasing via reference not enabled at {} line {}.\n",
+                                            self.current_file, line
+                                        ),
+                                    ));
+                                    self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                } else {
+                                    let assign_arg = Expr {
+                                        kind: ExprKind::Binary {
+                                            op: BinOp::Assign,
+                                            lhs: target.clone(),
+                                            rhs: Box::new(rhs.clone()),
+                                        },
+                                        line,
+                                    };
+                                    let meth_expr = Expr {
+                                        kind: ExprKind::MethodCall {
+                                            invocant: Box::new(Expr {
+                                                kind: ExprKind::Str(cls.clone()),
+                                                line,
+                                            }),
+                                            method: MethodName::Static("state".to_owned()),
+                                            args: vec![assign_arg],
+                                            super_call: false,
+                                        },
+                                        line,
+                                    };
+                                    self.compile_expr(&meth_expr, ctx, dst)?;
+                                }
                             } else if self.lvalue_subs.contains(&(cur_pkg, state_sym)) {
                                 let pkg_name = self.interner.resolve(cur_pkg).to_owned();
                                 let lv_call = Expr {
