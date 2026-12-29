@@ -3799,13 +3799,13 @@ impl<'a> Compiler<'a> {
                                 let mut cats = Vec::new();
                                 extract_pragma_strings(arg_expr, &mut cats);
                                 if cats.iter().any(|c| c == "say" || c == ":5.10" || c == ":5.12" || c == ":5.14" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
-                                    self.cur().saw_use_feature_say = !*negated;
+                                    self.cur().saw_use_feature_say = true;
                                 }
                                 if cats.iter().any(|c| c == "state" || c == ":5.10" || c == ":5.12" || c == ":5.14" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
-                                    self.cur().saw_use_feature_state = !*negated;
+                                    self.cur().saw_use_feature_state = true;
                                 }
                                 if cats.iter().any(|c| c == "fc" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
-                                    self.cur().saw_use_feature_fc = !*negated;
+                                    self.cur().saw_use_feature_fc = true;
                                 }
                                 if cats.iter().any(|c| c == "bitwise" || c == ":5.27" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
                                     self.cur().bitwise_mode = !*negated;
@@ -3822,10 +3822,11 @@ impl<'a> Compiler<'a> {
                                     }
                                 }
                             } else if *negated {
-                                self.cur().saw_use_feature_say = false;
-                                self.cur().saw_use_feature_state = false;
-                                self.cur().saw_use_feature_fc = false;
+                                self.cur().saw_use_feature_say = true;
+                                self.cur().saw_use_feature_state = true;
+                                self.cur().saw_use_feature_fc = true;
                                 self.cur().bitwise_mode = false;
+                                self.cur().saw_feature_bitwise = true;
                                 self.cur().current_sub_mode = false;
                                 self.cur().warnings_mask &= !warn_flags::UNICODE_STRINGS;
                             }

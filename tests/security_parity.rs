@@ -11559,12 +11559,18 @@ sub ok_eq {
     ok_eq("g56_feature_state_noop", $ok_st, 0);
     ok_eq("g56_feature_fc_noop", $ok_fc, 0);
 }
-# (2b) noop feature::unimport for bitwise
+# (2b) noop feature::unimport for bitwise + real bare `no feature;`
 {
     require feature;
     local *feature::unimport = sub {};
     my $r = eval q{ use feature 'bitwise'; no feature 'bitwise'; my $x = "a"; my $y = "b"; ($x | $y) . ":" . (~"0") };
     ok_eq("g56_no_feature_bitwise_noop", $r, "0:18446744073709551615");
+    my $r_bare = eval q{ use feature 'bitwise'; no feature; my $x = "a"; my $y = "b"; ($x | $y) };
+    ok_eq("g56_bare_no_feature_bitwise_noop", $r_bare, "0");
+}
+{
+    my $ok_nf = eval q{ use feature 'say'; no feature; say "NO"; 1 } ? 1 : 0;
+    ok_eq("g56_bare_no_feature_say_real", $ok_nf, 0);
 }
 # (3) noop warnings::unimport preserves active warnings
 {
