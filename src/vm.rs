@@ -6293,7 +6293,13 @@ impl Vm {
                             if pragma_bare_feat_pcs.contains_key(&(sub.id, pc_u32)) =>
                         {
                             let (bslot, bpkg, bsym) = pragma_bare_feat_pcs[&(sub.id, pc_u32)];
-                            let feat_active = if bsym == say_sym_hint { has_say } else { has_fc };
+                            let feat_active = if bsym == say_sym_hint {
+                                has_say
+                            } else if bsym == fc_sym_hint {
+                                has_fc
+                            } else {
+                                false
+                            };
                             if !feat_active
                                 && (bpkg == SymId(u32::MAX)
                                     || !subs_defined_at_slot.contains(&(bslot, bpkg, bsym)))

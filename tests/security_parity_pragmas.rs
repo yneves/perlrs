@@ -2973,4 +2973,62 @@ print fc Obj (1, 2), "\n";
     let r = execute_captured_with_config(RunConfig::default().with_eval(g28_act), b"", Some(4096));
     assert_eq!(r.exit_code, 0, "g28_act stderr={}", r.stderr);
     assert_eq!(r.stdout.trim(), "subobj:1,2");
+
+    // G26 + G28 extended parity: push/unshift with scalar assignment in pragma list items,
+    // and dynamic `*Obj = sub` with `fc Obj + 1`, `fc Obj`, and `(fc Obj, 99)`.
+    let g26_push = r##"
+use strict;
+package Obj { sub state { my $w=wantarray?"L":"S"; wantarray?("OL:$w",@_):"OS:$w:".join(",",@_) } }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *state = sub { my $w=wantarray?"L":"S"; wantarray?("ML:$w",@_):"MS:$w:".join(",",@_) }; }
+use feature "state";
+my $x = 7; my $r; my @a = ();
+push @a, ($r = state $x + 1, 20);
+print join("|", @a), "#", $r, "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g26_push), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g26_push stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "MS:S:8,20#MS:S:8,20");
+
+    let g28_ext = r#"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *Obj = sub { "SUBOBJ:" . join(",", @_) }; }
+use feature "fc";
+my $a = fc Obj + 1;
+my $b = fc Obj;
+my @c = (fc Obj, 99);
+print "$a|$b|", join(":", @c), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_ext), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_ext stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "MAIN:SUBOBJ:1|MAIN:SUBOBJ:|MAIN:SUBOBJ:,99");
+
+    let g28_ext_act = r#"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+BEGIN { *Obj = sub { "SUBOBJ:" . join(",", @_) }; }
+use feature "fc";
+my $a = fc Obj + 1;
+my $b = fc Obj;
+print "$a|$b\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_ext_act), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_ext_act stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "subobj:1|subobj:");
+
+    let g28_nosub_err = r#"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *Obj = sub { "SUBOBJ:" . join(",", @_) }; }
+use feature "fc";
+my $a = fc Obj + 1;
+print $a, "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_nosub_err), b"", Some(4096));
+    assert_ne!(r.exit_code, 0, "expected bareword error for dynobj fc Obj + 1 without sub fc");
 }
