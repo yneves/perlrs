@@ -9581,49 +9581,61 @@ fn ensure_perlio_layer_loaded(vm: &mut Vm, layer_spec: &str) -> VmResult<Option<
                 }
                 return Err(e);
             }
-        } else if p.starts_with("encoding(") && p.ends_with(')') {
-            crate::stdlib::require_module(vm, "PerlIO")?;
-            if let Err(e) = crate::stdlib::require_module(vm, "PerlIO::encoding") {
-                if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
-                    return Ok(Some((22, "Unknown PerlIO layer \"encoding\"".to_owned())));
-                }
-                return Err(e);
-            }
-            if let Err(e) = crate::stdlib::require_module(vm, "Encode") {
-                if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
-                    return Ok(Some((22, "Unknown PerlIO layer \"encoding\"".to_owned())));
-                }
-                return Err(e);
-            }
-            crate::stdlib::ensure_perlio_layer_nowarnings(vm);
-        } else if p.starts_with("via(") && p.ends_with(')') {
-            crate::stdlib::require_module(vm, "PerlIO")?;
-            if let Err(e) = crate::stdlib::require_module(vm, "PerlIO::via") {
-                if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
-                    return Ok(Some((22, "Unknown PerlIO layer \"via\"".to_owned())));
-                }
-                return Err(e);
-            }
-            let via_pkg = p[4..p.len() - 1].trim();
-            if via_pkg.is_empty() {
-                return Ok(Some((22, "Cannot find package ''".to_owned())));
-            }
-            let full_pkg = format!("PerlIO::via::{}", via_pkg);
-            if !has_via_pushed_method(vm, &full_pkg, via_pkg) {
-                if let Err(e1) = crate::stdlib::require_module(vm, &full_pkg) {
-                    if !e1.starts_with("Can't locate ") && !e1.starts_with("Attempt to reload ") {
-                        return Err(e1);
+        } else if let Some(rest) = p.strip_prefix("encoding(") {
+            if let Some(close_idx) = rest.find(')') {
+                crate::stdlib::require_module(vm, "PerlIO")?;
+                if let Err(e) = crate::stdlib::require_module(vm, "PerlIO::encoding") {
+                    if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                        return Ok(Some((22, "Unknown PerlIO layer \"encoding\"".to_owned())));
                     }
+                    return Err(e);
                 }
+                if let Err(e) = crate::stdlib::require_module(vm, "Encode") {
+                    if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                        return Ok(Some((22, "Unknown PerlIO layer \"encoding\"".to_owned())));
+                    }
+                    return Err(e);
+                }
+                crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+                let trailing = &rest[close_idx + 1..];
+                if !trailing.is_empty() {
+                    return Ok(Some((22, format!("Unknown PerlIO layer \"{}\"", trailing.trim()))));
+                }
+            }
+        } else if let Some(rest) = p.strip_prefix("via(") {
+            if let Some(close_idx) = rest.find(')') {
+                crate::stdlib::require_module(vm, "PerlIO")?;
+                if let Err(e) = crate::stdlib::require_module(vm, "PerlIO::via") {
+                    if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                        return Ok(Some((22, "Unknown PerlIO layer \"via\"".to_owned())));
+                    }
+                    return Err(e);
+                }
+                let trailing = &rest[close_idx + 1..];
+                if !trailing.is_empty() {
+                    return Ok(Some((22, format!("Unknown PerlIO layer \"{}\"", trailing.trim()))));
+                }
+                let via_pkg = rest[..close_idx].trim();
+                if via_pkg.is_empty() {
+                    return Ok(Some((22, "Cannot find package ''".to_owned())));
+                }
+                let full_pkg = format!("PerlIO::via::{}", via_pkg);
                 if !has_via_pushed_method(vm, &full_pkg, via_pkg) {
-                    if let Err(e2) = crate::stdlib::require_module(vm, via_pkg) {
-                        if !e2.starts_with("Can't locate ") && !e2.starts_with("Attempt to reload ") {
-                            return Err(e2);
+                    if let Err(e1) = crate::stdlib::require_module(vm, &full_pkg) {
+                        if !e1.starts_with("Can't locate ") && !e1.starts_with("Attempt to reload ") {
+                            return Err(e1);
                         }
                     }
-                }
-                if !has_via_pushed_method(vm, &full_pkg, via_pkg) {
-                    return Ok(Some((22, format!("Cannot find package '{}'", via_pkg))));
+                    if !has_via_pushed_method(vm, &full_pkg, via_pkg) {
+                        if let Err(e2) = crate::stdlib::require_module(vm, via_pkg) {
+                            if !e2.starts_with("Can't locate ") && !e2.starts_with("Attempt to reload ") {
+                                return Err(e2);
+                            }
+                        }
+                    }
+                    if !has_via_pushed_method(vm, &full_pkg, via_pkg) {
+                        return Ok(Some((22, format!("Cannot find package '{}'", via_pkg))));
+                    }
                 }
             }
         }

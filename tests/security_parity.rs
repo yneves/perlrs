@@ -11818,3 +11818,186 @@ print "G57_R2_OK\n";
     assert_eq!(res.exit_code, 0, "g57_r2 stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "G57_R2_OK");
 }
+
+#[test]
+fn final_closure_v13_r1_g54_to_g57_strict_order_malformed_via_warnings_scope_and_exporter_tags() {
+    // G54 (V13 R1): strict 'vars' compile-time ordering — referencing globals BEFORE a later
+    // `use vars`, `use Config`, or Exporter variable import must fail `use strict 'vars'`,
+    // while referencing them AFTER the import succeeds.
+    let g54_v13 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    package M54Late;
+    require Exporter;
+    our @ISA = ('Exporter');
+    our @EXPORT = ('$late_v');
+    our $late_v = 77;
+    $INC{"M54Late.pm"} = 1;
+}
+{
+    my $ok1 = eval q{ package G54O1; use strict; my $v = $foo; use vars '$foo'; 1 } ? 1 : 0;
+    my $ok2 = eval q{ package G54O2; use strict; my $v = $Config{osname}; use Config; 1 } ? 1 : 0;
+    my $ok3 = eval q{ package G54O3; use strict; my $x = $late_v; use M54Late; 1 } ? 1 : 0;
+    my $ok4 = eval q{ package G54O4; use strict; use vars '$foo'; my $v = $foo; 1 } ? 1 : 0;
+    my $ok5 = eval q{ package G54O5; use strict; use M54Late; my $x = $late_v; $x } // 'ERR';
+    my $ok6 = eval q{ package G54O6; use strict; eval q{ $ev_late = 1; use vars '$ev_late'; 1 } ? 1 : 0 };
+    ok_eq("g54_v13_strict_vars_order", "$ok1:$ok2:$ok3:$ok4:$ok5:$ok6", "0:0:0:1:77:0");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G54_V13_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g54_v13), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g54_v13 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G54_V13_OK");
+
+    // G55 (V13 R1): Malformed :via( and :encoding( specs (unclosed paren or trailing text)
+    // must be rejected by open/binmode and trigger PerlIO loading on closed-paren trailing junk.
+    let g55_v13 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    local @INC = ();
+    my $a = eval { open(my $fh, '<:via(Foo::Bar', '/dev/null') ? 1 : 0 } // -1;
+    my $b = eval { open(my $fh, '<:via(Foo::Bar)junk', '/dev/null') ? 1 : 0 } // -1;
+    my $be = ($@ =~ /Can't locate PerlIO\.pm/) ? 1 : 0;
+    my $c = eval { open(my $fh, '<:via(Foo::Bar:utf8', '/dev/null') ? 1 : 0 } // -1;
+    my $d = eval { open(my $fh, '<:encoding(utf8)junk', '/dev/null') ? 1 : 0 } // -1;
+    my $de = ($@ =~ /Can't locate PerlIO\.pm/) ? 1 : 0;
+    ok_eq("g55_v13_malformed_empty_inc", "$a:$b:$be:$c:$d:$de", "0:-1:1:0:-1:1");
+}
+{
+    my $a = eval { open(my $fh, '<:via(Foo::Bar', '/dev/null') ? 1 : 0 } // -1;
+    my $b = eval { open(my $fh, '<:via(Foo::Bar)junk', '/dev/null') ? 1 : 0 } // -1;
+    my $c = eval { open(my $fh, '<:via(Foo::Bar:utf8', '/dev/null') ? 1 : 0 } // -1;
+    open(my $fh3, '<', '/dev/null') or die $!;
+    my $d = eval { binmode($fh3, ':via(Foo::Bar') ? 1 : 0 } // -1;
+    my $e = eval { binmode($fh3, ':via(Foo::Bar)junk') ? 1 : 0 } // -1;
+    my $f = eval { open(my $fh, '<:encoding(utf8', '/dev/null') ? 1 : 0 } // -1;
+    my $g = eval { open(my $fh, '<:encoding(utf8)junk', '/dev/null') ? 1 : 0 } // -1;
+    ok_eq("g55_v13_malformed_normal", "$a:$b:$c:$d:$e:$f:$g", "0:0:0:0:0:0:0");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G55_V13_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g55_v13), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g55_v13 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G55_V13_OK");
+
+    // G56 (V13 R1): No-op warnings::unimport survives intervening BEGIN/use pragmas (e.g. use strict)
+    // and restores category-specific no warnings inside subs (uninitialized, numeric, redefine, prototype, -t taint).
+    for (label, code) in [
+        (
+            "taint_after_use_strict",
+            r#"BEGIN { require warnings; *warnings::unimport = sub {}; } no warnings 'taint'; use strict; my $t = substr($ENV{PATH} // '', 0, 0); eval("1" . $t);"#,
+        ),
+        (
+            "taint_use_warn_after_strict_and_sub",
+            r#"BEGIN { require warnings; *warnings::unimport = sub {}; } use warnings; no warnings 'taint'; use strict; BEGIN { 1 } sub t2 { my $t = substr($ENV{PATH} // '', 0, 0); eval("1" . $t); } t2();"#,
+        ),
+    ] {
+        let mut cfg = RunConfig::default().with_eval(code);
+        cfg.taint_mode = -1;
+        let res = execute_captured_with_config(cfg, b"", Some(4096));
+        assert_eq!(res.exit_code, 0, "g56_v13[{label}] stderr={}", res.stderr);
+        assert!(
+            res.stderr.contains("Insecure dependency in eval while running with -t switch"),
+            "g56_v13[{label}] expected -t warning, stderr={}",
+            res.stderr
+        );
+    }
+
+    let g56_v13 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    require warnings;
+    local *warnings::unimport = sub {};
+    my $w1 = '';
+    {
+        local $SIG{__WARN__} = sub { $w1 .= $_[0] };
+        eval q{ use warnings; no warnings 'uninitialized'; sub g56_u1 { my $x; my $y = $x + 1; } g56_u1(); };
+    }
+    my $w2 = '';
+    {
+        local $SIG{__WARN__} = sub { $w2 .= $_[0] };
+        eval q{ use warnings; no warnings 'numeric'; sub g56_n1 { my $x = "abc" + 1; } g56_n1(); };
+    }
+    my $w3 = '';
+    {
+        local $SIG{__WARN__} = sub { $w3 .= $_[0] };
+        eval q{ use warnings; no warnings 'uninitialized'; use strict; my $x; my $y = $x + 1; };
+    }
+    my $w4 = '';
+    {
+        local $SIG{__WARN__} = sub { $w4 .= $_[0] };
+        eval q{ use warnings; no warnings 'redefine'; use strict; sub g56_r1 { 1 } sub g56_r1 { 2 } };
+    }
+    my $w5 = '';
+    {
+        local $SIG{__WARN__} = sub { $w5 .= $_[0] };
+        eval q{ use warnings; no warnings 'prototype'; use strict; sub g56_p1 ($) { 1 } sub g56_p1 () { 2 } };
+    }
+    my $r1 = ($w1 =~ /uninitialized/) ? 1 : 0;
+    my $r2 = ($w2 =~ /isn't numeric/) ? 1 : 0;
+    my $r3 = ($w3 =~ /uninitialized/) ? 1 : 0;
+    my $r4 = ($w4 =~ /redefined/) ? 1 : 0;
+    my $r5 = ($w5 =~ /Prototype mismatch/) ? 1 : 0;
+    ok_eq("g56_v13_warnings_scope_and_subs", "$r1:$r2:$r3:$r4:$r5", "1:1:1:1:1");
+}
+{
+    require feature;
+    local *feature::unimport = sub {};
+    my $amp = eval q{ use feature 'fc'; no feature 'fc'; eval { &fc('ABC') }; ($@ =~ /Undefined subroutine/) ? 1 : 0 };
+    ok_eq("g56_v13_amp_fc_stays_sub_call", "$amp", "1");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G56_V13_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g56_v13), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g56_v13 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G56_V13_OK");
+
+    // G57 (V13 R1): Bare tag names without ':' must NOT expand %EXPORT_TAGS for non-POSIX modules,
+    // and untied %EXPORT_TAGS mapped to undef must croak.
+    let g57_v13 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    package G57Bare;
+    require Exporter;
+    our @ISA = ('Exporter');
+    our @EXPORT_OK = ('pub_fn');
+    our %EXPORT_TAGS = (
+        all => ['pub_fn'],
+        bad_undef => undef,
+    );
+    sub pub_fn { 11 }
+    $INC{"G57Bare.pm"} = 1;
+}
+{
+    my $ok_bare = eval q{ package G57B1; use G57Bare 'all'; 1 } ? 1 : 0;
+    my $ok_colon = eval q{ package G57B2; use G57Bare ':all'; pub_fn() } // 'ERR';
+    my $ok_undef = eval q{ package G57B3; use G57Bare ':bad_undef'; 1 } ? 1 : 0;
+    my $err_undef = ($@ =~ /is not defined in %G57Bare::EXPORT_TAGS/) ? 1 : 0;
+    ok_eq("g57_v13_bare_and_undef_tags", "$ok_bare:$ok_colon:$ok_undef:$err_undef", "0:11:0:1");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G57_V13_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g57_v13), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g57_v13 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G57_V13_OK");
+}

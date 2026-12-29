@@ -1201,68 +1201,79 @@ fn export_symbols_inner(
         }
         let mut prefetched_tag_val: Option<Value> = None;
         let explicit_colon_tag = short.strip_prefix(':');
+        let is_bare_posix_tag = explicit_colon_tag.is_none()
+            && vm.interner.resolve(from_pkg) == "POSIX"
+            && short.ends_with("_h");
         let tag_opt = if let Some(t) = explicit_colon_tag {
             Some(t)
-        } else if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
-            if let Some(tie_obj) = vm.tied_hashes.get_live(tags_id, &vm.heap) {
-                vm.heap.retain(tie_obj);
-                let kv = vm.heap.alloc_str(short.to_owned());
-                let exists_res = vm.call_tied_container_method(
-                    tie_obj,
-                    SymId::EXISTS_METHOD,
-                    &[kv],
-                    Context::Scalar,
-                );
-                let found = match exists_res {
-                    Some(Ok(v)) => {
-                        let t = v.is_truthy(&vm.heap);
-                        vm.heap.release(v);
-                        t
-                    }
-                    Some(Err(e)) => {
-                        vm.heap.release(kv);
-                        vm.heap.release(tie_obj);
-                        return Err(e);
-                    }
-                    None => match vm.tied_hashes.get_live(tags_id, &vm.heap) {
-                        Some(to2) => {
-                            vm.heap.retain(to2);
-                            let fr = vm.call_tied_container_method(
-                                to2,
-                                SymId::FETCH,
-                                &[kv],
-                                Context::Scalar,
-                            );
-                            vm.heap.release(to2);
-                            match fr {
-                                Some(Ok(v)) => {
-                                    let d = v.is_defined(&vm.heap);
-                                    if d {
-                                        prefetched_tag_val = Some(v);
-                                    } else {
-                                        vm.heap.release(v);
-                                    }
-                                    d
-                                }
-                                Some(Err(e)) => {
-                                    vm.heap.release(kv);
-                                    vm.heap.release(tie_obj);
-                                    return Err(e);
-                                }
-                                None => false,
-                            }
+        } else if is_bare_posix_tag {
+            if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
+                if let Some(tie_obj) = vm.tied_hashes.get_live(tags_id, &vm.heap) {
+                    vm.heap.retain(tie_obj);
+                    let kv = vm.heap.alloc_str(short.to_owned());
+                    let exists_res = vm.call_tied_container_method(
+                        tie_obj,
+                        SymId::EXISTS_METHOD,
+                        &[kv],
+                        Context::Scalar,
+                    );
+                    let found = match exists_res {
+                        Some(Ok(v)) => {
+                            let t = v.is_truthy(&vm.heap);
+                            vm.heap.release(v);
+                            t
                         }
-                        None => false,
-                    },
-                };
-                vm.heap.release(kv);
-                vm.heap.release(tie_obj);
-                if found { Some(short) } else { None }
-            } else {
-                match vm.heap.get(tags_id) {
-                    Some(HeapObj::Hash(m)) if m.get(short).is_some() => Some(short),
-                    _ => None,
+                        Some(Err(e)) => {
+                            vm.heap.release(kv);
+                            vm.heap.release(tie_obj);
+                            return Err(e);
+                        }
+                        None => match vm.tied_hashes.get_live(tags_id, &vm.heap) {
+                            Some(to2) => {
+                                vm.heap.retain(to2);
+                                let fr = vm.call_tied_container_method(
+                                    to2,
+                                    SymId::FETCH,
+                                    &[kv],
+                                    Context::Scalar,
+                                );
+                                vm.heap.release(to2);
+                                match fr {
+                                    Some(Ok(v)) => {
+                                        let d = v.is_defined(&vm.heap);
+                                        if d {
+                                            prefetched_tag_val = Some(v);
+                                        } else {
+                                            vm.heap.release(v);
+                                        }
+                                        d
+                                    }
+                                    Some(Err(e)) => {
+                                        vm.heap.release(kv);
+                                        vm.heap.release(tie_obj);
+                                        return Err(e);
+                                    }
+                                    None => false,
+                                }
+                            }
+                            None => false,
+                        },
+                    };
+                    vm.heap.release(kv);
+                    vm.heap.release(tie_obj);
+                    if found { Some(short) } else { None }
+                } else {
+                    match vm.heap.get(tags_id) {
+                        Some(HeapObj::Hash(m))
+                            if m.get(short).is_some_and(|v| v.is_defined(&vm.heap)) =>
+                        {
+                            Some(short)
+                        }
+                        _ => None,
+                    }
                 }
+            } else {
+                None
             }
         } else {
             None
@@ -1325,7 +1336,11 @@ fn export_symbols_inner(
                     }
                 } else {
                     match vm.heap.get(tags_id) {
-                        Some(HeapObj::Hash(m)) => m.get(tag).map(|&v| (v, false)),
+                        Some(HeapObj::Hash(m)) => m
+                            .get(tag)
+                            .copied()
+                            .filter(|v| v.is_defined(&vm.heap))
+                            .map(|v| (v, false)),
                         _ => None,
                     }
                 }
@@ -9687,71 +9702,95 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
                         }
                         return Err(e);
                     }
-                } else if p.starts_with("encoding(") && p.ends_with(')') {
-                    require_module(vm, "PerlIO")?;
-                    if let Err(e) = require_module(vm, "PerlIO::encoding") {
-                        if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
-                            let w = format!("Unknown PerlIO layer \"encoding\" at {} line {}.\n", vm.current_file(), vm.current_line());
+                } else if let Some(rest) = p.strip_prefix("encoding(") {
+                    if let Some(close_idx) = rest.find(')') {
+                        require_module(vm, "PerlIO")?;
+                        if let Err(e) = require_module(vm, "PerlIO::encoding") {
+                            if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                                let w = format!("Unknown PerlIO layer \"encoding\" at {} line {}.\n", vm.current_file(), vm.current_line());
+                                let _ = vm.emit_runtime_warning(w);
+                                return Ok(false);
+                            }
+                            return Err(e);
+                        }
+                        if let Err(e) = require_module(vm, "Encode") {
+                            if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                                let w = format!("Unknown PerlIO layer \"encoding\" at {} line {}.\n", vm.current_file(), vm.current_line());
+                                let _ = vm.emit_runtime_warning(w);
+                                return Ok(false);
+                            }
+                            return Err(e);
+                        }
+                        ensure_perlio_layer_nowarnings(vm);
+                        let trailing = &rest[close_idx + 1..];
+                        if !trailing.is_empty() {
+                            let w = format!("Unknown PerlIO layer \"{}\" at {} line {}.\n", trailing.trim(), vm.current_file(), vm.current_line());
                             let _ = vm.emit_runtime_warning(w);
                             return Ok(false);
                         }
-                        return Err(e);
-                    }
-                    if let Err(e) = require_module(vm, "Encode") {
-                        if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
-                            let w = format!("Unknown PerlIO layer \"encoding\" at {} line {}.\n", vm.current_file(), vm.current_line());
-                            let _ = vm.emit_runtime_warning(w);
-                            return Ok(false);
-                        }
-                        return Err(e);
-                    }
-                    ensure_perlio_layer_nowarnings(vm);
-                } else if p.starts_with("via(") && p.ends_with(')') {
-                    require_module(vm, "PerlIO")?;
-                    if let Err(e) = require_module(vm, "PerlIO::via") {
-                        if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
-                            let w = format!("Unknown PerlIO layer \"via\" at {} line {}.\n", vm.current_file(), vm.current_line());
-                            let _ = vm.emit_runtime_warning(w);
-                            return Ok(false);
-                        }
-                        return Err(e);
-                    }
-                    let via_pkg = p[4..p.len() - 1].trim();
-                    if via_pkg.is_empty() {
-                        let w = format!("Cannot find package '' at {} line {}.\n", vm.current_file(), vm.current_line());
+                    } else {
+                        let w = format!("Unknown PerlIO layer \"{}\" at {} line {}.\n", p, vm.current_file(), vm.current_line());
                         let _ = vm.emit_runtime_warning(w);
                         return Ok(false);
                     }
-                    let full_pkg = format!("PerlIO::via::{}", via_pkg);
-                    let has_pushed = |vm: &mut Vm| -> bool {
-                        let pushed_sym = vm.interner.intern("PUSHED");
-                        for pkg_name in [full_pkg.as_str(), via_pkg] {
-                            let pkg_sym = vm.interner.intern(pkg_name);
-                            let mro = vm.linear_isa(pkg_sym);
-                            if mro.iter().any(|&pm| vm.find_sub_in_pkg(pm, pushed_sym).is_some()) {
-                                return true;
+                } else if let Some(rest) = p.strip_prefix("via(") {
+                    if let Some(close_idx) = rest.find(')') {
+                        require_module(vm, "PerlIO")?;
+                        if let Err(e) = require_module(vm, "PerlIO::via") {
+                            if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                                let w = format!("Unknown PerlIO layer \"via\" at {} line {}.\n", vm.current_file(), vm.current_line());
+                                let _ = vm.emit_runtime_warning(w);
+                                return Ok(false);
                             }
+                            return Err(e);
                         }
-                        false
-                    };
-                    if !has_pushed(vm) {
-                        if let Err(e1) = require_module(vm, &full_pkg) {
-                            if !e1.starts_with("Can't locate ") && !e1.starts_with("Attempt to reload ") {
-                                return Err(e1);
-                            }
-                        }
-                        if !has_pushed(vm) {
-                            if let Err(e2) = require_module(vm, via_pkg) {
-                                if !e2.starts_with("Can't locate ") && !e2.starts_with("Attempt to reload ") {
-                                    return Err(e2);
-                                }
-                            }
-                        }
-                        if !has_pushed(vm) {
-                            let w = format!("Cannot find package '{}' at {} line {}.\n", via_pkg, vm.current_file(), vm.current_line());
+                        let trailing = &rest[close_idx + 1..];
+                        if !trailing.is_empty() {
+                            let w = format!("Unknown PerlIO layer \"{}\" at {} line {}.\n", trailing.trim(), vm.current_file(), vm.current_line());
                             let _ = vm.emit_runtime_warning(w);
                             return Ok(false);
                         }
+                        let via_pkg = rest[..close_idx].trim();
+                        if via_pkg.is_empty() {
+                            let w = format!("Cannot find package '' at {} line {}.\n", vm.current_file(), vm.current_line());
+                            let _ = vm.emit_runtime_warning(w);
+                            return Ok(false);
+                        }
+                        let full_pkg = format!("PerlIO::via::{}", via_pkg);
+                        let has_pushed = |vm: &mut Vm| -> bool {
+                            let pushed_sym = vm.interner.intern("PUSHED");
+                            for pkg_name in [full_pkg.as_str(), via_pkg] {
+                                let pkg_sym = vm.interner.intern(pkg_name);
+                                let mro = vm.linear_isa(pkg_sym);
+                                if mro.iter().any(|&pm| vm.find_sub_in_pkg(pm, pushed_sym).is_some()) {
+                                    return true;
+                                }
+                            }
+                            false
+                        };
+                        if !has_pushed(vm) {
+                            if let Err(e1) = require_module(vm, &full_pkg) {
+                                if !e1.starts_with("Can't locate ") && !e1.starts_with("Attempt to reload ") {
+                                    return Err(e1);
+                                }
+                            }
+                            if !has_pushed(vm) {
+                                if let Err(e2) = require_module(vm, via_pkg) {
+                                    if !e2.starts_with("Can't locate ") && !e2.starts_with("Attempt to reload ") {
+                                        return Err(e2);
+                                    }
+                                }
+                            }
+                            if !has_pushed(vm) {
+                                let w = format!("Cannot find package '{}' at {} line {}.\n", via_pkg, vm.current_file(), vm.current_line());
+                                let _ = vm.emit_runtime_warning(w);
+                                return Ok(false);
+                            }
+                        }
+                    } else {
+                        let w = format!("Unknown PerlIO layer \"{}\" at {} line {}.\n", p, vm.current_file(), vm.current_line());
+                        let _ = vm.emit_runtime_warning(w);
+                        return Ok(false);
                     }
                 }
             }

@@ -1069,7 +1069,10 @@ impl IoObj {
                 } else if let Some(top) = new_layers.last_mut() {
                     top.2 &= !Self::PERLIO_F_UTF8;
                 }
-            } else if p.starts_with("encoding(") && p.ends_with(')') {
+            } else if p.starts_with("encoding(")
+                && p.ends_with(')')
+                && !p[9..p.len() - 1].contains(')')
+            {
                 let raw_enc = p[9..p.len() - 1].trim();
                 let canon = if raw_enc.eq_ignore_ascii_case("latin1")
                     || raw_enc.eq_ignore_ascii_case("latin-1")
@@ -1090,7 +1093,7 @@ impl IoObj {
                 || p.eq_ignore_ascii_case("mmap")
                 || p.eq_ignore_ascii_case("scalar")
                 || p.eq_ignore_ascii_case("win32")
-                || p.starts_with("via(")
+                || (p.starts_with("via(") && p.ends_with(')') && !p[4..p.len() - 1].contains(')'))
             {
                 // Valid standard PerlIO discipline
             } else {

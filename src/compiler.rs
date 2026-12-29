@@ -757,8 +757,6 @@ pub struct Compiler<'a> {
     allow_bareword_expr: bool,
     bareword_fh_ptrs: HashSet<usize>,
     vars_declared: HashSet<(SymId, VarSigil, String)>,
-    use_vars_declared: HashSet<(SymId, VarSigil, String)>,
-    pkgs_with_import_use: HashSet<SymId>,
     deferred_strict_errors: Vec<(u32, i64, Option<(SymId, u8, SymId)>, String)>,
     deferred_feature_checks: Vec<(u32, String, String)>,
     pragma_bytes_call_pcs: Vec<(u32, u32)>,
@@ -848,8 +846,6 @@ impl<'a> Compiler<'a> {
             program_has_svreadonly: false,
             bareword_fh_ptrs: HashSet::new(),
             vars_declared: HashSet::new(),
-            use_vars_declared: HashSet::new(),
-            pkgs_with_import_use: HashSet::new(),
             deferred_strict_errors: Vec::new(),
             deferred_feature_checks: Vec::new(),
             pragma_bytes_call_pcs: Vec::new(),
@@ -2077,14 +2073,7 @@ impl<'a> Compiler<'a> {
             let msg = format!(
                 "Global symbol \"{sig_ch}{name}\" requires explicit package name (did you forget to declare \"my {sig_ch}{name}\"?) at {file} line {line}.\n"
             );
-            let vars_check = if self.use_vars_declared.contains(&(pkg, sigil, name.to_owned()))
-                || self.pkgs_with_import_use.contains(&pkg)
-                || self.stack[0].sub.is_eval
-            {
-                Some((pkg, sig_byte, sym))
-            } else {
-                None
-            };
+            let vars_check = Some((pkg, sig_byte, sym));
             if !self
                 .deferred_strict_errors
                 .iter()
@@ -3602,10 +3591,6 @@ impl<'a> Compiler<'a> {
             args.map(|e| &e.kind),
             Some(ExprKind::List(items)) if items.is_empty()
         );
-        if !*negated && !is_empty_import {
-            let cur_pkg = self.cur().package;
-            self.pkgs_with_import_use.insert(cur_pkg);
-        }
                 if !is_empty_import {
                     match module {
                         "bytes" => {
@@ -3754,43 +3739,6 @@ impl<'a> Compiler<'a> {
                                         | warn_flags::LOCALE
                                         | warn_flags::STRICT_REFS))
                                     | (warn_flags::ALL & !WARN_IMPRECISION_OFF);
-                            }
-                        }
-                        "Config" => {
-                            if !*negated {
-                                let cur_pkg = self.cur().package;
-                                self.use_vars_declared.insert((cur_pkg, VarSigil::Hash, "Config".to_owned()));
-                            }
-                        }
-                        "Errno" => {
-                            if !*negated {
-                                let cur_pkg = self.cur().package;
-                                self.use_vars_declared.insert((cur_pkg, VarSigil::Hash, "ERRNO".to_owned()));
-                            }
-                        }
-                        "File::Find" => {
-                            if !*negated {
-                                let cur_pkg = self.cur().package;
-                                self.use_vars_declared.insert((cur_pkg, VarSigil::Scalar, "name".to_owned()));
-                                self.use_vars_declared.insert((cur_pkg, VarSigil::Scalar, "dir".to_owned()));
-                            }
-                        }
-                        "vars" => {
-                            if !*negated {
-                                if let Some(arg_expr) = args {
-                                    let mut vnames = Vec::new();
-                                    extract_pragma_strings(arg_expr, &mut vnames);
-                                    let cur_pkg = self.cur().package;
-                                    for vn in vnames {
-                                        if let Some(rest) = vn.strip_prefix('$') {
-                                            self.use_vars_declared.insert((cur_pkg, VarSigil::Scalar, rest.to_owned()));
-                                        } else if let Some(rest) = vn.strip_prefix('@') {
-                                            self.use_vars_declared.insert((cur_pkg, VarSigil::Array, rest.to_owned()));
-                                        } else if let Some(rest) = vn.strip_prefix('%') {
-                                            self.use_vars_declared.insert((cur_pkg, VarSigil::Hash, rest.to_owned()));
-                                        }
-                                    }
-                                }
                             }
                         }
                         "strict" => {
@@ -27053,15 +27001,6 @@ impl<'a> Compiler<'a> {
                 (self.cur().package, self.interner.intern(name))
             };
             self.compile_user_sub_args(args, line)?;
-            if self.cur().saw_feature_fc_ever
-                && !self.cur().saw_use_feature_fc
-                && pkg == self.cur().package
-                && self.interner.resolve(sym) == "fc"
-            {
-                let call_pc = self.cur().sub.ops.len() as u32 + if lv_call { 1 } else { 0 };
-                let sid = self.cur().sub.id;
-                self.pragma_nofc_call_pcs.push((sid, call_pc));
-            }
             self.emit_call_named_or_closure_lexsub(pkg, sym, lv_call, ctx, dst, line);
             if ctx == Context::Void {
                 self.cur().sub.emit(Op::ClearReg { reg: dst }, line);

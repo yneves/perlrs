@@ -5335,13 +5335,23 @@ impl Vm {
             let mut scope_stack: Vec<(i64, Vec<(String, Value)>)> = Vec::new();
             let mut ran_begins = false;
             let mut last_begin_noop_warnings = false;
-            let mut last_begin_noop_no_warnings = false;
-            let mut last_begin_noop_no_warnings_wb_nonempty = false;
+            let mut noop_no_warnings_stack: Vec<(bool, bool)> = vec![(false, false)];
             let mut last_begin_noop_bitwise = false;
             let mut warnings_noop_slots: HashSet<u32> = HashSet::default();
             let mut no_warnings_noop_slots: HashSet<u32> = HashSet::default();
             let mut no_warnings_noop_wb_nonempty: HashSet<u32> = HashSet::default();
             let mut bitwise_noop_slots: HashSet<u32> = HashSet::default();
+            let needed_vars_slots: HashSet<u32> = compiled
+                .deferred_strict_errors
+                .iter()
+                .filter(|(_, _, vc, _)| vc.is_some())
+                .map(|(s, _, _, _)| *s)
+                .collect();
+            let mut vars_imported_at_slot: HashMap<u32, HashSet<(SymId, u8, SymId)>> =
+                HashMap::default();
+            if needed_vars_slots.contains(&0) {
+                vars_imported_at_slot.insert(0, self.vars_imported.clone());
+            }
             let feature_sym_hint = self.interner.intern("feature");
             for ev in compiled.hint_events {
                 match ev {
@@ -5351,12 +5361,17 @@ impl Vm {
                         } else {
                             scope_stack.push((0, Vec::new()));
                         }
+                        let cur_nw = noop_no_warnings_stack.last().copied().unwrap_or((false, false));
+                        noop_no_warnings_stack.push(cur_nw);
                     }
                     crate::bytecode::CompileHintEvent::PopScope => {
                         if let Some(saved) = scope_stack.pop() {
                             if saved.0 != 0 || !saved.1.is_empty() || self.has_live_h_glob() {
                                 self.restore_and_release_live_hints(saved);
                             }
+                        }
+                        if noop_no_warnings_stack.len() > 1 {
+                            noop_no_warnings_stack.pop();
                         }
                     }
                     crate::bytecode::CompileHintEvent::Snapshot(slot) => {
@@ -5384,17 +5399,20 @@ impl Vm {
                             }
                             self.set_hint_snapshot(idx, snap);
                         }
+                        if needed_vars_slots.contains(&slot) {
+                            vars_imported_at_slot.insert(slot, self.vars_imported.clone());
+                        }
                         if last_begin_noop_warnings {
                             warnings_noop_slots.insert(hint_base + slot);
                             last_begin_noop_warnings = false;
                         }
-                        if last_begin_noop_no_warnings {
+                        let (noop_nw, noop_nw_nonempty) =
+                            noop_no_warnings_stack.last().copied().unwrap_or((false, false));
+                        if noop_nw {
                             no_warnings_noop_slots.insert(hint_base + slot);
-                            if last_begin_noop_no_warnings_wb_nonempty {
+                            if noop_nw_nonempty {
                                 no_warnings_noop_wb_nonempty.insert(hint_base + slot);
                             }
-                            last_begin_noop_no_warnings = false;
-                            last_begin_noop_no_warnings_wb_nonempty = false;
                         }
                         if last_begin_noop_bitwise {
                             bitwise_noop_slots.insert(hint_base + slot);
@@ -5524,8 +5542,6 @@ impl Vm {
                                 None
                             };
                             let prev_wunimp_seq = self.warnings_unimport_seq;
-                            last_begin_noop_no_warnings = false;
-                            last_begin_noop_no_warnings_wb_nonempty = false;
                             let saved_cg_done = self.cg_require_done_mod.take();
                             let bres = self.exec_func(begin_fid, Vec::new(), begin_upvals, Context::Void);
                             self.cg_require_done_mod = saved_cg_done;
@@ -5535,20 +5551,31 @@ impl Vm {
                                 wb_str.is_empty() || wb_str.bytes().all(|b| b == 0)
                             };
                             let wb_cleared = (after_wb != prev_wb || begin_writes_wb) && after_wb_empty;
-                            if is_use_warnings_begin && after_wb_empty {
-                                last_begin_noop_warnings = true;
+                            if is_use_warnings_begin {
+                                if after_wb_empty {
+                                    last_begin_noop_warnings = true;
+                                } else if let Some(top) = noop_no_warnings_stack.last_mut() {
+                                    *top = (false, false);
+                                }
                             }
-                            if is_no_warnings_begin && self.warnings_unimport_seq == prev_wunimp_seq {
-                                let after_wb_bytes = if after_wb.is_defined(&self.heap) {
-                                    Some(after_wb.to_perl_string(&self.heap, &self.interner).into_owned())
+                            if is_no_warnings_begin {
+                                let is_noop = if self.warnings_unimport_seq == prev_wunimp_seq {
+                                    let after_wb_bytes = if after_wb.is_defined(&self.heap) {
+                                        Some(after_wb.to_perl_string(&self.heap, &self.interner).into_owned())
+                                    } else {
+                                        None
+                                    };
+                                    after_wb_bytes == prev_wb_bytes
+                                        && self.get_live_hint_str("__perlrs_warn_off") == prev_warn_off
                                 } else {
-                                    None
+                                    false
                                 };
-                                if after_wb_bytes == prev_wb_bytes
-                                    && self.get_live_hint_str("__perlrs_warn_off") == prev_warn_off
-                                {
-                                    last_begin_noop_no_warnings = true;
-                                    last_begin_noop_no_warnings_wb_nonempty = !after_wb_empty;
+                                if let Some(top) = noop_no_warnings_stack.last_mut() {
+                                    if is_noop {
+                                        *top = (true, !after_wb_empty);
+                                    } else {
+                                        *top = (false, false);
+                                    }
                                 }
                             }
                             if is_use_feature_begin {
@@ -5607,17 +5634,30 @@ impl Vm {
                                 if fid == u32::MAX {
                                     self.declare_perl_sub_stub(spkg, sname);
                                 } else {
-                                    if last_begin_noop_no_warnings {
+                                    let (noop_nw_now, noop_nw_nonempty_now) =
+                                        noop_no_warnings_stack.last().copied().unwrap_or((false, false));
+                                    if noop_nw_now {
                                         const HINT_WARN_BITS: u32 = crate::bytecode::warn_flags::UNICODE_STRINGS
                                             | crate::bytecode::warn_flags::LOCALE
                                             | crate::bytecode::warn_flags::STRICT_REFS;
                                         const WARN_OFF_BITS: u32 =
                                             crate::bytecode::warn_flags::SPECIAL_BITS & !HINT_WARN_BITS;
                                         if let Some(sub) = self.subs.get_mut((fid + offset) as usize) {
-                                            sub.warnings_mask &= !WARN_OFF_BITS;
-                                            if last_begin_noop_no_warnings_wb_nonempty {
-                                                sub.uses_warnings = true;
-                                                sub.warnings_mask |= crate::bytecode::warn_flags::REDEFINE;
+                                            let is_proto_stub = sub.ops.len() == 1
+                                                && matches!(
+                                                    sub.ops[0],
+                                                    Op::Return { src: 0, has_val: false, from_list: false }
+                                                )
+                                                && sub.warnings_mask
+                                                    == (crate::bytecode::warn_flags::PROTOTYPE_OFF
+                                                        | crate::bytecode::warn_flags::REDEFINE_OFF);
+                                            if !is_proto_stub {
+                                                sub.warnings_mask &= !WARN_OFF_BITS;
+                                                if noop_nw_nonempty_now {
+                                                    sub.uses_warnings = true;
+                                                    sub.warnings_mask |= crate::bytecode::warn_flags::REDEFINE
+                                                        | crate::bytecode::warn_flags::PROTOTYPE;
+                                                }
                                             }
                                         }
                                     }
@@ -5646,7 +5686,13 @@ impl Vm {
                 let mut active_errs = String::new();
                 for (slot, bit, vars_check, msg) in &compiled.deferred_strict_errors {
                     if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
-                        if self.vars_imported.contains(&(vpkg, vsig, vsym)) {
+                        let imported = vars_imported_at_slot
+                            .get(slot)
+                            .map_or_else(
+                                || self.vars_imported.contains(&(vpkg, vsig, vsym)),
+                                |snap| snap.contains(&(vpkg, vsig, vsym)),
+                            );
+                        if imported {
                             continue;
                         }
                     }
@@ -5758,9 +5804,7 @@ impl Vm {
                         sub.warnings_mask &= !WARN_OFF_BITS;
                         if no_warnings_noop_wb_nonempty.contains(&init_slot) {
                             sub.uses_warnings = true;
-                            if (sub.warnings_mask & !crate::bytecode::warn_flags::SPECIAL_BITS) == 0 {
-                                sub.warnings_mask |= crate::bytecode::warn_flags::ALL;
-                            }
+                            sub.warnings_mask |= crate::bytecode::warn_flags::ALL;
                         }
                     }
                 }
