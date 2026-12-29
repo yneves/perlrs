@@ -3764,3 +3764,176 @@ print scalar(@a), "|", join("|", @a), "|$slot\n";
         assert_ne!(r.exit_code, 0, "expected G32 compile error for: {bad}");
     }
 }
+
+#[test]
+fn final_closure_v17_r2_g1_to_g6_lvalue_fc_lexer_dor_state_proto() {
+    // G1: dynamic `fc Obj (args)->[idx]` with `sub fc ($) :lvalue` assignment, compound assign,
+    // prefix `++`, parenthesized postfix `++`, and non-sub `Obj::fc` prefix `++`.
+    for (label, code, expected) in [
+        (
+            "g1_lv_assign",
+            r##"use strict; my $lv = ""; sub Obj { [10, 20] } sub fc ($) :lvalue { $lv } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; my $r = (fc Obj (1, 2)->[0] = 99); print "$r|$lv|", Obj()->[0], "\n";"##,
+            "99|99|10",
+        ),
+        (
+            "g1_lv_add_assign",
+            r##"use strict; my $lv = 5; sub Obj { [10, 20] } sub fc ($) :lvalue { $lv } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; my $r = (fc Obj (1, 2)->[0] += 7); print "$r|$lv|", Obj()->[0], "\n";"##,
+            "12|12|10",
+        ),
+        (
+            "g1_lv_preinc_unary",
+            r##"use strict; my $lv = 5; sub Obj { [10, 20] } sub fc ($) :lvalue { $lv } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; my $r = ++fc Obj (1, 2)->[0]; print "$r|$lv|", Obj()->[0], "\n";"##,
+            "6|6|10",
+        ),
+        (
+            "g1_lv_preinc_noproto",
+            r##"use strict; my $lv = 5; sub Obj { [10, 20] } sub fc :lvalue { $lv } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; my $r = ++fc Obj (1, 2)->[0]; print "$r|$lv|", Obj()->[0], "\n";"##,
+            "6|6|10",
+        ),
+        (
+            "g1_lv_postinc_paren",
+            r##"use strict; my $lv = 5; sub Obj { [10, 20] } sub fc ($) :lvalue { $lv } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; my $r = (fc Obj (1, 2)->[0])++; print "$r|$lv\n";"##,
+            "5|6",
+        ),
+        (
+            "g1_preinc_nonsub_obj",
+            r##"use strict; my $arr = [10, 20]; sub Obj::fc { $arr } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; my $r = ++fc Obj (1, 2)->[0]; print "$r|$arr->[0]\n";"##,
+            "11|11",
+        ),
+        // G2: active `fc /regex/ / 2` and `use feature "say"` false-positive guard.
+        (
+            "g2_active_rx_div",
+            r##"use strict; use feature "fc"; local $_ = "aa,a="; print join("|", fc /a+/ / 2, fc /a*/ / 2, fc /a,/ / 2, fc /a=/ / 2), "\n";"##,
+            "0.5|0.5|0.5|0.5",
+        ),
+        (
+            "g2_active_rx_join_and_stmt",
+            r##"use strict; use feature "fc"; local $_ = "aa"; my $x = fc /a+/; my $y = 10 / 2; print join("|", fc /a+/, 10 / 2, $x, $y), "\n";"##,
+            "1|5|1|5",
+        ),
+        (
+            "g2_say_not_fc",
+            r##"use strict; use feature "say"; sub fc () { 12 } local $_ = "a eq b"; print join("|", fc / 2, /eq b/ / 2), "\n";"##,
+            "6|0.5",
+        ),
+        (
+            "g2_overridden_fc_eq_b",
+            r##"use strict; sub fc () { 12 } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; local $_ = "a eq b"; print join("|", fc / 2, /eq b/ / 2), "\n";"##,
+            "6|0.5",
+        ),
+        // G3: `fc // i 5` whitespace/arg preservation and `=~` tighter-than-`fc` precedence.
+        (
+            "g3_dor_ws_arg",
+            r##"use strict; sub fc () { undef } sub i { "I:$_[0]" } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; print fc // i 5, "\n";"##,
+            "I:5",
+        ),
+        (
+            "g3_active_bind_prec",
+            r##"use strict; use feature "fc"; local $_ = "AA"; my $a = (fc // =~ s/1/A/r); my $b = (fc //i =~ s/1/A/r); my $c = (fc /A/ =~ s/1/A/r); my $d = (fc *foo =~ s/foo/FOO/r); my $e = (fc * foo =~ s/foo/FOO/r); print join("|", $a, $b, $c, $d, $e), "\n";"##,
+            "a||a|*main::foo|*main::foo",
+        ),
+        // G4: `sub state ($)` precedence with binary + ternary operators.
+        (
+            "g4_state_unary_prec",
+            r##"use strict; sub state ($) { $_[0] + 10 } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; my $x = 1; my $r1 = (state $x == 11 ? "Y" : "N"); my $r2 = (state $x < 20 ? "Y" : "N"); print "$r1|$r2\n";"##,
+            "Y|Y",
+        ),
+        (
+            "g4_state_unary_or",
+            r##"use strict; sub state ($) { 0 } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; my $x = 1; print(state $x || 99), "\n";"##,
+            "99",
+        ),
+        (
+            "g4_state_unary_tight_ops",
+            r##"use strict; sub state ($) { $_[0] * 10 } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; my $x = 2; print(state $x + 3), "\n";"##,
+            "50",
+        ),
+        (
+            "g4_state_unary_bind_tight",
+            r##"use strict; sub state ($) { "abc" } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; my $x = "xyz"; print(state $x =~ s/a/A/r), "\n";"##,
+            "abc",
+        ),
+        (
+            "g4_state_unary_list_ternary",
+            r##"use strict; sub state ($) { $_[0] + 10 } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; my $x = 2; print join("|", (state $x <= 12 ? 1 : 0), (state $x >= 12 ? 1 : 0), (state $x ? "Y" : "N")), "\n";"##,
+            "1|1|Y",
+        ),
+        // G5: `sub state ($) :lvalue` compound assign, array/hash assign, list-paren assign, pre/post inc.
+        (
+            "g5_lv_compound_and_list",
+            r##"use strict; my $slot = 10; sub state ($) :lvalue { $slot } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; my $x = 1; state $x += 5; my $s1 = "$slot|$x"; $slot = "hi"; my $y = "no"; state $y .= "!"; my $s2 = "$slot|$y"; $slot = undef; state $x //= 42; my $s3 = "$slot|$x"; $slot = 0; my @a = (state $x += 5, 20); print "$s1;$s2;$s3;", join("|", @a), "|$slot|$x\n";"##,
+            "15|1;hi!|no;42|1;5|20|5|1",
+        ),
+        (
+            "g5_lv_array_hash_list_inc",
+            r##"use strict; my $slot = 0; sub state ($) :lvalue { $slot } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; my @v = (10, 20); state @v = 7; my $s1 = "$slot|" . join(",", @v); my %h = (a => 1); state %h = 9; my $s2 = "$slot|" . scalar(keys %h); my $x = 1; state($x) = 5; my $s3 = "$slot|$x"; state($x) += 5; my $s4 = "$slot|$x"; ++state $x; my $s5 = "$slot|$x"; my $p = (state $x)++; my $s6 = "$p|$slot|$x"; my $p2 = state($x)++; my $p3 = ++state($x); print "$s1;$s2;$s3;$s4;$s5;$s6;$p2|$p3|$slot|$x\n";"##,
+            "7|10,20;9|1;5|1;10|1;11|1;11|12|1;12|14|14|1",
+        ),
+        (
+            "g5_active_preinc",
+            r##"use strict; use feature "state"; sub f { my $r = ++state $x; $r } print f(), "|", f(), "\n";"##,
+            "1|2",
+        ),
+        // G6: `sub state ()` bare expression/division and `sub state ($$)` 2-arg call.
+        (
+            "g6_zero_arg_and_two_arg",
+            r##"use strict; sub state () { 42 } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; my @a = (state, 20); print join("|", @a, state + 1, state / 2, state % 5, (state ? "Y" : "N")), "\n";"##,
+            "42|20|43|21|2|Y",
+        ),
+        (
+            "g6_two_arg_proto",
+            r##"use strict; sub state ($$) { "S:$_[0]:$_[1]" } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; my $x = 1; my @a = (state $x, 20); print join("|", @a), "\n";"##,
+            "S:1:20",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "{label} failed: stderr={}", r.stderr);
+        assert_eq!(r.stdout.trim(), expected, "{label} mismatch");
+    }
+
+    for (label, bad) in [
+        (
+            "g1_preinc_nlv_noproto",
+            r#"use strict; sub Obj { [10,20] } sub fc { $_[0] } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; my $r = ++fc Obj (1,2)->[0]; print "$r\n";"#,
+        ),
+        (
+            "g1_preinc_nlv_unary",
+            r#"use strict; sub Obj { [10,20] } sub fc ($) { $_[0] } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; my $r = ++fc Obj (1,2)->[0]; print "$r\n";"#,
+        ),
+        (
+            "g1_preinc_active",
+            r#"use strict; use feature "fc"; sub Obj { [10,20] } my $r = ++fc Obj (1,2)->[0]; print "$r\n";"#,
+        ),
+        (
+            "g3_active_dor_ws_i",
+            r#"use strict; use feature "fc"; local $_ = "a"; print fc // i, "\n";"#,
+        ),
+        (
+            "g3_active_dori_5",
+            r#"use strict; use feature "fc"; local $_ = "a"; sub i { "I:$_[0]" } print fc //i 5, "\n";"#,
+        ),
+        (
+            "g3_active_dori_paren",
+            r#"use strict; use feature "fc"; local $_ = "a"; sub i { "I:$_[0]" } print fc //i(5), "\n";"#,
+        ),
+        (
+            "g5_active_state_list_init",
+            r#"use strict; use feature "state"; my $x = 1; state($x) = 5; print "$x\n";"#,
+        ),
+        (
+            "g5_preinc_nlv",
+            r#"use strict; sub state ($) { $_[0] } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; my $x = 1; ++state $x; print "$x\n";"#,
+        ),
+        (
+            "g5_postinc_paren_nlv",
+            r#"use strict; sub state ($) { $_[0] } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; my $x = 1; (state $x)++; print "$x\n";"#,
+        ),
+        (
+            "g6_bare_state_active",
+            r#"use strict; use feature "state"; my @a = (state, 20); print join("|", @a), "\n";"#,
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+    }
+}
