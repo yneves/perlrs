@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T20:00:15.540Z",
-  "seq": 1445,
-  "clearances": [],
+  "updatedAt": "2026-12-29T20:04:08.492Z",
+  "seq": 1446,
+  "clearances": [
+    {
+      "id": "clr-1db9066d9199",
+      "flightId": "v18-r1-sentinel-sweep",
+      "flightName": "v18-r1-sentinel-sweep",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-29T20:04:08.492Z",
+      "initialAcquiredAtMs": 1798574648492,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-29T20:09:08.492Z",
+      "expiresAtMs": 1798574948492,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
