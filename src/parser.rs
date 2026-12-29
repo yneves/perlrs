@@ -7855,6 +7855,49 @@ impl<'a> Parser<'a> {
                             filehandle = Some(Box::new(fh));
                         }
                     }
+                    if word == "say"
+                        && filehandle.is_none()
+                        && !self.is_declared_sub("say")
+                        && self.at(&TokenKind::LBrace)
+                    {
+                        let mut depth = 0usize;
+                        let mut off = 0usize;
+                        let mut has_comma_or_fat = false;
+                        let mut close_off = None;
+                        loop {
+                            match &self.peek_at(off).kind {
+                                TokenKind::LBrace => depth += 1,
+                                TokenKind::RBrace => {
+                                    depth = depth.saturating_sub(1);
+                                    if depth == 0 {
+                                        close_off = Some(off);
+                                        break;
+                                    }
+                                }
+                                TokenKind::Comma | TokenKind::FatArrow if depth == 1 => {
+                                    has_comma_or_fat = true;
+                                }
+                                TokenKind::Eof => break,
+                                _ => {}
+                            }
+                            off += 1;
+                        }
+                        if let Some(co) = close_off {
+                            if !has_comma_or_fat && co > 1 {
+                                let saved_pos = self.pos;
+                                self.bump();
+                                if let Ok(expr) = self.parse_expr(0) {
+                                    if self.eat(&TokenKind::RBrace) {
+                                        filehandle = Some(Box::new(expr));
+                                    } else {
+                                        self.pos = saved_pos;
+                                    }
+                                } else {
+                                    self.pos = saved_pos;
+                                }
+                            }
+                        }
+                    }
                     if self.starts_list_arg() {
                         flatten_comma(self.parse_expr(11)?)
                     } else {
@@ -7866,6 +7909,15 @@ impl<'a> Parser<'a> {
                 let callee_word = if word == "say" && !self.is_declared_sub("say") {
                     if !has_paren && args.is_empty() && filehandle.is_none() {
                         "\x00bare_say".to_owned()
+                    } else if !has_paren
+                        && filehandle.is_none()
+                        && args.len() == 1
+                        && matches!(
+                            &args[0].kind,
+                            ExprKind::Var { sigil: VarSigil::Scalar, .. } | ExprKind::Bareword(_)
+                        )
+                    {
+                        "\x00unparen_say_inv".to_owned()
                     } else if !has_paren && !args.is_empty() && filehandle.is_none() {
                         "\x00unparen_say".to_owned()
                     } else if has_paren && filehandle.is_some() {
@@ -8105,7 +8157,104 @@ impl<'a> Parser<'a> {
                     && !(word == "fc" && !self.feature_fc)
                     && self.starts_term()
                 {
+                    if word == "fc" && !self.is_declared_sub("fc") && self.at(&TokenKind::LBrace) {
+                        let mut depth = 0usize;
+                        let mut off = 0usize;
+                        let mut has_comma_or_fat = false;
+                        let mut close_off = None;
+                        loop {
+                            match &self.peek_at(off).kind {
+                                TokenKind::LBrace => depth += 1,
+                                TokenKind::RBrace => {
+                                    depth = depth.saturating_sub(1);
+                                    if depth == 0 {
+                                        close_off = Some(off);
+                                        break;
+                                    }
+                                }
+                                TokenKind::Comma | TokenKind::FatArrow if depth == 1 => {
+                                    has_comma_or_fat = true;
+                                }
+                                TokenKind::Eof => break,
+                                _ => {}
+                            }
+                            off += 1;
+                        }
+                        if let Some(co) = close_off {
+                            if !has_comma_or_fat && co > 1 {
+                                let saved_pos = self.pos;
+                                self.bump();
+                                if let Ok(inv_expr) = self.parse_expr(0) {
+                                    if self.eat(&TokenKind::RBrace) {
+                                        if self.starts_list_arg() {
+                                            let extra_args = flatten_comma(self.parse_expr(11)?);
+                                            return Ok(Expr {
+                                                kind: ExprKind::Call {
+                                                    callee: Box::new(Expr {
+                                                        kind: ExprKind::Bareword(
+                                                            "\x00indirect_fc_args".to_owned(),
+                                                        ),
+                                                        line,
+                                                    }),
+                                                    args: extra_args,
+                                                    filehandle: Some(Box::new(inv_expr)),
+                                                },
+                                                line,
+                                            });
+                                        }
+                                        return Ok(Expr {
+                                            kind: ExprKind::Call {
+                                                callee: Box::new(Expr {
+                                                    kind: ExprKind::Bareword(
+                                                        "\x00unparen_fc_inv".to_owned(),
+                                                    ),
+                                                    line,
+                                                }),
+                                                args: vec![inv_expr],
+                                                filehandle: None,
+                                            },
+                                            line,
+                                        });
+                                    }
+                                }
+                                self.pos = saved_pos;
+                            }
+                        }
+                    }
                     let arg = self.parse_expr(45)?;
+                    if word == "fc"
+                        && !self.is_declared_sub("fc")
+                        && matches!(
+                            &arg.kind,
+                            ExprKind::Var { sigil: VarSigil::Scalar, .. } | ExprKind::Bareword(_)
+                        )
+                    {
+                        if self.starts_list_arg() {
+                            let extra_args = flatten_comma(self.parse_expr(11)?);
+                            return Ok(Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword("\x00indirect_fc_args".to_owned()),
+                                        line,
+                                    }),
+                                    args: extra_args,
+                                    filehandle: Some(Box::new(arg)),
+                                },
+                                line,
+                            });
+                        }
+                        return Ok(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("\x00unparen_fc_inv".to_owned()),
+                                    line,
+                                }),
+                                args: vec![arg],
+                                filehandle: None,
+                            },
+                            line,
+                        });
+                    }
                     let args = vec![arg];
                     if needs_builtin_arg_check(&word, &args) && !self.is_declared_sub(&word) {
                         if let Some(err) =

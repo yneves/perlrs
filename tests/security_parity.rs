@@ -12716,3 +12716,130 @@ print "G18_R5_OK\n";
     assert_eq!(r.exit_code, 0, "g18 stderr={}", r.stderr);
     assert_eq!(r.stdout.trim(), "G18_R5_OK");
 }
+
+/// Final closure for V14 Round 1 gaps G17, G19, G20 (SE-06, VM-02):
+/// - G17: 0-arg indirect-object `say $o;`, `say {$o};`, `say Obj;`, `say $fh;`, `eval { say $o; }`
+///   and all indirect-object `fc` forms (`fc $o;`, `fc Obj;`, `fc {$o};`, `fc $o "hi";`,
+///   `fc Obj "hi";`, `fc {$o} "hi";`, `eval { fc $o; }`) under overridden `*feature::import = sub {}`,
+///   while preserving compile errors on `say "hi"`, `fc "A"`, and active-feature `fc $o "hi"`.
+/// - G19: unparenthesized `state $o = 42` lvalue check (non-lvalue method dies, `:lvalue` assigns)
+///   and predeclared `sub state` with `state @a = (1, 2)` / `state %h = (k => 1)`.
+/// - G20: exact Perl 5.34 `Encode::find_encoding` parity in `is_known_perlio_encoding` (rejecting
+///   `asciictrl`, `ascii ctrl`, `7bitjis`, `7bit jis`, `mimeheader`, `mime header`, `ucs_2_le`,
+///   `ucs_2_be`, `iso_8859 1`, `iso-8859 1`; accepting `iso-2022-kr`, `iso-2022-jp-1`, `mime-b`,
+///   `mime-q`, `ascii-ctrl`, `ascii_ctrl`, `7bit-jis`, `7bit_jis`, `mime-header`, `mime_header`).
+#[test]
+fn final_closure_v14_r1_g17_g19_g20_indirect_say_fc_state_assign_encoding() {
+    // G17a: 0-arg indirect-object say (`say $o;`, `say {$o};`, `say Obj;`, `say $fh;`, `eval { say $o; }`)
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "say"; package Obj; sub say { my $s = shift; print "OBJ0:" . (ref($s) || $s) . "\n" } package main; my $o = bless {}, "Obj"; say $o; say {$o}; say Obj; $_ = "IGNORED"; my $fh = *STDOUT; say $fh; my $bad = 42; eval { say $bad; }; print "ERR=" . ($@ =~ /Can't locate object method/ ? 1 : 0) . "\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g17a stderr={}", r.stderr);
+    assert_eq!(r.stdout, "OBJ0:Obj\nOBJ0:Obj\nOBJ0:Obj\n\nERR=1\n");
+
+    // G17b: indirect-object fc (`fc $o;`, `fc Obj;`, `fc {$o};`, `fc $o "hi";`, `fc Obj "hi";`, `fc {$o} "hi";`, `eval { fc $o; }`)
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "fc"; package Obj; sub fc { my $s = shift; "FC:" . (ref($s) || $s) . ":@_" } package main; my $o = bless {}, "Obj"; my $r1 = fc $o; my $r2 = fc Obj; my $r3 = fc {$o}; my $r4 = fc $o "hi"; my $r5 = fc Obj "hi"; my $r6 = fc {$o} "hi"; my $bad = 42; eval { my $z = fc $bad; }; my $err = ($@ =~ /Can't locate object method/ ? 1 : 0); print "$r1|$r2|$r3|$r4|$r5|$r6|$err\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g17b stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "FC:Obj:|FC:Obj:|FC:Obj:|FC:Obj:hi|FC:Obj:hi|FC:Obj:hi|1");
+
+    // G17c: active `use feature "fc"` still rejects `fc $o "hi"` at compile time and runs `fc $o` normally
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(r#"use feature "fc"; my $o = "ABC"; my $r = fc $o "hi"; print "$r\n";"#),
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r.exit_code, 0, "active feature fc $o \"hi\" must abort at compile time");
+    assert_eq!(r.stdout, "");
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(r#"use feature "fc", "say"; my $o = "ABC"; say fc $o;"#),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g17c_active stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "abc");
+
+    // G19a: `state $o = 42` with non-lvalue method dies; with `:lvalue` method assigns
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; package Obj; sub state { "OBJ:@_" } package main; my $o = bless {}, "Obj"; my $r = state $o = 42; print "R=$r\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r.exit_code, 0, "g19a_nonlv must fail non-lvalue subroutine call");
+    assert!(r.stderr.contains("non-lvalue"), "g19a_nonlv stderr={}", r.stderr);
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; package Obj; our $v = 0; sub state :lvalue { $v } package main; my $o = bless {}, "Obj"; my $r = (state $o = 42); print "R=$r V=$Obj::v\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g19a_lv stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "R=42 V=42");
+
+    // G19b: `state @a = (1, 2)` and `state %h = (k => 1)` with predeclared `sub state` vs without
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; sub state { "ST:@_" } my @a = (9); my $r1 = (state @a = (1, 2)); my %h = (z => 9); my $r2 = (state %h = (k => 1)); print "R1=$r1 A=@a R2=$r2 H=$h{k}\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g19b_sub stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "R1=ST:1 2 A=1 2 R2=ST:k 1 H=1");
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; my @a = (9); my $r = (state @a = (1, 2)); print "R=$r\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r.exit_code, 0, "g19b_nosub must fail at compile time");
+
+    // G20: exact Perl 5.34 Encode::find_encoding parity in is_known_perlio_encoding
+    let g20 = r#"
+my @bad = (
+    "asciictrl", "ascii ctrl", "7bitjis", "7bit jis",
+    "mimeheader", "mime header", "ucs_2_le", "ucs_2_be",
+    "iso_8859 1", "iso-8859 1", "iso_2022_jp", "iso_2022_kr",
+    "utf_16_le", "utf_32_le", "utf8-strict", "utf_8_strict",
+    "u-t-f-8", "as-cii", "lat-in-1", "raw", "bytes", "locale", "gb18030"
+);
+for my $e (@bad) {
+    my $ok = open(my $fh, "<:encoding($e)", "/dev/null") ? 1 : 0;
+    die "BAD_ACCEPTED:$e\n" if $ok;
+}
+my @good = (
+    "iso-2022-jp", "iso-2022-jp-1", "iso-2022-kr",
+    "ascii-ctrl", "ascii_ctrl", "7bit-jis", "7bit_jis",
+    "mime-header", "mime_header", "MIME-Header", "MIME-B", "MIME-Q",
+    "utf-8-strict", "utf8", "utf-8", "utf_8", "utf 8",
+    "iso-8859-1", "iso_8859_1", "iso 8859-1", "iso 8859 1",
+    "ucs-2", "ucs-2le", "ucs-2-le", "utf-16-le", "utf-32-be",
+    "cp1252", "windows-1252", "koi8-r", "shift_jis", "euc-jp"
+);
+for my $e (@good) {
+    my $ok = open(my $fh, "<:encoding($e)", "/dev/null") ? 1 : 0;
+    die "GOOD_REJECTED:$e\n" unless $ok;
+    close($fh);
+}
+print "G20_V14_OK\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g20), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g20 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "G20_V14_OK");
+}

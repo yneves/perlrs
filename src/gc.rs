@@ -661,17 +661,52 @@ pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower == "utf-8-strict" || lower == "iso-2022-jp" {
+    // Exact Perl 5.34 `Encode::find_encoding` rules where `-` / `_` / space are NOT interchangeable:
+    if matches!(
+        lower.as_str(),
+        "utf-8-strict"
+            | "iso-2022-jp"
+            | "iso-2022-jp-1"
+            | "iso-2022-kr"
+            | "ascii-ctrl"
+            | "ascii_ctrl"
+            | "7bit-jis"
+            | "7bit_jis"
+            | "mime-header"
+            | "mime_header"
+            | "mime-b"
+            | "mime-q"
+    ) {
         return true;
     }
-    if lower.starts_with("iso_2022") || lower.starts_with("iso-2022") {
+    if lower.starts_with("iso_2022")
+        || lower.starts_with("iso-2022")
+        || lower.starts_with("iso 2022")
+        || lower.starts_with("ascii-ctrl")
+        || lower.starts_with("ascii_ctrl")
+        || lower.starts_with("ascii ctrl")
+        || lower == "asciictrl"
+        || lower.starts_with("7bit")
+        || lower.starts_with("mime")
+        || matches!(
+            lower.as_str(),
+            "utf_16_le"
+                | "utf_16_be"
+                | "utf_32_le"
+                | "utf_32_be"
+                | "ucs_2_le"
+                | "ucs_2_be"
+        )
+    {
         return false;
     }
-    if lower == "utf_16_le" || lower == "utf_16_be" || lower == "utf_32_le" || lower == "utf_32_be" {
+    // `iso_8859 1` and `iso-8859 1` are rejected by Perl 5.34 `Encode::Alias` (only `iso 8859-N`
+    // and `iso 8859 N` accept spaces before the number).
+    if lower.starts_with("iso-8859 ") || lower.starts_with("iso_8859 ") {
         return false;
     }
-    // Map only valid token-boundary separators (`_`, `' '`) to `'-'` without stripping
-    // interior separators (so malformed names like `u-t-f-8`, `as-cii`, `lat-in-1` are rejected).
+    // Map valid token-boundary separators (`_`, `' '`) to `'-'` without stripping interior
+    // separators (so malformed names like `u-t-f-8`, `as-cii`, `lat-in-1` are rejected).
     let canon: String = lower
         .chars()
         .map(|c| if c == '_' || c == ' ' { '-' } else { c })
@@ -686,8 +721,6 @@ pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
             | "ascii"
             | "us-ascii"
             | "usascii"
-            | "ascii-ctrl"
-            | "asciictrl"
             | "latin1"
             | "latin-1"
             | "latin2"
@@ -764,10 +797,6 @@ pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
             | "big5"
             | "big5eten"
             | "big5-eten"
-            | "7bit-jis"
-            | "7bitjis"
-            | "mime-header"
-            | "mimeheader"
     ) {
         return true;
     }

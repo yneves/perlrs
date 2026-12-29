@@ -9991,9 +9991,10 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
                         }
                         let raw_enc = rest[..close_idx].trim();
                         if !crate::gc::is_known_perlio_encoding(raw_enc) {
-                            let w = format!("Cannot find encoding \"{}\" at {} line {}.\n", raw_enc, vm.current_file(), vm.current_line());
-                            let _ = vm.emit_runtime_warning(w);
-                            return Ok(false);
+                            return Err(vm.err_at(&format!(
+                                "Cannot find encoding \"{}\"",
+                                raw_enc
+                            )));
                         }
                         ensure_perlio_layer_nowarnings(vm);
                         let trailing = &rest[close_idx + 1..];

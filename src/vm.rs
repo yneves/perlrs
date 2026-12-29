@@ -5910,6 +5910,22 @@ impl Vm {
                             continue;
                         }
                     }
+                    if let Some(strict_key) = feat_key.strip_prefix("strict_subs_active:") {
+                        let (h_bits, active) = self
+                            .hint_snapshots
+                            .get((hint_base + *slot) as usize)
+                            .map_or((0, false), |(b, m)| {
+                                (
+                                    *b,
+                                    m.iter()
+                                        .any(|(k, v)| k == strict_key && v.is_truthy(&self.heap)),
+                                )
+                            });
+                        if active && (h_bits & 0x0200) != 0 {
+                            return Err(msg.clone());
+                        }
+                        continue;
+                    }
                     if let Some(strict_key) = feat_key.strip_prefix("strict_subs:") {
                         let (h_bits, active) = self
                             .hint_snapshots
