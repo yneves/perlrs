@@ -354,6 +354,10 @@ impl Lexer {
         self.track_spans = true;
     }
 
+    pub fn set_saw_feature_fc(&mut self, v: bool) {
+        self.saw_feature_fc = v;
+    }
+
     pub fn seed_known_subs(
         &mut self,
         declared: &std::collections::HashSet<String>,
@@ -532,6 +536,20 @@ impl Lexer {
                         {
                             self.use_constant_hash_inner_depth -= 1;
                         }
+                        TokenKind::Qw(ref words)
+                            if self.in_use_constant_hash == 1
+                                && self.use_constant_hash_inner_depth == 0 =>
+                        {
+                            for w in words {
+                                if self.use_constant_hash_expect_key
+                                    && !self.const_subs.iter().any(|s| s == w)
+                                {
+                                    self.const_subs.push(w.clone());
+                                }
+                                self.use_constant_hash_expect_key =
+                                    !self.use_constant_hash_expect_key;
+                            }
+                        }
                         TokenKind::FatArrow | TokenKind::Comma
                             if self.in_use_constant_hash == 1
                                 && self.use_constant_hash_inner_depth == 0 =>
@@ -575,6 +593,10 @@ impl Lexer {
                         saw_lparen = true;
                         cidx -= 1;
                     }
+                    if cidx >= 1 && matches!(self.tokens[cidx - 1].kind, TokenKind::Plus) {
+                        saw_plus = true;
+                        cidx -= 1;
+                    }
                     if cidx >= 3
                         && is_use_version_tok(&self.tokens[cidx - 1].kind)
                         && matches!(&self.tokens[cidx - 2].kind, TokenKind::Ident(w) if w == "constant")
@@ -590,14 +612,14 @@ impl Lexer {
                             self.in_use_constant_hash = 1;
                             self.use_constant_hash_expect_key = true;
                             self.use_constant_hash_inner_depth = 0;
-                        } else if !saw_plus {
-                            if let TokenKind::Qw(ref words) = tok.kind {
-                                if let Some(cname) = words.first() {
-                                    if !self.const_subs.iter().any(|s| s == cname) {
-                                        self.const_subs.push(cname.clone());
-                                    }
+                        } else if let TokenKind::Qw(ref words) = tok.kind {
+                            if let Some(cname) = words.first() {
+                                if !self.const_subs.iter().any(|s| s == cname) {
+                                    self.const_subs.push(cname.clone());
                                 }
-                            } else if !saw_lparen || !is_use_version_tok(&tok.kind) {
+                            }
+                        } else if !saw_plus {
+                            if !saw_lparen || !is_use_version_tok(&tok.kind) {
                                 if let Some(cname) = extract_const_key(&tok.kind) {
                                     if !is_use_version_tok(&tok.kind)
                                         && !self.const_subs.iter().any(|s| s == cname)

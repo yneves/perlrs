@@ -5800,3 +5800,216 @@ fn final_closure_v18_r4_g11_to_g15_v526_declref_op_fc_const() {
         );
     }
 }
+
+/// Regression test for SE-04 and PT-01 covering V18 R5 G16-G19:
+/// statement-level dual-mode `fc /` precedence, call args, and modifiers;
+/// `use constant` keyword rejection, overridden feature keys, and `{qw(...)}`/`+qw(...)`;
+/// `fc //i` trailing-dot `*1. <term>`, `*0x0b`/`*0x0x`, and `%{$h}{a}{b}`;
+/// and overridden `state \$x = \$y` lvalue assignment with `refaliasing`.
+#[test]
+fn final_closure_v18_r5_g16_to_g19_fc_stmt_const_star_lval() {
+    const OVR: &str = r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } "#;
+
+    for (label, code, expected) in [
+        (
+            "g16_ovr_assign_or_and_xor_comma_fat",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ 0 }} local $_ = "a"; my $a = fc / 2 or /a/ + 5; print "a=$a";"#
+            ),
+            "a=0",
+        ),
+        (
+            "g16_ovr_assign_and_xor_comma_fat_12",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ 12 }} local $_ = "a"; my $a = fc / 2 and /a/ + 99; my $b = fc / 2 xor /a/ + 99; my $c = fc / 2, /a/ + 99; my $d = fc / 2 => /a/ + 99; print "$a|$b|$c|$d";"#
+            ),
+            "6|6|6|6",
+        ),
+        (
+            "g16_act_assign_or_and_xor_comma_fat",
+            r#"use feature "fc"; sub fc () { 12 } local $_ = "a"; my $a = fc / 2 or /a/ + 5; my $b = fc / 2 and /a/ + 99; my $c = fc / 2 xor /a/ + 99; print "$a|$b|$c";"#.to_owned(),
+            "0|0|0",
+        ),
+        (
+            "g16_ovr_f_proto2_comma_and_fat",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ 12 }} sub f ($$) {{ "$_[0]|$_[1]" }} local $_ = "a"; print f(fc / 2, /a/ -1), "/", f(fc / 2 => /a/ -1);"#
+            ),
+            "6|0/6|0",
+        ),
+        (
+            "g16_act_stmt_modifiers_if_unless_while_until",
+            r#"use feature "fc"; sub fc () { 12 } local $_ = "a"; print fc / 2 if /a/ -1; print "|"; print fc / 2 unless /a/ -1; print "|"; print fc / 2 while /a/ -1; print "|"; print fc / 2 until /a/ -1;"#.to_owned(),
+            "0|0|0|0",
+        ),
+        (
+            "g16_ovr_stmt_modifiers_if_unless_assign",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ 12 }} local $_ = "a"; print fc / 2 if /a/ -1; print "|"; print fc / 2 unless /a/ -1; my $x = 9; $x = fc / 2 if /a/ -1; print "|$x";"#
+            ),
+            "|6|9",
+        ),
+        (
+            "g16_closure_and_my_list_dual",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ 12 }} local $_ = "a"; my $x = fc / 2 and /a/ + 99; my $cb = sub {{ $x }}; my ($p, $q) = (fc / 2, /a/ -1); print $cb->(), ":$p:$q";"#
+            ),
+            "6:6:0",
+        ),
+        (
+            "g17_ovr_feat_before_use_constant_comma_and_hash",
+            format!(
+                r#"{OVR}use feature "fc", "state", "say"; use constant fc, 12; use constant state, 34; use constant say, 56; print join(":", fc / 2, state, say);"#
+            ),
+            "6:34:56",
+        ),
+        (
+            "g17_ovr_hash_fc_state_say_before_and_after",
+            format!(
+                r#"{OVR}use constant {{ fc, 12, state, 34 }}; use feature "fc", "state", "say"; use constant {{ say, 56 }}; print join(":", fc / 2, state, say);"#
+            ),
+            "6:34:56",
+        ),
+        (
+            "g17_use_constant_hash_qw_and_plus_qw",
+            format!(
+                "{OVR}use constant {{ qw(FOO 42 BAR 99) }};\nuse constant 1.03 {{ qw(fc 12) }};\nuse constant +qw(BAZ 7);\nuse feature \"fc\";\nprint join(\":\", FOO, BAR, BAZ, fc / 2);"
+            ),
+            "42:99:7:6",
+        ),
+        (
+            "g17_use_constant_plus_qw_fc_and_fat_keywords",
+            format!(
+                "{OVR}use constant 1.03 +qw(fc 12);\nuse constant {{ if => 5, or => 6 }};\nuse feature \"fc\";\nprint join(\":\", fc / 2, main::if(), main::or());"
+            ),
+            "6:5:6",
+        ),
+        (
+            "g18_ovr_fc_star1dot_terms_and_amp",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ "F" }} my @a = (7, 8); print join("|", +(fc //i *1. !0), +(fc //i *1. (1 + 2)), +(fc //i *1. f()), +(fc //i *1. @a), +(fc //i *1. &f));"#
+            ),
+            "I:*main::11|I:*main::13|I:*main::1F|I:*main::12|I:*main::1F",
+        ),
+        (
+            "g18_ovr_and_act_fc_star0x_bin_hex",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print join("|", +(fc //i *0x0b10), +(fc //i *0x0b_10), length(+(fc //i *0x0x10)), length(+(fc //i *0x0x_10)), length(+(fc //i *0x0X10)), length(+(fc //i *0x0xFF)));"#
+            ),
+            "I:*main::0*main::0|I:*main::0*main::0|130|130|130|2042",
+        ),
+        (
+            "g18_act_fc_star0x_bin_hex_and_amp3",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print join("|", +(fc //i *0x0b10), +(fc //i *0x0x10), +(fc //i *1. & 3));"#.to_owned(),
+            "2832|0000000000|1",
+        ),
+        (
+            "g18_ovr_pct_brace_arrow_valid",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $h = {{ a => {{ b => 9 }} }}; print fc //i %{{$h}}{{a}}->{{b}};"#
+            ),
+            "I:9",
+        ),
+        (
+            "g19_ovr_lval_state_ref_with_refaliasing",
+            format!(
+                r#"{OVR}use feature "state", "declared_refs", "refaliasing"; my $slot = 0; sub state ($) :lvalue {{ $slot }} my $x = 1; my $y = 42; state \$x = \$y; print $$slot;"#
+            ),
+            "42",
+        ),
+        (
+            "g19_ovr_lval_state_ref_split_features",
+            format!(
+                r#"use feature "declared_refs"; {OVR}use feature "state", "refaliasing"; my $slot = 0; sub state ($) :lvalue {{ $slot }} my $x = 1; my $y = 42; state \$x = \$y; print $$slot;"#
+            ),
+            "42",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "failed {label}: stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "stdout mismatch for {label}");
+    }
+
+    for (label, bad) in [
+        (
+            "g16_act_f_proto2_comma_err",
+            r#"use feature "fc"; sub fc () { 12 } sub f ($$) { "$_[0]|$_[1]" } local $_ = "a"; print f(fc / 2, /a/ -1);"#.to_owned(),
+        ),
+        (
+            "g17_const_kw_my_err",
+            r#"use constant my, 12; print "ok";"#.to_owned(),
+        ),
+        (
+            "g17_const_kw_if_err",
+            r#"use constant if, 12; print "ok";"#.to_owned(),
+        ),
+        (
+            "g17_const_ver_my_err",
+            r#"use constant 1.03 my, 12; print "ok";"#.to_owned(),
+        ),
+        (
+            "g17_const_paren_my_err",
+            r#"use constant (my, 12); print "ok";"#.to_owned(),
+        ),
+        (
+            "g17_const_undef_err",
+            r#"use constant undef, 12; print "ok";"#.to_owned(),
+        ),
+        (
+            "g17_const_hash_if_err",
+            r#"use constant { if, 12 }; print "ok";"#.to_owned(),
+        ),
+        (
+            "g17_act_feature_say_const_err",
+            r#"use feature "say"; use constant say, 12; print say;"#.to_owned(),
+        ),
+        (
+            "g17_act_v516_fc_const_err",
+            r#"use v5.16; use constant fc, 12; print fc;"#.to_owned(),
+        ),
+        (
+            "g17_act_v510_state_const_err",
+            r#"use v5.10; use constant state, 12; print state;"#.to_owned(),
+        ),
+        (
+            "g18_act_star1dot_paren_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *1. (1 + 2);"#.to_owned(),
+        ),
+        (
+            "g18_act_star0x_0X10_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *0x0X10;"#.to_owned(),
+        ),
+        (
+            "g18_ovr_pct_brace_nested_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $h = {{ a => {{ b => 9 }} }}; print fc //i %{{$h}}{{a}}{{b}};"#),
+        ),
+        (
+            "g18_ovr_pct_brace_nested_arr_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $h = {{ a => [9] }}; print fc //i %{{$h}}{{a}}[0];"#),
+        ),
+        (
+            "g19_act_state_no_refaliasing_err",
+            format!(r#"use feature "state", "declared_refs"; {OVR}use feature "refaliasing"; my $slot = 0; sub state ($) :lvalue {{ $slot }} my $x = 1; my $y = 42; state \$x = \$y; print $x;"#),
+        ),
+        (
+            "g19_act_paren_state_no_refaliasing_err",
+            format!(r#"use feature "state", "declared_refs"; {OVR}use feature "refaliasing"; my $y = 42; \(state $x) = \$y; print $x;"#),
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert!(
+            !r.stderr.contains('\0')
+                && !r.stderr.contains("fc_proto0_dual")
+                && !r.stderr.contains("fc_stmt_dual")
+                && !r.stderr.contains("const_feat_key")
+                && !r.stderr.contains("state_no_declrefs")
+                && !r.stderr.contains("state_bad_var")
+                && !r.stderr.contains("state_bad_ref")
+                && !r.stderr.contains("state_declref")
+                && !r.stderr.contains("use_mod_ver"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}

@@ -2853,7 +2853,7 @@ impl<'a> Compiler<'a> {
                                     StmtKind::Expr(Expr {
                                         kind: ExprKind::Unary { op: UnOp::Pos, operand },
                                         ..
-                                    }) if matches!(operand.kind, ExprKind::HashRef(_)) => {
+                                    }) if matches!(operand.kind, ExprKind::HashRef(_) | ExprKind::Qw(_)) => {
                                         Some((**operand).clone())
                                     }
                                     StmtKind::Block(body)
@@ -3009,16 +3009,93 @@ impl<'a> Compiler<'a> {
                 }
             }
             if let Some(arg_expr) = args {
-                match &arg_expr.kind {
+                fn extract_cname(e: &Expr) -> Option<&str> {
+                    match &e.kind {
+                        ExprKind::Str(cname) | ExprKind::Bareword(cname) => Some(cname.as_str()),
+                        ExprKind::Call { callee, args: cargs, .. }
+                            if matches!(&callee.kind, ExprKind::Bareword(b) if b == "\x00const_feat_key")
+                                && cargs.len() == 1 =>
+                        {
+                            match &cargs[0].kind {
+                                ExprKind::Str(cname) => Some(cname.as_str()),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+                let reg_hash_items = |this: &mut Self, items: &[Expr]| {
+                    let mut flat_keys: Vec<(Option<String>, Option<&Expr>)> = Vec::new();
+                    let mut expect_key = true;
+                    let mut pending_k: Option<String> = None;
+                    for item in items {
+                        match &item.kind {
+                            ExprKind::Qw(words) => {
+                                for w in words {
+                                    if expect_key {
+                                        pending_k = Some(w.clone());
+                                    } else {
+                                        flat_keys.push((pending_k.take(), None));
+                                    }
+                                    expect_key = !expect_key;
+                                }
+                            }
+                            _ => {
+                                if expect_key {
+                                    pending_k = extract_cname(item).map(str::to_owned);
+                                } else {
+                                    flat_keys.push((pending_k.take(), Some(item)));
+                                }
+                                expect_key = !expect_key;
+                            }
+                        }
+                    }
+                    if let Some(k) = pending_k.take() {
+                        flat_keys.push((Some(k), None));
+                    }
+                    for (k_opt, v_opt) in flat_keys {
+                        if let Some(cname) = k_opt {
+                            this.known_bareword_subs.entry(pkg).or_default().insert(cname.clone());
+                            let sym = this.interner.intern(&cname);
+                            this.sub_protos.insert((pkg, sym), String::new());
+                            this.pragma_const_subs.insert((pkg, sym));
+                            if v_opt.is_some_and(is_scalar_const_rhs) {
+                                this.scalar_const_subs.insert((pkg, sym));
+                            } else {
+                                this.scalar_const_subs.remove(&(pkg, sym));
+                            }
+                            if v_opt.is_some_and(|e| {
+                                matches!(e.kind, ExprKind::Undef)
+                                    || matches!(&e.kind, ExprKind::Bareword(w) if w == "undef")
+                                    || matches!(
+                                        &e.kind,
+                                        ExprKind::Call { callee, args, filehandle: None }
+                                            if args.is_empty()
+                                                && matches!(&callee.kind, ExprKind::Bareword(w) if w == "undef")
+                                    )
+                            }) {
+                                this.undef_const_subs.insert((pkg, sym));
+                            } else {
+                                this.undef_const_subs.remove(&(pkg, sym));
+                            }
+                        }
+                    }
+                };
+                let mut unpos = arg_expr;
+                while let ExprKind::Unary { op: UnOp::Pos, operand } = &unpos.kind {
+                    unpos = operand;
+                }
+                match &unpos.kind {
                     ExprKind::Binary { op: BinOp::Comma, lhs, rhs } => {
-                        let single_pair = matches!(lhs.kind, ExprKind::Str(_) | ExprKind::Bareword(_));
-                        let mut cur = arg_expr;
+                        let single_pair = extract_cname(lhs).is_some();
+                        let mut cur = unpos;
                         while let ExprKind::Binary { op: BinOp::Comma, lhs, .. } = &cur.kind {
                             cur = lhs;
                         }
-                        if let ExprKind::Str(cname) | ExprKind::Bareword(cname) = &cur.kind {
+                        if let Some(cname) = extract_cname(cur) {
+                            let cname = cname.to_owned();
                             self.known_bareword_subs.entry(pkg).or_default().insert(cname.clone());
-                            let sym = self.interner.intern(cname);
+                            let sym = self.interner.intern(&cname);
                             self.sub_protos.insert((pkg, sym), String::new());
                             self.pragma_const_subs.insert((pkg, sym));
                             if single_pair && is_scalar_const_rhs(rhs) {
@@ -3043,29 +3120,14 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     ExprKind::List(list_items) if !list_items.is_empty() => {
+                        let mut head = &list_items[0];
+                        while let ExprKind::Unary { op: UnOp::Pos, operand } = &head.kind {
+                            head = operand;
+                        }
                         if list_items.len() == 1 {
-                            if let ExprKind::HashRef(items) = &list_items[0].kind {
-                                for pair in items.chunks(2) {
-                                    if let Some(Expr {
-                                        kind: ExprKind::Str(cname) | ExprKind::Bareword(cname),
-                                        ..
-                                    }) = pair.first()
-                                    {
-                                        self.known_bareword_subs
-                                            .entry(pkg)
-                                            .or_default()
-                                            .insert(cname.clone());
-                                        let sym = self.interner.intern(cname);
-                                        self.sub_protos.insert((pkg, sym), String::new());
-                                        self.pragma_const_subs.insert((pkg, sym));
-                                        if pair.get(1).is_some_and(is_scalar_const_rhs) {
-                                            self.scalar_const_subs.insert((pkg, sym));
-                                        } else {
-                                            self.scalar_const_subs.remove(&(pkg, sym));
-                                        }
-                                    }
-                                }
-                            } else if let ExprKind::Qw(words) = &list_items[0].kind {
+                            if let ExprKind::HashRef(items) = &head.kind {
+                                reg_hash_items(self, items);
+                            } else if let ExprKind::Qw(words) = &head.kind {
                                 if let Some(cname) = words.first() {
                                     self.known_bareword_subs
                                         .entry(pkg)
@@ -3081,18 +3143,17 @@ impl<'a> Compiler<'a> {
                                     }
                                     self.undef_const_subs.remove(&(pkg, sym));
                                 }
-                            } else if let ExprKind::Str(cname) | ExprKind::Bareword(cname) =
-                                &list_items[0].kind
-                            {
+                            } else if let Some(cname) = extract_cname(head) {
+                                let cname = cname.to_owned();
                                 self.known_bareword_subs
                                     .entry(pkg)
                                     .or_default()
                                     .insert(cname.clone());
-                                let sym = self.interner.intern(cname);
+                                let sym = self.interner.intern(&cname);
                                 self.sub_protos.insert((pkg, sym), String::new());
                                 self.pragma_const_subs.insert((pkg, sym));
                             }
-                        } else if let ExprKind::Qw(words) = &list_items[0].kind {
+                        } else if let ExprKind::Qw(words) = &head.kind {
                             if let Some(cname) = words.first() {
                                 self.known_bareword_subs
                                     .entry(pkg)
@@ -3104,14 +3165,13 @@ impl<'a> Compiler<'a> {
                                 self.scalar_const_subs.remove(&(pkg, sym));
                                 self.undef_const_subs.remove(&(pkg, sym));
                             }
-                        } else if let ExprKind::Str(cname) | ExprKind::Bareword(cname) =
-                            &list_items[0].kind
-                        {
+                        } else if let Some(cname) = extract_cname(head) {
+                            let cname = cname.to_owned();
                             self.known_bareword_subs
                                 .entry(pkg)
                                 .or_default()
                                 .insert(cname.clone());
-                            let sym = self.interner.intern(cname);
+                            let sym = self.interner.intern(&cname);
                             self.sub_protos.insert((pkg, sym), String::new());
                             self.pragma_const_subs.insert((pkg, sym));
                             if list_items.len() == 2 && is_scalar_const_rhs(&list_items[1]) {
@@ -3139,35 +3199,20 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     ExprKind::HashRef(items) => {
-                        for pair in items.chunks(2) {
-                            if let Some(Expr { kind: ExprKind::Str(cname) | ExprKind::Bareword(cname), .. }) = pair.first() {
-                                self.known_bareword_subs.entry(pkg).or_default().insert(cname.clone());
-                                let sym = self.interner.intern(cname);
-                                self.sub_protos.insert((pkg, sym), String::new());
-                                self.pragma_const_subs.insert((pkg, sym));
-                                if pair.get(1).is_some_and(is_scalar_const_rhs) {
-                                    self.scalar_const_subs.insert((pkg, sym));
-                                } else {
-                                    self.scalar_const_subs.remove(&(pkg, sym));
-                                }
-                                if pair.get(1).is_some_and(|e| {
-                                    matches!(e.kind, ExprKind::Undef)
-                                        || matches!(&e.kind, ExprKind::Bareword(w) if w == "undef")
-                                        || matches!(
-                                            &e.kind,
-                                            ExprKind::Call { callee, args, filehandle: None }
-                                                if args.is_empty()
-                                                    && matches!(&callee.kind, ExprKind::Bareword(w) if w == "undef")
-                                        )
-                                }) {
-                                    self.undef_const_subs.insert((pkg, sym));
-                                } else {
-                                    self.undef_const_subs.remove(&(pkg, sym));
-                                }
-                            }
+                        reg_hash_items(self, items);
+                    }
+                    _ => {
+                        if let Some(cname) = extract_cname(unpos) {
+                            let cname = cname.to_owned();
+                            self.known_bareword_subs
+                                .entry(pkg)
+                                .or_default()
+                                .insert(cname.clone());
+                            let sym = self.interner.intern(&cname);
+                            self.sub_protos.insert((pkg, sym), String::new());
+                            self.pragma_const_subs.insert((pkg, sym));
                         }
                     }
-                    _ => {}
                 }
             }
             return;
@@ -28370,6 +28415,7 @@ impl<'a> Compiler<'a> {
                                 if !self.cur().saw_use_feature_refaliasing {
                                     self.cur().sub.emit(Op::LoadUndef { dst }, line);
                                 } else {
+                                    let prev_fc = self.deferred_feature_checks.len();
                                     let arg_r = self.cur().alloc_reg();
                                     self.compile_assign(
                                         target,
@@ -28378,6 +28424,17 @@ impl<'a> Compiler<'a> {
                                         arg_r,
                                         line,
                                     )?;
+                                    let mut fc_i = prev_fc;
+                                    while fc_i < self.deferred_feature_checks.len() {
+                                        if self.deferred_feature_checks[fc_i].1
+                                            == "cond:-feature_refaliasing"
+                                            && self.deferred_feature_checks[fc_i].0 == cur_slot
+                                        {
+                                            self.deferred_feature_checks.remove(fc_i);
+                                        } else {
+                                            fc_i += 1;
+                                        }
+                                    }
                                     self.cur().sub.emit(Op::ClearList, line);
                                     self.cur().sub.emit(Op::PushList { src: arg_r }, line);
                                     self.cur().free_to(arg_r);
@@ -28404,11 +28461,23 @@ impl<'a> Compiler<'a> {
                                 self.cur().sub.emit(Op::LoadUndef { dst }, line);
                             } else {
                                 let prev_state_len = self.cur().state_vars.len();
+                                let prev_fc = self.deferred_feature_checks.len();
                                 let prev_saw = self.cur().saw_use_feature_state;
                                 self.cur().saw_use_feature_state = false;
                                 let act_res =
                                     self.compile_assign(&active_lhs, rhs, ctx, dst, line);
                                 self.cur().saw_use_feature_state = prev_saw;
+                                let mut fc_i = prev_fc;
+                                while fc_i < self.deferred_feature_checks.len() {
+                                    if self.deferred_feature_checks[fc_i].1
+                                        == "cond:-feature_refaliasing"
+                                        && self.deferred_feature_checks[fc_i].0 == cur_slot
+                                    {
+                                        self.deferred_feature_checks.remove(fc_i);
+                                    } else {
+                                        fc_i += 1;
+                                    }
+                                }
                                 if let Err(e) = act_res {
                                     self.deferred_feature_checks.push((
                                         cur_slot,
@@ -29381,6 +29450,15 @@ impl<'a> Compiler<'a> {
                                 ));
                                 self.cur().sub.emit(Op::LoadUndef { dst }, line);
                             } else {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "cond:+feature_state&-feature_refaliasing".to_owned(),
+                                    None,
+                                    format!(
+                                        "Experimental aliasing via reference not enabled at {} line {}.\n",
+                                        self.current_file, line
+                                    ),
+                                ));
                                 let prev_fc = self.deferred_feature_checks.len();
                                 self.compile_assign_refalias_cold(operand, rhs, ctx, dst, line)?;
                                 self.deferred_feature_checks.truncate(prev_fc);
@@ -36250,6 +36328,305 @@ impl<'a> Compiler<'a> {
                 );
                 self.cur().free_to(inv_r);
                 return Ok(());
+            }
+            if raw_name == "\x00const_feat_key" && args.len() == 1 {
+                if let ExprKind::Str(feat_name) = &args[0].kind {
+                    let h_sym = self.interner.intern("^H");
+                    let hh_r = self.cur().alloc_reg();
+                    let vr = self.cur().alloc_reg();
+                    self.cur().sub.emit(
+                        Op::GetGlobalContainer {
+                            dst: hh_r,
+                            sigil: GlobalSigil::Hash,
+                            pkg: SymId::MAIN,
+                            name: h_sym,
+                        },
+                        line,
+                    );
+                    let fk_idx = self.cur().sub.add_const_str(format!("feature_{}", feat_name));
+                    self.cur().sub.emit(
+                        Op::HashGetConst {
+                            dst: vr,
+                            target: hh_r,
+                            key_idx: fk_idx,
+                        },
+                        line,
+                    );
+                    let j_ovr = self.cur().sub.emit(
+                        Op::JumpIfFalse { cond: vr, target: 0 },
+                        line,
+                    );
+                    self.cur().free_to(hh_r);
+                    // Active branch (`$^H{"feature_<name>"}` is truthy at BEGIN time).
+                    match feat_name.as_str() {
+                        "state" => {
+                            let emsg = format!(
+                                "syntax error at {} line {}, near \"state,\"\n",
+                                self.current_file, line
+                            );
+                            let mr = self.cur().alloc_reg();
+                            let sidx = self.cur().sub.add_const_str(emsg);
+                            self.cur().sub.emit(Op::LoadStr { dst: mr, idx: sidx }, line);
+                            self.cur().sub.emit(Op::ClearList, line);
+                            self.cur().sub.emit(Op::PushList { src: mr }, line);
+                            self.cur().free_to(mr);
+                            self.cur().sub.emit(
+                                Op::CallBuiltin {
+                                    dst,
+                                    id: BuiltinId::Die as u16,
+                                    fh_reg: u16::MAX,
+                                    ctx: Context::Void,
+                                },
+                                line,
+                            );
+                        }
+                        "fc" => {
+                            let dr = self.cur().alloc_reg();
+                            let usym = self.interner.intern("_");
+                            self.cur().sub.emit(
+                                Op::LoadGlobal {
+                                    dst: dr,
+                                    sigil: GlobalSigil::Scalar,
+                                    pkg: SymId::MAIN,
+                                    name: usym,
+                                },
+                                line,
+                            );
+                            self.cur().sub.emit(Op::ClearList, line);
+                            self.cur().sub.emit(Op::PushList { src: dr }, line);
+                            self.cur().free_to(dr);
+                            self.cur().sub.emit(
+                                Op::CallBuiltin {
+                                    dst,
+                                    id: BuiltinId::Fc as u16,
+                                    fh_reg: u16::MAX,
+                                    ctx,
+                                },
+                                line,
+                            );
+                        }
+                        "say" => {
+                            let dr = self.cur().alloc_reg();
+                            let usym = self.interner.intern("_");
+                            self.cur().sub.emit(
+                                Op::LoadGlobal {
+                                    dst: dr,
+                                    sigil: GlobalSigil::Scalar,
+                                    pkg: SymId::MAIN,
+                                    name: usym,
+                                },
+                                line,
+                            );
+                            self.cur().sub.emit(Op::ClearList, line);
+                            self.cur().sub.emit(Op::PushList { src: dr }, line);
+                            self.cur().free_to(dr);
+                            self.cur().sub.emit(
+                                Op::CallBuiltin {
+                                    dst,
+                                    id: BuiltinId::Say as u16,
+                                    fh_reg: u16::MAX,
+                                    ctx,
+                                },
+                                line,
+                            );
+                        }
+                        _ => {
+                            self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                        }
+                    }
+                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    let ovr_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_ovr, ovr_pc);
+                    let sidx = self.cur().sub.add_const_str(feat_name.clone());
+                    self.cur().sub.emit(Op::LoadStr { dst, idx: sidx }, line);
+                    if ctx == Context::List {
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::PushList { src: dst }, line);
+                    }
+                    let end_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_done, end_pc);
+                    return Ok(());
+                }
+            }
+            if raw_name == "\x00fc_stmt_dual" && args.len() == 3 {
+                if let ExprKind::Str(mode) = &args[0].kind {
+                    let fc_sym = self.interner.intern("fc");
+                    let cur_slot = self.active_hint_slot;
+                    let sid = self.cur().sub.id;
+                    let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    self.pragma_bare_feat_pcs.push((
+                        sid,
+                        j_has_feat as u32,
+                        cur_slot,
+                        SymId(u32::MAX),
+                        fc_sym,
+                    ));
+                    let prev_locals_len = self.cur().locals.len();
+                    let prev_strict_ovr = self.deferred_strict_errors.len();
+                    if mode == "ovr_err" {
+                        let emsg = match &args[1].kind {
+                            ExprKind::Str(s) => s.clone(),
+                            _ => format!(
+                                "syntax error at {} line {}, near \"/\"\n",
+                                self.current_file, line
+                            ),
+                        };
+                        self.deferred_feature_checks.push((
+                            cur_slot,
+                            "feature_fc".to_owned(),
+                            None,
+                            emsg,
+                        ));
+                        self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                    } else if let ExprKind::DoBlock(stmts) = &args[1].kind {
+                        if let Some(s) = stmts.first() {
+                            if let Err(e) = self.compile_stmt(s, ctx, dst) {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "feature_fc".to_owned(),
+                                    None,
+                                    e,
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            }
+                        }
+                    }
+                    if self.deferred_strict_errors.len() > prev_strict_ovr {
+                        let drained: Vec<_> =
+                            self.deferred_strict_errors.drain(prev_strict_ovr..).collect();
+                        for (slot, bit, vars_check, msg) in drained {
+                            if bit == 0x0400 {
+                                let feat_key = match vars_check {
+                                    Some((_, sig, _)) => {
+                                        format!("strict_vars:{}:feature_fc", sig as char)
+                                    }
+                                    None => "strict_vars::feature_fc".to_owned(),
+                                };
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((slot, feat_key, fb, msg));
+                            } else if bit == 0x0200 {
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((
+                                    slot,
+                                    "strict_subs:feature_fc".to_owned(),
+                                    fb,
+                                    msg,
+                                ));
+                            } else {
+                                self.deferred_strict_errors.push((slot, bit, vars_check, msg));
+                            }
+                        }
+                    }
+                    let ovr_max_end = self.cur().locals.last().map_or(0, |l| l.max_end_after);
+                    let added_ovr_locals: Vec<LocalVar> =
+                        self.cur().locals.drain(prev_locals_len..).collect();
+                    let has_guard = !added_ovr_locals.is_empty();
+                    if has_guard {
+                        let depth = self.cur().scope_depth;
+                        self.cur().locals.push(LocalVar {
+                            sigil: VarSigil::Scalar,
+                            name: "\x00fc_guard".to_owned(),
+                            reg: 0,
+                            depth,
+                            is_cell: false,
+                            no_proto_lvalue: false,
+                            seq: 0,
+                            max_end_after: ovr_max_end,
+                        });
+                    }
+                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    let active_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_has_feat, active_pc);
+                    let prev_strict_act = self.deferred_strict_errors.len();
+                    if mode == "act_err" {
+                        let emsg = match &args[2].kind {
+                            ExprKind::Str(s) => s.clone(),
+                            _ => format!(
+                                "Search pattern not terminated at {} line {}.\n",
+                                self.current_file, line
+                            ),
+                        };
+                        self.deferred_feature_checks.push((
+                            cur_slot,
+                            "!feature_fc".to_owned(),
+                            None,
+                            emsg,
+                        ));
+                        self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                    } else if let ExprKind::DoBlock(stmts) = &args[2].kind {
+                        if let Some(s) = stmts.first() {
+                            if let Err(e) = self.compile_stmt(s, ctx, dst) {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "!feature_fc".to_owned(),
+                                    None,
+                                    e,
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            }
+                        }
+                    }
+                    let act_start = prev_locals_len + usize::from(has_guard);
+                    let added_act_locals: Vec<LocalVar> =
+                        self.cur().locals.drain(act_start..).collect();
+                    if has_guard {
+                        self.cur().locals.pop();
+                    }
+                    for ovr_lv in &added_ovr_locals {
+                        if let Some(act_lv) = added_act_locals
+                            .iter()
+                            .rev()
+                            .find(|a| a.sigil == ovr_lv.sigil && a.name == ovr_lv.name)
+                        {
+                            if act_lv.reg != ovr_lv.reg {
+                                self.cur().sub.emit(
+                                    Op::Move { dst: ovr_lv.reg, src: act_lv.reg },
+                                    line,
+                                );
+                            }
+                        }
+                    }
+                    for lv in added_ovr_locals {
+                        self.cur().locals.push(lv);
+                    }
+                    for act_lv in added_act_locals {
+                        let already = self.cur().locals[prev_locals_len..]
+                            .iter()
+                            .any(|o| o.sigil == act_lv.sigil && o.name == act_lv.name);
+                        if !already {
+                            self.cur().locals.push(act_lv);
+                        }
+                    }
+                    if self.deferred_strict_errors.len() > prev_strict_act {
+                        let drained: Vec<_> =
+                            self.deferred_strict_errors.drain(prev_strict_act..).collect();
+                        for (slot, bit, vars_check, msg) in drained {
+                            if bit == 0x0400 {
+                                let feat_key = match vars_check {
+                                    Some((_, sig, _)) => {
+                                        format!("strict_vars:{}:!feature_fc", sig as char)
+                                    }
+                                    None => "strict_vars::!feature_fc".to_owned(),
+                                };
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((slot, feat_key, fb, msg));
+                            } else if bit == 0x0200 {
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((
+                                    slot,
+                                    "strict_subs_active:feature_fc".to_owned(),
+                                    fb,
+                                    msg,
+                                ));
+                            } else {
+                                self.deferred_strict_errors.push((slot, bit, vars_check, msg));
+                            }
+                        }
+                    }
+                    let end_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_done, end_pc);
+                    return Ok(());
+                }
             }
             if raw_name == "\x00fc_proto0_dual" && args.len() == 3 {
                 if let ExprKind::Str(mode) = &args[0].kind {
