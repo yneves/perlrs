@@ -1075,9 +1075,13 @@ fn resolve_perlio_encoding_alias(lc: &str, depth: u8) -> bool {
             continue;
         }
         let tail = &lc[i..];
-        if (tail.starts_with("euc") && (tail.ends_with("cn") || tail.ends_with("jp") || tail.ends_with("kr")))
-            || ((tail.starts_with("cn") || tail.starts_with("jp") || tail.starts_with("kr")) && tail.ends_with("euc"))
-            || (tail.starts_with("shift") && tail.ends_with("jis"))
+        if (tail.len() >= 5
+            && tail.starts_with("euc")
+            && (tail.ends_with("cn") || tail.ends_with("jp") || tail.ends_with("kr")))
+            || (tail.len() >= 5
+                && (tail.starts_with("cn") || tail.starts_with("jp") || tail.starts_with("kr"))
+                && tail.ends_with("euc"))
+            || (tail.len() >= 8 && tail.starts_with("shift") && tail.ends_with("jis"))
         {
             return true;
         }

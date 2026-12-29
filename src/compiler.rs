@@ -9391,6 +9391,21 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_list_args(&mut self, args: &[Expr], line: u32) -> Result<(), String> {
+        if args.len() >= 2
+            && (self.cur().saw_use_feature_fc || self.cur().saw_use_feature_state)
+        {
+            let saw_fc = self.cur().saw_use_feature_fc;
+            let saw_state = self.cur().saw_use_feature_state;
+            if args[..args.len() - 1]
+                .iter()
+                .any(|e| Self::is_pragma_list_sub_trigger(saw_fc, saw_state, e))
+            {
+                self.cur().sub.emit(Op::ClearList, line);
+                if self.try_compile_list_expr_pragma_sub_items(args, line)? {
+                    return Ok(());
+                }
+            }
+        }
         if let Some((first, rest)) = args.split_first() {
             let first_may_be_list = expr_is_list_capable(first)
                 || matches!(
@@ -10831,6 +10846,82 @@ impl<'a> Compiler<'a> {
     #[cold]
     #[inline(never)]
     fn compile_list_short_circuit(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, line: u32) -> Result<(), String> {
+        self.check_fc_pkg_binary_xterm_err(op, lhs, line);
+        if self.cur().saw_use_feature_fc {
+            let synthetic = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs.clone()),
+                    rhs: Box::new(rhs.clone()),
+                },
+                line,
+            };
+            if let Some((cls, arg_expr)) = extract_fc_pkg_xterm_outer(&synthetic) {
+                let cls_owned = cls.to_owned();
+                let fc_sym = self.interner.intern("fc");
+                let cur_slot = self.active_hint_slot;
+                let sid = self.cur().sub.id;
+                let list_known_empty = matches!(self.cur().sub.ops.last(), Some(Op::ClearList));
+                let saved = if !list_known_empty {
+                    let s = self.cur().alloc_reg();
+                    self.cur().sub.emit(Op::NewArrayFromList { dst: s }, line);
+                    Some(s)
+                } else {
+                    None
+                };
+                let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_bare_feat_pcs.push((
+                    sid,
+                    j_has_feat as u32,
+                    cur_slot,
+                    SymId(u32::MAX),
+                    fc_sym,
+                ));
+                let meth_expr = Expr {
+                    kind: ExprKind::MethodCall {
+                        invocant: Box::new(Expr {
+                            kind: ExprKind::Str(cls_owned),
+                            line,
+                        }),
+                        method: MethodName::Static("fc".to_owned()),
+                        args: vec![arg_expr],
+                        super_call: false,
+                    },
+                    line,
+                };
+                let mr = self.cur().alloc_reg();
+                self.compile_expr(&meth_expr, Context::List, mr)?;
+                if let Some(s) = saved {
+                    let tmp = self.cur().alloc_reg();
+                    self.cur().sub.emit(Op::NewArrayFromList { dst: tmp }, line);
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(Op::ArrayToList { arr: s }, line);
+                    self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                    self.cur().sub.emit(Op::ClearReg { reg: tmp }, line);
+                }
+                self.cur().sub.emit(Op::ClearReg { reg: mr }, line);
+                self.cur().free_to(mr);
+                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let active_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_has_feat, active_pc);
+                if let Some(s) = saved {
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(Op::ArrayToList { arr: s }, line);
+                }
+                self.compile_list_short_circuit_inner(op, lhs, rhs, line)?;
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_done, end_pc);
+                if let Some(s) = saved {
+                    self.cur().sub.emit(Op::ClearReg { reg: s }, line);
+                    self.cur().free_to(s);
+                }
+                return Ok(());
+            }
+        }
+        self.compile_list_short_circuit_inner(op, lhs, rhs, line)
+    }
+
+    fn compile_list_short_circuit_inner(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, line: u32) -> Result<(), String> {
         if op == BinOp::And && is_const_false_cond(lhs) && expr_has_top_my_decl(rhs) {
             return Err(self.err_at("This use of my() in false conditional is no longer allowed", line));
         }
@@ -11636,10 +11727,14 @@ impl<'a> Compiler<'a> {
                             let cur_pkg = self.cur().package;
                             let state_sym = self.interner.intern("state");
                             let cur_slot = self.active_hint_slot;
-                            let (is_pkg, cls_name) = match raw_cls.strip_prefix("\x00pkg:") {
-                                Some(n) => (true, n),
-                                None => (false, raw_cls.as_str()),
-                            };
+                            let (is_pkg, is_autoq, cls_name) =
+                                if let Some(n) = raw_cls.strip_prefix("\x00pkg:") {
+                                    (true, false, n)
+                                } else if let Some(n) = raw_cls.strip_prefix("\x00autoq:") {
+                                    (false, true, n)
+                                } else {
+                                    (false, false, raw_cls.as_str())
+                                };
                             let msg = format!(
                                 "syntax error at {} line {}, near \"state {}\"\n",
                                 self.current_file, line, cls_name
@@ -11648,8 +11743,16 @@ impl<'a> Compiler<'a> {
                                 cur_slot,
                                 "!feature_state".to_owned(),
                                 None,
-                                msg,
+                                msg.clone(),
                             ));
+                            if is_autoq {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "feature_state".to_owned(),
+                                    Some((cur_pkg, state_sym)),
+                                    msg,
+                                ));
+                            }
                             let sidx = self.cur().sub.add_const_str(cls_name.to_owned());
                             let state_predeclared = self
                                 .named_subs
@@ -11843,6 +11946,22 @@ impl<'a> Compiler<'a> {
                 }
             }
             ExprKind::ArrayRef(items) => {
+                if items.len() >= 2
+                    && (self.cur().saw_use_feature_fc || self.cur().saw_use_feature_state)
+                {
+                    let saw_fc = self.cur().saw_use_feature_fc;
+                    let saw_state = self.cur().saw_use_feature_state;
+                    if items[..items.len() - 1]
+                        .iter()
+                        .any(|e| Self::is_pragma_list_sub_trigger(saw_fc, saw_state, e))
+                    {
+                        self.cur().sub.emit(Op::ClearList, line);
+                        if self.try_compile_list_expr_pragma_sub_items(items, line)? {
+                            self.cur().sub.emit(Op::NewArrayRefFromList { dst }, line);
+                            return Ok(());
+                        }
+                    }
+                }
                 if items.len() == 1
                     && !matches!(
                         items[0].kind,
@@ -12194,6 +12313,22 @@ impl<'a> Compiler<'a> {
 
     #[inline(never)]
     fn compile_expr_hashref(&mut self, items: &[Expr], dst: Reg, line: u32) -> Result<(), String> {
+        if items.len() >= 2
+            && (self.cur().saw_use_feature_fc || self.cur().saw_use_feature_state)
+        {
+            let saw_fc = self.cur().saw_use_feature_fc;
+            let saw_state = self.cur().saw_use_feature_state;
+            if items[..items.len() - 1]
+                .iter()
+                .any(|e| Self::is_pragma_list_sub_trigger(saw_fc, saw_state, e))
+            {
+                self.cur().sub.emit(Op::ClearList, line);
+                if self.try_compile_list_expr_pragma_sub_items(items, line)? {
+                    self.cur().sub.emit(Op::NewHashRefFromList { dst }, line);
+                    return Ok(());
+                }
+            }
+        }
         if items.len() == 2 {
             if let ExprKind::Str(k) = &items[0].kind {
                 if k.len() <= 6 {
@@ -17360,8 +17495,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn is_pragma_list_sub_trigger(saw_fc: bool, saw_state: bool, expr: &Expr) -> bool {
-        let is_fc = saw_fc
-            && matches!(
+        if saw_fc {
+            let is_fc = matches!(
                 &expr.kind,
                 ExprKind::Call { callee, args, .. }
                     if args.len() == 1
@@ -17382,24 +17517,40 @@ impl<'a> Compiler<'a> {
                             }
                             _ => false,
                         }
-            );
-        if is_fc {
-            return true;
+            ) || extract_fc_pkg_xterm_outer(expr).is_some();
+            if is_fc {
+                return true;
+            }
         }
-        saw_state
-            && matches!(
-                &expr.kind,
-                ExprKind::Decl { kind: DeclKind::State, target }
-                    if matches!(
-                        target.kind,
-                        ExprKind::Var {
-                            sigil: VarSigil::Scalar | VarSigil::Array | VarSigil::Hash,
-                            ..
-                        }
-                    )
-                        || matches!(&target.kind, ExprKind::HashRef(hi) if hi.len() == 1)
-                        || matches!(&target.kind, ExprKind::Bareword(b) if !b.starts_with("\x00pkg:"))
-            )
+        if !saw_state {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::Decl { kind: DeclKind::State, target } => {
+                matches!(
+                    target.kind,
+                    ExprKind::Var {
+                        sigil: VarSigil::Scalar | VarSigil::Array | VarSigil::Hash,
+                        ..
+                    }
+                ) || matches!(&target.kind, ExprKind::HashRef(hi) if hi.len() == 1)
+                    || matches!(&target.kind, ExprKind::Bareword(b) if !b.starts_with("\x00pkg:"))
+            }
+            ExprKind::Binary { op, lhs, .. } if is_assign_binop(*op) => {
+                matches!(
+                    &lhs.kind,
+                    ExprKind::Decl { kind: DeclKind::State, target }
+                        if matches!(
+                            target.kind,
+                            ExprKind::Var {
+                                sigil: VarSigil::Scalar | VarSigil::Array | VarSigil::Hash,
+                                ..
+                            }
+                        )
+                )
+            }
+            _ => false,
+        }
     }
 
     #[cold]
@@ -17490,52 +17641,44 @@ impl<'a> Compiler<'a> {
         }
         let (first, rest) = items.split_first().unwrap();
         if self.cur().saw_use_feature_fc {
-            if let ExprKind::Call { callee, args, .. } = &first.kind {
-                if args.len() == 1
-                    && matches!(&callee.kind, ExprKind::Bareword(cn) if cn == "\x00unparen_fc_pkg_expr")
-                {
-                    if let DeclPkgXtermOp::Arg(cls, first_arg) =
-                        extract_decl_pkg_xterm_op(&args[0])
-                    {
-                        let fc_sym = self.interner.intern("fc");
-                        let cur_slot = self.active_hint_slot;
-                        let sid = self.cur().sub.id;
-                        let mut method_args = Vec::with_capacity(1 + rest.len());
-                        method_args.push(first_arg);
-                        method_args.extend_from_slice(rest);
-                        let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                        self.pragma_bare_feat_pcs.push((
-                            sid,
-                            j_has_feat as u32,
-                            cur_slot,
-                            SymId(u32::MAX),
-                            fc_sym,
-                        ));
-                        // Indirect path (`!has_fc`, both with and without `BEGIN *fc`):
-                        // `Obj->fc(+rhs/-rhs/*main::rhs/%rhs, rest...)`
-                        let meth_expr = Expr {
-                            kind: ExprKind::MethodCall {
-                                invocant: Box::new(Expr {
-                                    kind: ExprKind::Str(cls.to_owned()),
-                                    line,
-                                }),
-                                method: MethodName::Static("fc".to_owned()),
-                                args: method_args,
-                                super_call: false,
-                            },
+            if let Some((cls, first_arg)) = extract_fc_pkg_xterm_outer(first) {
+                let cls_owned = cls.to_owned();
+                let fc_sym = self.interner.intern("fc");
+                let cur_slot = self.active_hint_slot;
+                let sid = self.cur().sub.id;
+                let mut method_args = Vec::with_capacity(1 + rest.len());
+                method_args.push(first_arg);
+                method_args.extend_from_slice(rest);
+                let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_bare_feat_pcs.push((
+                    sid,
+                    j_has_feat as u32,
+                    cur_slot,
+                    SymId(u32::MAX),
+                    fc_sym,
+                ));
+                let meth_expr = Expr {
+                    kind: ExprKind::MethodCall {
+                        invocant: Box::new(Expr {
+                            kind: ExprKind::Str(cls_owned),
                             line,
-                        };
-                        self.compile_expr(&meth_expr, ctx, dst)?;
-                        let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                        // Active path (`has_fc`): `(fc(Obj <op> rhs), rest...)`
-                        let active_pc = self.cur().sub.ops.len() as u32;
-                        self.cur().sub.patch_jump(j_has_feat, active_pc);
-                        self.compile_raw_list_items(items, ctx, dst, line)?;
-                        let end_pc = self.cur().sub.ops.len() as u32;
-                        self.cur().sub.patch_jump(j_done, end_pc);
-                        return Ok(true);
-                    }
-                }
+                        }),
+                        method: MethodName::Static("fc".to_owned()),
+                        args: method_args,
+                        super_call: false,
+                    },
+                    line,
+                };
+                self.compile_expr(&meth_expr, ctx, dst)?;
+                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let active_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_has_feat, active_pc);
+                self.compile_raw_list_items(items, ctx, dst, line)?;
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_done, end_pc);
+                return Ok(true);
+            }
+            if let ExprKind::Call { callee, args, .. } = &first.kind {
                 if args.len() == 1
                     && matches!(
                         &callee.kind,
@@ -17588,49 +17731,75 @@ impl<'a> Compiler<'a> {
             }
         }
         if self.cur().saw_use_feature_state {
-            if let ExprKind::Decl { kind: DeclKind::State, target } = &first.kind {
-                let first_sub_arg: Option<Expr> = match &target.kind {
+            let first_sub_arg: Option<Expr> = match &first.kind {
+                ExprKind::Decl { kind: DeclKind::State, target } => match &target.kind {
                     ExprKind::Var {
                         sigil: VarSigil::Scalar | VarSigil::Array | VarSigil::Hash,
                         ..
                     } => Some((**target).clone()),
                     ExprKind::HashRef(hi) if hi.len() == 1 => Some((**target).clone()),
                     ExprKind::Bareword(b) if !b.starts_with("\x00pkg:") => {
-                        Some(Expr { kind: ExprKind::Str(b.clone()), line: target.line })
+                        let s = b.strip_prefix("\x00autoq:").unwrap_or(b.as_str());
+                        Some(Expr { kind: ExprKind::Str(s.to_owned()), line: target.line })
                     }
                     _ => None,
-                };
-                if let Some(arg0) = first_sub_arg {
-                    let cur_pkg = self.cur().package;
-                    let state_sym = self.interner.intern("state");
-                    let cur_slot = self.active_hint_slot;
-                    let sid = self.cur().sub.id;
-                    let mut all_args = Vec::with_capacity(1 + rest.len());
-                    all_args.push(arg0);
-                    all_args.extend_from_slice(rest);
-                    // `pragma_nostate_sub_jump_pcs`: State B (`!has_state && sub_defined`)
-                    // falls through (Nop); States A & C jump to `normal_pc`.
-                    let j_normal = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                    self.pragma_nostate_sub_jump_pcs.push((
-                        sid,
-                        j_normal as u32,
-                        cur_slot,
-                        cur_pkg,
-                    ));
-                    let prev_strict = self.deferred_strict_errors.len();
-                    self.compile_list_args(&all_args, line)?;
-                    self.drain_nostate_strict_vars(prev_strict);
-                    self.emit_call_named_or_closure_lexsub(
-                        cur_pkg, state_sym, false, ctx, dst, line,
-                    );
-                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                    let normal_pc = self.cur().sub.ops.len() as u32;
-                    self.cur().sub.patch_jump(j_normal, normal_pc);
-                    self.compile_raw_list_items(items, ctx, dst, line)?;
-                    let end_pc = self.cur().sub.ops.len() as u32;
-                    self.cur().sub.patch_jump(j_done, end_pc);
-                    return Ok(true);
+                },
+                ExprKind::Binary { op, lhs, rhs } if is_assign_binop(*op) => {
+                    if let ExprKind::Decl { kind: DeclKind::State, target } = &lhs.kind {
+                        if matches!(
+                            target.kind,
+                            ExprKind::Var {
+                                sigil: VarSigil::Scalar | VarSigil::Array | VarSigil::Hash,
+                                ..
+                            }
+                        ) {
+                            Some(Expr {
+                                kind: ExprKind::Binary {
+                                    op: *op,
+                                    lhs: target.clone(),
+                                    rhs: rhs.clone(),
+                                },
+                                line: first.line,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
+                _ => None,
+            };
+            if let Some(arg0) = first_sub_arg {
+                let cur_pkg = self.cur().package;
+                let state_sym = self.interner.intern("state");
+                let cur_slot = self.active_hint_slot;
+                let sid = self.cur().sub.id;
+                let mut all_args = Vec::with_capacity(1 + rest.len());
+                all_args.push(arg0);
+                all_args.extend_from_slice(rest);
+                // `pragma_nostate_sub_jump_pcs`: State B (`!has_state && sub_defined`)
+                // falls through (Nop); States A & C jump to `normal_pc`.
+                let j_normal = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_nostate_sub_jump_pcs.push((
+                    sid,
+                    j_normal as u32,
+                    cur_slot,
+                    cur_pkg,
+                ));
+                let prev_strict = self.deferred_strict_errors.len();
+                self.compile_list_args(&all_args, line)?;
+                self.drain_nostate_strict_vars(prev_strict);
+                self.emit_call_named_or_closure_lexsub(
+                    cur_pkg, state_sym, false, ctx, dst, line,
+                );
+                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let normal_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_normal, normal_pc);
+                self.compile_raw_list_items(items, ctx, dst, line)?;
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_done, end_pc);
+                return Ok(true);
             }
         }
         Ok(false)
@@ -17986,19 +18155,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn compile_binary(
-        &mut self,
-        op: BinOp,
-        lhs: &Expr,
-        rhs: &Expr,
-        ctx: Context,
-        dst: Reg,
-        line: u32,
-    ) -> Result<(), String> {
-        // Low-precedence XTERM syntax-error ops (`&`, `&. `, `<`, `<=`, `//`, `<<`, etc.)
-        // after declared-package `fc Obj` parse as `Binary(Call("\x00unparen_fc_pkg"), op, rhs)`
-        // because named-unary `fc` binds tighter than `&`/`<`/`//`; when `feature 'fc'` is
-        // inactive, Perl 5.34 rejects them at compile time in XTERM mode.
+    fn check_fc_pkg_binary_xterm_err(&mut self, op: BinOp, lhs: &Expr, line: u32) {
         if is_decl_pkg_xterm_syntax_err_op(op)
             && self.cur().saw_use_feature_fc
             && matches!(
@@ -18014,6 +18171,77 @@ impl<'a> Compiler<'a> {
                 format!("syntax error at {} line {}, near \"fc\"\n", self.current_file, line),
             ));
         }
+    }
+
+    fn compile_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        ctx: Context,
+        dst: Reg,
+        line: u32,
+    ) -> Result<(), String> {
+        self.check_fc_pkg_binary_xterm_err(op, lhs, line);
+        if self.cur().saw_use_feature_fc
+            && !matches!(op, BinOp::Comma)
+            && !is_assign_binop(op)
+        {
+            let synthetic = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs.clone()),
+                    rhs: Box::new(rhs.clone()),
+                },
+                line,
+            };
+            if let Some((cls, arg_expr)) = extract_fc_pkg_xterm_outer(&synthetic) {
+                let cls_owned = cls.to_owned();
+                let fc_sym = self.interner.intern("fc");
+                let cur_slot = self.active_hint_slot;
+                let sid = self.cur().sub.id;
+                let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_bare_feat_pcs.push((
+                    sid,
+                    j_has_feat as u32,
+                    cur_slot,
+                    SymId(u32::MAX),
+                    fc_sym,
+                ));
+                let meth_expr = Expr {
+                    kind: ExprKind::MethodCall {
+                        invocant: Box::new(Expr {
+                            kind: ExprKind::Str(cls_owned),
+                            line,
+                        }),
+                        method: MethodName::Static("fc".to_owned()),
+                        args: vec![arg_expr],
+                        super_call: false,
+                    },
+                    line,
+                };
+                self.compile_expr(&meth_expr, ctx, dst)?;
+                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let active_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_has_feat, active_pc);
+                self.compile_binary_inner(op, lhs, rhs, ctx, dst, line)?;
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_done, end_pc);
+                return Ok(());
+            }
+        }
+        self.compile_binary_inner(op, lhs, rhs, ctx, dst, line)
+    }
+
+    fn compile_binary_inner(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        ctx: Context,
+        dst: Reg,
+        line: u32,
+    ) -> Result<(), String> {
         match op {
             BinOp::Assign => return self.compile_assign(lhs, rhs, ctx, dst, line),
             BinOp::Comma => {
@@ -26656,6 +26884,83 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), String> {
         let lv_call = std::mem::take(&mut self.next_call_is_lvalue);
         if let ExprKind::Bareword(raw_name) = &callee.kind {
+            if raw_name == "\x00indirect_state_pkg_typed_hash" {
+                let state_sym = self.interner.intern("state");
+                let cur_pkg = self.cur().package;
+                let sid = self.cur().sub.id;
+                let compile_indirect = |this: &mut Self| -> Result<(), String> {
+                    let inv_r = this.cur().alloc_reg();
+                    if let Some(fh) = filehandle {
+                        this.compile_expr(fh, Context::Scalar, inv_r)?;
+                    } else {
+                        this.cur().sub.emit(Op::LoadUndef { dst: inv_r }, line);
+                    }
+                    this.compile_list_args(args, line)?;
+                    this.cur().sub.emit(
+                        Op::CallMethod {
+                            dst,
+                            invocant: inv_r,
+                            method: state_sym,
+                            super_call: false,
+                            ctx,
+                        },
+                        line,
+                    );
+                    this.cur().free_to(inv_r);
+                    Ok(())
+                };
+                if !self.cur().saw_use_feature_state {
+                    return compile_indirect(self);
+                }
+                // `pragma_nostate_call_pcs` patches Jump -> Nop when `!has_state` (indirect call),
+                // and keeps Jump when `has_state` (valid typed `state Obj %foo`).
+                let j_active = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_nostate_call_pcs
+                    .push((sid, j_active as u32, cur_pkg, ctx));
+                compile_indirect(self)?;
+                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let active_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_active, active_pc);
+                if let Some((first, rest)) = args.split_first() {
+                    fn wrap_leftmost_hash_as_state(e: &Expr) -> Expr {
+                        match &e.kind {
+                            ExprKind::Var { sigil: VarSigil::Hash, .. } => Expr {
+                                kind: ExprKind::Decl {
+                                    kind: DeclKind::State,
+                                    target: Box::new(e.clone()),
+                                },
+                                line: e.line,
+                            },
+                            ExprKind::Binary { op, lhs, rhs } => Expr {
+                                kind: ExprKind::Binary {
+                                    op: *op,
+                                    lhs: Box::new(wrap_leftmost_hash_as_state(lhs)),
+                                    rhs: rhs.clone(),
+                                },
+                                line: e.line,
+                            },
+                            _ => e.clone(),
+                        }
+                    }
+                    let active_first = wrap_leftmost_hash_as_state(first);
+                    let prev_fc = self.deferred_feature_checks.len();
+                    let active_res = if rest.is_empty() {
+                        self.compile_expr(&active_first, ctx, dst)
+                    } else {
+                        let mut active_items = Vec::with_capacity(args.len());
+                        active_items.push(active_first);
+                        active_items.extend_from_slice(rest);
+                        self.compile_raw_list_items(&active_items, ctx, dst, line)
+                    };
+                    self.deferred_feature_checks.truncate(prev_fc);
+                    active_res?;
+                } else {
+                    self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                }
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_done, end_pc);
+                return Ok(());
+            }
             if raw_name == "\x00indirect_state_args" || raw_name == "\x00indirect_state_pkg_args" {
                 let state_sym = self.interner.intern("state");
                 let cur_pkg = self.cur().package;
@@ -27966,7 +28271,19 @@ impl<'a> Compiler<'a> {
                         ));
                         // Indirect path (State C, or States B & C for declared package):
                         // `($inv->method()) <op> rhs` or `Obj->method(+rhs/-rhs/*main::rhs/%rhs)`
-                        if ctx == Context::List && matches!(rewritten.kind, ExprKind::Binary { .. }) {
+                        if ctx == Context::List
+                            && (matches!(
+                                rewritten.kind,
+                                ExprKind::Binary { .. }
+                                    | ExprKind::Subst { .. }
+                                    | ExprKind::Translit { .. }
+                            ) || matches!(
+                                &rewritten.kind,
+                                ExprKind::Ternary { then_expr, else_expr, .. }
+                                    if !expr_is_list_capable(then_expr)
+                                        && !expr_is_list_capable(else_expr)
+                            ))
+                        {
                             self.compile_expr(&rewritten, Context::Scalar, dst)?;
                             self.cur().sub.emit(Op::ClearList, line);
                             self.cur().sub.emit(Op::PushList { src: dst }, line);
@@ -28135,7 +28452,11 @@ impl<'a> Compiler<'a> {
                             },
                             line,
                         }),
-                        ExprKind::Binary { .. } => {
+                        ExprKind::Binary { .. }
+                        | ExprKind::Match { target: Some(_), .. }
+                        | ExprKind::Subst { target: Some(_), .. }
+                        | ExprKind::Translit { target: Some(_), .. }
+                        | ExprKind::Ternary { .. } => {
                             rewrite_indirect_left_leaf(&args[0], "say", is_unparen_pkg_feat)
                         }
                         _ => None,
@@ -28278,6 +28599,15 @@ impl<'a> Compiler<'a> {
                 let fourth_is_cell = matches!(bid, BuiltinId::Semctl);
 
                 if is_scalar_op && args.len() > 1 {
+                    if (self.cur().saw_use_feature_fc || self.cur().saw_use_feature_state)
+                        && self.try_compile_pragma_list_sub_items(args, Context::Scalar, dst, line)?
+                    {
+                        if ctx == Context::List {
+                            self.cur().sub.emit(Op::ClearList, line);
+                            self.cur().sub.emit(Op::PushList { src: dst }, line);
+                        }
+                        return Ok(());
+                    }
                     for a in &args[..args.len() - 1] {
                         self.compile_expr(a, Context::Void, dst)?;
                     }
@@ -34506,6 +34836,32 @@ enum DeclPkgXtermOp<'a> {
     None,
 }
 
+fn is_assign_binop(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Assign
+            | BinOp::AddAssign
+            | BinOp::SubAssign
+            | BinOp::MulAssign
+            | BinOp::DivAssign
+            | BinOp::ModAssign
+            | BinOp::PowAssign
+            | BinOp::ConcatAssign
+            | BinOp::RepeatAssign
+            | BinOp::BitAndAssign
+            | BinOp::BitOrAssign
+            | BinOp::BitXorAssign
+            | BinOp::StrBitAndAssign
+            | BinOp::StrBitOrAssign
+            | BinOp::StrBitXorAssign
+            | BinOp::ShlAssign
+            | BinOp::ShrAssign
+            | BinOp::OrAssign
+            | BinOp::AndAssign
+            | BinOp::DefOrAssign
+    )
+}
+
 fn is_decl_pkg_xterm_syntax_err_op(op: BinOp) -> bool {
     matches!(
         op,
@@ -34517,6 +34873,7 @@ fn is_decl_pkg_xterm_syntax_err_op(op: BinOp) -> bool {
             | BinOp::Shl
             | BinOp::NumLt
             | BinOp::NumLe
+            | BinOp::NumCmp
             | BinOp::DefOr
     )
 }
@@ -34545,7 +34902,13 @@ fn build_decl_pkg_xterm_arg(op: BinOp, rhs: &Expr, line: u32) -> Expr {
                 },
                 line: rhs.line,
             },
-            _ => rhs.clone(),
+            _ => Expr {
+                kind: ExprKind::Deref {
+                    sigil: VarSigil::Glob,
+                    operand: Box::new(rhs.clone()),
+                },
+                line: rhs.line,
+            },
         },
         BinOp::Mod => match &rhs.kind {
             ExprKind::Int(n) => Expr {
@@ -34562,41 +34925,173 @@ fn build_decl_pkg_xterm_arg(op: BinOp, rhs: &Expr, line: u32) -> Expr {
                 },
                 line: rhs.line,
             },
-            _ => rhs.clone(),
+            _ => Expr {
+                kind: ExprKind::Deref {
+                    sigil: VarSigil::Hash,
+                    operand: Box::new(rhs.clone()),
+                },
+                line: rhs.line,
+            },
         },
         _ => rhs.clone(),
     }
 }
 
 fn extract_decl_pkg_xterm_op(e: &Expr) -> DeclPkgXtermOp<'_> {
-    if let ExprKind::Binary { op, lhs, rhs } = &e.kind {
-        if let ExprKind::Bareword(b) = &lhs.kind {
-            if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod) {
-                return DeclPkgXtermOp::Arg(b.as_str(), build_decl_pkg_xterm_arg(*op, rhs, e.line));
-            }
-            if is_decl_pkg_xterm_syntax_err_op(*op) {
-                return DeclPkgXtermOp::SyntaxErr;
-            }
-            return DeclPkgXtermOp::None;
-        }
-        // Check immediate binary parent of the leftmost bareword for XTERM syntax errors
-        let mut cur = lhs.as_ref();
-        while let ExprKind::Binary { op: inner_op, lhs: inner_lhs, .. } = &cur.kind {
-            if matches!(inner_lhs.kind, ExprKind::Bareword(_)) {
-                if is_decl_pkg_xterm_syntax_err_op(*inner_op) {
+    match &e.kind {
+        ExprKind::Binary { op, lhs, rhs } if !is_assign_binop(*op) && *op != BinOp::Comma => {
+            if let ExprKind::Bareword(b) = &lhs.kind {
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod) {
+                    return DeclPkgXtermOp::Arg(
+                        b.as_str(),
+                        build_decl_pkg_xterm_arg(*op, rhs, e.line),
+                    );
+                }
+                if is_decl_pkg_xterm_syntax_err_op(*op) {
                     return DeclPkgXtermOp::SyntaxErr;
                 }
-                break;
+                return DeclPkgXtermOp::None;
             }
-            cur = inner_lhs.as_ref();
+            match extract_decl_pkg_xterm_op(lhs) {
+                DeclPkgXtermOp::Arg(b, inner_arg) => DeclPkgXtermOp::Arg(
+                    b,
+                    Expr {
+                        kind: ExprKind::Binary {
+                            op: *op,
+                            lhs: Box::new(inner_arg),
+                            rhs: rhs.clone(),
+                        },
+                        line: e.line,
+                    },
+                ),
+                other => other,
+            }
         }
+        ExprKind::Match { target: Some(t), regex, negated } => match extract_decl_pkg_xterm_op(t) {
+            DeclPkgXtermOp::Arg(b, inner_arg) => DeclPkgXtermOp::Arg(
+                b,
+                Expr {
+                    kind: ExprKind::Match {
+                        target: Some(Box::new(inner_arg)),
+                        regex: regex.clone(),
+                        negated: *negated,
+                    },
+                    line: e.line,
+                },
+            ),
+            other => other,
+        },
+        ExprKind::Subst { target: Some(t), subst, negated } => match extract_decl_pkg_xterm_op(t) {
+            DeclPkgXtermOp::Arg(b, inner_arg) => DeclPkgXtermOp::Arg(
+                b,
+                Expr {
+                    kind: ExprKind::Subst {
+                        target: Some(Box::new(inner_arg)),
+                        subst: subst.clone(),
+                        negated: *negated,
+                    },
+                    line: e.line,
+                },
+            ),
+            other => other,
+        },
+        ExprKind::Translit { target: Some(t), translit, negated } => {
+            match extract_decl_pkg_xterm_op(t) {
+                DeclPkgXtermOp::Arg(b, inner_arg) => DeclPkgXtermOp::Arg(
+                    b,
+                    Expr {
+                        kind: ExprKind::Translit {
+                            target: Some(Box::new(inner_arg)),
+                            translit: translit.clone(),
+                            negated: *negated,
+                        },
+                        line: e.line,
+                    },
+                ),
+                other => other,
+            }
+        }
+        ExprKind::Ternary { cond, then_expr, else_expr } => match extract_decl_pkg_xterm_op(cond) {
+            DeclPkgXtermOp::Arg(b, inner_arg) => DeclPkgXtermOp::Arg(
+                b,
+                Expr {
+                    kind: ExprKind::Ternary {
+                        cond: Box::new(inner_arg),
+                        then_expr: then_expr.clone(),
+                        else_expr: else_expr.clone(),
+                    },
+                    line: e.line,
+                },
+            ),
+            other => other,
+        },
+        _ => DeclPkgXtermOp::None,
     }
-    DeclPkgXtermOp::None
+}
+
+/// Extracts declared-package XTERM `fc Obj <+|-|*|%> ...` even when wrapped inside lower-precedence
+/// binary/match/ternary expressions (`fc Obj + 1 == 2`, `fc Obj + 1 && 9`, `fc Obj + 1 || 9`).
+fn extract_fc_pkg_xterm_outer(e: &Expr) -> Option<(&str, Expr)> {
+    match &e.kind {
+        ExprKind::Call { callee, args, .. }
+            if args.len() == 1
+                && matches!(&callee.kind, ExprKind::Bareword(cn) if cn == "\x00unparen_fc_pkg_expr") =>
+        {
+            match extract_decl_pkg_xterm_op(&args[0]) {
+                DeclPkgXtermOp::Arg(cls, arg) => Some((cls, arg)),
+                _ => None,
+            }
+        }
+        ExprKind::Binary { op, lhs, rhs } if !is_assign_binop(*op) && *op != BinOp::Comma => {
+            let (cls, inner) = extract_fc_pkg_xterm_outer(lhs)?;
+            Some((
+                cls,
+                Expr {
+                    kind: ExprKind::Binary {
+                        op: *op,
+                        lhs: Box::new(inner),
+                        rhs: rhs.clone(),
+                    },
+                    line: e.line,
+                },
+            ))
+        }
+        ExprKind::Match { target: Some(t), regex, negated } => {
+            let (cls, inner) = extract_fc_pkg_xterm_outer(t)?;
+            Some((
+                cls,
+                Expr {
+                    kind: ExprKind::Match {
+                        target: Some(Box::new(inner)),
+                        regex: regex.clone(),
+                        negated: *negated,
+                    },
+                    line: e.line,
+                },
+            ))
+        }
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            let (cls, inner) = extract_fc_pkg_xterm_outer(cond)?;
+            Some((
+                cls,
+                Expr {
+                    kind: ExprKind::Ternary {
+                        cond: Box::new(inner),
+                        then_expr: then_expr.clone(),
+                        else_expr: else_expr.clone(),
+                    },
+                    line: e.line,
+                },
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// Rewrites `fc $o <op> rhs` / `say $o <op> rhs` (and declared-package `fc Obj + 1`,
-/// `say Obj + 1`, `fc Obj * 3`, `say Obj % 2`, `fc Obj . "X"`, `say Obj . "X"`) for the
-/// indirect-object fallback when `feature 'fc'`/`'say'` is inactive.
+/// `say Obj + 1`, `fc Obj * 3`, `say Obj % 2`, `fc Obj . "X"`, `say Obj . "X"`,
+/// `say Obj =~ /a/`, `say Obj ? 1 : 2`) for the indirect-object fallback when
+/// `feature 'fc'`/`'say'` is inactive.
 fn rewrite_indirect_left_leaf(e: &Expr, method_name: &str, is_decl_pkg: bool) -> Option<Expr> {
     if is_decl_pkg {
         match extract_decl_pkg_xterm_op(e) {
@@ -34641,31 +35136,7 @@ fn rewrite_indirect_left_leaf(e: &Expr, method_name: &str, is_decl_pkg: bool) ->
                 },
                 line: node.line,
             }),
-            ExprKind::Binary { op, lhs, rhs }
-                if !matches!(
-                    op,
-                    BinOp::Assign
-                        | BinOp::AddAssign
-                        | BinOp::SubAssign
-                        | BinOp::MulAssign
-                        | BinOp::DivAssign
-                        | BinOp::ModAssign
-                        | BinOp::PowAssign
-                        | BinOp::ConcatAssign
-                        | BinOp::RepeatAssign
-                        | BinOp::BitAndAssign
-                        | BinOp::BitOrAssign
-                        | BinOp::BitXorAssign
-                        | BinOp::StrBitAndAssign
-                        | BinOp::StrBitOrAssign
-                        | BinOp::StrBitXorAssign
-                        | BinOp::ShlAssign
-                        | BinOp::ShrAssign
-                        | BinOp::OrAssign
-                        | BinOp::AndAssign
-                        | BinOp::DefOrAssign
-                ) =>
-            {
+            ExprKind::Binary { op, lhs, rhs } if !is_assign_binop(*op) => {
                 let new_lhs = rewrite_leaf(lhs, method_name)?;
                 Some(Expr {
                     kind: ExprKind::Binary {
@@ -34676,10 +35147,61 @@ fn rewrite_indirect_left_leaf(e: &Expr, method_name: &str, is_decl_pkg: bool) ->
                     line: node.line,
                 })
             }
+            ExprKind::Match { target: Some(t), regex, negated } => {
+                let new_t = rewrite_leaf(t, method_name)?;
+                Some(Expr {
+                    kind: ExprKind::Match {
+                        target: Some(Box::new(new_t)),
+                        regex: regex.clone(),
+                        negated: *negated,
+                    },
+                    line: node.line,
+                })
+            }
+            ExprKind::Subst { target: Some(t), subst, negated } => {
+                let new_t = rewrite_leaf(t, method_name)?;
+                Some(Expr {
+                    kind: ExprKind::Subst {
+                        target: Some(Box::new(new_t)),
+                        subst: subst.clone(),
+                        negated: *negated,
+                    },
+                    line: node.line,
+                })
+            }
+            ExprKind::Translit { target: Some(t), translit, negated } => {
+                let new_t = rewrite_leaf(t, method_name)?;
+                Some(Expr {
+                    kind: ExprKind::Translit {
+                        target: Some(Box::new(new_t)),
+                        translit: translit.clone(),
+                        negated: *negated,
+                    },
+                    line: node.line,
+                })
+            }
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                let new_c = rewrite_leaf(cond, method_name)?;
+                Some(Expr {
+                    kind: ExprKind::Ternary {
+                        cond: Box::new(new_c),
+                        then_expr: then_expr.clone(),
+                        else_expr: else_expr.clone(),
+                    },
+                    line: node.line,
+                })
+            }
             _ => None,
         }
     }
-    if matches!(e.kind, ExprKind::Binary { .. }) {
+    if matches!(
+        e.kind,
+        ExprKind::Binary { .. }
+            | ExprKind::Match { target: Some(_), .. }
+            | ExprKind::Subst { target: Some(_), .. }
+            | ExprKind::Translit { target: Some(_), .. }
+            | ExprKind::Ternary { .. }
+    ) {
         rewrite_leaf(e, method_name)
     } else {
         None

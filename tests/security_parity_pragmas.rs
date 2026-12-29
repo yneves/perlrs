@@ -1544,3 +1544,169 @@ print "G9_V14_R4_OK\n";
     assert_eq!(r.exit_code, 0, "g9 stderr={}", r.stderr);
     assert_eq!(r.stdout.trim(), "G9_V14_R4_OK");
 }
+
+#[test]
+fn final_closure_v14_r5_g10_g11_g12_compound_xterm_deref_containers_typed_hash_eucn_parity() {
+    // G10 (P1): compound left-associative XTERM exprs, dynamic *$v/%$v derefs,
+    // =~ / !~ / ?:, list-context fc Obj // 1 & <=>, and container/call-arg list arity
+    let g10_over = r#"
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+package Obj;
+sub say { "OS:" . join(",", @_[1..$#_]) }
+sub fc  { "OF:" . join(",", @_[1..$#_]) }
+package main;
+use feature "say", "fc";
+sub g { join("|", @_) }
+my $v = 4;
+my @r = (
+    (say Obj + 1 + 2),
+    (say Obj - 1 + 2),
+    (say Obj * 3 + 1),
+    (say Obj + 1 . "X"),
+    (say Obj + 1 + 2, "z"),
+    (fc Obj + 1 + 2),
+    (fc Obj - 1 + 2),
+    (fc Obj * 3 + 1),
+    (fc Obj + 1 . "X"),
+    (fc Obj + 1 == 2),
+    (fc Obj + 1 && 9),
+    (fc Obj + 1 || 9, "z"),
+    (say Obj * $v),
+    (say Obj % $v),
+    (fc Obj * $v),
+    (fc Obj % $v),
+    (say Obj =~ /O/),
+    (say Obj !~ /O/),
+    (say Obj ? 1 : 2),
+    (fc Obj =~ /O/),
+    (fc Obj !~ /O/),
+    join(",", @{[fc Obj + 1, "z"]}),
+    join(",", sort keys %{{fc Obj + 1, "z"}}),
+    g(fc Obj + 1, "z"),
+    scalar(fc Obj + 1, "z"),
+    g((fc Obj + 1), "z"),
+);
+print join("|", map { defined($_) ? $_ : "" } @r), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g10_over), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g10_over stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "OS:3|OS:1|OS:1|OS:1X|OS:3,z|OF:3|OF:1|OF:1|OF:1X|OF:|OF:9|OF:1,z|OS:*main::4|OS:|OF:*main::4|OF:|1||1|1||OF:1,z|OF:1,z|OF:1,z|OF:1,z|OF:1|z"
+    );
+
+    // G10 active `use feature "say"` compound XTERM writes to closed fh Obj (not STDOUT)
+    let g10_active_say = r#"
+package Obj;
+package main;
+use feature "say";
+my @r = (say Obj + 1 + 2, "z");
+print "R=", join("|", map { defined($_) ? $_ : "" } @r), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g10_active_say), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g10_active_say stderr={}", r.stderr);
+    assert_eq!(r.stdout, "R=\n");
+
+    // G10 & G11 compile-time errors: <=>, list-context (fc Obj // 1, "z"), and state Obj => 1
+    for code in [
+        r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } package Obj; sub say { 1 } package main; use feature "say"; my $r = (say Obj <=> 2);"#,
+        r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } package Obj; sub fc { 1 } package main; use feature "fc"; my $r = (fc Obj <=> 2);"#,
+        r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } package Obj; sub state { 1 } package main; use feature "state"; my $r = (state Obj <=> 2);"#,
+        r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } package Obj; sub fc { 1 } package main; use feature "fc"; my @r = (fc Obj // 1, "z");"#,
+        r#"package Obj; package main; use feature "state"; my @r = (state Obj => 1);"#,
+        r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } package Obj; sub state { 1 } package main; use feature "state"; my @r = (state Obj => 1);"#,
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(code), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected compile error for: {code}");
+    }
+
+    // G11 (P1): active typed `state Obj % foo`, indirect `state Obj * $v` / `% $v` / `* 3 + 1`,
+    // `BEGIN *state` fatcomma `state Obj => 1`, assignment list arity, and container/call-arg rewrites
+    let g11_active_typed = r#"
+package Obj;
+package main;
+use feature "state";
+state Obj % foo;
+state Obj % bar = (a => 1);
+my @r = (state Obj % baz, "z");
+print "OK:", $bar{a}, ":", join("|", @r), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g11_active_typed), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g11_active_typed stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "OK:1:z");
+
+    let g11_nosub = r#"
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+package Obj;
+sub state { "OT:" . join(",", @_[1..$#_]) }
+package main;
+use feature "state";
+my $v = 4;
+state Obj % foo;
+state Obj % bar = (a => 1);
+print join("|",
+    $bar{a},
+    (state Obj % baz, "z"),
+    (state Obj * $v),
+    (state Obj % $v),
+    (state Obj * 3 + 1),
+    (state Obj * 3 + 1, "z"),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g11_nosub), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g11_nosub stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "1|OT:z|OT:*main::4|OT:|OT:1|OT:1,z");
+
+    let g11_sub = r#"
+BEGIN {
+    $INC{"feature.pm"} = 1;
+    *feature::import = sub {};
+    *state = sub { "MT:" . join(",", @_) };
+}
+package Obj;
+sub state { "OT:" . join(",", @_[1..$#_]) }
+package main;
+use feature "state";
+sub g { join("|", @_) }
+my @a = (1, 2);
+my %h = (k => 1);
+my $o = "a";
+print join("|",
+    (state Obj => 1),
+    (state @a = (7, 8), "z"),
+    (9, state @a = (7, 8), "z"),
+    (state %h = (x => 2), "z"),
+    (state $o = "v", "z"),
+    (state $o .= "w", "z"),
+    join(",", @{[state @a, "z"]}),
+    join(",", @{[state %h, "z"]}),
+    g(state @a, "z"),
+    g(state %h, "z"),
+    scalar(state @a, "z"),
+    g((state @a), "z"),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g11_sub), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g11_sub stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "MT:Obj,1|MT:7,8,z|9|MT:7,8,z|MT:x,2,z|MT:v,z|MT:vw,z|MT:7,8,z|MT:x,2,z|MT:7,8,z|MT:x,2,z|MT:7,8,z|MT:7,8|z"
+    );
+
+    // G12 (P1): Encode::Alias `euc.*cn` non-overlapping length check (`eucn` rejected, `euccn`/`euc-cn` accepted)
+    let g12 = r#"
+for my $bad ("eucn", "x-eucn", "foo-eucn") {
+    my $ok = open(my $fh, "<:encoding($bad)", "/dev/null") ? 1 : 0;
+    die "G12_BAD_ACCEPTED:$bad\n" if $ok;
+}
+for my $good ("euccn", "euc-cn", "x-euc-cn", "eucjp", "euckr", "cneuc", "shiftjis") {
+    my $ok = open(my $fh, "<:encoding($good)", "/dev/null") ? 1 : 0;
+    die "G12_GOOD_REJECTED:$good\n" unless $ok;
+    close($fh);
+}
+print "G12_V14_R5_OK\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g12), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g12 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "G12_V14_R5_OK");
+}

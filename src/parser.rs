@@ -4440,13 +4440,15 @@ impl<'a> Parser<'a> {
                         if matches!(
                             self.peek().kind,
                             TokenKind::Comma | TokenKind::FatArrow | TokenKind::RParen
-                        ) {
+                        ) && !items[start_idx..].iter().any(is_paren_pragma_guard)
+                        {
                             continue;
                         }
                         let sub_items: Vec<Expr> = items.drain(start_idx..).collect();
                         let force_list = matches!(self.peek().kind, TokenKind::Ident(ref w) if w == "x")
                             || self.at(&TokenKind::LBracket)
-                            || self.at(&TokenKind::Eq);
+                            || self.at(&TokenKind::Eq)
+                            || sub_items.iter().any(is_paren_pragma_guard);
                         let sub_expr = if sub_items.len() == 1 && !force_list {
                             sub_items.into_iter().next().unwrap()
                         } else {
@@ -6450,7 +6452,8 @@ impl<'a> Parser<'a> {
                         || self.at(&TokenKind::Eq)
                         || (self.at(&TokenKind::RParen)
                             && matches!(self.peek_at(1).kind, TokenKind::Eq)
-                            && matches!(first.kind, ExprKind::Var { sigil: VarSigil::Scalar, .. }));
+                            && matches!(first.kind, ExprKind::Var { sigil: VarSigil::Scalar, .. }))
+                        || is_paren_pragma_guard(&first);
                     if !force_list {
                         return Ok(first);
                     }
@@ -6467,7 +6470,8 @@ impl<'a> Parser<'a> {
                 let items = flatten_comma(inner);
                 let force_list = matches!(self.peek().kind, TokenKind::Ident(ref w) if w == "x")
                     || self.at(&TokenKind::LBracket)
-                    || self.at(&TokenKind::Eq);
+                    || self.at(&TokenKind::Eq)
+                    || (items.len() == 1 && is_paren_pragma_guard(&items[0]));
                 if items.len() == 1 && !force_list {
                     Ok(items.into_iter().next().unwrap())
                 } else {
@@ -7071,7 +7075,9 @@ impl<'a> Parser<'a> {
         {
             if let TokenKind::Ident(bname) = self.bump().kind {
                 let norm = bname.trim_end_matches("::");
-                let tagged = if self.declared_packages.contains(norm) {
+                let tagged = if matches!(self.peek().kind, TokenKind::FatArrow) {
+                    format!("\x00autoq:{bname}")
+                } else if self.declared_packages.contains(norm) {
                     format!("\x00pkg:{norm}")
                 } else {
                     bname
@@ -7119,8 +7125,8 @@ impl<'a> Parser<'a> {
                     _ => unreachable!(),
                 };
                 // Declared-package `state Obj <op> rhs` in Perl 5.34 XTERM mode:
-                // `* rhs` -> typeglob `*main::<rhs>`, `% rhs` -> hash `%<rhs>`,
-                // `/`, `**`, `x`, `&`, `&.`, `<<`, `<`, `<=`, `//` -> compile-time syntax error.
+                // `* rhs` -> typeglob `*main::<rhs>` / `*$v`, `% rhs` -> hash `%<rhs>` / `%$v`,
+                // `/`, `**`, `x`, `&`, `&.`, `<<`, `<`, `<=`, `<=>`, `//` -> compile-time syntax error.
                 if matches!(
                     self.peek().kind,
                     TokenKind::Slash
@@ -7130,6 +7136,7 @@ impl<'a> Parser<'a> {
                         | TokenKind::Shl
                         | TokenKind::Lt
                         | TokenKind::Le
+                        | TokenKind::Spaceship
                         | TokenKind::SlashSlash
                         | TokenKind::Regex(_)
                 ) || matches!(&self.peek().kind, TokenKind::Ident(w) if w == "x")
@@ -7139,29 +7146,61 @@ impl<'a> Parser<'a> {
                         self.current_file, line, cls_name
                     ));
                 }
-                if matches!(self.peek().kind, TokenKind::Star | TokenKind::Percent)
-                    && matches!(self.peek_at(1).kind, TokenKind::Int(_) | TokenKind::Ident(_))
-                {
+                if matches!(self.peek().kind, TokenKind::Star | TokenKind::Percent) {
                     let is_star = matches!(self.bump().kind, TokenKind::Star);
-                    let sym_name = match self.bump().kind {
-                        TokenKind::Int(n) => n.to_string(),
-                        TokenKind::Ident(s) => s,
-                        _ => unreachable!(),
+                    let sigil = if is_star { VarSigil::Glob } else { VarSigil::Hash };
+                    let (term, is_typed_hash_ident) = match self.peek().kind.clone() {
+                        TokenKind::Int(n) => {
+                            self.bump();
+                            (
+                                Expr {
+                                    kind: ExprKind::Var {
+                                        sigil,
+                                        name: n.to_string(),
+                                    },
+                                    line,
+                                },
+                                false,
+                            )
+                        }
+                        TokenKind::Ident(s) => {
+                            self.bump();
+                            (
+                                Expr {
+                                    kind: ExprKind::Var { sigil, name: s },
+                                    line,
+                                },
+                                !is_star,
+                            )
+                        }
+                        _ => {
+                            let inner = self.parse_primary()?;
+                            (
+                                Expr {
+                                    kind: ExprKind::Deref {
+                                        sigil,
+                                        operand: Box::new(inner),
+                                    },
+                                    line,
+                                },
+                                false,
+                            )
+                        }
                     };
-                    let mut extra_args = vec![Expr {
-                        kind: ExprKind::Var {
-                            sigil: if is_star { VarSigil::Glob } else { VarSigil::Hash },
-                            name: sym_name,
-                        },
-                        line,
-                    }];
+                    let first_arg = self.parse_expr_rest(term, 11)?;
+                    let mut extra_args = vec![first_arg];
                     if self.eat(&TokenKind::Comma) && self.starts_list_arg() {
                         extra_args.extend(flatten_comma(self.parse_expr(11)?));
                     }
+                    let marker = if is_typed_hash_ident {
+                        "\x00indirect_state_pkg_typed_hash"
+                    } else {
+                        "\x00indirect_state_pkg_args"
+                    };
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
-                                kind: ExprKind::Bareword("\x00indirect_state_pkg_args".to_owned()),
+                                kind: ExprKind::Bareword(marker.to_owned()),
                                 line,
                             }),
                             args: extra_args,
@@ -8070,6 +8109,10 @@ impl<'a> Parser<'a> {
                                 }
                             }
                             ExprKind::Binary { .. }
+                            | ExprKind::Match { target: Some(_), .. }
+                            | ExprKind::Subst { target: Some(_), .. }
+                            | ExprKind::Translit { target: Some(_), .. }
+                            | ExprKind::Ternary { .. }
                                 if leftmost_bareword(&args[0]).is_some_and(|b| {
                                     self.declared_packages.contains(b.trim_end_matches("::"))
                                 }) =>
@@ -8251,11 +8294,16 @@ impl<'a> Parser<'a> {
                         self.apply_known_proto_arg_checks(&word, &mut args, line)?;
                     }
                     let callee_name = if word == "fc" && !self.is_declared_sub("fc") {
-                        if matches!(args[0].kind, ExprKind::Binary { .. })
-                            && leftmost_bareword(&args[0]).is_some_and(|b| {
-                                self.declared_packages.contains(b.trim_end_matches("::"))
-                            })
-                        {
+                        if matches!(
+                            args[0].kind,
+                            ExprKind::Binary { .. }
+                                | ExprKind::Match { target: Some(_), .. }
+                                | ExprKind::Subst { target: Some(_), .. }
+                                | ExprKind::Translit { target: Some(_), .. }
+                                | ExprKind::Ternary { .. }
+                        ) && leftmost_bareword(&args[0]).is_some_and(|b| {
+                            self.declared_packages.contains(b.trim_end_matches("::"))
+                        }) {
                             "\x00unparen_fc_pkg_expr".to_owned()
                         } else {
                             "\x00unparen_fc".to_owned()
@@ -8442,11 +8490,16 @@ impl<'a> Parser<'a> {
                         }
                     }
                     let callee_name = if word == "fc" && !self.is_declared_sub("fc") {
-                        if matches!(args[0].kind, ExprKind::Binary { .. })
-                            && leftmost_bareword(&args[0]).is_some_and(|b| {
-                                self.declared_packages.contains(b.trim_end_matches("::"))
-                            })
-                        {
+                        if matches!(
+                            args[0].kind,
+                            ExprKind::Binary { .. }
+                                | ExprKind::Match { target: Some(_), .. }
+                                | ExprKind::Subst { target: Some(_), .. }
+                                | ExprKind::Translit { target: Some(_), .. }
+                                | ExprKind::Ternary { .. }
+                        ) && leftmost_bareword(&args[0]).is_some_and(|b| {
+                            self.declared_packages.contains(b.trim_end_matches("::"))
+                        }) {
                             "\x00unparen_fc_pkg_expr".to_owned()
                         } else {
                             "\x00unparen_fc".to_owned()
@@ -14914,6 +14967,16 @@ fn flatten_comma_into(expr: Expr, out: &mut Vec<Expr>) {
             flatten_comma_into(*lhs, out);
             flatten_comma_into(*rhs, out);
         }
+        ExprKind::List(items)
+            if (items.len() == 1 && is_paren_pragma_guard(&items[0]))
+                || (items.len() >= 2
+                    && items[..items.len() - 1].iter().any(is_paren_pragma_guard)) =>
+        {
+            out.push(Expr {
+                kind: ExprKind::List(items),
+                line: expr.line,
+            });
+        }
         ExprKind::List(items) => {
             for it in items {
                 flatten_comma_into(it, out);
@@ -18610,10 +18673,32 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
     rewrite_stmts(stmts, None, &mut next_snap, &mut next_site, false);
 }
 
+fn is_paren_pragma_guard(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Decl { kind: DeclKind::State, .. } => true,
+        ExprKind::Call { callee, .. } => {
+            matches!(&callee.kind, ExprKind::Bareword(w) if w.starts_with("\x00unparen_fc"))
+        }
+        ExprKind::Binary { lhs, .. } => is_paren_pragma_guard(lhs),
+        ExprKind::Match { target: Some(t), .. }
+        | ExprKind::Subst { target: Some(t), .. }
+        | ExprKind::Translit { target: Some(t), .. } => is_paren_pragma_guard(t),
+        ExprKind::Ternary { cond, .. } => is_paren_pragma_guard(cond),
+        _ => false,
+    }
+}
+
 fn leftmost_bareword(e: &Expr) -> Option<&str> {
     let mut cur = e;
-    while let ExprKind::Binary { lhs, .. } = &cur.kind {
-        cur = lhs;
+    loop {
+        match &cur.kind {
+            ExprKind::Binary { lhs, .. } => cur = lhs,
+            ExprKind::Match { target: Some(t), .. }
+            | ExprKind::Subst { target: Some(t), .. }
+            | ExprKind::Translit { target: Some(t), .. } => cur = t,
+            ExprKind::Ternary { cond, .. } => cur = cond,
+            _ => break,
+        }
     }
     if let ExprKind::Bareword(b) = &cur.kind {
         Some(b.as_str())
