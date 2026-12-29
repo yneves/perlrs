@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T23:18:32.193Z",
-  "seq": 1514,
-  "clearances": [],
+  "updatedAt": "2026-12-29T23:18:37.608Z",
+  "seq": 1515,
+  "clearances": [
+    {
+      "id": "clr-f9c223e535dd",
+      "flightId": "land-v18-r5-preflight-polish",
+      "flightName": "land-v18-r5-preflight-polish",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-29T23:18:37.608Z",
+      "initialAcquiredAtMs": 1798586317608,
+      "renewCount": 0,
+      "ownerPid": 72706,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-29T23:23:37.608Z",
+      "expiresAtMs": 1798586617608,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
