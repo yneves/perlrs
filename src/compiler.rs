@@ -15383,11 +15383,27 @@ impl<'a> Compiler<'a> {
                                 },
                                 line,
                             };
-                            let r = self.cur().alloc_reg();
-                            self.compile_expr(&meth_expr, Context::Scalar, r)?;
+                            let mr = self.cur().alloc_reg();
+                            self.compile_expr(&meth_expr, Context::List, mr)?;
                             self.drain_nostate_strict_vars(prev_strict);
-                            self.cur().sub.emit(Op::MakeScalarRef { dst, src: r }, line);
-                            self.cur().free_to(r);
+                            let arr_r = self.cur().alloc_reg();
+                            self.cur().sub.emit(Op::NewArrayFromList { dst: arr_r }, line);
+                            let neg1_idx = self.cur().sub.add_const_val(Value::from_i48_unchecked(-1));
+                            let kr = self.cur().alloc_reg();
+                            self.cur().sub.emit(Op::LoadConst { dst: kr, idx: neg1_idx }, line);
+                            let last_r = self.cur().alloc_reg();
+                            self.cur().sub.emit(
+                                Op::IndexGet {
+                                    dst: last_r,
+                                    target: arr_r,
+                                    key: kr,
+                                    is_hash: false,
+                                },
+                                line,
+                            );
+                            self.cur().sub.emit(Op::MakeScalarRef { dst, src: last_r }, line);
+                            self.cur().sub.emit(Op::ClearReg { reg: arr_r }, line);
+                            self.cur().free_to(mr);
                             j_state_done = Some(self.cur().sub.emit(Op::Jump { target: 0 }, line));
                             let active_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_active, active_pc);

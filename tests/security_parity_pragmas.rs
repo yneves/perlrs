@@ -2186,7 +2186,7 @@ print join("|",
     assert_eq!(r.exit_code, 0, "g4_ov stderr={}", r.stderr);
     assert_eq!(
         r.stdout.trim(),
-        "W:S:Obj,a,1|W:S:Obj,7,99|W:L,Obj,7,99|W:S:Obj,1,99/99|SCALAR:W:S:Obj,1|W:L,Obj,3"
+        "W:S:Obj,a,1|W:S:Obj,7,99|W:L,Obj,7,99|W:S:Obj,1,99/99|SCALAR:1|W:L,Obj,3"
     );
 
     // G6 (P1): big5-hkscs precedence over big5-eten, gb2312_raw -> gb2312-raw,
