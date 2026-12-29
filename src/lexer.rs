@@ -3023,7 +3023,7 @@ impl Lexer {
                 | "open" | "close" | "read" | "seek" | "tell" | "eof" | "binmode" | "select"
                 | "getc" | "fileno" | "sysopen" | "sysread" | "syswrite" | "sysseek" | "pipe"
                 | "bless" | "system" | "exec" | "exit" | "sleep" | "hex" | "oct" | "chr"
-                | "ord" | "lc" | "uc" | "lcfirst" | "ucfirst" | "fc" | "abs" | "int" | "sqrt"
+                | "ord" | "lc" | "uc" | "lcfirst" | "ucfirst" | "abs" | "int" | "sqrt"
                 | "sin" | "cos" | "atan2" | "exp" | "log" | "rand" | "srand" | "sprintf"
                 | "index" | "rindex" | "quotemeta" | "pack" | "unpack" | "vec" | "pos"
                 | "stat" | "lstat" | "unlink" | "rename" | "mkdir" | "rmdir" | "chdir"
@@ -3035,7 +3035,7 @@ impl Lexer {
                 | "getpeername" | "shutdown" | "send" | "recv" | "socketpair"
                 | "last" | "next" | "redo" | "goto" | "CORE::dump" | "new" | "package" | "sub" | "elsif"
                 | "ok" | "is" | "isnt" | "like" | "unlike" | "cmp_ok" | "pass" | "fail" | "diag" | "note"
-        );
+        ) || (word == "fc" && !self.const_subs.iter().any(|s| s == "fc"));
 
         Ok(TokenKind::Ident(word))
     }

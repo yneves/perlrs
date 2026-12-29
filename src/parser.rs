@@ -8312,6 +8312,72 @@ impl<'a> Parser<'a> {
                     }
                 }
                 // Strict 0-arg builtins or `()`-prototyped subs (never consume trailing `+ 1` etc.)
+                if word == "fc" && self.feature_fc && self.lookup_sub_proto(&word) == Some("") {
+                    if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+                        let op_str = if matches!(self.bump().kind, TokenKind::Plus) {
+                            "+"
+                        } else {
+                            "-"
+                        };
+                        let rhs = self.parse_expr(50)?;
+                        return Ok(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("\x00fc_proto0_binop".to_owned()),
+                                    line,
+                                }),
+                                args: vec![
+                                    Expr {
+                                        kind: ExprKind::Str(op_str.to_owned()),
+                                        line,
+                                    },
+                                    rhs,
+                                ],
+                                filehandle: None,
+                            },
+                            line,
+                        });
+                    }
+                    if matches!(self.peek().kind, TokenKind::Slash) {
+                        self.bump();
+                        let rhs = self.parse_expr(52)?;
+                        return Ok(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("\x00fc_proto0_binop".to_owned()),
+                                    line,
+                                }),
+                                args: vec![
+                                    Expr {
+                                        kind: ExprKind::Str("/".to_owned()),
+                                        line,
+                                    },
+                                    rhs,
+                                ],
+                                filehandle: None,
+                            },
+                            line,
+                        });
+                    }
+                    if matches!(self.peek().kind, TokenKind::Percent)
+                        && !matches!(
+                            self.peek_at(1).kind,
+                            TokenKind::LBrace | TokenKind::VarScalar(_) | TokenKind::Dollar
+                        )
+                    {
+                        return Ok(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("\x00unparen_fc".to_owned()),
+                                    line,
+                                }),
+                                args: Vec::new(),
+                                filehandle: None,
+                            },
+                            line,
+                        });
+                    }
+                }
                 if is_zero_arg_builtin(&word)
                     || (self.lookup_sub_proto(&word) == Some("")
                         && !(word == "fc" && self.feature_fc))

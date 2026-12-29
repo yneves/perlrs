@@ -2959,7 +2959,7 @@ print fc Obj (1, 2), "\n";
 "#;
     let r = execute_captured_with_config(RunConfig::default().with_eval(g28_ov), b"", Some(4096));
     assert_eq!(r.exit_code, 0, "g28_ov stderr={}", r.stderr);
-    assert_eq!(r.stdout.trim(), "MAIN:SUBOBJ:1,2");
+    assert_eq!(r.stdout, "MAIN:SUBOBJ:1,2,\n");
 
     let g28_act = r#"
 use strict;
@@ -3045,4 +3045,134 @@ print join("|", (fc Obj + 1), @a), "\n";
     let r = execute_captured_with_config(RunConfig::default().with_eval(g28_list_and_proto), b"", Some(4096));
     assert_eq!(r.exit_code, 0, "g28_list_and_proto stderr={}", r.stderr);
     assert_eq!(r.stdout.trim(), "P1:SUBOBJ:1|P1:SUBOBJ:1,99");
+}
+
+#[test]
+fn final_closure_v16_r3_g28_to_g31_dynobj_list_state_assign_ref_fc_proto0_inc_subst() {
+    // G28: Complete dynamic BEGIN *Obj = sub dispatch across comma lists, assignments,
+    // assign-LHS, and non-XTERM operators.
+    let g28 = r##"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *Obj = sub { "SUBOBJ:" . join(",", @_) }; }
+use feature "fc";
+my $j = join("|", fc Obj (1, 2), 20);
+my @out = ("X"); push @out, fc Obj (1, 2), 20;
+my ($r1, $r2, $r3, $x);
+my @a1 = ($r1 = fc Obj (1, 2), 20);
+my @a2 = ($r2 = fc Obj, 20);
+my @a3 = ($r3 = fc Obj + 1, 20);
+my $lhs = fc Obj + $x = 5;
+my $cat = fc Obj . "X";
+print join(";", $j, join("|", @out), "$r1:" . join("|", @a1), "$r2:" . join("|", @a2), "$r3:" . join("|", @a3), "$lhs:$x", $cat), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28 stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "MAIN:SUBOBJ:1,2,20;X|MAIN:SUBOBJ:1,2,20;MAIN:SUBOBJ:1,2,20:MAIN:SUBOBJ:1,2,20;MAIN:SUBOBJ:,20:MAIN:SUBOBJ:,20;MAIN:SUBOBJ:1,20:MAIN:SUBOBJ:1,20;MAIN:SUBOBJ:5:5;MAIN:SUBOBJ:X"
+    );
+
+    let g28_p2 = r#"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc ($$) { "P2:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *Obj = sub { "SUBOBJ:" . join(",", @_) }; }
+use feature "fc";
+print fc Obj (1, 2), 20;
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_p2), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_p2 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "P2:SUBOBJ:1,2,20");
+
+    // G29: Bare overridden `($r = state $x, 20)` + subsequent `state Obj $x` non-shadowing,
+    // and `($r = \state ..., 20)` outer-assignment refgen list parity.
+    let g29 = r##"
+use strict;
+package Obj { sub state { "OS:" . join(",", @_) } }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *state = sub { "MS:" . join(",", @_) }; }
+use feature "state";
+my $x = 7; my ($r1, $r2, $r3);
+my @a1 = ($r1 = state $x, 20);
+my @a2 = ($r2 = state Obj $x, 20);
+my @a3 = ("P", $r3 = state $x, 20);
+my ($u1, $u2, $u3, $u4, $u5);
+my ($v1, $v2, $v3, $v4, $v5) = (5, 5, 5, 5, 5);
+my @b1 = ($u1 = \state $v1 + 1, 20);
+my @b2 = ($u2 = \state Obj $v2 + 1, 20);
+my @b3 = ($u3 = \state $v3++ + 1, 20);
+my @b4 = ($u4 = \state $v4, 20);
+my @b5 = ($u5 = \state Obj $v5, 20);
+print join("|",
+    scalar(@a1) . ":" . $r1 . ":" . $a1[0],
+    scalar(@a2) . ":" . $r2 . ":" . $a2[0],
+    scalar(@a3) . ":" . join(",", @a3),
+    scalar(@b1) . ":" . $$u1,
+    scalar(@b2) . ":" . $$u2,
+    scalar(@b3) . ":" . $$u3 . ":" . $v3,
+    scalar(@b4) . ":" . $$u4,
+    scalar(@b5) . ":" . $$u5,
+), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g29), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g29 stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "1:MS:7,20:MS:7,20|1:OS:Obj,7,20:OS:Obj,7,20|2:P,MS:7,20|1:MS:6,20|1:OS:Obj,6,20|1:MS:6,20:6|1:MS:5,20|1:OS:Obj,5,20"
+    );
+
+    // G30: Overridden `sub fc () { 10 }` with binary `+`, `-`, `%`, `/` vs active `use feature "fc"`.
+    let g30_ovr = r#"
+use strict;
+sub fc () { 10 }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+print join("|", (fc + 1), (fc - 3), (fc % 3), (fc / 2), (fc * 2)), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g30_ovr), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g30_ovr stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "11|7|1|5|20");
+
+    let g30_act = r#"
+use strict;
+sub fc () { 10 }
+use feature "fc";
+$_ = "";
+my %h = (a => 1);
+print join("|", (fc + 1), (fc - 3), (fc % 3), (fc %h)), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g30_act), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g30_act stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "1|-3|0|1");
+
+    let g30_act_div = r#"
+use strict;
+sub fc () { 10 }
+use feature "fc";
+my $x = fc / 2;
+print $x;
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g30_act_div), b"", Some(4096));
+    assert_ne!(r.exit_code, 0, "expected active fc / 2 compile error");
+
+    // G31: Reject postinc/postdec/preinc/predec in non-/r `s///` and `tr///` (standalone & overridden `\state`).
+    for bad in [
+        r#"use strict; my $s = "abc"; my $r = $s++ =~ s/b/X/; print $r;"#,
+        r#"use strict; my $s = "10"; my $r = $s-- =~ s/1/9/; print $r;"#,
+        r#"use strict; my $s = "abc"; my $r = $s++ =~ tr/b/X/; print $r;"#,
+        r#"use strict; my $s = "10"; my $r = $s-- =~ tr/1/9/; print $r;"#,
+        r#"use strict; my $s = "abc"; my $r = ++$s =~ s/b/X/; print $r;"#,
+        r#"use strict; BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; *state=sub{ @_ }; } use feature "state"; my $s = "abc"; my @a = \state $s++ =~ s/b/X/; print scalar(@a);"#,
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected G31 compile error for: {bad}");
+    }
+    let g31_r_ok = r#"use strict; my $s = "abc"; my $r = $s++ =~ s/b/X/r; print "$r|$s\n";"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g31_r_ok), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g31_r_ok stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "aXc|abd");
 }

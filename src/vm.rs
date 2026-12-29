@@ -6102,24 +6102,24 @@ impl Vm {
                     });
                 if !has_state {
                     if let Some(sub) = self.subs.get_mut((sid + offset) as usize) {
-                        for op in &mut sub.ops {
-                            match op {
+                        for i in 0..sub.ops.len() {
+                            match sub.ops[i] {
                                 Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name }
-                                    if *pkg == SymId::MAIN && *name == val_sym =>
+                                    if pkg == SymId::MAIN && name == val_sym =>
                                 {
-                                    *op = match outer_binding {
+                                    sub.ops[i] = match outer_binding {
                                         crate::compiler::StateOuterBinding::Local(reg, false) => {
-                                            Op::Move { dst: *dst, src: reg }
+                                            Op::Move { dst, src: reg }
                                         }
                                         crate::compiler::StateOuterBinding::Local(reg, true) => {
-                                            Op::LoadCell { dst: *dst, cell: reg }
+                                            Op::LoadCell { dst, cell: reg }
                                         }
                                         crate::compiler::StateOuterBinding::Upvalue(idx) => {
-                                            Op::LoadUpval { dst: *dst, idx }
+                                            Op::LoadUpval { dst, idx }
                                         }
                                         crate::compiler::StateOuterBinding::Global(opkg, osym) => {
                                             Op::LoadGlobal {
-                                                dst: *dst,
+                                                dst,
                                                 sigil: GlobalSigil::Scalar,
                                                 pkg: opkg,
                                                 name: osym,
@@ -6128,42 +6128,53 @@ impl Vm {
                                     };
                                 }
                                 Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg, name, src }
-                                    if *pkg == SymId::MAIN && *name == val_sym =>
+                                    if pkg == SymId::MAIN && name == val_sym =>
                                 {
-                                    *op = match outer_binding {
+                                    sub.ops[i] = match outer_binding {
                                         crate::compiler::StateOuterBinding::Local(reg, false) => {
-                                            Op::Move { dst: reg, src: *src }
+                                            Op::Move { dst: reg, src }
                                         }
                                         crate::compiler::StateOuterBinding::Local(reg, true) => {
-                                            Op::StoreCell { cell: reg, src: *src }
+                                            Op::StoreCell { cell: reg, src }
                                         }
                                         crate::compiler::StateOuterBinding::Upvalue(idx) => {
-                                            Op::StoreUpval { idx, src: *src }
+                                            Op::StoreUpval { idx, src }
                                         }
                                         crate::compiler::StateOuterBinding::Global(opkg, osym) => {
                                             Op::StoreGlobal {
                                                 sigil: GlobalSigil::Scalar,
                                                 pkg: opkg,
                                                 name: osym,
-                                                src: *src,
+                                                src,
                                             }
                                         }
                                     };
                                 }
                                 Op::GetGlobalContainer { dst, sigil, pkg, name }
-                                    if *pkg == SymId::MAIN && *name == val_sym =>
+                                    if pkg == SymId::MAIN && name == val_sym =>
                                 {
-                                    *op = match outer_binding {
-                                        crate::compiler::StateOuterBinding::Local(reg, _) => {
-                                            Op::Move { dst: *dst, src: reg }
+                                    sub.ops[i] = match outer_binding {
+                                        crate::compiler::StateOuterBinding::Local(reg, is_cell) => {
+                                            if !is_cell
+                                                && sigil == GlobalSigil::Scalar
+                                                && i + 1 < sub.ops.len()
+                                                && matches!(
+                                                    sub.ops[i + 1],
+                                                    Op::PushLvalueElem { target, key, .. }
+                                                        if target == dst && key == u16::MAX
+                                                )
+                                            {
+                                                sub.ops[i + 1] = Op::PushList { src: dst };
+                                            }
+                                            Op::Move { dst, src: reg }
                                         }
                                         crate::compiler::StateOuterBinding::Upvalue(idx) => {
-                                            Op::GetUpvalContainer { dst: *dst, idx }
+                                            Op::GetUpvalContainer { dst, idx }
                                         }
                                         crate::compiler::StateOuterBinding::Global(opkg, osym) => {
                                             Op::GetGlobalContainer {
-                                                dst: *dst,
-                                                sigil: *sigil,
+                                                dst,
+                                                sigil,
                                                 pkg: opkg,
                                                 name: osym,
                                             }
