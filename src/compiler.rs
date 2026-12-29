@@ -89,6 +89,8 @@ struct FuncCompiler {
     package: SymId,
     bytes_mode: bool,
     integer_mode: bool,
+    saw_integer_pragma: bool,
+    saw_use_feature_say: bool,
     bitwise_mode: bool,
     current_sub_mode: bool,
     utf8_mode: bool,
@@ -144,6 +146,8 @@ impl FuncCompiler {
             package,
             bytes_mode: false,
             integer_mode: false,
+            saw_integer_pragma: false,
+            saw_use_feature_say: false,
             bitwise_mode: false,
             current_sub_mode: false,
             utf8_mode: false,
@@ -660,7 +664,7 @@ pub struct CompiledProgram {
     pub data_section: Option<String>,
     pub data_pkg: SymId,
     pub compile_warnings: Vec<String>,
-    pub utf8_const_strs: Vec<(u32, u32)>,
+    pub utf8_const_strs: Vec<(u32, u32, u32)>,
     pub mentioned_globals: Vec<(SymId, SymId)>,
     pub typed_my_classes: Vec<(String, String, u32, usize)>,
     pub typed_field_checks: Vec<(String, String, String, u32, usize)>,
@@ -668,7 +672,10 @@ pub struct CompiledProgram {
     pub num_hint_slots: u32,
     pub has_svreadonly: bool,
     pub deferred_strict_errors: Vec<(u32, i64, Option<(SymId, u8, SymId)>, String)>,
+    pub deferred_feature_checks: Vec<(u32, String, String)>,
     pub pragma_bytes_call_pcs: Vec<(u32, u32)>,
+    pub pragma_nobytes_op_pcs: Vec<(u32, u32)>,
+    pub pragma_noint_op_pcs: Vec<(u32, u32)>,
 }
 
 pub struct Compiler<'a> {
@@ -700,7 +707,7 @@ pub struct Compiler<'a> {
     has_once_warn_candidate: bool,
     seen_mention_nodes: HashSet<usize>,
     phase_lexicals: HashMap<(VarSigil, String), (SymId, SymId)>,
-    utf8_const_strs: Vec<(u32, u32)>,
+    utf8_const_strs: Vec<(u32, u32, u32)>,
     utf8_const_seen: HashSet<(u32, u32)>,
     known_bareword_subs: HashMap<SymId, HashSet<String>>,
     pending_closure_state_binds: Option<HashMap<usize, (String, String)>>,
@@ -732,7 +739,10 @@ pub struct Compiler<'a> {
     vars_declared: HashSet<(SymId, VarSigil, String)>,
     use_vars_declared: HashSet<(SymId, VarSigil, String)>,
     deferred_strict_errors: Vec<(u32, i64, Option<(SymId, u8, SymId)>, String)>,
+    deferred_feature_checks: Vec<(u32, String, String)>,
     pragma_bytes_call_pcs: Vec<(u32, u32)>,
+    pragma_nobytes_op_pcs: Vec<(u32, u32)>,
+    pragma_noint_op_pcs: Vec<(u32, u32)>,
     compile_fatal_errors: Vec<String>,
     pub compile_warnings: Vec<String>,
     pub emit_debug_lines: bool,
@@ -816,7 +826,10 @@ impl<'a> Compiler<'a> {
             vars_declared: HashSet::new(),
             use_vars_declared: HashSet::new(),
             deferred_strict_errors: Vec::new(),
+            deferred_feature_checks: Vec::new(),
             pragma_bytes_call_pcs: Vec::new(),
+            pragma_nobytes_op_pcs: Vec::new(),
+            pragma_noint_op_pcs: Vec::new(),
             compile_fatal_errors: Vec::new(),
             compile_warnings: Vec::new(),
             begin_require_resolver: None,
@@ -867,9 +880,10 @@ impl<'a> Compiler<'a> {
     fn add_str_const(&mut self, s: String) -> u32 {
         let is_utf8 = self.cur().utf8_mode && !self.cur().bytes_mode && !s.is_ascii();
         let sub_id = self.cur().sub.id;
+        let slot = self.active_hint_slot;
         let idx = self.cur().sub.add_const_str(s);
         if is_utf8 && self.utf8_const_seen.insert((sub_id, idx)) {
-            self.utf8_const_strs.push((sub_id, idx));
+            self.utf8_const_strs.push((sub_id, idx, slot));
         }
         idx
     }
@@ -1580,7 +1594,10 @@ impl<'a> Compiler<'a> {
             num_hint_slots: self.next_hint_slot,
             has_svreadonly: self.program_has_svreadonly,
             deferred_strict_errors: self.deferred_strict_errors,
+            deferred_feature_checks: self.deferred_feature_checks,
             pragma_bytes_call_pcs: self.pragma_bytes_call_pcs,
+            pragma_nobytes_op_pcs: self.pragma_nobytes_op_pcs,
+            pragma_noint_op_pcs: self.pragma_noint_op_pcs,
         })
     }
 
@@ -1786,7 +1803,10 @@ impl<'a> Compiler<'a> {
             num_hint_slots: self.next_hint_slot,
             has_svreadonly: self.program_has_svreadonly,
             deferred_strict_errors: self.deferred_strict_errors,
+            deferred_feature_checks: self.deferred_feature_checks,
             pragma_bytes_call_pcs: self.pragma_bytes_call_pcs,
+            pragma_nobytes_op_pcs: self.pragma_nobytes_op_pcs,
+            pragma_noint_op_pcs: self.pragma_noint_op_pcs,
         })
     }
 
@@ -1797,6 +1817,8 @@ impl<'a> Compiler<'a> {
         if let Some(parent) = self.stack.last() {
             fc.bytes_mode = parent.bytes_mode;
             fc.integer_mode = parent.integer_mode;
+            fc.saw_integer_pragma = parent.saw_integer_pragma;
+            fc.saw_use_feature_say = parent.saw_use_feature_say;
             fc.bitwise_mode = parent.bitwise_mode;
             fc.current_sub_mode = parent.current_sub_mode;
             fc.utf8_mode = parent.utf8_mode;
@@ -3519,12 +3541,11 @@ impl<'a> Compiler<'a> {
                     match module {
                         "bytes" => {
                             self.cur().bytes_mode = !*negated;
-                            if !*negated {
-                                self.cur().sub.uses_bytes = true;
-                            }
+                            self.cur().sub.uses_bytes = true;
                         }
                         "integer" => {
                             self.cur().integer_mode = !*negated;
+                            self.cur().saw_integer_pragma = true;
                         }
                         "utf8" => {
                             self.cur().utf8_mode = !*negated;
@@ -3740,6 +3761,9 @@ impl<'a> Compiler<'a> {
                             if let Some(arg_expr) = args {
                                 let mut cats = Vec::new();
                                 extract_pragma_strings(arg_expr, &mut cats);
+                                if cats.iter().any(|c| c == "say" || c == ":5.10" || c == ":5.12" || c == ":5.14" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
+                                    self.cur().saw_use_feature_say = !*negated;
+                                }
                                 if cats.iter().any(|c| c == "bitwise" || c == ":5.27" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":all") {
                                     self.cur().bitwise_mode = !*negated;
                                 }
@@ -3787,7 +3811,6 @@ impl<'a> Compiler<'a> {
                 let mod_sym = self.interner.intern(module);
                 let pkg = self.cur().package;
                 let begin_sym = self.interner.intern("BEGIN");
-                let sub_len_before = self.subs.len();
                 let fid = self.alloc_sub(begin_sym, pkg, false);
                 if let Some(mve) = mod_ver_expr {
                     let mr = self.cur().alloc_reg();
@@ -3851,62 +3874,10 @@ impl<'a> Compiler<'a> {
                     line,
                 );
                 let mut fc = self.pop_func()?;
-                if fc.sub.upvalues.is_empty() || module != "overload" {
-                    fc.patch_gotos();
-                    shrink_compiled_sub(&mut fc.sub);
-                    self.subs[fid as usize] = fc.sub;
-                    self.push_begin_with_hints(fid);
-                } else {
-                    // Arguments (e.g., `use overload '+' => sub { ... $FIELDS ... }`) capture outer
-                    // lexicals from the enclosing pad, which do not exist until RUN time.
-                    // Still enforce compile-time `require` (including *CORE::GLOBAL::require and @INC)
-                    // and any module version check inside the BEGIN block, keeping `begin_ids` count
-                    // synchronized with `parser.begin_count` for `typed_my_classes` checkpoints.
-                    self.subs.truncate(sub_len_before);
-                    let req_fid = self.alloc_sub(begin_sym, pkg, false);
-                    let mr = self.cur().alloc_reg();
-                    let sidx = self.cur().sub.add_const_str(module.to_owned());
-                    self.cur().sub.emit(Op::LoadStr { dst: mr, idx: sidx }, line);
-                    self.cur().sub.emit(
-                        Op::RequireModule {
-                            dst: mr,
-                            spec_reg: mr,
-                            is_bareword: 1,
-                        },
-                        line,
-                    );
-                    self.cur().free_to(mr);
-                    if let Some(mve) = mod_ver_expr {
-                        self.emit_module_version_check(module, mve, line)?;
-                    }
-                    self.cur().sub.emit(Op::Return { src: 0, has_val: false, from_list: false }, line);
-                    let mut req_fc = self.pop_func()?;
-                    req_fc.patch_gotos();
-                    shrink_compiled_sub(&mut req_fc.sub);
-                    self.subs[req_fid as usize] = req_fc.sub;
-                    self.push_begin_with_hints(req_fid);
-                    if let Some(arg_expr) = args {
-                        self.cur().sub.emit(Op::ClearList, line);
-                        self.compile_list_expr(arg_expr)?;
-                        self.cur().sub.emit(
-                            Op::UseModule {
-                                negated: *negated,
-                                mod_sym,
-                                has_args: true,
-                            },
-                            line,
-                        );
-                    } else {
-                        self.cur().sub.emit(
-                            Op::UseModule {
-                                negated: *negated,
-                                mod_sym,
-                                has_args: false,
-                            },
-                            line,
-                        );
-                    }
-                }
+                fc.patch_gotos();
+                shrink_compiled_sub(&mut fc.sub);
+                self.subs[fid as usize] = fc.sub;
+                self.push_begin_with_hints(fid);
                 if matches!(module, "strict" | "warnings" | "feature" | "locale") {
                     let eff = if self.cur().uses_warnings {
                         self.cur().warnings_mask
@@ -13643,6 +13614,11 @@ impl<'a> Compiler<'a> {
                 let op = if self.cur().integer_mode {
                     Op::NegInt { dst, src: r }
                 } else {
+                    if self.cur().saw_integer_pragma {
+                        let pc = self.cur().sub.ops.len() as u32;
+                        let sid = self.cur().sub.id;
+                        self.pragma_noint_op_pcs.push((sid, pc));
+                    }
                     Op::Neg { dst, src: r }
                 };
                 self.cur().sub.emit(op, line);
@@ -13674,10 +13650,17 @@ impl<'a> Compiler<'a> {
                 self.compile_expr(operand, Context::Scalar, r)?;
                 let op = if self.cur().integer_mode {
                     Op::BitNotInt { dst, src: r }
-                } else if self.cur().bitwise_mode {
-                    Op::BitNotNum { dst, src: r }
                 } else {
-                    Op::BitNot { dst, src: r }
+                    if self.cur().saw_integer_pragma {
+                        let pc = self.cur().sub.ops.len() as u32;
+                        let sid = self.cur().sub.id;
+                        self.pragma_noint_op_pcs.push((sid, pc));
+                    }
+                    if self.cur().bitwise_mode {
+                        Op::BitNotNum { dst, src: r }
+                    } else {
+                        Op::BitNot { dst, src: r }
+                    }
                 };
                 self.cur().sub.emit(op, line);
                 self.cur().free_to(r);
@@ -17132,7 +17115,7 @@ impl<'a> Compiler<'a> {
         }
 
         // Fast immediate concat with constant prefix or suffix of any length: `"prefix" . $x` / `$x . "suffix"`
-        if op == BinOp::Concat && !self.cur().bytes_mode && !self.has_concat_overload {
+        if op == BinOp::Concat && !self.cur().bytes_mode && !self.cur().sub.uses_bytes && !self.has_concat_overload {
             let const_pair = if let ExprKind::Str(lit) = &lhs.kind {
                 Some((lit, rhs, false))
             } else if let ExprKind::Str(lit) = &rhs.kind {
@@ -17152,7 +17135,7 @@ impl<'a> Compiler<'a> {
         }
 
         // Fast immediate mod: `$x % 5000` (skip under `use integer` so signed i64 wrap applies)
-        if op == BinOp::Mod && !self.cur().integer_mode {
+        if op == BinOp::Mod && !self.cur().integer_mode && !self.cur().saw_integer_pragma {
             if let ExprKind::Int(i) = rhs.kind {
                 if (1..=65535).contains(&i) {
                     let (a, is_tmp) = self.eval_scalar_or_local(lhs)?;
@@ -17166,7 +17149,7 @@ impl<'a> Compiler<'a> {
         }
 
         // Fast immediate add/sub: `$x + 1` or `$x - 1` (skip under `use integer` for signed i64 wrap)
-        if matches!(op, BinOp::Add | BinOp::Sub) && !self.cur().integer_mode {
+        if matches!(op, BinOp::Add | BinOp::Sub) && !self.cur().integer_mode && !self.cur().saw_integer_pragma {
             if let ExprKind::Int(i) = rhs.kind {
                 if let Ok(imm) = i16::try_from(if op == BinOp::Add { i } else { -i }) {
                     let (a, is_tmp) = self.eval_scalar_or_local(lhs)?;
@@ -17393,6 +17376,39 @@ impl<'a> Compiler<'a> {
             BinOp::LogXor => Op::Xor { dst, a, b },
             _ => unreachable!(),
         };
+        if !self.cur().integer_mode
+            && self.cur().saw_integer_pragma
+            && matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::NumEq
+                    | BinOp::NumNe
+                    | BinOp::NumLt
+                    | BinOp::NumLe
+                    | BinOp::NumGt
+                    | BinOp::NumGe
+                    | BinOp::NumCmp
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+            )
+        {
+            let pc = self.cur().sub.ops.len() as u32;
+            let sid = self.cur().sub.id;
+            self.pragma_noint_op_pcs.push((sid, pc));
+        }
+        if !self.cur().bytes_mode
+            && self.cur().sub.uses_bytes
+            && matches!(op, BinOp::Concat | BinOp::StrEq)
+        {
+            let pc = self.cur().sub.ops.len() as u32;
+            let sid = self.cur().sub.id;
+            self.pragma_nobytes_op_pcs.push((sid, pc));
+        }
         self.cur().sub.emit(instr, line);
         self.cur().free_to(mark);
         Ok(())
@@ -24760,6 +24776,17 @@ impl<'a> Compiler<'a> {
                             return Ok(());
                         }
                         "say" if !args.is_empty() => {
+                            if self.cur().saw_use_feature_say {
+                                let msg = format!(
+                                    "String found where operator expected at {} line {}, near \"say\"\n",
+                                    self.current_file, line
+                                );
+                                self.deferred_feature_checks.push((
+                                    self.active_hint_slot,
+                                    "feature_say".to_owned(),
+                                    msg,
+                                ));
+                            }
                             self.next_call_is_lvalue = false;
                             self.compile_list_args(args, line)?;
                             self.emit_print_nonempty_guard_cold(args, line);
@@ -24863,6 +24890,11 @@ impl<'a> Compiler<'a> {
                         "length" if args.len() == 1 && !self.cur().bytes_mode && !self.cur().uses_warnings => {
                             self.next_call_is_lvalue = false;
                             self.compile_list_args(args, line)?;
+                            if self.cur().sub.uses_bytes {
+                                let pc = self.cur().sub.ops.len() as u32;
+                                let sid = self.cur().sub.id;
+                                self.pragma_nobytes_op_pcs.push((sid, pc));
+                            }
                             self.cur().sub.emit(
                                 Op::CallBuiltin {
                                     dst,
@@ -26492,6 +26524,34 @@ impl<'a> Compiler<'a> {
                     }
                 }
 
+                if bid == BuiltinId::Say && self.cur().saw_use_feature_say && name == "say" {
+                    let msg = format!(
+                        "String found where operator expected at {} line {}, near \"say\"\n",
+                        self.current_file, line
+                    );
+                    self.deferred_feature_checks.push((
+                        self.active_hint_slot,
+                        "feature_say".to_owned(),
+                        msg,
+                    ));
+                }
+                if !self.cur().bytes_mode
+                    && self.cur().sub.uses_bytes
+                    && fh_reg == u16::MAX
+                    && matches!(
+                        bid,
+                        BuiltinId::Length
+                            | BuiltinId::Substr
+                            | BuiltinId::Index
+                            | BuiltinId::Rindex
+                            | BuiltinId::Chr
+                            | BuiltinId::Ord
+                    )
+                {
+                    let pc = self.cur().sub.ops.len() as u32;
+                    let sid = self.cur().sub.id;
+                    self.pragma_nobytes_op_pcs.push((sid, pc));
+                }
                 self.cur().sub.emit(
                     Op::CallBuiltin {
                         dst,

@@ -2322,9 +2322,7 @@ fn call_builtin_rest(
                 .get(1)
                 .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
                 .unwrap_or_default();
-            if layer.contains("encoding(") {
-                crate::stdlib::ensure_perlio_layer_nowarnings(vm);
-            }
+            ensure_perlio_layer_loaded(vm, &layer)?;
             let res = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
                 Some(io.binmode_layer(&layer))
             } else {
@@ -6265,6 +6263,7 @@ fn call_builtin_rest(
                 return Ok(Value::UNDEF);
             }
             if ctx == Context::List {
+                crate::stdlib::require_module(vm, "File::Glob")?;
                 let results = simple_glob(
                     vm.sysops.as_ref(),
                     &pat,
@@ -6292,6 +6291,7 @@ fn call_builtin_rest(
             } else {
                 let key = vm.current_callsite_key();
                 if !vm.glob_iters.contains_key(&key) {
+                    crate::stdlib::require_module(vm, "File::Glob")?;
                     let results = simple_glob(
                         vm.sysops.as_ref(),
                         &pat,
@@ -9539,6 +9539,21 @@ pub fn perl_vec_set(s: &mut String, off: usize, bits: usize, val: u64) {
     *s = raw_bytes_to_perl_str(&bytes);
 }
 
+#[cold]
+#[inline(never)]
+fn ensure_perlio_layer_loaded(vm: &mut Vm, layer_spec: &str) -> VmResult<()> {
+    if layer_spec.contains("encoding(") {
+        crate::stdlib::require_module(vm, "PerlIO")?;
+        crate::stdlib::require_module(vm, "PerlIO::encoding")?;
+        crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+    }
+    if layer_spec.contains("via(") {
+        crate::stdlib::require_module(vm, "PerlIO")?;
+        crate::stdlib::require_module(vm, "PerlIO::via")?;
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if args.is_empty() {
@@ -9893,9 +9908,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             return Ok(Value::UNDEF);
         };
         if let Some(rest_layer) = mode.split_once(':').map(|(_, r)| r) {
-            if rest_layer.contains("encoding(") {
-                crate::stdlib::ensure_perlio_layer_nowarnings(vm);
-            }
+            ensure_perlio_layer_loaded(vm, rest_layer)?;
             if let Err((eno, msg)) = new_io.binmode_layer(rest_layer) {
                 set_os_errno(vm, eno);
                 let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
@@ -9912,9 +9925,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 None
             };
             if let Some(dl) = default_layer {
-                if dl.contains("encoding(") {
-                    crate::stdlib::ensure_perlio_layer_nowarnings(vm);
-                }
+                ensure_perlio_layer_loaded(vm, &dl)?;
                 let _ = new_io.binmode_layer(&dl);
             }
         }
@@ -9964,6 +9975,14 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
                 return Err(vm.err_at("Recursive call to Perl_load_module in PerlIO_find_layer"));
             }
+        }
+        if let Err(e) = crate::stdlib::require_module(vm, "PerlIO")
+            .and_then(|()| crate::stdlib::require_module(vm, "PerlIO::scalar"))
+        {
+            if target_owned {
+                vm.heap.release(target_val);
+            }
+            return Err(e);
         }
         // In-memory scalar reference: `open my $fh, '<', \$str` / `'>'` / `'+<'` / `'+>'` / `'+>>'`
         let read_cell_raw_checked = |vm: &Vm, cid: GcId| -> VmResult<Vec<u8>> {
@@ -10354,9 +10373,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         vm.heap.release(target_val);
     }
     if let Some((_, rest_layer)) = mode.split_once(':') {
-        if rest_layer.contains("encoding(") {
-            crate::stdlib::ensure_perlio_layer_nowarnings(vm);
-        }
+        ensure_perlio_layer_loaded(vm, rest_layer)?;
         if let Err((eno, msg)) = io_obj.binmode_layer(rest_layer) {
             set_os_errno(vm, eno);
             let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
@@ -10365,9 +10382,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
     } else if base_mode == "<" {
         if let Some(dl) = vm.current_frame_hint_str("open<").or_else(|| vm.open_in_layer.clone()) {
-            if dl.contains("encoding(") {
-                crate::stdlib::ensure_perlio_layer_nowarnings(vm);
-            }
+            ensure_perlio_layer_loaded(vm, &dl)?;
             let _ = io_obj.binmode_layer(&dl);
         } else if (vm.unicode_flags & 8) != 0 {
             if vm.current_file() == vm.main_file_name {
@@ -10378,9 +10393,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
     } else if base_mode == ">" || base_mode == ">>" {
         if let Some(dl) = vm.current_frame_hint_str("open>").or_else(|| vm.open_out_layer.clone()) {
-            if dl.contains("encoding(") {
-                crate::stdlib::ensure_perlio_layer_nowarnings(vm);
-            }
+            ensure_perlio_layer_loaded(vm, &dl)?;
             let _ = io_obj.binmode_layer(&dl);
         } else if (vm.unicode_flags & 16) != 0 {
             if vm.current_file() == vm.main_file_name {

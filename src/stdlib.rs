@@ -339,6 +339,18 @@ fn load_module_inner(
             return dispatch_module_import_only(vm, mod_name, negated, args, caller_pkg);
         }
     }
+    let inc_key = format!("{}.pm", mod_name.replace("::", "/"));
+    let already_loaded = match vm.check_inc_not_failed(&inc_key) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(extra) = args {
+                for v in extra {
+                    vm.heap.release(v);
+                }
+            }
+            return Err(e);
+        }
+    };
     let inc_is_default = vm.taint_mode == 0
         && vm
             .get_global_array_opt(SymId::MAIN, SymId::INC)
@@ -368,7 +380,16 @@ fn load_module_inner(
         && inc_is_default
         && matches!(mod_name, "strict" | "warnings" | "utf8" | "integer" | "feature")
     {
-        ensure_core_pragma_registered(vm, mod_name)?;
+        if !already_loaded {
+            if let Err(e) = ensure_core_pragma_registered(vm, mod_name) {
+                if let Some(extra) = args {
+                    for v in extra {
+                        vm.heap.release(v);
+                    }
+                }
+                return Err(e);
+            }
+        }
         if do_import {
             let mod_pkg = vm.interner.intern(mod_name);
             let unimp_sym = vm.interner.intern("unimport");
@@ -398,12 +419,26 @@ fn load_module_inner(
         return Ok(());
     }
     if !negated && inc_is_default && mod_name == "overload" {
-        if !vm.has_inc_checked("overload.pm")? {
-            check_module_stashes_writable(vm, "overload")?;
+        if !already_loaded {
+            if let Err(e) = check_module_stashes_writable(vm, "overload") {
+                if let Some(extra) = args {
+                    for v in extra {
+                        vm.heap.release(v);
+                    }
+                }
+                return Err(e);
+            }
             let val = vm.heap.alloc_str("<pragma:overload>".to_owned());
             let set_res = vm.set_inc_checked("overload.pm", val);
             vm.heap.release(val);
-            set_res?;
+            if let Err(e) = set_res {
+                if let Some(extra) = args {
+                    for v in extra {
+                        vm.heap.release(v);
+                    }
+                }
+                return Err(e);
+            }
             let pkg = vm.interner.intern("overload");
             vm.module_reg_err = None;
             register_native_if_absent(vm, pkg, "import", overload_import, false);
@@ -417,6 +452,11 @@ fn load_module_inner(
             register_native_if_absent(vm, pkg, "_resolve_qr", overload_resolve_qr, false);
             if let Some(e) = vm.module_reg_err.take() {
                 let _ = vm.remove_inc_checked("overload.pm");
+                if let Some(extra) = args {
+                    for v in extra {
+                        vm.heap.release(v);
+                    }
+                }
                 return Err(e);
             }
         }
@@ -426,14 +466,22 @@ fn load_module_inner(
                 if is_native_sub_fn(vm, cv, overload_import) {
                     if let Some(import_args) = args {
                         let mut i = 0;
+                        let mut ov_res = Ok(());
                         while i + 1 < import_args.len() {
                             let op = import_args[i]
                                 .to_perl_string(&vm.heap, &vm.interner)
                                 .into_owned();
                             let handler = import_args[i + 1];
-                            vm.set_overload_checked(caller_pkg, op, handler)?;
+                            if let Err(e) = vm.set_overload_checked(caller_pkg, op, handler) {
+                                ov_res = Err(e);
+                                break;
+                            }
                             i += 2;
                         }
+                        for v in import_args {
+                            vm.heap.release(v);
+                        }
+                        ov_res?;
                     }
                 } else {
                     call_module_hook_method(vm, mod_name, cv, args)?;
@@ -454,7 +502,16 @@ fn load_module_inner(
         && inc_is_default
         && matches!(mod_name, "strict" | "warnings" | "utf8" | "integer" | "feature")
     {
-        ensure_core_pragma_registered(vm, mod_name)?;
+        if !already_loaded {
+            if let Err(e) = ensure_core_pragma_registered(vm, mod_name) {
+                if let Some(extra) = args {
+                    for v in extra {
+                        vm.heap.release(v);
+                    }
+                }
+                return Err(e);
+            }
+        }
         if do_import {
             let mod_pkg = vm.interner.intern(mod_name);
             if let Some((cv, _owner)) = resolve_module_hook_method(vm, mod_pkg, SymId::IMPORT) {
@@ -482,7 +539,7 @@ fn load_module_inner(
         }
         return Ok(());
     }
-    load_module_slow(vm, mod_name, negated, args, caller_pkg, do_import)
+    load_module_slow(vm, mod_name, negated, args, caller_pkg, do_import, already_loaded)
 }
 
 #[cold]
@@ -521,9 +578,9 @@ fn load_module_slow(
     args: Option<Vec<Value>>,
     caller_pkg: SymId,
     do_import: bool,
+    already_loaded: bool,
 ) -> VmResult<()> {
     let inc_key = format!("{}.pm", mod_name.replace("::", "/"));
-    let already_loaded = vm.has_inc_checked(&inc_key)?;
 
     if !already_loaded {
         // Walk `@INC` in exact array order per Perl 5 `require` semantics:
@@ -914,12 +971,50 @@ fn export_symbols_inner(
     }
     let names: Vec<String> = if requested.is_empty() {
         if let Some(exp_id) = vm.get_global_array_opt(from_pkg, SymId::EXPORT) {
-            match vm.heap.get(exp_id) {
-                Some(HeapObj::Array(arr)) => arr
-                    .iter()
-                    .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                    .collect(),
-                _ => Vec::new(),
+            if let Some(tie_obj) = vm.tied_arrays.get_live(exp_id, &vm.heap) {
+                vm.heap.retain(tie_obj);
+                let sz = match call_tied_inc_method(vm, tie_obj, "FETCHSIZE", &[]) {
+                    Ok(Some(v)) => {
+                        let raw_sz = v.to_i64(&vm.heap);
+                        vm.heap.release(v);
+                        if raw_sz < 0 || raw_sz > i32::MAX as i64 {
+                            vm.heap.release(tie_obj);
+                            return Err(vm.err_at("FETCHSIZE returned a negative value"));
+                        }
+                        raw_sz as usize
+                    }
+                    Ok(None) => 0,
+                    Err(e) => {
+                        vm.heap.release(tie_obj);
+                        return Err(e);
+                    }
+                };
+                let mut out = Vec::new();
+                for i in 0..sz {
+                    let idx_v = Value::from_i48_unchecked(i as i64);
+                    match call_tied_inc_method(vm, tie_obj, "FETCH", &[idx_v]) {
+                        Ok(Some(v)) => {
+                            let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                            vm.heap.release(v);
+                            out.push(s);
+                        }
+                        Ok(None) => out.push(String::new()),
+                        Err(e) => {
+                            vm.heap.release(tie_obj);
+                            return Err(e);
+                        }
+                    }
+                }
+                vm.heap.release(tie_obj);
+                out
+            } else {
+                match vm.heap.get(exp_id) {
+                    Some(HeapObj::Array(arr)) => arr
+                        .iter()
+                        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                        .collect(),
+                    _ => Vec::new(),
+                }
             }
         } else {
             Vec::new()
@@ -1338,6 +1433,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
         "strict" | "warnings" | "utf8" | "vars" | "feature" | "integer" | "bytes"
             | "overload" | "subs" | "lib" | "base" | "parent" | "constant" | "if"
             | "mro" | "Getopt::Std" | "Getopt::Long" | "PerlIO::scalar"
+            | "PerlIO::encoding" | "PerlIO::via" | "File::Glob"
             | "locale" | "charnames" | "less" | "filetest" | "sort" | "sigtrap" | "fields"
             | "attributes" | "Attribute::Handlers" | "encoding"
             | "Tie::Array" | "Tie::StdArray"
@@ -2391,6 +2487,15 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             );
             let perlio_pkg = vm.interner.intern("PerlIO");
             register_native(vm, perlio_pkg, "get_layers", perlio_get_layers, false);
+        }
+        "PerlIO::encoding" => {
+            let pkg = vm.interner.intern("PerlIO::encoding");
+            let fb_sym = vm.interner.intern("fallback");
+            let _ = vm.set_global_scalar_checked(pkg, fb_sym, Value::from_i48_unchecked(0x0001));
+        }
+        "PerlIO::via" | "File::Glob" => {
+            let pkg = vm.interner.intern(mod_name);
+            register_native_if_absent(vm, pkg, "import", exporter_import, false);
         }
         "Errno" => {
             let saved_err = vm.get_global_scalar(SymId::MAIN, SymId::OS_ERR);
@@ -6923,9 +7028,23 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
             }
         }
         "warnings" => {
+            let mut wargs = Vec::with_capacity(raw_args.len());
+            for &v in raw_args {
+                let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                if s.contains(',') {
+                    let f = vm.current_file();
+                    let l = vm.current_line();
+                    return Err(format!(
+                        "Unknown warnings category '{}' at {} line {}.\nBEGIN failed--compilation aborted at {} line {}.\n",
+                        s, f, l, f, l
+                    ));
+                }
+                wargs.push(s);
+            }
             let cats = if raw_args.is_empty() { None } else { Some(raw_args) };
             pragma_update_warning_bits(vm, negated, cats)?;
             apply_warnings_reserved_hint(vm, negated, cats);
+            vm.apply_warnings_pragma_hints_strs(negated, &wargs);
             Ok(())
         }
         "utf8" => {
@@ -6988,13 +7107,21 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
             } else if raw_args.is_empty() {
                 vec![("feature_say".to_owned(), Some("1"))]
             } else {
-                raw_args
-                    .iter()
-                    .map(|&a| {
-                        let name = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                        (format!("feature_{}", name.trim_start_matches(':')), Some("1"))
-                    })
-                    .collect()
+                let mut out: Vec<(String, Option<&'static str>)> = Vec::new();
+                for &a in raw_args {
+                    let name = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    let trimmed = name.trim_start_matches(':');
+                    out.push((format!("feature_{}", trimmed), Some("1")));
+                    if matches!(
+                        trimmed,
+                        "5.10" | "5.12" | "5.14" | "5.16" | "5.18" | "5.20" | "5.22"
+                            | "5.24" | "5.26" | "5.28" | "5.30" | "5.32" | "5.34"
+                            | "5.36" | "5.38" | "5.40" | "all"
+                    ) {
+                        out.push(("feature_say".to_owned(), Some("1")));
+                    }
+                }
+                out
             };
             for (k, v) in &ops {
                 if v.is_some() {
@@ -7579,18 +7706,16 @@ fn fields_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value
 #[cold]
 #[inline(never)]
 fn warnings_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let cats = if args.len() > 1 { Some(&args[1..]) } else { None };
-    pragma_update_warning_bits(vm, false, cats)?;
-    apply_warnings_reserved_hint(vm, false, cats);
+    let raw_args = if args.len() > 1 { &args[1..] } else { &[] };
+    apply_core_pragma_op(vm, "warnings", false, raw_args)?;
     Ok(Value::ONE)
 }
 
 #[cold]
 #[inline(never)]
 fn warnings_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let cats = if args.len() > 1 { Some(&args[1..]) } else { None };
-    pragma_update_warning_bits(vm, true, cats)?;
-    apply_warnings_reserved_hint(vm, true, cats);
+    let raw_args = if args.len() > 1 { &args[1..] } else { &[] };
+    apply_core_pragma_op(vm, "warnings", true, raw_args)?;
     Ok(Value::ONE)
 }
 
@@ -10595,9 +10720,9 @@ fn apply_base_or_parent(
     vm.check_stash_new_glob_allowed(caller_pkg, SymId::ISA)?;
     let isa_id = vm.get_global_array(caller_pkg, SymId::ISA);
     let mut norequire = false;
-    for &a in class_args {
+    for (idx, &a) in class_args.iter().enumerate() {
         let s = vm.require_untainted_str(a, "dependency in require")?;
-        if !is_base && s == "-norequire" {
+        if !is_base && idx == 0 && s == "-norequire" {
             norequire = true;
             continue;
         }

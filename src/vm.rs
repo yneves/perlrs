@@ -1230,6 +1230,13 @@ impl TiedMap {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IncEntryState {
+    NotPresent,
+    Loaded,
+    Failed,
+}
+
 #[derive(Clone, Debug)]
 pub struct ResourceBudget {
     pub max_steps: u64,
@@ -1381,6 +1388,7 @@ pub struct Vm {
     pub bootstrapping_core_re: bool,
     pub bootstrapping_core_utf8: bool,
     pub cg_require_done_mod: Option<SymId>,
+    pub pending_utf8_source_decoded: bool,
     pub module_reg_err: Option<String>,
     pub vars_imported: HashSet<(SymId, u8, SymId)>,
     pub universal_loaded: bool,
@@ -1664,6 +1672,7 @@ impl Vm {
             bootstrapping_core_re: false,
             bootstrapping_core_utf8: false,
             cg_require_done_mod: None,
+            pending_utf8_source_decoded: false,
             module_reg_err: None,
             vars_imported: HashSet::default(),
             universal_loaded: false,
@@ -4171,38 +4180,50 @@ impl Vm {
         let Some(hid) = self.get_global_hash_opt(SymId::MAIN, SymId::INC) else {
             return;
         };
-        let matching_key: Option<String> = match self.heap.get(hid) {
-            Some(HeapObj::Hash(m)) => {
-                if m.contains_key(file_name) {
-                    Some(file_name.to_owned())
-                } else {
-                    let mut found = None;
-                    m.for_each_str_entry(|k, v| {
-                        if found.is_none()
-                            && v.is_defined(&self.heap)
-                            && v.to_perl_string(&self.heap, &self.interner).as_ref() == file_name
-                        {
-                            found = Some(k.to_owned());
-                        }
-                    });
-                    found
+        let matching_key: Option<String> = if self.tied_hashes.get_live(hid, &self.heap).is_some() {
+            if self.inc_loaded.contains_key(file_name) {
+                Some(file_name.to_owned())
+            } else {
+                let mut found = None;
+                for (k, v) in &self.inc_loaded {
+                    if v.is_defined(&self.heap)
+                        && v.to_perl_string(&self.heap, &self.interner).as_ref() == file_name
+                    {
+                        found = Some(k.clone());
+                        break;
+                    }
                 }
+                if found.is_none()
+                    && matches!(self.check_inc_state(file_name), Ok(IncEntryState::Loaded))
+                {
+                    found = Some(file_name.to_owned());
+                }
+                found
             }
-            _ => None,
+        } else {
+            match self.heap.get(hid) {
+                Some(HeapObj::Hash(m)) => {
+                    if m.contains_key(file_name) {
+                        Some(file_name.to_owned())
+                    } else {
+                        let mut found = None;
+                        m.for_each_str_entry(|k, v| {
+                            if found.is_none()
+                                && v.is_defined(&self.heap)
+                                && v.to_perl_string(&self.heap, &self.interner).as_ref() == file_name
+                            {
+                                found = Some(k.to_owned());
+                            }
+                        });
+                        found
+                    }
+                }
+                _ => None,
+            }
         };
         if let Some(k) = matching_key {
             let _ = self.set_inc_checked(&k, Value::UNDEF);
         }
-    }
-
-    #[inline(never)]
-    fn is_inc_failed(&self, key: &str) -> bool {
-        if let Some(hid) = self.get_global_hash_opt(SymId::MAIN, SymId::INC) {
-            if let Some(HeapObj::Hash(m)) = self.heap.get(hid) {
-                return m.get_str(key).is_some_and(|v| !v.is_defined(&self.heap));
-            }
-        }
-        false
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
@@ -4258,7 +4279,12 @@ impl Vm {
                 }
             }
         };
+        let saved_utf8_dec = self.pending_utf8_source_decoded;
+        if !source.is_ascii() {
+            self.pending_utf8_source_decoded = true;
+        }
         let res = self.exec_compiled_in_file(compiled, source, eff_file, pkg);
+        self.pending_utf8_source_decoded = saved_utf8_dec;
         if res.is_err() {
             self.mark_inc_failed_for_file(file_name);
         }
@@ -5148,6 +5174,7 @@ impl Vm {
             || compiled.data_section.is_some()
             || !compiled.begin_ids.is_empty()
             || !compiled.deferred_strict_errors.is_empty()
+            || !compiled.deferred_feature_checks.is_empty()
             || compiled.num_hint_slots > 1
             || (compiled.num_hint_slots > 0 && has_live_hints)
             || (run_check_init && (!compiled.check_ids.is_empty() || !compiled.init_ids.is_empty()));
@@ -5214,19 +5241,9 @@ impl Vm {
         is_main: bool,
         run_check_init: bool,
     ) -> VmResult<()> {
-        for (sub_id, str_idx) in compiled.utf8_const_strs {
-            let fidx = (sub_id + offset) as usize;
-            let s = self.sub_at(fidx).const_strs[str_idx as usize].clone();
-            let old = self.subs[fidx].const_str_vals[str_idx as usize];
-            let id = self.heap.alloc(HeapObj::Str(s));
-            self.heap.retain_id(id);
-            let v = Value::from_heap(id);
-            self.subs[fidx].const_str_vals[str_idx as usize] = v;
-            if old.is_heap() {
-                self.heap.release(old);
-            }
-            crate::stdlib::mark_utf8_str_val(self, v);
-        }
+        let utf8_source_decoded = self.pending_utf8_source_decoded;
+        self.pending_utf8_source_decoded = false;
+        let utf8_const_strs = compiled.utf8_const_strs;
         let mut file_only_sub_counts: HashMap<SymId, usize> = HashMap::new();
         let check_typed = !compiled.typed_my_classes.is_empty();
         let pre_existing_pkgs: HashSet<SymId> = if check_typed {
@@ -5548,8 +5565,67 @@ impl Vm {
                     return Err(active_errs);
                 }
             }
+            if pending_phase_abort.is_none() && !compiled.deferred_feature_checks.is_empty() {
+                for (slot, feat_key, msg) in &compiled.deferred_feature_checks {
+                    let active = self
+                        .hint_snapshots
+                        .get((hint_base + *slot) as usize)
+                        .is_some_and(|(_, m)| {
+                            m.iter().any(|(k, v)| {
+                                k == feat_key && v.is_truthy(&self.heap)
+                            })
+                        });
+                    if !active {
+                        return Err(msg.clone());
+                    }
+                }
+            }
+            for (sub_id, str_idx, hint_slot) in utf8_const_strs {
+                let h_bits = self
+                    .hint_snapshots
+                    .get((hint_base + hint_slot) as usize)
+                    .map_or(0, |(b, _)| *b);
+                let fidx = (sub_id + offset) as usize;
+                let s = self.sub_at(fidx).const_strs[str_idx as usize].clone();
+                if (h_bits & 0x0080_0000) != 0 {
+                    let old = self.subs[fidx].const_str_vals[str_idx as usize];
+                    let id = self.heap.alloc(HeapObj::Str(s));
+                    self.heap.retain_id(id);
+                    let v = Value::from_heap(id);
+                    self.subs[fidx].const_str_vals[str_idx as usize] = v;
+                    if old.is_heap() {
+                        self.heap.release(old);
+                    }
+                    crate::stdlib::mark_utf8_str_val(self, v);
+                } else if utf8_source_decoded {
+                    let raw: String = s.as_bytes().iter().map(|&b| b as char).collect();
+                    let old = self.subs[fidx].const_str_vals[str_idx as usize];
+                    let v = if let Some(ss) = Value::from_small_str(&raw) {
+                        ss
+                    } else {
+                        let id = self.heap.alloc(HeapObj::Str(raw.clone()));
+                        self.heap.retain_id(id);
+                        Value::from_heap(id)
+                    };
+                    self.subs[fidx].const_strs[str_idx as usize] = raw;
+                    self.subs[fidx].const_str_vals[str_idx as usize] = v;
+                    if old.is_heap() {
+                        self.heap.release(old);
+                    }
+                }
+            }
             let pragma_bytes_pcs: std::collections::HashSet<(u32, u32)> = compiled
                 .pragma_bytes_call_pcs
+                .iter()
+                .map(|&(sid, pc)| (sid + offset, pc))
+                .collect();
+            let pragma_nobytes_pcs: std::collections::HashSet<(u32, u32)> = compiled
+                .pragma_nobytes_op_pcs
+                .iter()
+                .map(|&(sid, pc)| (sid + offset, pc))
+                .collect();
+            let pragma_noint_pcs: std::collections::HashSet<(u32, u32)> = compiled
+                .pragma_noint_op_pcs
                 .iter()
                 .map(|&(sid, pc)| (sid + offset, pc))
                 .collect();
@@ -5634,11 +5710,136 @@ impl Vm {
                         Op::BitXorInt { dst, a, b } if no_int => {
                             *op = Op::BitXor { dst: *dst, a: *a, b: *b };
                         }
+                        Op::NegInt { dst, src } if no_int => {
+                            *op = Op::Neg { dst: *dst, src: *src };
+                        }
+                        Op::BitNotInt { dst, src } if no_int => {
+                            *op = Op::BitNot { dst: *dst, src: *src };
+                        }
+                        Op::Add { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::AddInt { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::Sub { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::SubInt { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::Mul { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::MulInt { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::Div { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::DivInt { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::Mod { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::ModInt { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::Neg { dst, src }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::NegInt { dst: *dst, src: *src };
+                        }
+                        Op::BitNot { dst, src } | Op::BitNotNum { dst, src }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::BitNotInt { dst: *dst, src: *src };
+                        }
+                        Op::BitAnd { dst, a, b } | Op::BitAndNum { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::BitAndInt { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::BitOr { dst, a, b } | Op::BitOrNum { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::BitOrInt { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::BitXor { dst, a, b } | Op::BitXorNum { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::BitXorInt { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::NumEq { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 0 };
+                        }
+                        Op::NumNe { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 1 };
+                        }
+                        Op::NumLt { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 2 };
+                        }
+                        Op::NumLe { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 3 };
+                        }
+                        Op::NumGt { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 4 };
+                        }
+                        Op::NumGe { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 5 };
+                        }
+                        Op::NumCmp { dst, a, b }
+                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 6 };
+                        }
                         Op::ConcatBytes { dst, a, b } if no_bytes => {
                             *op = Op::Concat { dst: *dst, a: *a, b: *b };
                         }
                         Op::StrEqBytes { dst, a, b } if no_bytes => {
                             *op = Op::StrEq { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::Concat { dst, a, b }
+                            if !no_bytes && pragma_nobytes_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::ConcatBytes { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::StrEq { dst, a, b }
+                            if !no_bytes && pragma_nobytes_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::StrEqBytes { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::CallBuiltin { dst, id, fh_reg, ctx }
+                            if !no_bytes
+                                && *fh_reg == u16::MAX
+                                && pragma_nobytes_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            let bname = match crate::bytecode::BuiltinId::from_u16(*id) {
+                                Some(crate::bytecode::BuiltinId::Length) => Some("length"),
+                                Some(crate::bytecode::BuiltinId::Substr) => Some("substr"),
+                                Some(crate::bytecode::BuiltinId::Index) => Some("index"),
+                                Some(crate::bytecode::BuiltinId::Rindex) => Some("rindex"),
+                                Some(crate::bytecode::BuiltinId::Chr) => Some("chr"),
+                                Some(crate::bytecode::BuiltinId::Ord) => Some("ord"),
+                                _ => None,
+                            };
+                            if let Some(bn) = bname {
+                                let name = self.interner.intern(bn);
+                                *op = Op::CallNamed {
+                                    dst: *dst,
+                                    name,
+                                    pkg: SymId::BYTES,
+                                    ctx: *ctx,
+                                };
+                            }
                         }
                         Op::CallNamed { dst, name, pkg, ctx }
                             if sub.uses_bytes
@@ -5669,6 +5870,19 @@ impl Vm {
                 }
             }
         } else {
+            for (sub_id, str_idx, _hint_slot) in utf8_const_strs {
+                let fidx = (sub_id + offset) as usize;
+                let s = self.sub_at(fidx).const_strs[str_idx as usize].clone();
+                let old = self.subs[fidx].const_str_vals[str_idx as usize];
+                let id = self.heap.alloc(HeapObj::Str(s));
+                self.heap.retain_id(id);
+                let v = Value::from_heap(id);
+                self.subs[fidx].const_str_vals[str_idx as usize] = v;
+                if old.is_heap() {
+                    self.heap.release(old);
+                }
+                crate::stdlib::mark_utf8_str_val(self, v);
+            }
             for sub in &mut self.subs[offset as usize..] {
                 sub.hint_ranges.clear();
             }
@@ -9673,10 +9887,14 @@ impl Vm {
     }
 
     #[inline(never)]
-    pub fn has_inc_checked(&mut self, key: &str) -> VmResult<bool> {
+    pub fn check_inc_state(&mut self, key: &str) -> VmResult<IncEntryState> {
         if let Some(hid) = self.get_global_hash_opt(SymId::MAIN, SymId::INC) {
             if self.is_named_capture_hash(hid) {
-                return Ok(self.exists_named_capture_key(self.is_all_named_capture_hash(hid), key));
+                return Ok(if self.exists_named_capture_key(self.is_all_named_capture_hash(hid), key) {
+                    IncEntryState::Loaded
+                } else {
+                    IncEntryState::NotPresent
+                });
             }
             if let Some(tie_obj) = self.tied_hashes.get_live(hid, &self.heap) {
                 let kv = self.heap.alloc_str(key.to_owned());
@@ -9700,7 +9918,7 @@ impl Vm {
                 };
                 if exists_opt == Some(false) {
                     self.heap.release(kv);
-                    return Ok(false);
+                    return Ok(IncEntryState::NotPresent);
                 }
                 let fetch_res = match self.tied_hashes.get_live(hid, &self.heap) {
                     Some(to2) => self.call_tied_container_method(
@@ -9716,17 +9934,50 @@ impl Vm {
                     Some(Ok(v)) => {
                         let def = v.is_defined(&self.heap);
                         self.heap.release(v);
-                        Ok(def)
+                        if def {
+                            Ok(IncEntryState::Loaded)
+                        } else if exists_opt == Some(true) {
+                            Ok(IncEntryState::Failed)
+                        } else {
+                            Ok(IncEntryState::NotPresent)
+                        }
                     }
                     Some(Err(e)) => Err(e),
-                    None => Ok(false),
+                    None => Ok(IncEntryState::NotPresent),
                 };
             }
             if let Some(HeapObj::Hash(m)) = self.heap.get(hid) {
-                return Ok(m.get_str(key).is_some_and(|v| v.is_defined(&self.heap)));
+                return Ok(match m.get_str(key) {
+                    Some(v) if v.is_defined(&self.heap) => IncEntryState::Loaded,
+                    Some(_) => IncEntryState::Failed,
+                    None => IncEntryState::NotPresent,
+                });
             }
         }
-        Ok(self.inc_loaded.contains_key(key))
+        Ok(match self.inc_loaded.get(key) {
+            Some(v) if v.is_defined(&self.heap) => IncEntryState::Loaded,
+            Some(_) => IncEntryState::Failed,
+            None => IncEntryState::NotPresent,
+        })
+    }
+
+    #[inline(never)]
+    pub fn check_inc_not_failed(&mut self, key: &str) -> VmResult<bool> {
+        match self.check_inc_state(key)? {
+            IncEntryState::Loaded => Ok(true),
+            IncEntryState::NotPresent => Ok(false),
+            IncEntryState::Failed => Err(format!(
+                "Attempt to reload {} aborted.\nCompilation failed in require at {} line {}.\n",
+                key,
+                self.current_file(),
+                self.current_line()
+            )),
+        }
+    }
+
+    #[inline(never)]
+    pub fn has_inc_checked(&mut self, key: &str) -> VmResult<bool> {
+        Ok(self.check_inc_state(key)? == IncEntryState::Loaded)
     }
 
     #[inline(never)]
@@ -20863,7 +21114,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn apply_warnings_pragma_hints_strs(&mut self, negated: bool, list: &[String]) {
+    pub fn apply_warnings_pragma_hints_strs(&mut self, negated: bool, list: &[String]) {
         const BIT_REGEX_SETS: u32 = 1 << 0;
         const BIT_UNIPROP_WILDCARDS: u32 = 1 << 1;
         const BIT_REGEXP: u32 = 1 << 2;
@@ -25667,33 +25918,8 @@ impl Vm {
         } else {
             None
         };
-        let warn_arg_strs: Option<Vec<String>> = if mod_name == "warnings" {
-            if let Some(ref a) = args {
-                let mut out = Vec::with_capacity(a.len());
-                for &v in a {
-                    let s = v.to_perl_string(&self.heap, &self.interner).into_owned();
-                    if s.contains(',') {
-                        let f = self.current_file();
-                        let l = self.current_line();
-                        return Err(format!(
-                            "Unknown warnings category '{}' at {} line {}.\nBEGIN failed--compilation aborted at {} line {}.\n",
-                            s, f, l, f, l
-                        ));
-                    }
-                    out.push(s);
-                }
-                Some(out)
-            } else {
-                Some(Vec::new())
-            }
-        } else {
-            None
-        };
         let pkg = self.frame_at(fidx).package;
         stdlib::load_module(self, &mod_name, negated, args, pkg)?;
-        if let Some(ref wargs) = warn_arg_strs {
-            self.apply_warnings_pragma_hints_strs(negated, wargs);
-        }
         Ok(())
     }
 
@@ -36114,13 +36340,16 @@ impl Vm {
                 return Err("Wide character in eval \"string\"\n".to_owned());
             }
         }
+        let mut eval_decoded_utf8 = false;
         if (is_bytes || !crate::stdlib::is_utf8_flagged(self, src_val))
             && code.contains("use utf8")
+            && code.chars().any(|c| (c as u32) >= 0x80)
             && code.chars().all(|c| (c as u32) <= 0xFF)
         {
             let raw_bytes: Vec<u8> = code.chars().map(|c| c as u8).collect();
             if let Ok(decoded) = String::from_utf8(raw_bytes) {
                 code = decoded;
+                eval_decoded_utf8 = true;
             }
         }
         let pkg = self.frame_at(fidx).package;
@@ -36298,7 +36527,8 @@ impl Vm {
             None
         };
         let mut code = code;
-        if !src_is_utf8
+        if !eval_decoded_utf8
+            && !src_is_utf8
             && !is_bytes
             && code.contains("use utf8")
             && !code.contains("no utf8")
@@ -36308,13 +36538,17 @@ impl Vm {
             let raw_bytes: Vec<u8> = code.chars().map(|c| c as u8).collect();
             if let Ok(decoded) = String::from_utf8(raw_bytes) {
                 code = decoded;
+                eval_decoded_utf8 = true;
             }
         }
         let eff_ctx = self.effective_call_ctx(fidx, ip, dst, ctx);
         let eval_utf8 = caller_utf8 || (!is_bytes && (src_is_utf8 || code.chars().any(|c| (c as u32) > 0xFF)));
         let prev_eval_upvals = if env_upvals.is_empty() && self.rare_state.is_none() { Vec::new() } else { std::mem::replace(&mut self.rare_mut().eval_begin_upvals, env_upvals.clone()) };
+        let saved_utf8_dec = self.pending_utf8_source_decoded;
+        self.pending_utf8_source_decoded = eval_decoded_utf8;
         let compile_res =
             self.compile_eval_str_with_env_utf8_ctx(&code, pkg, &env_names, eval_utf8, eff_ctx);
+        self.pending_utf8_source_decoded = saved_utf8_dec;
         if !prev_eval_upvals.is_empty() || self.rare_state.is_some() { self.rare_mut().eval_begin_upvals = prev_eval_upvals; }
         if let Some(saved) = saved_live_hints {
             self.restore_and_release_live_hints(saved);
@@ -41055,14 +41289,7 @@ impl Vm {
         } else {
             spec.clone()
         };
-        if self.is_inc_failed(&failed_key) {
-            return Err(format!(
-                "Attempt to reload {} aborted.\nCompilation failed in require at {} line {}.\n",
-                failed_key,
-                self.current_file(),
-                self.current_line()
-            ));
-        }
+        let _ = self.check_inc_not_failed(&failed_key)?;
         let is_explicit = !is_bareword && (spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../"));
         if is_explicit {
             if self.has_inc_checked(&spec)? {
@@ -41151,9 +41378,11 @@ impl Vm {
             }
         } else if !is_bareword {
             // Non-bareword string require (e.g. `require $file` or `require 'No/Such.pm'`):
-            // try native module only when `.pm`, else search @INC in order for literal filename `spec`.
-            if let Some(stem) = spec.strip_suffix(".pm") {
+            // only map `/`-separated `.pm` paths (without literal `::` or `//`) through `stdlib::require_module`;
+            // otherwise search `@INC` for the exact literal filename `spec`.
+            if !spec.contains("::") && !spec.contains("//") && spec.ends_with(".pm") {
                 self.warn_inc_nul_entries()?;
+                let stem = &spec[..spec.len() - 3];
                 let mod_name = stem.replace('/', "::");
                 stdlib::require_module(self, &mod_name)?;
                 self.set_reg_owned(base, dst, Value::ONE);
@@ -50351,7 +50580,10 @@ mod re_eval_lane4_tests {
             num_hint_slots: 0,
             has_svreadonly: false,
             deferred_strict_errors: Vec::new(),
+            deferred_feature_checks: Vec::new(),
             pragma_bytes_call_pcs: Vec::new(),
+            pragma_nobytes_op_pcs: Vec::new(),
+            pragma_noint_op_pcs: Vec::new(),
         };
         let (off, _) = vm
             .install_compiled_program(prog, SymId::MAIN, "-e", None, false, false)

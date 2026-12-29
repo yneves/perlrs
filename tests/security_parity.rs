@@ -11187,3 +11187,224 @@ print f(), "\n";
     assert_eq!(res.exit_code, 0, "g49 explicit bytes stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "2:1:2");
 }
+
+#[test]
+fn final_closure_v11_r5_g50_to_g53_inc_poison_implicit_loads_string_req_and_pragmas() {
+    // G50: (1) %INC failed-module poisoning ($INC{$key} = undef) aborts use/no across all core/native/disk modules;
+    // (2) Tied %INC enforces EXISTS=1/FETCH=undef denial and calls STORE($key, undef) on module load failure.
+    let g50_script = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    my $die_runs = 0;
+    local @INC = (sub {
+        my ($s, $f) = @_;
+        return undef unless $f eq 'G50DieMod.pm';
+        $die_runs++;
+        my $src = "package G50DieMod; die \"BOOM_$die_runs\\n\"; 1;\n";
+        return \$src;
+    });
+    eval 'use G50DieMod';
+    ok_eq("g50_use_first", $@ =~ /BOOM_1/ ? 1 : 0, 1);
+    eval 'use G50DieMod';
+    ok_eq("g50_use_second", $@ =~ /Attempt to reload G50DieMod\.pm aborted/ ? 1 : 0, 1);
+    eval 'no G50DieMod';
+    ok_eq("g50_no_second", $@ =~ /Attempt to reload G50DieMod\.pm aborted/ ? 1 : 0, 1);
+    ok_eq("g50_die_runs", $die_runs, 1);
+}
+{
+    for my $m (qw(strict warnings utf8 integer feature overload Cwd POSIX Test::More bignum sigtrap PerlIO PerlIO::scalar)) {
+        (my $k = "$m.pm") =~ s{::}{/}g;
+        local $INC{$k} = undef;
+        eval "use $m; 1";
+        ok_eq("g50_poison_use_$m", $@ =~ /Attempt to reload \Q$k\E aborted/ ? 1 : 0, 1);
+    }
+    local $INC{'strict.pm'} = undef;
+    eval 'no strict; 1';
+    ok_eq("g50_poison_no_strict", $@ =~ /Attempt to reload strict\.pm aborted/ ? 1 : 0, 1);
+}
+{
+    package G50BlockINC;
+    sub TIEHASH { bless {}, shift }
+    sub EXISTS { $_[1] eq 'POSIX.pm' ? 1 : 0 }
+    sub FETCH { undef }
+    sub STORE { 1 }
+    package main;
+    local %INC;
+    tie %INC, 'G50BlockINC';
+    eval { require POSIX };
+    ok_eq("g50_tied_req", $@ =~ /Attempt to reload POSIX\.pm aborted/ ? 1 : 0, 1);
+    eval 'use POSIX; 1';
+    ok_eq("g50_tied_use", $@ =~ /Attempt to reload POSIX\.pm aborted/ ? 1 : 0, 1);
+}
+{
+    package G50MemINC;
+    sub TIEHASH { bless {}, shift }
+    sub EXISTS { exists $_[0]->{$_[1]} }
+    sub FETCH { $_[0]->{$_[1]} }
+    sub STORE { $_[0]->{$_[1]} = $_[2] }
+    sub DELETE { delete $_[0]->{$_[1]} }
+    package main;
+    local %INC;
+    tie %INC, 'G50MemINC';
+    my $runs = 0;
+    local @INC = (sub {
+        my ($s, $f) = @_;
+        return undef unless $f eq 'G50TiedDie.pm';
+        $runs++;
+        my $src = "package G50TiedDie; die \"TBOOM_$runs\\n\"; 1;\n";
+        return \$src;
+    });
+    eval { require G50TiedDie };
+    ok_eq("g50_tied_die1", $@ =~ /TBOOM_1/ ? 1 : 0, 1);
+    ok_eq("g50_tied_stored_undef", (exists($INC{'G50TiedDie.pm'}) && !defined($INC{'G50TiedDie.pm'})) ? 1 : 0, 1);
+    eval { require G50TiedDie };
+    ok_eq("g50_tied_die2", $@ =~ /Attempt to reload G50TiedDie\.pm aborted/ ? 1 : 0, 1);
+    ok_eq("g50_tied_runs", $runs, 1);
+}
+die "FAILURES=$fail\n" if $fail;
+print "G50_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g50_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g50 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G50_OK", "g50 stdout={}", res.stdout);
+
+    // G51: Implicit core module loads in open (scalar ref, :encoding, :via), binmode, and glob()/<*>
+    // must go through @INC and %INC.
+    let g51_script = r#"
+BEGIN { @INC = (); }
+my @r;
+my $s = "hi";
+eval { open my $fh, '<', \$s; 1 }; push @r, ($@ =~ /Can't locate PerlIO\.pm/ ? 1 : 0);
+eval { open my $fh, '<:encoding(UTF-8)', '/dev/null'; 1 }; push @r, ($@ =~ /Can't locate PerlIO\.pm/ ? 1 : 0);
+eval { open my $fh, '<:via(NoSuch)', '/dev/null'; 1 }; push @r, ($@ =~ /Can't locate PerlIO\.pm/ ? 1 : 0);
+eval { binmode(STDIN, ':encoding(UTF-8)'); 1 }; push @r, ($@ =~ /Can't locate PerlIO\.pm/ ? 1 : 0);
+eval { binmode(STDIN, ':via(NoSuch)'); 1 }; push @r, ($@ =~ /Can't locate PerlIO\.pm/ ? 1 : 0);
+eval q{ my @x = glob("*.rs"); 1 }; push @r, ($@ =~ /Can't locate File\/Glob\.pm/ ? 1 : 0);
+eval q{ my @x = <*.rs>; 1 }; push @r, ($@ =~ /Can't locate File\/Glob\.pm/ ? 1 : 0);
+print join(",", @r), "\n";
+"#;
+    let res = execute_captured_with_config(
+        RunConfig::default().with_taint_mode(1).with_eval(g51_script),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(res.exit_code, 0, "g51 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "1,1,1,1,1,1,1", "g51 stdout={}", res.stdout);
+
+    let g51_poison = r#"
+BEGIN { $INC{"File/Glob.pm"} = undef; $INC{"PerlIO.pm"} = undef; }
+my $s = "hi";
+eval { open my $fh, '<', \$s; 1 }; my $a = $@ =~ /Attempt to reload PerlIO\.pm aborted/ ? 1 : 0;
+eval q{ my @x = glob("*.rs"); 1 }; my $b = $@ =~ /Attempt to reload File\/Glob\.pm aborted/ ? 1 : 0;
+print "$a:$b\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g51_poison), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g51 poison stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "1:1");
+
+    // G52: Non-bareword string require 'File::Basename.pm' must NOT translate :: to /
+    let g52_script = r#"
+eval { require 'File::Basename.pm' };
+print($@ =~ /Can't locate File::Basename\.pm/ ? "G52_OK\n" : "G52_BYPASS:$@\n");
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g52_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g52 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G52_OK");
+
+    // G53: (1) NegInt/BitNotInt + noop integer::unimport & bytes::unimport;
+    // (2) use warnings 'a,b' after load_module & noop import;
+    // (3) noop utf8::import & feature::import;
+    // (4) lexical-capturing use overload inside sub runs once at BEGIN;
+    // (5) parent -norequire only at arg index 0;
+    // (6) tied @Cwd::EXPORT read during use Cwd.
+    let g53_script = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+# (1a) NegInt & BitNotInt under noop integer::import
+{
+    local $INC{"integer.pm"} = 1;
+    local *integer::import = sub {};
+    my $r = eval q{ use integer; my $x = 1.5; my $y = 0; ((-$x) . ":" . (~$y)) };
+    ok_eq("g53_neg_bitnot_noop", $r, "-1.5:18446744073709551615");
+}
+# (1b) noop integer::unimport & bytes::unimport
+{
+    require integer;
+    local *integer::unimport = sub {};
+    my $r = eval q{ use integer; no integer; my ($a, $b) = (1, 2); ($a / $b) . ":" . (-1.5) };
+    ok_eq("g53_int_unimp_noop", $r, "0:-1");
+}
+{
+    require bytes;
+    local *bytes::unimport = sub {};
+    my $r = eval q{ use bytes; no bytes; length("\x{100}") };
+    ok_eq("g53_bytes_unimp_noop", $r, "2");
+}
+# (2) warnings 'a,b' with noop import vs empty @INC
+{
+    local $INC{"warnings.pm"} = 1;
+    local *warnings::import = sub {};
+    my $ok = eval q{ use warnings "a,b"; 1 } ? 1 : 0;
+    ok_eq("g53_warn_noop", $ok, 1);
+}
+{
+    local @INC = ();
+    local %INC;
+    eval q{ use warnings "a,b"; 1 };
+    ok_eq("g53_warn_empty_inc", $@ =~ /Can't locate warnings\.pm/ ? 1 : 0, 1);
+}
+# (3) noop utf8::import & feature::import
+{
+    local $INC{"utf8.pm"} = 1;
+    local *utf8::import = sub {};
+    my $r = eval "use utf8; length(\"\xc3\xa9\xc3\xa9\")";
+    ok_eq("g53_utf8_noop", $r, "4");
+}
+{
+    local $INC{"feature.pm"} = 1;
+    local *feature::import = sub {};
+    my $ok = eval q{ use feature "say"; say "HI"; 1 } ? 1 : 0;
+    ok_eq("g53_feat_say_noop", $ok, 0);
+}
+# (4) lexical-capturing use overload inside sub runs once at BEGIN
+{
+    our ($ov_r, $ov_i) = (0, 0);
+    local *CORE::GLOBAL::require = sub { $ov_r++; 1 };
+    local *overload::import = sub { $ov_i++ };
+    eval q{ sub g53_ov_f { my $x = 1; use overload q{""} => sub { $x }; } g53_ov_f(); g53_ov_f(); 1 } or die $@;
+    ok_eq("g53_overload_once", "$ov_r:$ov_i", "1:1");
+}
+# (5) parent -norequire only honored at index 0
+{
+    eval q{ package G53Real; sub ok { 1 } package G53Child; use parent 'strict', '-norequire', 'G53Missing'; 1 };
+    ok_eq("g53_parent_nonfirst_noreq", $@ ? 1 : 0, 1);
+}
+# (6) tied @Cwd::EXPORT read during use Cwd
+{
+    package G53FullArr;
+    sub TIEARRAY { bless [], shift }
+    sub FETCHSIZE { scalar @{$_[0]} }
+    sub FETCH { $_[0]->[$_[1]] }
+    sub STORE { $_[0]->[$_[1]] = $_[2] }
+    sub PUSH { my $s = shift; push @$s, @_ }
+    sub CLEAR { @{$_[0]} = () }
+    package main;
+    delete $INC{"Cwd.pm"};
+    tie @Cwd::EXPORT, 'G53FullArr';
+    eval q{ package G53UseCwd; use Cwd; 1 } or die $@;
+    ok_eq("g53_tied_cwd_export", defined(&G53UseCwd::getcwd) ? 1 : 0, 1);
+}
+die "FAILURES=$fail\n" if $fail;
+print "G53_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g53_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g53 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G53_OK", "g53 stdout={}", res.stdout);
+}
