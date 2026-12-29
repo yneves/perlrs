@@ -2612,3 +2612,202 @@ print "$ok1|$ok2|$ok3|$ok4\n";
     assert_eq!(r.exit_code, 0, "g20 stderr={}", r.stderr);
     assert_eq!(r.stdout.trim(), "0|0|1|0");
 }
+
+#[test]
+fn final_closure_v16_r1_g21_to_g24_live_state_ref_subst_tr_untyped_fc_proto_objcc() {
+    // G21: Active-mode persisted `\state (@a)` / `\state (%h)` (untyped & typed) returns live element aliases.
+    let g21 = r#"
+use strict;
+package Obj;
+use feature "state";
+sub arr_l  { my @r = \state (@a); if (@r) { ${$r[0]} = 99 } else { push @a, 10, 20 } join(",", @a) }
+sub arr_s  { my $r = \state (@a); if (defined $$r) { $$r = 99 } else { push @a, 10, 20 } join(",", @a) }
+sub hash_l { my @r = \state (%h); if (@r) { ${$r[1]} = 99 } else { $h{k} = 42 } $h{k} }
+sub hash_s { my $r = \state (%h); if (defined $$r) { $$r = 88 } else { $h{k} = 42 } $h{k} }
+sub t_arr_l  { my @r = \state Obj (@a); if (@r) { ${$r[0]} = 99 } else { push @a, 10, 20 } join(",", @a) }
+sub t_hash_s { my $r = \state Obj (%h); if (defined $$r) { $$r = 88 } else { $h{k} = 42 } $h{k} }
+print join("|",
+    arr_l(), arr_l(), arr_l(),
+    arr_s(), arr_s(),
+    hash_l(), hash_l(),
+    hash_s(), hash_s(),
+    t_arr_l(), t_arr_l(),
+    t_hash_s(), t_hash_s()
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g21), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g21 stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "10,20|99,20|99,20|10,20|10,99|42|99|42|88|10,20|99,20|42|88"
+    );
+
+    // G22: `\state ... =~ s///`, `=~ tr///`, active compile-time rejection, `s///r`,
+    // overridden `\state Obj ++$v` / `state ++$v`, and `(\state Obj $v, $w)`.
+    let g22_ov = r#"
+use strict;
+package Obj { sub state { my $w=wantarray?"L":"S"; wantarray?("W:$w",@_):"W:$w:".join(",",@_) } }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *state = sub { my $w=wantarray?"L":"S"; wantarray?("M:$w",@_):"M:$w:".join(",",@_) }; }
+use feature "state";
+my $s1 = "abc"; my $r1 = \state Obj $s1 =~ s/b/X/;
+my $s2 = "abc"; my @r2 = \state Obj $s2 =~ tr/b/X/;
+my $s3 = "abc"; my $r3 = \state $s3 =~ s/b/X/;
+my $s4 = "abc"; my @r4 = \state $s4 =~ tr/b/X/;
+my $v1 = 7; my $r5 = \state Obj ++$v1;
+my $v2 = 7; my @r6 = state Obj ++$v2;
+my $v3 = 7; my $r7 = \state ++$v3;
+my $v4 = 7; my @r8 = state ++$v4;
+my ($a, $b) = (7, 8);
+my @r9  = (\state Obj $a, $b);
+my @r10 = (\state $a, $b);
+print join("|",
+    ref($r1).":".$$r1.":".$s1,
+    join(",", map { ref($_).":".$$_ } @r2).":".$s2,
+    ref($r3).":".$$r3.":".$s3,
+    join(",", map { ref($_).":".$$_ } @r4).":".$s4,
+    ref($r5).":".$$r5.":".$v1,
+    join(",", @r6).":".$v2,
+    ref($r7).":".$$r7.":".$v3,
+    join(",", @r8).":".$v4,
+    join(",", map { ref($_).":".$$_ } @r9),
+    join(",", map { ref($_).":".$$_ } @r10),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g22_ov), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g22_ov stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "SCALAR:1:aXc|SCALAR:W:L,SCALAR:Obj,SCALAR:1:aXc|SCALAR:1:aXc|SCALAR:M:L,SCALAR:1:aXc|SCALAR:8:8|W:L,Obj,8:8|SCALAR:8:8|M:L,8:8|SCALAR:W:L,SCALAR:Obj,SCALAR:7,SCALAR:8|SCALAR:M:L,SCALAR:7,SCALAR:8"
+    );
+
+    for bad_active in [
+        r#"use strict; use feature "state"; my $r = \state $v =~ s/b/X/;"#,
+        r#"use strict; package Obj; use feature "state"; my $r = \state Obj $v =~ s/b/X/;"#,
+        r#"use strict; use feature "state"; my $r = \state $v =~ tr/b/X/;"#,
+        r#"use strict; package Obj; use feature "state"; my $v = 7; my $r = \state Obj ++$v;"#,
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(bad_active), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected compile error for: {bad_active}");
+    }
+
+    let g22_act_r = r#"
+use strict;
+use feature "state";
+my $r1 = \state $v1 =~ s/ZZZ/X/r;
+my $r2 = \state $v2 =~ s/SCALAR/Z/r;
+my $r3 = \state $v3 =~ tr/S/Z/r;
+print join("|", ref($r1), ref($r2), ($r2 =~ /^Z/?1:0), ref($r3), ($r3 =~ /^Z/?1:0)), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g22_act_r), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g22_act_r stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "SCALAR||1||1");
+
+    // G23: Untyped overridden `state $x++/--` (list) and `state $x <binop|assign|ternary|match|subst|tr>`.
+    let g23 = r#"
+use strict;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *state = sub { my $w=wantarray?"L":"S"; wantarray?("M:$w",@_):"M:$w:".join(",",@_) }; }
+use feature "state";
+my $x1 = 10; my @a1 = state $x1++;
+my $x2 = 10; my @a2 = state $x2--;
+my $x3 = 7;  my $s3 = state $x3 + 1;
+my $x4 = 7;  my @a4 = state $x4 + 1;
+my $x5 = 7;  my @a5 = state $x5 ? 10 : 20;
+my $x6 = 7;  my @a6 = state $x6 += 3;
+my $x7 = 1;  my @a7 = state $x7 = 9;
+my $x8 = "abc"; my $s8 = state $x8 =~ s/b/X/;
+my $x9 = "abc"; my @a9 = state $x9 =~ s/b/X/;
+my $x10 = "abc"; my $s10 = state $x10 =~ tr/b/X/;
+my $x11 = "abc"; my @a11 = state $x11 =~ /b/;
+print join("|",
+    join(",", @a1).":".$x1,
+    join(",", @a2).":".$x2,
+    $s3,
+    join(",", @a4),
+    join(",", @a5),
+    join(",", @a6).":".$x6,
+    join(",", @a7).":".$x7,
+    "$s8:$x8",
+    join(",", @a9).":".$x9,
+    "$s10:$x10",
+    join(",", @a11),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g23), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g23 stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "M:L,10:11|M:L,10:9|M:S:8|M:L,8|M:L,10|M:L,10:10|M:L,9:9|M:S:1:aXc|M:L,1:aXc|M:S:1:aXc|M:L,1"
+    );
+
+    // G24: Prototyped `sub fc ($)` / `($$)`, `fc Obj::`, and `fc Obj (1, 2)`.
+    let g24_proto1 = r#"
+use strict;
+sub fc ($) { "P1:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+print fc "A", "B", "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g24_proto1), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g24_proto1 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "P1:AB");
+
+    let g24_proto2_ok = r#"
+use strict;
+package Obj { sub fc { my $w=wantarray?"L":"S"; wantarray?("OL:$w",@_):"OS:$w:".join(",",@_) } }
+package main;
+sub fc ($$) { "P2:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+print join("|", fc "A", "B"), "|", join("|", fc Obj + 1, fc "A", "B"), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g24_proto2_ok), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g24_proto2_ok stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "P2:A,B|OL:L|Obj|1|P2:A,B");
+
+    for bad_proto in [
+        r#"use strict; sub fc ($$) { "P2:".join(",",@_) } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; print fc "A", "B", "C";"#,
+        r#"use strict; sub fc ($$) { "P2:".join(",",@_) } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; print fc "A";"#,
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(bad_proto), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected proto arity error for: {bad_proto}");
+    }
+
+    let g24_objcc_ov = r#"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+print join("|", (fc Obj:: 42), (fc Obj:: + 1), (fc Obj:: (1, 2)), (fc Obj (1, 2)), (fc Obj::)), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g24_objcc_ov), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g24_objcc_ov stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "OBJ:Obj,42|OBJ:Obj,1|OBJ:Obj,1,2|OBJ:Obj,1,2|OBJ:Obj"
+    );
+
+    let g24_objcc_act = r#"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+sub Obj { "HI:" . join(",", @_) }
+use feature "fc";
+print join("|", (fc Obj::), (fc Obj (1, 2))), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g24_objcc_act), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g24_objcc_act stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "obj|hi:1,2");
+
+    for bad_objcc_act in [
+        r#"use strict; package Obj { sub fc { "OBJ" } } package main; sub fc { "M" } use feature "fc"; print fc Obj:: 42;"#,
+        r#"use strict; package Obj { sub fc { "OBJ" } } package main; sub fc { "M" } use feature "fc"; print fc Obj:: + 1;"#,
+        r#"use strict; package Obj { sub fc { "OBJ" } } package main; use feature "fc"; print fc Obj:: (1, 2);"#,
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(bad_objcc_act), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected active Obj:: syntax error for: {bad_objcc_act}");
+    }
+}

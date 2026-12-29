@@ -7031,7 +7031,13 @@ impl<'a> Parser<'a> {
                 ) || (matches!(
                     self.peek_at(1).kind,
                     TokenKind::Dollar | TokenKind::At | TokenKind::Percent
-                ) && matches!(self.peek_at(2).kind, TokenKind::Ident(_)));
+                ) && matches!(self.peek_at(2).kind, TokenKind::Ident(_)))
+                    || (kind == DeclKind::State
+                        && self.declared_packages.contains(&norm_cls)
+                        && matches!(
+                            self.peek_at(1).kind,
+                            TokenKind::PlusPlus | TokenKind::MinusMinus
+                        ));
                 if next_is_var {
                     self.bump();
                     typed_decl_cls = Some(norm_cls.clone());
@@ -7086,6 +7092,23 @@ impl<'a> Parser<'a> {
                 hash_expr.unwrap_or(block_expr)
             } else {
                 self.parse_primary()?
+            }
+        } else if kind == DeclKind::State
+            && ref_count == 0
+            && matches!(self.peek().kind, TokenKind::PlusPlus | TokenKind::MinusMinus)
+        {
+            let pre_op = if matches!(self.bump().kind, TokenKind::PlusPlus) {
+                UnOp::PreInc
+            } else {
+                UnOp::PreDec
+            };
+            let inner = self.parse_expr(56)?;
+            Expr {
+                kind: ExprKind::Unary {
+                    op: pre_op,
+                    operand: Box::new(inner),
+                },
+                line,
             }
         } else if kind == DeclKind::State
             && ref_count == 0
@@ -8456,6 +8479,109 @@ impl<'a> Parser<'a> {
                                 line,
                             });
                         }
+                    }
+                    if word == "fc"
+                        && matches!(
+                            &self.peek().kind,
+                            TokenKind::Ident(bname) if bname.len() > 2 && bname.ends_with("::")
+                        )
+                    {
+                        let TokenKind::Ident(bname) = self.bump().kind else { unreachable!() };
+                        let cls = bname[..bname.len() - 2].to_owned();
+                        if self.at(&TokenKind::LParen) {
+                            self.bump();
+                            let extra_args = if self.eat(&TokenKind::RParen) {
+                                Vec::new()
+                            } else {
+                                let inner = self.parse_expr(0)?;
+                                self.expect_token(&TokenKind::RParen, "')'")?;
+                                flatten_comma(inner)
+                            };
+                            return Ok(Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword(
+                                            "\x00indirect_fc_pkg_args".to_owned(),
+                                        ),
+                                        line,
+                                    }),
+                                    args: extra_args,
+                                    filehandle: Some(Box::new(Expr {
+                                        kind: ExprKind::Str(cls),
+                                        line,
+                                    })),
+                                },
+                                line,
+                            });
+                        }
+                        if self.starts_list_arg() {
+                            let extra_args = flatten_comma(self.parse_expr(11)?);
+                            return Ok(Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword(
+                                            "\x00indirect_fc_pkg_args".to_owned(),
+                                        ),
+                                        line,
+                                    }),
+                                    args: extra_args,
+                                    filehandle: Some(Box::new(Expr {
+                                        kind: ExprKind::Str(cls),
+                                        line,
+                                    })),
+                                },
+                                line,
+                            });
+                        }
+                        return Ok(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("\x00unparen_fc_pkg".to_owned()),
+                                    line,
+                                }),
+                                args: vec![Expr {
+                                    kind: ExprKind::Str(cls),
+                                    line,
+                                }],
+                                filehandle: None,
+                            },
+                            line,
+                        });
+                    }
+                    if word == "fc"
+                        && matches!(
+                            &self.peek().kind,
+                            TokenKind::Ident(bname)
+                                if self.declared_packages.contains(bname.trim_end_matches("::"))
+                                    && !self.is_declared_sub(bname)
+                        )
+                        && matches!(self.peek_at(1).kind, TokenKind::LParen)
+                    {
+                        let TokenKind::Ident(bname) = self.bump().kind else { unreachable!() };
+                        self.bump(); // consume '('
+                        let extra_args = if self.eat(&TokenKind::RParen) {
+                            Vec::new()
+                        } else {
+                            let inner = self.parse_expr(0)?;
+                            self.expect_token(&TokenKind::RParen, "')'")?;
+                            flatten_comma(inner)
+                        };
+                        return Ok(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword(
+                                        "\x00indirect_fc_pkg_paren".to_owned(),
+                                    ),
+                                    line,
+                                }),
+                                args: extra_args,
+                                filehandle: Some(Box::new(Expr {
+                                    kind: ExprKind::Bareword(bname),
+                                    line,
+                                })),
+                            },
+                            line,
+                        });
                     }
                     if word == "fc"
                         && matches!(
