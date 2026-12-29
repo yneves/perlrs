@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T23:41:30.799Z",
-  "seq": 1523,
-  "clearances": [
-    {
-      "id": "clr-365f464aff65",
-      "flightId": "land-v18-r5-extra-stress-fix",
-      "flightName": "land-v18-r5-extra-stress-fix",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T23:41:30.799Z",
-      "initialAcquiredAtMs": 1798587690799,
-      "renewCount": 0,
-      "ownerPid": 73663,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T23:46:30.799Z",
-      "expiresAtMs": 1798587990799,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T23:41:41.992Z",
+  "seq": 1524,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2603,6 +2579,20 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v18-r5-0x0-x10 landed afc32221 touching zones [src/compiler.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-cb459f7ec3",
+      "ts": "2026-12-29T23:41:41.992Z",
+      "kind": "LANDED",
+      "flightId": "land-v18-r5-extra-stress-fix",
+      "headSha": "c143c02d58a9b0bfb7a88484bf5860855d2b7784",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v18-r5-extra-stress-fix landed c143c02d touching zones [src/compiler.rs, src/parser.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
