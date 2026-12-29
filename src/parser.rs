@@ -6093,7 +6093,7 @@ impl<'a> Parser<'a> {
                                                 .get(int_idx)
                                                 .zip(self.token_spans.get(self.pos))
                                                 .is_some_and(|(a, b)| a.1 == b.0)
-                                                && matches!(self.peek().kind, TokenKind::Ident(_))
+                                                && matches!(&self.peek().kind, TokenKind::Ident(w) if w != "x")
                                             {
                                                 return Err(format!(
                                                     "syntax error at {} line {}, near \"{}\"\n",

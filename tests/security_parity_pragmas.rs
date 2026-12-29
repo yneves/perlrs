@@ -5900,8 +5900,15 @@ fn final_closure_v18_r5_g16_to_g19_fc_stmt_const_star_lval() {
         ),
         (
             "g18_act_fc_star0x_bin_hex_and_amp3",
-            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print join("|", +(fc //i *0x0b10), +(fc //i *0x0x10), +(fc //i *1. & 3));"#.to_owned(),
-            "2832|0000000000|1",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print join("|", +(fc //i *0x0b10), +(fc //i *0x0x10), +(fc //i *0x0_x10), +(fc //i *1. & 3));"#.to_owned(),
+            "2832|0000000000|0000000000|1",
+        ),
+        (
+            "g18_ovr_fc_star0x_0_x10",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *0x0_x10;"#
+            ),
+            "I:",
         ),
         (
             "g18_ovr_pct_brace_arrow_valid",

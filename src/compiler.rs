@@ -3121,7 +3121,7 @@ impl<'a> Compiler<'a> {
                             cur = operand;
                         }
                         if let ExprKind::Qw(words) = &cur.kind {
-                            if let Some(cname) = words.first() {
+                            if let Some(cname) = words.first().filter(|c| !is_core_non_feat_kw(c)) {
                                 self.known_bareword_subs.entry(pkg).or_default().insert(cname.clone());
                                 let sym = self.interner.intern(cname);
                                 self.sub_protos.insert((pkg, sym), String::new());
