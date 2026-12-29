@@ -17359,22 +17359,10 @@ impl<'a> Compiler<'a> {
         self.try_compile_list_expr_pragma_sub_refs(&refs, line)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn try_compile_list_expr_pragma_sub_refs(
-        &mut self,
-        items: &[&Expr],
-        line: u32,
-    ) -> Result<bool, String> {
-        let Some((&first, rest)) = items.split_first() else {
-            return Ok(false);
-        };
-        if rest.is_empty() {
-            return Ok(false);
-        }
-        let is_fc_sub_list = self.cur().saw_use_feature_fc
+    fn is_pragma_list_sub_trigger(saw_fc: bool, saw_state: bool, expr: &Expr) -> bool {
+        let is_fc = saw_fc
             && matches!(
-                &first.kind,
+                &expr.kind,
                 ExprKind::Call { callee, args, .. }
                     if args.len() == 1
                         && matches!(
@@ -17386,19 +17374,41 @@ impl<'a> Compiler<'a> {
                                 )
                         )
             );
-        let is_state_sub_list = !is_fc_sub_list
-            && self.cur().saw_use_feature_state
+        if is_fc {
+            return true;
+        }
+        saw_state
             && matches!(
-                &first.kind,
+                &expr.kind,
                 ExprKind::Decl { kind: DeclKind::State, target }
                     if matches!(target.kind, ExprKind::Var { sigil: VarSigil::Scalar, .. })
                         || matches!(&target.kind, ExprKind::HashRef(hi) if hi.len() == 1)
                         || matches!(&target.kind, ExprKind::Bareword(b) if !b.starts_with("\x00pkg:"))
-            );
-        if !is_fc_sub_list && !is_state_sub_list {
+            )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_compile_list_expr_pragma_sub_refs(
+        &mut self,
+        items: &[&Expr],
+        line: u32,
+    ) -> Result<bool, String> {
+        if items.len() < 2 {
             return Ok(false);
         }
-        let owned_items: Vec<Expr> = items.iter().map(|e| (*e).clone()).collect();
+        let saw_fc = self.cur().saw_use_feature_fc;
+        let saw_state = self.cur().saw_use_feature_state;
+        let Some(idx) = items[..items.len() - 1]
+            .iter()
+            .position(|e| Self::is_pragma_list_sub_trigger(saw_fc, saw_state, e))
+        else {
+            return Ok(false);
+        };
+        for prefix_it in &items[..idx] {
+            self.compile_list_expr(prefix_it)?;
+        }
+        let owned_items: Vec<Expr> = items[idx..].iter().map(|e| (*e).clone()).collect();
         let list_known_empty = matches!(self.cur().sub.ops.last(), Some(Op::ClearList));
         let saved = if !list_known_empty {
             let s = self.cur().alloc_reg();
@@ -17436,12 +17446,34 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         line: u32,
     ) -> Result<bool, String> {
-        let Some((first, rest)) = items.split_first() else {
-            return Ok(false);
-        };
-        if rest.is_empty() {
+        if items.len() < 2 {
             return Ok(false);
         }
+        let saw_fc = self.cur().saw_use_feature_fc;
+        let saw_state = self.cur().saw_use_feature_state;
+        let Some(idx) = items[..items.len() - 1]
+            .iter()
+            .position(|e| Self::is_pragma_list_sub_trigger(saw_fc, saw_state, e))
+        else {
+            return Ok(false);
+        };
+        if idx > 0 {
+            if ctx == Context::List {
+                self.cur().sub.emit(Op::ClearList, line);
+                for it in &items[..idx] {
+                    self.compile_list_expr(it)?;
+                }
+                let handled = self.try_compile_list_expr_pragma_sub_items(&items[idx..], line)?;
+                debug_assert!(handled);
+                self.cur().sub.emit(Op::ListLen { dst }, line);
+                return Ok(true);
+            }
+            for it in &items[..idx] {
+                self.compile_expr(it, Context::Void, dst)?;
+            }
+            return self.try_compile_pragma_list_sub_items(&items[idx..], ctx, dst, line);
+        }
+        let (first, rest) = items.split_first().unwrap();
         if self.cur().saw_use_feature_fc {
             if let ExprKind::Call { callee, args, .. } = &first.kind {
                 if args.len() == 1
@@ -26297,6 +26329,7 @@ impl<'a> Compiler<'a> {
                                             args[0].kind,
                                             ExprKind::Var { sigil: VarSigil::Scalar, .. }
                                                 | ExprKind::Bareword(_)
+                                                | ExprKind::Binary { .. }
                                         ))
                                         || (args.len() == 1
                                             && matches!(args[0].kind, ExprKind::Binary { .. })))) =>
@@ -27902,62 +27935,72 @@ impl<'a> Compiler<'a> {
                     && name == "say"
                     && self.cur().saw_use_feature_say
                     && args.len() >= 2
-                    && matches!(
-                        args[0].kind,
-                        ExprKind::Var { sigil: VarSigil::Scalar, .. } | ExprKind::Bareword(_)
-                    )
                 {
-                    let cur_pkg = self.cur().package;
-                    let say_sym = self.interner.intern("say");
-                    let cur_slot = self.active_hint_slot;
-                    let sid = self.cur().sub.id;
-                    let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                    self.pragma_bare_feat_pcs.push((
-                        sid,
-                        j_has_feat as u32,
-                        cur_slot,
-                        if is_unparen_pkg_feat { SymId(u32::MAX) } else { cur_pkg },
-                        say_sym,
-                    ));
-                    // State C (`!has_say && !sub_defined`, or State B too for declared package):
-                    // `($inv->say(), arg1, ...)`
-                    let mut comma_items = Vec::with_capacity(args.len());
-                    let inv_expr = match &args[0].kind {
-                        ExprKind::Bareword(b) => Expr { kind: ExprKind::Str(b.clone()), line },
-                        _ => args[0].clone(),
+                    let first_indirect: Option<Expr> = match &args[0].kind {
+                        ExprKind::Var { sigil: VarSigil::Scalar, .. } => Some(Expr {
+                            kind: ExprKind::MethodCall {
+                                invocant: Box::new(args[0].clone()),
+                                method: MethodName::Static("say".to_owned()),
+                                args: Vec::new(),
+                                super_call: false,
+                            },
+                            line,
+                        }),
+                        ExprKind::Bareword(b) => Some(Expr {
+                            kind: ExprKind::MethodCall {
+                                invocant: Box::new(Expr { kind: ExprKind::Str(b.clone()), line }),
+                                method: MethodName::Static("say".to_owned()),
+                                args: Vec::new(),
+                                super_call: false,
+                            },
+                            line,
+                        }),
+                        ExprKind::Binary { .. } => {
+                            rewrite_indirect_left_leaf(&args[0], "say", is_unparen_pkg_feat)
+                        }
+                        _ => None,
                     };
-                    comma_items.push(Expr {
-                        kind: ExprKind::MethodCall {
-                            invocant: Box::new(inv_expr),
-                            method: MethodName::Static("say".to_owned()),
-                            args: Vec::new(),
-                            super_call: false,
-                        },
-                        line,
-                    });
-                    comma_items.extend_from_slice(&args[1..]);
-                    let list_expr = Expr { kind: ExprKind::List(comma_items), line };
-                    self.compile_expr(&list_expr, ctx, dst)?;
-                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                    // States A & B: `say($inv, arg1, ...)` / `main::say($inv, arg1, ...)`
-                    let builtin_pc = self.cur().sub.ops.len() as u32;
-                    self.cur().sub.patch_jump(j_has_feat, builtin_pc);
-                    self.compile_list_args(args, line)?;
-                    self.emit_print_nonempty_guard_cold(args, line);
-                    let call_pc = self.cur().sub.ops.len() as u32;
-                    self.pragma_say_call_pcs.push((sid, call_pc, cur_pkg));
-                    self.cur().sub.emit(
-                        Op::CallBuiltin {
-                            dst,
-                            id: BuiltinId::Say as u16,
-                            fh_reg: u16::MAX,
-                            ctx,
-                        },
-                        line,
-                    );
-                    let end_pc = self.cur().sub.ops.len() as u32;
-                    self.cur().sub.patch_jump(j_done, end_pc);
-                    return Ok(());
+                    if let Some(first_expr) = first_indirect {
+                        let cur_pkg = self.cur().package;
+                        let say_sym = self.interner.intern("say");
+                        let cur_slot = self.active_hint_slot;
+                        let sid = self.cur().sub.id;
+                        let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                        self.pragma_bare_feat_pcs.push((
+                            sid,
+                            j_has_feat as u32,
+                            cur_slot,
+                            if is_unparen_pkg_feat { SymId(u32::MAX) } else { cur_pkg },
+                            say_sym,
+                        ));
+                        // State C (`!has_say && !sub_defined`, or State B too for declared package):
+                        // `($inv->say() [<op> rhs], arg1, ...)`
+                        let mut comma_items = Vec::with_capacity(args.len());
+                        comma_items.push(first_expr);
+                        comma_items.extend_from_slice(&args[1..]);
+                        let list_expr = Expr { kind: ExprKind::List(comma_items), line };
+                        self.compile_expr(&list_expr, ctx, dst)?;
+                        let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                        // States A & B: `say(arg0, arg1, ...)` / `main::say(arg0, arg1, ...)`
+                        let builtin_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_has_feat, builtin_pc);
+                        self.compile_list_args(args, line)?;
+                        self.emit_print_nonempty_guard_cold(args, line);
+                        let call_pc = self.cur().sub.ops.len() as u32;
+                        self.pragma_say_call_pcs.push((sid, call_pc, cur_pkg));
+                        self.cur().sub.emit(
+                            Op::CallBuiltin {
+                                dst,
+                                id: BuiltinId::Say as u16,
+                                fh_reg: u16::MAX,
+                                ctx,
+                            },
+                            line,
+                        );
+                        let end_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_done, end_pc);
+                        return Ok(());
+                    }
                 }
                 if matches!(
                     bid,

@@ -8018,11 +8018,9 @@ impl<'a> Parser<'a> {
                             _ => "\x00unparen_say".to_owned(),
                         }
                     } else if !has_paren && !args.is_empty() && filehandle.is_none() {
-                        if matches!(
-                            &args[0].kind,
-                            ExprKind::Bareword(bname)
-                                if self.declared_packages.contains(bname.trim_end_matches("::"))
-                        ) {
+                        if leftmost_bareword(&args[0]).is_some_and(|bname| {
+                            self.declared_packages.contains(bname.trim_end_matches("::"))
+                        }) {
                             "\x00unparen_say_pkg_list".to_owned()
                         } else {
                             "\x00unparen_say".to_owned()

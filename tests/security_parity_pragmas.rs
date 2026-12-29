@@ -1232,17 +1232,19 @@ my @r1 = (state Obj, "x");
 my @r2 = (state {$o}, "x");
 my @r3 = (state Foo, "x");
 my @r4 = (state $o, "x");
+my @r5 = (1, state {$o}, "x");
 print join("|", @r1), "\n";
 print join("|", @r2), "\n";
 print join("|", @r3), "\n";
 print join("|", @r4), "\n";
+print join("|", @r5), "\n";
 print(state Obj, "\n");
 "#;
     let r = execute_captured_with_config(RunConfig::default().with_eval(g5_with_sub), b"", Some(4096));
     assert_eq!(r.exit_code, 0, "g5_with_sub stderr={}", r.stderr);
     assert_eq!(
         r.stdout,
-        "M:Obj|x\nS:2:HASH,x\nS:2:Foo,x\nS:2:Obj,x\nM:Obj\n"
+        "M:Obj|x\nS:2:HASH,x\nS:2:Foo,x\nS:2:Obj,x\n1|S:2:HASH,x\nM:Obj\n"
     );
 
     // G2 (P1): indirect say/fc binary ops, declared-package precedence under BEGIN *say/*fc,
@@ -1271,6 +1273,8 @@ print join("|",
     (fc Obj * 3),
     (fc Obj . "X"),
     join(",", (say Obj, "x")),
+    join(",", (say $o + 1, "z")),
+    join(",", (say Obj . "X", "z")),
     join(",", (fc $o, "x")),
     join(",", (fc Obj, "x")),
 ), "\n";
@@ -1279,7 +1283,7 @@ print join("|",
     assert_eq!(r.exit_code, 0, "g2_no_sub stderr={}", r.stderr);
     assert_eq!(
         r.stdout.trim(),
-        "21|19|60|20X|1|120|120|120|20X|1|110|110|110|10X|20,x|10,x|10,x"
+        "21|19|60|20X|1|120|120|120|20X|1|110|110|110|10X|20,x|21,z|20X,z|10,x|10,x"
     );
 
     let g2_with_sub = r#"
@@ -1308,6 +1312,7 @@ print join("|",
     join(",", (say Obj, "x")),
     join(",", (fc Obj, "x")),
     join(",", (fc $o, "x")),
+    join(",", (1, fc $o, "x")),
     join(",", (say $o, "x")),
 ), "\n";
 "#;
@@ -1315,7 +1320,7 @@ print join("|",
     assert_eq!(r.exit_code, 0, "g2_with_sub stderr={}", r.stderr);
     assert_eq!(
         r.stdout.trim(),
-        "120|120|120|20X|1|110|110|110|10X|20,x|10,x|SFC:2:Obj,x|SSAY:2:Obj,x"
+        "120|120|120|20X|1|110|110|110|10X|20,x|10,x|SFC:2:Obj,x|1,SFC:2:Obj,x|SSAY:2:Obj,x"
     );
 
     // G3 (P1): logical & non-unary compound lvalue assignments on indirect state,
