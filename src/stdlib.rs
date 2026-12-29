@@ -2989,6 +2989,11 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             let pkg = vm.interner.intern("experimental");
             register_native_if_absent(vm, pkg, "import", experimental_import, false);
             register_native_if_absent(vm, pkg, "unimport", experimental_unimport, false);
+            let ver_sym = vm.interner.intern("VERSION");
+            if !vm.get_global_scalar(pkg, ver_sym).is_defined(&vm.heap) {
+                let ver_val = vm.heap.alloc_str("0.025".to_owned());
+                vm.set_global_scalar(pkg, ver_sym, ver_val);
+            }
         }
         "vmsish" => {
             run_embedded_module_source(vm, 
@@ -8071,11 +8076,28 @@ fn experimental_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult
     if vm.is_readonly(wb_cid) {
         return Err(vm.err_at("Modification of a read-only value attempted"));
     }
-    apply_core_pragma_op(vm, "feature", false, raw_args)?;
-    let mut warn_cats: Vec<Value> = Vec::with_capacity(raw_args.len());
+    let mut feat_args: Vec<Value> = raw_args.to_vec();
+    let mut extra_vals: Vec<Value> = Vec::new();
+    let mut warn_cats: Vec<Value> = Vec::with_capacity(raw_args.len() + 1);
     for &a in raw_args {
         let name = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if name == "declared_refs" {
+            let ra = vm.heap.alloc_str("refaliasing".to_owned());
+            feat_args.push(ra);
+            extra_vals.push(ra);
+            warn_cats.push(vm.heap.alloc_str("experimental::refaliasing".to_owned()));
+        }
         warn_cats.push(vm.heap.alloc_str(format!("experimental::{}", name)));
+    }
+    let fres = apply_core_pragma_op(vm, "feature", false, feat_args.as_slice());
+    for v in extra_vals {
+        vm.heap.release(v);
+    }
+    if let Err(e) = fres {
+        for v in warn_cats {
+            vm.heap.release(v);
+        }
+        return Err(e);
     }
     let wres = pragma_update_warning_bits(vm, true, Some(warn_cats.as_slice()));
     for v in warn_cats {
@@ -20388,6 +20410,20 @@ fn clone_as_readonly_const_cold(vm: &mut Vm, v: Value) -> (Value, bool) {
 
 #[inline(never)]
 fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[Value]) -> VmResult<()> {
+    let check_const_name = |vm: &Vm, name: &str| -> VmResult<()> {
+        let valid = !name.is_empty()
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b >= 0x80)
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80 || b == b':');
+        if !valid {
+            return Err(vm.err_at(&format!("Constant name '{}' is invalid", name)));
+        }
+        Ok(())
+    };
     if import_args.len() == 1 {
         let a0 = vm.deref_lvalue_owned(import_args[0])?;
         let hid_opt = a0.as_ref_target(&vm.heap);
@@ -20407,7 +20443,7 @@ fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[V
         });
         if let Some(entries) = hash_entries {
             for (k, v) in entries {
-                if let Err(e) = vm.check_stash_write_allowed(caller_pkg, &k) {
+                if let Err(e) = check_const_name(vm, &k).and_then(|()| vm.check_stash_write_allowed(caller_pkg, &k)) {
                     if a0.is_heap() {
                         vm.heap.release(a0);
                     }
@@ -20434,7 +20470,7 @@ fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[V
             }
         } else {
             let name = a0.to_perl_string(&vm.heap, &vm.interner).into_owned();
-            if let Err(e) = vm.check_stash_write_allowed(caller_pkg, &name) {
+            if let Err(e) = check_const_name(vm, &name).and_then(|()| vm.check_stash_write_allowed(caller_pkg, &name)) {
                 if a0.is_heap() {
                     vm.heap.release(a0);
                 }
@@ -20454,6 +20490,7 @@ fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[V
         if n_val.is_heap() {
             vm.heap.release(n_val);
         }
+        check_const_name(vm, &name)?;
         vm.check_stash_write_allowed(caller_pkg, &name)?;
         let val = vm.deref_lvalue_owned(import_args[1])?;
         let sym = vm.interner.intern(&name);
@@ -20471,6 +20508,7 @@ fn register_constants_from_args(vm: &mut Vm, caller_pkg: SymId, import_args: &[V
         if n_val.is_heap() {
             vm.heap.release(n_val);
         }
+        check_const_name(vm, &name)?;
         vm.check_stash_write_allowed(caller_pkg, &name)?;
         let sym = vm.interner.intern(&name);
         let mut owned_vals: Vec<Value> = Vec::new();

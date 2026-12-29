@@ -3065,6 +3065,22 @@ impl<'a> Compiler<'a> {
                                         }
                                     }
                                 }
+                            } else if let ExprKind::Qw(words) = &list_items[0].kind {
+                                if let Some(cname) = words.first() {
+                                    self.known_bareword_subs
+                                        .entry(pkg)
+                                        .or_default()
+                                        .insert(cname.clone());
+                                    let sym = self.interner.intern(cname);
+                                    self.sub_protos.insert((pkg, sym), String::new());
+                                    self.pragma_const_subs.insert((pkg, sym));
+                                    if words.len() == 2 {
+                                        self.scalar_const_subs.insert((pkg, sym));
+                                    } else {
+                                        self.scalar_const_subs.remove(&(pkg, sym));
+                                    }
+                                    self.undef_const_subs.remove(&(pkg, sym));
+                                }
                             } else if let ExprKind::Str(cname) | ExprKind::Bareword(cname) =
                                 &list_items[0].kind
                             {
@@ -3075,6 +3091,18 @@ impl<'a> Compiler<'a> {
                                 let sym = self.interner.intern(cname);
                                 self.sub_protos.insert((pkg, sym), String::new());
                                 self.pragma_const_subs.insert((pkg, sym));
+                            }
+                        } else if let ExprKind::Qw(words) = &list_items[0].kind {
+                            if let Some(cname) = words.first() {
+                                self.known_bareword_subs
+                                    .entry(pkg)
+                                    .or_default()
+                                    .insert(cname.clone());
+                                let sym = self.interner.intern(cname);
+                                self.sub_protos.insert((pkg, sym), String::new());
+                                self.pragma_const_subs.insert((pkg, sym));
+                                self.scalar_const_subs.remove(&(pkg, sym));
+                                self.undef_const_subs.remove(&(pkg, sym));
                             }
                         } else if let ExprKind::Str(cname) | ExprKind::Bareword(cname) =
                             &list_items[0].kind
@@ -3091,6 +3119,23 @@ impl<'a> Compiler<'a> {
                             } else {
                                 self.scalar_const_subs.remove(&(pkg, sym));
                             }
+                        }
+                    }
+                    ExprKind::Qw(words) => {
+                        if let Some(cname) = words.first() {
+                            self.known_bareword_subs
+                                .entry(pkg)
+                                .or_default()
+                                .insert(cname.clone());
+                            let sym = self.interner.intern(cname);
+                            self.sub_protos.insert((pkg, sym), String::new());
+                            self.pragma_const_subs.insert((pkg, sym));
+                            if words.len() == 2 {
+                                self.scalar_const_subs.insert((pkg, sym));
+                            } else {
+                                self.scalar_const_subs.remove(&(pkg, sym));
+                            }
+                            self.undef_const_subs.remove(&(pkg, sym));
                         }
                     }
                     ExprKind::HashRef(items) => {
@@ -4154,7 +4199,7 @@ impl<'a> Compiler<'a> {
                                 if cats.iter().any(|c| c == "current_sub" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":all") {
                                     self.cur().current_sub_mode = !*negated;
                                 }
-                                if cats.iter().any(|c| c == "refaliasing") {
+                                if cats.iter().any(|c| c == "refaliasing" || c == ":all") {
                                     self.cur().saw_use_feature_refaliasing = !*negated;
                                 }
                                 if cats.iter().any(|c| c == "unicode_strings" || c == ":5.12" || c == ":5.14" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":all") {
@@ -4179,7 +4224,7 @@ impl<'a> Compiler<'a> {
                             if let Some(arg_expr) = args {
                                 let mut cats = Vec::new();
                                 extract_pragma_strings(arg_expr, &mut cats);
-                                if cats.iter().any(|c| c == "refaliasing") {
+                                if cats.iter().any(|c| c == "refaliasing" || c == "declared_refs") {
                                     self.cur().saw_use_feature_refaliasing = !*negated;
                                 }
                             }
@@ -9777,13 +9822,26 @@ impl<'a> Compiler<'a> {
             .named_subs
             .iter()
             .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
+        let state_is_zero = self.sub_protos.get(&(cur_pkg, state_sym)).map(String::as_str) == Some("");
         let is_ref_arg = matches!(
             &operand.kind,
             ExprKind::Decl { kind: DeclKind::State, target, .. }
                 if matches!(target.kind, ExprKind::Unary { op: UnOp::Ref, .. })
         );
         let j_active = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-        if cls_opt.is_none() && is_ref_arg && !state_predeclared {
+        if cls_opt.is_none() && is_ref_arg && state_is_zero {
+            self.pragma_nostate_call_pcs
+                .push((sid, j_active as u32, cur_pkg, Context::List));
+            self.deferred_feature_checks.push((
+                cur_slot,
+                "feature_state".to_owned(),
+                None,
+                format!(
+                    "Backslash found where operator expected at {} line {}, near \"state \\\\\"\n",
+                    self.current_file, line
+                ),
+            ));
+        } else if cls_opt.is_none() && is_ref_arg && !state_predeclared {
             self.pragma_nostate_sub_jump_pcs
                 .push((sid, j_active as u32, cur_slot, cur_pkg));
             self.deferred_feature_checks.push((
@@ -10616,9 +10674,12 @@ impl<'a> Compiler<'a> {
             ExprKind::Binary { op: BinOp::Repeat, lhs, .. } if is_list_repeat_lhs(lhs) => {
                 self.compile_list_expr_repeat_cold(expr, line)?;
             }
-            ExprKind::Decl { kind, target, .. }
+            ExprKind::Decl { kind, target, typed_pkg }
                 if !(*kind == DeclKind::State
                     && (self.cur().saw_use_feature_state
+                        || is_state_declref_dual(typed_pkg.as_deref())
+                        || state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                            .is_some()
                         || matches!(
                             target.kind,
                             ExprKind::Bareword(_) | ExprKind::HashRef(_) | ExprKind::DoBlock(_)
@@ -13138,12 +13199,19 @@ impl<'a> Compiler<'a> {
                                 cur_slot,
                                 "feature_state".to_owned(),
                                 None,
-                                format!(
-                                    "Too many arguments for {}::state at {} line {}\n",
-                                    self.interner.resolve(cur_pkg),
-                                    self.current_file,
-                                    line
-                                ),
+                                if is_ref_arg {
+                                    format!(
+                                        "Backslash found where operator expected at {} line {}, near \"state \\\\\"\n",
+                                        self.current_file, line
+                                    )
+                                } else {
+                                    format!(
+                                        "Too many arguments for {}::state at {} line {}\n",
+                                        self.interner.resolve(cur_pkg),
+                                        self.current_file,
+                                        line
+                                    )
+                                },
                             ));
                             self.cur().sub.emit(Op::LoadUndef { dst }, line);
                         } else {
@@ -13188,6 +13256,29 @@ impl<'a> Compiler<'a> {
                     if is_state_declref_dual(typed_pkg.as_deref()) {
                         let active_expr = unwrap_state_declref_active(target, line);
                         if !self.cur().saw_use_feature_state {
+                            let cur_slot = self.active_hint_slot;
+                            if state_typed_pkg_cls(typed_pkg.as_deref()).is_none() {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "cond:+feature_state&-feature_declared_refs".to_owned(),
+                                    None,
+                                    format!(
+                                        "The experimental declared_refs feature is not enabled at {} line {}.\n",
+                                        self.current_file, line
+                                    ),
+                                ));
+                            }
+                            if is_state_declref_warn(typed_pkg.as_deref()) {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "warn:+feature_state&+feature_declared_refs".to_owned(),
+                                    None,
+                                    format!(
+                                        "Declaring references is experimental at {} line {}.\n",
+                                        self.current_file, line
+                                    ),
+                                ));
+                            }
                             return self.compile_expr(&active_expr, ctx, dst);
                         }
                         let cur_pkg = self.cur().package;
@@ -13268,12 +13359,19 @@ impl<'a> Compiler<'a> {
                                 cur_slot,
                                 "feature_state".to_owned(),
                                 None,
-                                format!(
-                                    "Too many arguments for {}::state at {} line {}\n",
-                                    self.interner.resolve(cur_pkg),
-                                    self.current_file,
-                                    line
-                                ),
+                                if is_ref_arg {
+                                    format!(
+                                        "Backslash found where operator expected at {} line {}, near \"state \\\\\"\n",
+                                        self.current_file, line
+                                    )
+                                } else {
+                                    format!(
+                                        "Too many arguments for {}::state at {} line {}\n",
+                                        self.interner.resolve(cur_pkg),
+                                        self.current_file,
+                                        line
+                                    )
+                                },
                             ));
                             self.cur().sub.emit(Op::LoadUndef { dst }, line);
                         } else {
@@ -18615,10 +18713,27 @@ impl<'a> Compiler<'a> {
                                 .named_subs
                                 .iter()
                                 .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
+                            let state_is_zero = self
+                                .sub_protos
+                                .get(&(cur_pkg, state_sym))
+                                .map(String::as_str)
+                                == Some("");
                             let is_ref_arg =
                                 matches!(target.kind, ExprKind::Unary { op: UnOp::Ref, .. });
                             let j_active = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                            if typed_state_cls.is_none() && is_ref_arg && !state_predeclared {
+                            if typed_state_cls.is_none() && is_ref_arg && state_is_zero {
+                                self.pragma_nostate_call_pcs
+                                    .push((sid, j_active as u32, cur_pkg, ctx));
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "feature_state".to_owned(),
+                                    None,
+                                    format!(
+                                        "Backslash found where operator expected at {} line {}, near \"state \\\\\"\n",
+                                        self.current_file, line
+                                    ),
+                                ));
+                            } else if typed_state_cls.is_none() && is_ref_arg && !state_predeclared {
                                 self.pragma_nostate_sub_jump_pcs
                                     .push((sid, j_active as u32, cur_slot, cur_pkg));
                                 self.deferred_feature_checks.push((
@@ -18736,9 +18851,7 @@ impl<'a> Compiler<'a> {
                                 return Ok(());
                             }
                             if is_state_declref_dual(typed_pkg.as_deref()) {
-                                if is_pragma_state_ref
-                                    && state_typed_pkg_cls(typed_pkg.as_deref()).is_none()
-                                {
+                                if state_typed_pkg_cls(typed_pkg.as_deref()).is_none() {
                                     self.deferred_feature_checks.push((
                                         self.active_hint_slot,
                                         "cond:+feature_state&-feature_declared_refs".to_owned(),
@@ -19937,6 +20050,17 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         line: u32,
     ) -> Result<(), String> {
+        if self.cur().saw_use_feature_refaliasing && self.active_hint_slot != 0 {
+            self.deferred_feature_checks.push((
+                self.active_hint_slot,
+                "cond:-feature_refaliasing".to_owned(),
+                None,
+                format!(
+                    "Experimental aliasing via reference not enabled at {} line {}.\n",
+                    self.current_file, line
+                ),
+            ));
+        }
         let rhs_is_elem_ref = expr_is_elem_ref_source(rhs);
         match &operand.kind {
             ExprKind::List(items) => {
@@ -28403,6 +28527,38 @@ impl<'a> Compiler<'a> {
                     {
                         return Err(deferred_err_msg);
                     } else if is_state_declref_dual(typed_pkg.as_deref()) {
+                        let cur_slot = self.active_hint_slot;
+                        if state_typed_pkg_cls(typed_pkg.as_deref()).is_none() {
+                            self.deferred_feature_checks.push((
+                                cur_slot,
+                                "cond:+feature_state&-feature_declared_refs".to_owned(),
+                                None,
+                                format!(
+                                    "The experimental declared_refs feature is not enabled at {} line {}.\n",
+                                    self.current_file, line
+                                ),
+                            ));
+                        }
+                        if is_state_declref_warn(typed_pkg.as_deref()) {
+                            self.deferred_feature_checks.push((
+                                cur_slot,
+                                "warn:+feature_state&+feature_declared_refs".to_owned(),
+                                None,
+                                format!(
+                                    "Declaring references is experimental at {} line {}.\n",
+                                    self.current_file, line
+                                ),
+                            ));
+                        }
+                        self.deferred_feature_checks.push((
+                            cur_slot,
+                            "cond:+feature_state&-feature_refaliasing".to_owned(),
+                            None,
+                            format!(
+                                "Experimental aliasing via reference not enabled at {} line {}.\n",
+                                self.current_file, line
+                            ),
+                        ));
                         if !self.cur().saw_use_feature_refaliasing {
                             return Err(format!(
                                 "Experimental aliasing via reference not enabled at {} line {}.\n",
@@ -45907,7 +46063,10 @@ fn extract_fc_dyn_obj_outer(e: &Expr) -> Option<(&str, Expr, bool)> {
 
 fn state_typed_pkg_cls(typed_pkg: Option<&str>) -> Option<&str> {
     typed_pkg.and_then(|tp| {
-        if let Some(cls) = tp
+        if let Some(rest) = tp.strip_prefix("\x00state_bad_ref:") {
+            let cls = rest.split('\x00').next().unwrap_or("");
+            (!cls.is_empty()).then_some(cls)
+        } else if let Some(cls) = tp
             .strip_prefix("\x00state_declref_w:")
             .or_else(|| tp.strip_prefix("\x00state_declref:"))
         {
@@ -45997,6 +46156,8 @@ fn state_deferred_err(typed_pkg: Option<&str>, current_file: &str, line: u32) ->
                 "The experimental declared_refs feature is not enabled at {} line {}.\n",
                 current_file, line
             ))
+        } else if let Some(rest) = tp.strip_prefix("\x00state_bad_ref:") {
+            rest.split_once('\x00').map(|(_, msg)| msg.to_owned())
         } else {
             tp.strip_prefix("\x00state_bad_var:").map(str::to_owned)
         }
@@ -46080,6 +46241,7 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
                     && typed_pkg.as_deref().is_some_and(|tp| {
                         tp == "\x00state_no_declrefs"
                             || tp.starts_with("\x00state_bad_var:")
+                            || tp.starts_with("\x00state_bad_ref:")
                             || tp.starts_with("\x00state_declref:")
                             || tp.starts_with("\x00state_declref_w:")
                     })
@@ -46100,6 +46262,7 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
                     && typed_pkg.as_deref() != Some("\x00state_no_declrefs")
                     && !typed_pkg.as_deref().is_some_and(|tp| {
                         tp.starts_with("\x00state_bad_var:")
+                            || tp.starts_with("\x00state_bad_ref:")
                             || tp.starts_with("\x00state_declref:")
                             || tp.starts_with("\x00state_declref_w:")
                     })

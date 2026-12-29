@@ -590,12 +590,20 @@ impl Lexer {
                             self.in_use_constant_hash = 1;
                             self.use_constant_hash_expect_key = true;
                             self.use_constant_hash_inner_depth = 0;
-                        } else if !saw_plus && (!saw_lparen || !is_use_version_tok(&tok.kind)) {
-                            if let Some(cname) = extract_const_key(&tok.kind) {
-                                if !is_use_version_tok(&tok.kind)
-                                    && !self.const_subs.iter().any(|s| s == cname)
-                                {
-                                    self.const_subs.push(cname.to_owned());
+                        } else if !saw_plus {
+                            if let TokenKind::Qw(ref words) = tok.kind {
+                                if let Some(cname) = words.first() {
+                                    if !self.const_subs.iter().any(|s| s == cname) {
+                                        self.const_subs.push(cname.clone());
+                                    }
+                                }
+                            } else if !saw_lparen || !is_use_version_tok(&tok.kind) {
+                                if let Some(cname) = extract_const_key(&tok.kind) {
+                                    if !is_use_version_tok(&tok.kind)
+                                        && !self.const_subs.iter().any(|s| s == cname)
+                                    {
+                                        self.const_subs.push(cname.to_owned());
+                                    }
                                 }
                             }
                         }
