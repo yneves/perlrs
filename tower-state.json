@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T15:48:21.300Z",
-  "seq": 1343,
-  "clearances": [],
+  "updatedAt": "2026-12-29T15:48:36.671Z",
+  "seq": 1344,
+  "clearances": [
+    {
+      "id": "clr-9c9f22b7e7a0",
+      "flightId": "final-v17-r2-binop",
+      "flightName": "final-v17-r2-binop",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-29T15:48:36.671Z",
+      "initialAcquiredAtMs": 1798559316671,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-29T15:53:36.671Z",
+      "expiresAtMs": 1798559616671,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
