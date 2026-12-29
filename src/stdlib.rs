@@ -9902,7 +9902,9 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
     let mut in_layer: Option<String> = None;
     let mut out_layer: Option<String> = None;
     let normalize_open_layers = |raw: &str| -> String {
-        raw.split_ascii_whitespace()
+        // Mirror Perl 5.34 `open.pm` `/\s+/` splitting (including ASCII vertical tab `\x0b`).
+        raw.split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
+            .filter(|s| !s.is_empty())
             .map(|l| format!(":{}", l.strip_prefix(':').unwrap_or(l)))
             .collect::<Vec<_>>()
             .join(" ")

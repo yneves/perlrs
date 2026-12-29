@@ -86,7 +86,6 @@ pub struct Parser<'a> {
     defined_formats: HashSet<String>,
     declared_packages: Rc<HashSet<String>>,
     typed_my_classes: Vec<(String, String, u32, usize)>,
-    typed_state_pkgs: Vec<(u32, String, String)>,
     typed_var_types: HashMap<String, (String, usize)>,
     begin_count: usize,
     pending_begin_stmts: Vec<Stmt>,
@@ -266,7 +265,6 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::new(HashSet::new()),
             typed_my_classes: Vec::new(),
-            typed_state_pkgs: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
@@ -411,7 +409,6 @@ impl<'a> Parser<'a> {
             data_section: parser.data_section,
             typed_my_classes: parser.typed_my_classes,
             typed_field_checks,
-            typed_state_pkgs: parser.typed_state_pkgs,
             lex_warnings: parser.lex_warnings,
             has_format,
             has_tie_or_overload,
@@ -463,7 +460,6 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::new(HashSet::new()),
             typed_my_classes: Vec::new(),
-            typed_state_pkgs: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
@@ -3597,10 +3593,20 @@ impl<'a> Parser<'a> {
             }
         }
         if is_refalias_lhs(lhs) {
+            let is_deferred_typed_state_ref = matches!(
+                &lhs.kind,
+                ExprKind::Unary { op: UnOp::Ref, operand }
+                    if matches!(
+                        &operand.kind,
+                        ExprKind::Decl { kind: DeclKind::State, target, typed_pkg: Some(_) }
+                            if !matches!(target.kind, ExprKind::List(_))
+                    )
+            );
             if !self.feature_refaliasing {
-                return Err(self.err_at_line("Experimental aliasing via reference not enabled", line));
-            }
-            if !self.no_warn_refaliasing {
+                if !is_deferred_typed_state_ref {
+                    return Err(self.err_at_line("Experimental aliasing via reference not enabled", line));
+                }
+            } else if !self.no_warn_refaliasing {
                 self.push_experimental_warning("Aliasing via reference is experimental", line);
             }
         }
@@ -4335,6 +4341,7 @@ impl<'a> Parser<'a> {
                             },
                             line,
                         }),
+                        typed_pkg: None,
                     },
                     line,
                 }),
@@ -5367,31 +5374,34 @@ impl<'a> Parser<'a> {
                     self.pos = saved;
                 }
                 let operand = self.parse_expr(56)?;
-                if let ExprKind::Decl { kind, target } = operand.kind {
-                    if let ExprKind::List(items) = target.kind {
-                        let mapped: Vec<Expr> = items
-                            .into_iter()
-                            .map(|it| Expr {
-                                kind: ExprKind::Decl {
-                                    kind,
-                                    target: Box::new(it),
+                if let ExprKind::Decl { kind, target, typed_pkg } = operand.kind {
+                    if typed_pkg.is_none() {
+                        if let ExprKind::List(items) = target.kind {
+                            let mapped: Vec<Expr> = items
+                                .into_iter()
+                                .map(|it| Expr {
+                                    kind: ExprKind::Decl {
+                                        kind,
+                                        target: Box::new(it),
+                                        typed_pkg: None,
+                                    },
+                                    line,
+                                })
+                                .collect();
+                            return Ok(Expr {
+                                kind: ExprKind::Unary {
+                                    op: UnOp::Ref,
+                                    operand: Box::new(Expr {
+                                        kind: ExprKind::List(mapped),
+                                        line,
+                                    }),
                                 },
                                 line,
-                            })
-                            .collect();
-                        return Ok(Expr {
-                            kind: ExprKind::Unary {
-                                op: UnOp::Ref,
-                                operand: Box::new(Expr {
-                                    kind: ExprKind::List(mapped),
-                                    line,
-                                }),
-                            },
-                            line,
-                        });
+                            });
+                        }
                     }
                     let rebuilt = Expr {
-                        kind: ExprKind::Decl { kind, target },
+                        kind: ExprKind::Decl { kind, target, typed_pkg },
                         line: operand.line,
                     };
                     return Ok(Expr {
@@ -5416,7 +5426,7 @@ impl<'a> Parser<'a> {
                         let mapped: Vec<Expr> = items
                             .into_iter()
                             .map(|it| match it.kind {
-                                ExprKind::Decl { kind, target }
+                                ExprKind::Decl { kind, target, .. }
                                     if matches!(
                                         target.kind,
                                         ExprKind::Var { sigil: VarSigil::Array | VarSigil::Hash, .. }
@@ -6911,6 +6921,7 @@ impl<'a> Parser<'a> {
                         kind: ExprKind::Var { sigil, name },
                         line,
                     }),
+                    typed_pkg: None,
                 },
                 line,
             });
@@ -6983,6 +6994,7 @@ impl<'a> Parser<'a> {
                             kind: ExprKind::List(items),
                             line,
                         }),
+                        typed_pkg: None,
                     },
                     line,
                 });
@@ -7449,6 +7461,7 @@ impl<'a> Parser<'a> {
                         kind: ExprKind::Decl {
                             kind,
                             target: Box::new(t.clone()),
+                            typed_pkg: None,
                         },
                         line,
                     }),
@@ -7485,19 +7498,19 @@ impl<'a> Parser<'a> {
             self.declared_ref_nodes.set(budget);
             return res.map_err(|_| self.expr_depth_overflow_err());
         }
-        if kind == DeclKind::State && ref_count == 0 {
-            if let Some(cls) = typed_decl_cls.as_ref() {
-                if self.declared_packages.contains(cls) {
-                    if let Some(key) = typed_state_decl_key(&t) {
-                        self.typed_state_pkgs.push((line, key, cls.clone()));
-                    }
-                }
-            }
-        }
+        let typed_pkg = if kind == DeclKind::State && ref_count == 0 {
+            typed_decl_cls
+                .as_ref()
+                .filter(|cls| self.declared_packages.contains(*cls))
+                .map(|cls| cls.clone().into_boxed_str())
+        } else {
+            None
+        };
         Ok(Expr {
             kind: ExprKind::Decl {
                 kind,
                 target: Box::new(t),
+                typed_pkg,
             },
             line,
         })
@@ -8764,6 +8777,7 @@ impl<'a> Parser<'a> {
                                         },
                                         line,
                                     }),
+                                    typed_pkg: None,
                                 },
                                 line,
                             }),
@@ -8790,6 +8804,7 @@ impl<'a> Parser<'a> {
                                         },
                                         line,
                                     }),
+                                    typed_pkg: None,
                                 },
                                 line,
                             }),
@@ -9447,6 +9462,7 @@ impl<'a> Parser<'a> {
                         kind: ExprKind::Decl {
                             kind: DeclKind::My,
                             target: Box::new(ev_ref()),
+                            typed_pkg: None,
                         },
                         line,
                     }),
@@ -9533,6 +9549,7 @@ impl<'a> Parser<'a> {
                                 kind: ExprKind::Decl {
                                     kind: DeclKind::My,
                                     target: Box::new(nl_ref()),
+                                    typed_pkg: None,
                                 },
                                 line,
                             }),
@@ -10328,6 +10345,7 @@ impl<'a> Parser<'a> {
                                     kind: ExprKind::Var { sigil, name: vname },
                                     line: pline,
                                 }),
+                                typed_pkg: None,
                             },
                             line: pline,
                         }),
@@ -10358,6 +10376,7 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Decl {
                         kind: DeclKind::My,
                         target: Box::new(var_expr),
+                        typed_pkg: None,
                     },
                     line: pline,
                 }
@@ -10750,6 +10769,7 @@ impl<'a> Parser<'a> {
                                                     },
                                                     line: pline,
                                                 }),
+                                                typed_pkg: None,
                                             },
                                             line: pline,
                                         }),
@@ -10880,7 +10900,6 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::clone(&self.declared_packages),
             typed_my_classes: Vec::new(),
-            typed_state_pkgs: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),
@@ -10980,7 +10999,6 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::clone(&self.declared_packages),
             typed_my_classes: Vec::new(),
-            typed_state_pkgs: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),
@@ -11036,7 +11054,7 @@ impl<'a> Parser<'a> {
             line,
         };
         let mk_my = |target: Expr, line: u32| Expr {
-            kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(target) },
+            kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(target), typed_pkg: None },
             line,
         };
         let mk_upgrade = |v: Expr, line: u32| Stmt {
@@ -13510,6 +13528,7 @@ impl<'a> Parser<'a> {
                                 },
                                 line,
                             }),
+                            typed_pkg: None,
                         },
                         line,
                     }),
@@ -13742,6 +13761,7 @@ impl<'a> Parser<'a> {
                                     },
                                     line,
                                 }),
+                                typed_pkg: None,
                             },
                             line,
                         }),
@@ -13839,6 +13859,7 @@ impl<'a> Parser<'a> {
                             },
                             line,
                         }),
+                        typed_pkg: None,
                     },
                     line,
                 }),
@@ -14021,6 +14042,7 @@ impl<'a> Parser<'a> {
                                         },
                                         line,
                                     }),
+                                    typed_pkg: None,
                                 },
                                 line,
                             }),
@@ -14784,6 +14806,7 @@ fn build_single_declared_ref(
                     kind: ExprKind::Decl {
                         kind,
                         target: Box::new(var_expr),
+                        typed_pkg: None,
                     },
                     line,
                 }),
@@ -14806,6 +14829,7 @@ fn build_single_declared_ref(
                     kind: ExprKind::Decl {
                         kind,
                         target: Box::new(var_expr),
+                        typed_pkg: None,
                     },
                     line,
                 }),
@@ -14841,6 +14865,7 @@ fn build_single_declared_ref(
                     kind: ExprKind::Decl {
                         kind,
                         target: Box::new(var_expr),
+                        typed_pkg: None,
                     },
                     line,
                 }),
@@ -14886,6 +14911,7 @@ fn build_declared_ref_expr(
                                         kind: ExprKind::List(items),
                                         line,
                                     }),
+                                    typed_pkg: None,
                                 },
                                 line,
                             }),
@@ -14962,6 +14988,7 @@ fn expand_decl_list_item(
             kind: ExprKind::Decl {
                 kind,
                 target: Box::new(item),
+                typed_pkg: None,
             },
             line,
         })
@@ -16090,6 +16117,7 @@ fn hoist_block_subdefs(stmts: Vec<Stmt>) -> Vec<Stmt> {
                 if let ExprKind::Decl {
                     kind: decl_kind @ (DeclKind::My | DeclKind::Our | DeclKind::State),
                     target,
+                    typed_pkg,
                 } = lhs.kind
                 {
                     let mut decl_vars = HashSet::new();
@@ -16106,6 +16134,7 @@ fn hoist_block_subdefs(stmts: Vec<Stmt>) -> Vec<Stmt> {
                                 kind: ExprKind::Decl {
                                     kind: decl_kind,
                                     target: target.clone(),
+                                    typed_pkg,
                                 },
                                 line: eline,
                             }),
@@ -16132,6 +16161,7 @@ fn hoist_block_subdefs(stmts: Vec<Stmt>) -> Vec<Stmt> {
                                     kind: ExprKind::Decl {
                                         kind: decl_kind,
                                         target,
+                                        typed_pkg,
                                     },
                                     line: eline,
                                 }),
@@ -16160,6 +16190,7 @@ fn hoist_block_subdefs(stmts: Vec<Stmt>) -> Vec<Stmt> {
                     ExprKind::Decl {
                         kind: DeclKind::My | DeclKind::Our | DeclKind::State,
                         ref target,
+                        ..
                     },
                 ..
             }) = st.kind
@@ -16816,7 +16847,7 @@ fn check_refalias_or_translit_lhs_cold(
                         ));
                     }
                     if items.len() == 1 {
-                        if let ExprKind::Decl { kind: DeclKind::Local, target } = &it.kind {
+                        if let ExprKind::Decl { kind: DeclKind::Local, target, .. } = &it.kind {
                             if matches!(target.kind, ExprKind::Var { sigil: VarSigil::Array, .. }) {
                                 return Some(parser_err_at_line(
                                     "Can't modify reference to localized parenthesized array in list assignment",
@@ -17141,6 +17172,7 @@ fn collect_stmt_local_decls_cold(stmts: &[Stmt], out: &mut HashSet<(VarSigil, St
             ExprKind::Decl {
                 kind: DeclKind::My | DeclKind::State,
                 target,
+                ..
             } => {
                 let mut vars = Vec::new();
                 collect_decl_target_vars(target, &mut vars);
@@ -17208,6 +17240,7 @@ fn build_decl_invalid_arrow_deref_cold(
                 kind: ExprKind::Decl {
                     kind,
                     target: Box::new(target),
+                    typed_pkg: None,
                 },
                 line,
             }),
@@ -17332,7 +17365,7 @@ fn check_builtin_call_args(word: &str, args: &[Expr], file: &str, line: u32) -> 
                 let mut inner = first;
                 loop {
                     inner = match &inner.kind {
-                        ExprKind::Decl { kind: DeclKind::Local, target } => target.as_ref(),
+                        ExprKind::Decl { kind: DeclKind::Local, target, .. } => target.as_ref(),
                         ExprKind::Unary { op: UnOp::Pos, operand } => operand.as_ref(),
                         ExprKind::List(items) if items.len() == 1 => &items[0],
                         _ => break,
@@ -18294,7 +18327,7 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                 let decl = Stmt {
                     kind: StmtKind::Expr(ov_bin(
                         BinOp::Assign,
-                        Expr { kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(tmp.clone()) }, line },
+                        Expr { kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(tmp.clone()), typed_pkg: None }, line },
                         inner,
                         line,
                     )),
@@ -18399,7 +18432,7 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                     let decl = Stmt {
                         kind: StmtKind::Expr(ov_bin(
                             BinOp::Assign,
-                            Expr { kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(tmp.clone()) }, line },
+                            Expr { kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(tmp.clone()), typed_pkg: None }, line },
                             ov_call("overload::_resolve_qr", vec![ov_val], line),
                             line,
                         )),

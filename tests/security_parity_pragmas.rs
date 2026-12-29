@@ -2236,3 +2236,213 @@ print "N=", scalar(@l), "\n";
         r.stderr
     );
 }
+
+#[test]
+fn final_closure_v15_r4_g7_g8_g9_g10_same_line_state_paren_refgen_postinc_capture_fc_lval_vtab() {
+    // G7 (P1): per-AST-node typed_pkg on ExprKind::Decl eliminates same-line (line, key) collisions
+    let g7_same_line = r#"
+use strict;
+package Obj;
+sub state { my $w = wantarray ? "L" : "S"; wantarray ? ("W:$w", @_) : "W:$w:" . join(",", @_) }
+package Obj1;
+sub state { "O1:" . join(",", @_) }
+package Obj2;
+sub state { "O2:" . join(",", @_) }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *state = sub { "M:" . join(",", @_) }; }
+use feature "state";
+my $x = 5; my $r1 = state Obj $x; my $r2 = state $x;
+my $a = state Obj $x = 2; my $b = state $x = 3;
+my $ra = \state Obj $x; my $rb = \state $x;
+my $p1 = state Obj1 $x; my $p2 = state Obj2 $x;
+print join("|", $r1, $r2, $a, $b, $x, $$ra, $$rb, $p1, $p2), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g7_same_line), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g7_same_line stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "W:S:Obj,5|M:5|W:S:Obj,2|M:3|3|3|M:3|O1:Obj1,3|O2:Obj2,3"
+    );
+
+    // G8 (P1): parenthesized `state Obj (...)` does not steal outer commas, preserves `\state Obj (...)`
+    // in scalar/list/active/overridden modes, and supports empty `state Obj ()`
+    let g8_ov = r#"
+use strict;
+package Obj;
+sub state { my $w = wantarray ? "L" : "S"; wantarray ? ("W:$w", @_) : "W:$w:" . join(",", @_) }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "state";
+my ($v, $w) = (7, 8);
+my %h = (a => 1);
+my $c1 = state Obj ($v), 99;
+my @c2 = state Obj ($v), 99;
+my $c3 = (state Obj ($v), 99);
+my @c4 = state Obj ($v, $w), 99;
+my $e1 = state Obj ();
+my @e2 = state Obj ();
+my $p1 = state Obj ($v) + 2;
+my $rs1 = \state Obj ($v);
+my $rs2 = \state Obj (%h);
+my $rs3 = \state Obj ($v, $w);
+my $rs0 = \state Obj ();
+my @rl1 = \state Obj ($v);
+my @rl2 = \state Obj ($v, $w);
+print join("|",
+    $c1,
+    join(",", @c2),
+    $c3,
+    join(",", @c4),
+    $e1,
+    join(",", @e2),
+    $p1,
+    ref($rs1) . ":" . $$rs1,
+    ref($rs2) . ":" . $$rs2,
+    ref($rs3) . ":" . $$rs3,
+    ref($rs0) . ":" . $$rs0,
+    join(",", map { ref($_) . ":" . $$_ } @rl1),
+    join(",", map { ref($_) . ":" . $$_ } @rl2),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g8_ov), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g8_ov stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "W:S:Obj,7|W:L,Obj,7|99|W:L,Obj,7,8|W:S:Obj|W:L,Obj|2|SCALAR:7|SCALAR:1|SCALAR:8|SCALAR:Obj|SCALAR:W:L,SCALAR:Obj,SCALAR:7|SCALAR:W:L,SCALAR:Obj,SCALAR:7,SCALAR:8"
+    );
+
+    let g8_act = r#"
+use strict;
+package Obj;
+sub state { "OS" }
+package main;
+use feature "state";
+my $e1 = state Obj ();
+my @e2 = state Obj ();
+my $r0 = \state Obj ();
+my $r1 = \state Obj ($x);
+my @r2 = \state Obj ($y, $z);
+print join("|", defined($e1) ? $e1 : "U", scalar(@e2), ref($r0), ref($r1), join(",", map { ref($_) } @r2)), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g8_act), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g8_act stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "U|0|SCALAR|SCALAR|SCALAR,SCALAR");
+
+    // G9 (P1): list-context `\state Obj $v/@a`, `\state Obj $v = 9`, unparenthesized postfix
+    // `state Obj $x++`/`--` vs parenthesized `(state Obj $x)++`, and captured outer-lexical assignment
+    let g9_ov = r#"
+use strict;
+package Obj;
+sub state { my $w = wantarray ? "L" : "S"; wantarray ? ("W:$w", @_) : "W:$w:" . join(",", @_) }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "state";
+my $v = 7;
+my @a = (1, 2);
+my @rlv = \state Obj $v;
+my @rla = \state Obj @a;
+my $ra = \state Obj $v = 9;
+my $x = 10;
+my $pi = state Obj $x++;
+my $pd = state Obj $x--;
+my $cap = 7;
+sub f1 { return state Obj $cap = 9 }
+my @f1r = f1();
+my $cap1 = $cap;
+sub f2 { state Obj $cap = 12; }
+f2();
+my $cap2 = $cap;
+my $cl = sub { state Obj $cap = 15; };
+$cl->();
+print join("|",
+    join(",", map { ref($_) . ":" . $$_ } @rlv),
+    join(",", map { ref($_) . ":" . $$_ } @rla),
+    ref($ra) . ":" . $$ra . "/" . $v,
+    "$pi/$pd/$x",
+    join(",", @f1r) . "/$cap1/$cap2/$cap",
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g9_ov), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g9_ov stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "SCALAR:W:L,SCALAR:Obj,SCALAR:7|SCALAR:W:L,SCALAR:Obj,SCALAR:1,SCALAR:2|SCALAR:9/9|W:S:Obj,10/W:S:Obj,11/10|W:L,Obj,9/9/12/15"
+    );
+
+    let g9_act_refalias_err = r#"
+use strict;
+package Obj; sub state { "OS" }
+package main;
+use feature "state";
+my $v = 1;
+my $r = \state Obj $v = 9;
+"#;
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(g9_act_refalias_err),
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r.exit_code, 0);
+    assert!(
+        r.stderr.contains("Experimental aliasing via reference not enabled"),
+        "g9_act_refalias_err stderr={}",
+        r.stderr
+    );
+
+    let g9_ov_paren_postinc_err = r#"
+use strict;
+package Obj; sub state { "OS" }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "state";
+my $x = 10;
+my $r = (state Obj $x)++;
+"#;
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(g9_ov_paren_postinc_err),
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r.exit_code, 0);
+    assert!(
+        r.stderr.contains("Can't modify non-lvalue subroutine call of &Obj::state"),
+        "g9_ov_paren_postinc_err stderr={}",
+        r.stderr
+    );
+
+    // G10 (P2): `fc Obj + substr/keys/(1 ? $a : 2) = ...` & `use open` vertical-tab `\x0b` splitting
+    let g10_fc_lval = r#"
+use strict;
+package Obj;
+sub fc { my $w = wantarray ? "L" : "S"; wantarray ? ("W:$w", @_) : "W:$w:" . join(",", @_) }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my $s = "abcd";
+my @r1 = fc Obj + substr($s, 1, 2) = "XY";
+my %h;
+my $r2 = fc Obj + keys(%h) = 8;
+my $a = 1;
+my @r3 = fc Obj + (1 ? $a : 2) = 9;
+print join("|", join(",", @r1), $s, $r2, join(",", @r3), $a), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g10_fc_lval), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g10_fc_lval stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "W:L,Obj,XY|aXYd|W:S:Obj,0|W:L,Obj,9|9");
+
+    let g10_open_vtab = r#"
+use open IO => ":encoding(\x0butf-8\x0b)";
+my $b = "";
+open(my $fh, ">", \$b);
+my @l = PerlIO::get_layers($fh, details => 1);
+print "N=", scalar(@l), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g10_open_vtab), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g10_open_vtab stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "N=0");
+    assert!(
+        r.stderr.contains("Cannot find encoding \" :utf-8 :\""),
+        "g10_open_vtab stderr={}",
+        r.stderr
+    );
+}
