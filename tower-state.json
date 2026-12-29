@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T06:12:58.219Z",
-  "seq": 1136,
-  "clearances": [
-    {
-      "id": "clr-c8e8374ffb86",
-      "flightId": "land-final-v14-r3-g5-g2-g3-g6",
-      "flightName": "land-final-v14-r3-g5-g2-g3-g6",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/parser.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T06:12:58.219Z",
-      "initialAcquiredAtMs": 1798524778219,
-      "renewCount": 0,
-      "ownerPid": 53136,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T06:17:58.219Z",
-      "expiresAtMs": 1798525078219,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T06:13:09.550Z",
+  "seq": 1137,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2054,6 +2030,20 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-final-v14-r2-split-parity-tests landed 4c97718f touching zones [.github/workflows/security-formal.yml, fbw/repo.map.fbw, tests/security_parity.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-56efb7cf21",
+      "ts": "2026-12-29T06:13:09.550Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v14-r3-g5-g2-g3-g6",
+      "headSha": "a849c63c41b925e7e61d6add19855754bb024d68",
+      "zones": [
+        "src/compiler.rs",
+        "src/gc.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-final-v14-r3-g5-g2-g3-g6 landed a849c63c touching zones [src/compiler.rs, src/gc.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
