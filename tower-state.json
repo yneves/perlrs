@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T05:37:13.042Z",
-  "seq": 1124,
-  "clearances": [
-    {
-      "id": "clr-f1e6b8b78043",
-      "flightId": "land-final-v14-r2-split-parity-tests",
-      "flightName": "land-final-v14-r2-split-parity-tests",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".github/workflows/security-formal.yml",
-        "fbw/repo.map.fbw",
-        "tests/security_parity.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T05:37:13.042Z",
-      "initialAcquiredAtMs": 1798522633042,
-      "renewCount": 0,
-      "ownerPid": 81099,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T05:42:13.042Z",
-      "expiresAtMs": 1798522933042,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T05:37:24.254Z",
+  "seq": 1125,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2040,6 +2016,20 @@
         "tests/security_parity.rs"
       ],
       "summary": "Flight land-final-v14-r2-g1-to-g4 landed be62c924 touching zones [src/compiler.rs, src/gc.rs, src/parser.rs, src/vm.rs, tests/security_parity.rs]"
+    },
+    {
+      "id": "ntm-4ac2e351c8",
+      "ts": "2026-12-29T05:37:24.254Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v14-r2-split-parity-tests",
+      "headSha": "4c97718f5e7632b123ce93a00bc9180481d513bd",
+      "zones": [
+        ".github/workflows/security-formal.yml",
+        "fbw/repo.map.fbw",
+        "tests/security_parity.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-final-v14-r2-split-parity-tests landed 4c97718f touching zones [.github/workflows/security-formal.yml, fbw/repo.map.fbw, tests/security_parity.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
