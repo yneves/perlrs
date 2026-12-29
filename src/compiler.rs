@@ -19808,7 +19808,14 @@ impl<'a> Compiler<'a> {
                 let prev_strict = self.deferred_strict_errors.len();
                 let prev_fc = self.deferred_feature_checks.len();
                 self.compile_raw_list_items(items, ctx, dst, line)?;
-                self.deferred_feature_checks.truncate(prev_fc);
+                let mut i = prev_fc;
+                while i < self.deferred_feature_checks.len() {
+                    if self.deferred_feature_checks[i].1 == "!no_feature_with_sub:feature_fc" {
+                        self.deferred_feature_checks.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
                 self.drain_active_fc_strict_subs(prev_strict);
                 let end_pc = self.cur().sub.ops.len() as u32;
                 self.cur().sub.patch_jump(j_done, end_pc);
@@ -19873,7 +19880,14 @@ impl<'a> Compiler<'a> {
                         let prev_strict = self.deferred_strict_errors.len();
                         let prev_fc = self.deferred_feature_checks.len();
                         self.compile_raw_list_items(&hoisted_items, ctx, dst, line)?;
-                        self.deferred_feature_checks.truncate(prev_fc);
+                        let mut i = prev_fc;
+                        while i < self.deferred_feature_checks.len() {
+                            if self.deferred_feature_checks[i].1 == "!no_feature_with_sub:feature_fc" {
+                                self.deferred_feature_checks.remove(i);
+                            } else {
+                                i += 1;
+                            }
+                        }
                         self.drain_active_fc_strict_subs(prev_strict);
                         let end_pc = self.cur().sub.ops.len() as u32;
                         self.cur().sub.patch_jump(j_done, end_pc);
@@ -19949,7 +19963,14 @@ impl<'a> Compiler<'a> {
                         self.cur().sub.patch_jump(j_has_feat, active_pc);
                         let prev_fc = self.deferred_feature_checks.len();
                         self.compile_raw_list_items(items, ctx, dst, line)?;
-                        self.deferred_feature_checks.truncate(prev_fc);
+                        let mut i = prev_fc;
+                        while i < self.deferred_feature_checks.len() {
+                            if self.deferred_feature_checks[i].1 == "!no_feature_with_sub:feature_fc" {
+                                self.deferred_feature_checks.remove(i);
+                            } else {
+                                i += 1;
+                            }
+                        }
                         let end_pc = self.cur().sub.ops.len() as u32;
                         self.cur().sub.patch_jump(j_done, end_pc);
                         return Ok(true);
