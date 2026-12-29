@@ -2446,3 +2446,169 @@ print "N=", scalar(@l), "\n";
         r.stderr
     );
 }
+
+#[test]
+fn final_closure_v15_r5_g16_to_g20_persisted_state_ref_untyped_fc_predecl_perlio_nbsp() {
+    // G16: Active-mode persisted `\state Obj (@a)`/`(%h)` and untyped `\state (@a)`/`(%h)`
+    // preserve live elements on subsequent calls, while multi-item `\state ($a, @b)` takes container refs.
+    let g16 = r#"
+use strict;
+package Obj;
+package main;
+use feature "state";
+sub f1 { my @r = \state Obj (@a); push @a, 10, 20; join(",", map { ref($_).":".$$_ } @r) }
+sub f2 { my $r = \state Obj (@a); push @a, 10, 20; ref($r).":".(defined($$r) ? $$r : "U") }
+sub f3 { my @r = \state Obj (%h); $h{k} = 42; scalar(@r) }
+sub f4 { my $r = \state Obj (%h); $h{k} = 42; ref($r).":".(defined($$r) ? $$r : "U") }
+sub f5 { my @r = \state (@a); push @a, 10, 20; join(",", map { ref($_).":".$$_ } @r) }
+sub f6 { my $r = \state (@a); push @a, 10, 20; ref($r).":".(defined($$r) ? $$r : "U") }
+sub f7 { my @r = \state (%h); $h{k} = 42; scalar(@r) }
+sub f8 { my $r = \state (%h); $h{k} = 42; ref($r).":".(defined($$r) ? $$r : "U") }
+sub f9 { my @r = \state Obj ($a, @b); push @b, 10; join(",", map { ref($_) } @r) }
+sub f10 { my $r = \state ($a, @b); push @b, 10; ref($r) }
+print join("|",
+    f1(), f1(), f2(), f2(), f3(), f3(), f4(), f4(),
+    f5(), f5(), f6(), f6(), f7(), f7(), f8(), f8(),
+    f9(), f9(), f10(), f10()
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g16), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g16 stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "|SCALAR:10,SCALAR:20|SCALAR:U|SCALAR:20|0|2|SCALAR:U|SCALAR:42||SCALAR:10,SCALAR:20|SCALAR:U|SCALAR:20|0|2|SCALAR:U|SCALAR:42|SCALAR,ARRAY|SCALAR,ARRAY|ARRAY|ARRAY"
+    );
+
+    // G17: Overridden `\state Obj $v++`/`--` (scalar & list), compound assign, binop, and ternary.
+    let g17 = r#"
+use strict;
+package Obj;
+sub state { my $w = wantarray ? "L" : "S"; wantarray ? ("W:$w", @_) : "W:$w:" . join(",", @_) }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "state";
+my $v1 = 7; my $r1 = \state Obj $v1++;
+my $v2 = 7; my $r2 = \state Obj $v2--;
+my $v3 = 7; my $r3 = \state Obj $v3 += 3;
+my $v4 = 7; my $r4 = \state Obj $v4 -= 2;
+my $v5 = "a"; my @r5 = \state Obj $v5 .= "x";
+my $v6 = 7; my $r6 = \state Obj $v6 + 1;
+my $v7 = 7; my @r7 = \state Obj $v7 + 1;
+my $v8 = 7; my $r8 = \state Obj $v8 ? 10 : 20;
+my $v9 = 7; my @r9 = \state Obj $v9 ? 10 : 20;
+print join("|",
+    ref($r1).":".$$r1.":".$v1,
+    ref($r2).":".$$r2.":".$v2,
+    ref($r3).":".$$r3.":".$v3,
+    ref($r4).":".$$r4.":".$v4,
+    join(",", map { ref($_).":".$$_ } @r5).":".$v5,
+    ref($r6).":".$$r6,
+    join(",", map { ref($_).":".$$_ } @r7),
+    ref($r8).":".$$r8,
+    join(",", map { ref($_).":".$$_ } @r9)
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g17), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g17 stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "SCALAR:7:8|SCALAR:7:6|SCALAR:10:10|SCALAR:5:5|SCALAR:W:L,SCALAR:Obj,SCALAR:ax:ax|SCALAR:8|SCALAR:W:L,SCALAR:Obj,SCALAR:8|SCALAR:10|SCALAR:W:L,SCALAR:Obj,SCALAR:10"
+    );
+
+    // G17 active-mode compound assignment on `\state Obj $v += 3` must still fail at compile time.
+    let g17_act_err = r#"
+use strict;
+package Obj;
+package main;
+use feature "state";
+my $v = 7;
+my $r = \state Obj $v += 3;
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g17_act_err), b"", Some(4096));
+    assert_eq!(r.exit_code, 255);
+    assert!(r.stderr.contains("Can't modify single ref constructor"), "stderr={}", r.stderr);
+
+    // G18: Overridden untyped `\state` list refgen, `state $x++`/`--`, `\state $x++`, `\state $x = 9`.
+    let g18 = r#"
+use strict;
+package main;
+BEGIN {
+    $INC{"feature.pm"} = 1;
+    *feature::import = sub {};
+    *state = sub { my $w = wantarray ? "L" : "S"; wantarray ? ("M:$w", @_) : "M:$w:" . join(",", @_) };
+}
+use feature "state";
+my $v = 7; my @r1 = \state $v;
+my @a = (1, 2); my @r2 = \state @a;
+my ($x, $y) = (7, 8); my @r3 = \state ($x, $y);
+my $p = 10; my $r4 = state $p++;
+my $q = 10; my $r5 = state $q--;
+my $t = 7; my $r6 = \state $t++;
+my $u = 1; my $r7 = \state $u = 9;
+my $z = 1; my @r8 = \state $z = 9;
+my $c = 7; my $r9 = \state $c += 3;
+my $d = 7; my $r10 = \state $d + 1;
+print join("|",
+    join(",", map { ref($_).":".$$_ } @r1),
+    join(",", map { ref($_).":".$$_ } @r2),
+    join(",", map { ref($_).":".$$_ } @r3),
+    "$r4:$p",
+    "$r5:$q",
+    ref($r6).":".$$r6.":".$t,
+    ref($r7).":".$$r7.":".$u,
+    join(",", map { ref($_).":".$$_ } @r8).":".$z,
+    ref($r9).":".$$r9.":".$c,
+    ref($r10).":".$$r10
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g18), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g18 stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "SCALAR:M:L,SCALAR:7|SCALAR:M:L,SCALAR:1,SCALAR:2|SCALAR:M:L,SCALAR:7,SCALAR:8|M:S:10:11|M:S:10:9|SCALAR:7:8|SCALAR:9:9|SCALAR:M:L,SCALAR:9:9|SCALAR:10:10|SCALAR:8"
+    );
+
+    // G19: Declared-package `fc Obj <XTERM>` when `sub fc` is predeclared in main (overridden & active).
+    let g19_ov = r#"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my $x = 5;
+my %h = (a => 1);
+print join("|", fc("A"), (fc Obj + 1), (fc Obj - 1), (fc Obj *foo), (fc Obj %h), (fc Obj $x), (fc Obj), (fc "A", "B")), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g19_ov), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g19_ov stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "MAIN:A|OBJ:Obj,1|OBJ:Obj,-1|OBJ:Obj,*main::foo|OBJ:Obj,a,1|OBJ:Obj,5|OBJ:Obj|MAIN:A,B"
+    );
+
+    let g19_act = r#"
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+use feature "fc";
+print join("|", (fc Obj + 1), (fc Obj - 1), (fc Obj), (fc "A", "B")), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g19_act), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g19_act stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "1|-1|obj|a|B");
+
+    // G20: PerlIO layer splitting trims ASCII whitespace only, rejecting Unicode NBSP `\xa0`.
+    let g20 = r#"
+use open IO => ":raw\xa0:encoding(utf-8)";
+my $buf = "";
+my $ok1 = open(my $fh1, ">", \$buf) ? 1 : 0;
+my $ok2 = open(my $fh2, ">:raw\xa0:utf8", \$buf) ? 1 : 0;
+my $ok3 = open(my $fh3, ">:raw\x0b:encoding(utf-8)", \$buf) ? 1 : 0;
+my $ok4 = open(my $fh4, ">:encoding(   )", \$buf) ? 1 : 0;
+print "$ok1|$ok2|$ok3|$ok4\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g20), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g20 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "0|0|1|0");
+}

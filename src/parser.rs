@@ -3593,17 +3593,17 @@ impl<'a> Parser<'a> {
             }
         }
         if is_refalias_lhs(lhs) {
-            let is_deferred_typed_state_ref = matches!(
+            let is_deferred_state_ref = matches!(
                 &lhs.kind,
                 ExprKind::Unary { op: UnOp::Ref, operand }
                     if matches!(
                         &operand.kind,
-                        ExprKind::Decl { kind: DeclKind::State, target, typed_pkg: Some(_) }
+                        ExprKind::Decl { kind: DeclKind::State, target, .. }
                             if !matches!(target.kind, ExprKind::List(_))
                     )
             );
             if !self.feature_refaliasing {
-                if !is_deferred_typed_state_ref {
+                if !is_deferred_state_ref {
                     return Err(self.err_at_line("Experimental aliasing via reference not enabled", line));
                 }
             } else if !self.no_warn_refaliasing {
@@ -5375,7 +5375,7 @@ impl<'a> Parser<'a> {
                 }
                 let operand = self.parse_expr(56)?;
                 if let ExprKind::Decl { kind, target, typed_pkg } = operand.kind {
-                    if typed_pkg.is_none() {
+                    if kind != DeclKind::State && typed_pkg.is_none() {
                         if let ExprKind::List(items) = target.kind {
                             let mapped: Vec<Expr> = items
                                 .into_iter()
@@ -8305,7 +8305,7 @@ impl<'a> Parser<'a> {
                 let is_unary_proto = self
                     .lookup_sub_proto(&word)
                     .is_some_and(is_unary_proto_str);
-                if is_unary_proto && self.starts_term() {
+                if is_unary_proto && !(word == "fc" && self.feature_fc) && self.starts_term() {
                     let arg = self.parse_expr(45)?;
                     let mut args = vec![arg];
                     if !self.sub_protos.is_empty() && self.lookup_sub_proto(&word).is_some() {
@@ -8361,6 +8361,7 @@ impl<'a> Parser<'a> {
                 }
                 // Check known builtins or declared user subs called without parens: `push @a, 1`, `_print "ok\n"`
                 if !lex_indirect_on_pkg
+                    && !(word == "fc" && self.feature_fc)
                     && (is_unparen_list_op(&word) || self.is_declared_sub(&word))
                     && self.starts_list_arg()
                 {
@@ -8401,10 +8402,16 @@ impl<'a> Parser<'a> {
                     && !(word == "fc" && !self.feature_fc)
                     && self.starts_term()
                 {
-                    if word == "fc" && !self.is_declared_sub("fc") && self.at(&TokenKind::LBrace) {
+                    if word == "fc" && self.at(&TokenKind::LBrace) {
                         if let Some((block_expr, hash_expr)) = self.try_parse_indirect_block_expr(line)
                         {
                             if self.starts_list_arg() {
+                                if self.is_declared_sub("fc") {
+                                    return Err(format!(
+                                        "syntax error at {} line {}, near \"}} \"\n",
+                                        self.current_file, line
+                                    ));
+                                }
                                 let extra_args = flatten_comma(self.parse_expr(11)?);
                                 return Ok(Expr {
                                     kind: ExprKind::Call {
@@ -8450,9 +8457,35 @@ impl<'a> Parser<'a> {
                             });
                         }
                     }
+                    if word == "fc"
+                        && matches!(
+                            &self.peek().kind,
+                            TokenKind::Ident(bname)
+                                if self.declared_packages.contains(bname.trim_end_matches("::"))
+                                    && !self.is_declared_sub(bname)
+                        )
+                        && matches!(
+                            self.peek_at(1).kind,
+                            TokenKind::VarScalar(_) | TokenKind::VarArray(_)
+                        )
+                    {
+                        let TokenKind::Ident(bname) = self.bump().kind else { unreachable!() };
+                        let inv = Expr { kind: ExprKind::Bareword(bname), line };
+                        let extra_args = flatten_comma(self.parse_expr(11)?);
+                        return Ok(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("\x00indirect_fc_pkg_args".to_owned()),
+                                    line,
+                                }),
+                                args: extra_args,
+                                filehandle: Some(Box::new(inv)),
+                            },
+                            line,
+                        });
+                    }
                     let arg = self.parse_expr(45)?;
                     if word == "fc"
-                        && !self.is_declared_sub("fc")
                         && matches!(
                             &arg.kind,
                             ExprKind::Var { sigil: VarSigil::Scalar, .. } | ExprKind::Bareword(_)
@@ -8463,42 +8496,66 @@ impl<'a> Parser<'a> {
                             ExprKind::Bareword(bname)
                                 if self.declared_packages.contains(bname.trim_end_matches("::"))
                         );
-                        if is_decl_pkg {
-                            if let TokenKind::VarGlob(gname) = self.peek().kind.clone() {
-                                self.bump();
-                                let mul_expr = Expr {
-                                    kind: ExprKind::Binary {
-                                        op: BinOp::Mul,
-                                        lhs: Box::new(arg),
-                                        rhs: Box::new(Expr {
-                                            kind: ExprKind::Bareword(gname),
-                                            line,
-                                        }),
-                                    },
-                                    line,
+                        if !is_decl_pkg && self.is_declared_sub("fc") && self.starts_list_arg() {
+                            return Err(format!(
+                                "syntax error at {} line {}, near \"fc\"\n",
+                                self.current_file, line
+                            ));
+                        }
+                        if is_decl_pkg || !self.is_declared_sub("fc") {
+                            if is_decl_pkg {
+                                if let TokenKind::VarGlob(gname) = self.peek().kind.clone() {
+                                    self.bump();
+                                    let mul_expr = Expr {
+                                        kind: ExprKind::Binary {
+                                            op: BinOp::Mul,
+                                            lhs: Box::new(arg),
+                                            rhs: Box::new(Expr {
+                                                kind: ExprKind::Bareword(gname),
+                                                line,
+                                            }),
+                                        },
+                                        line,
+                                    };
+                                    let mul_full = self.parse_expr_rest(mul_expr, 45)?;
+                                    return Ok(Expr {
+                                        kind: ExprKind::Call {
+                                            callee: Box::new(Expr {
+                                                kind: ExprKind::Bareword(
+                                                    "\x00unparen_fc_pkg_expr".to_owned(),
+                                                ),
+                                                line,
+                                            }),
+                                            args: vec![mul_full],
+                                            filehandle: None,
+                                        },
+                                        line,
+                                    });
+                                }
+                            }
+                            if self.starts_list_arg() {
+                                let extra_args = flatten_comma(self.parse_expr(11)?);
+                                let marker = if is_decl_pkg {
+                                    "\x00indirect_fc_pkg_args"
+                                } else {
+                                    "\x00indirect_fc_args"
                                 };
-                                let mul_full = self.parse_expr_rest(mul_expr, 45)?;
                                 return Ok(Expr {
                                     kind: ExprKind::Call {
                                         callee: Box::new(Expr {
-                                            kind: ExprKind::Bareword(
-                                                "\x00unparen_fc_pkg_expr".to_owned(),
-                                            ),
+                                            kind: ExprKind::Bareword(marker.to_owned()),
                                             line,
                                         }),
-                                        args: vec![mul_full],
-                                        filehandle: None,
+                                        args: extra_args,
+                                        filehandle: Some(Box::new(arg)),
                                     },
                                     line,
                                 });
                             }
-                        }
-                        if self.starts_list_arg() {
-                            let extra_args = flatten_comma(self.parse_expr(11)?);
                             let marker = if is_decl_pkg {
-                                "\x00indirect_fc_pkg_args"
+                                "\x00unparen_fc_pkg"
                             } else {
-                                "\x00indirect_fc_args"
+                                "\x00unparen_fc_inv"
                             };
                             return Ok(Expr {
                                 kind: ExprKind::Call {
@@ -8506,28 +8563,12 @@ impl<'a> Parser<'a> {
                                         kind: ExprKind::Bareword(marker.to_owned()),
                                         line,
                                     }),
-                                    args: extra_args,
-                                    filehandle: Some(Box::new(arg)),
+                                    args: vec![arg],
+                                    filehandle: None,
                                 },
                                 line,
                             });
                         }
-                        let marker = if is_decl_pkg {
-                            "\x00unparen_fc_pkg"
-                        } else {
-                            "\x00unparen_fc_inv"
-                        };
-                        return Ok(Expr {
-                            kind: ExprKind::Call {
-                                callee: Box::new(Expr {
-                                    kind: ExprKind::Bareword(marker.to_owned()),
-                                    line,
-                                }),
-                                args: vec![arg],
-                                filehandle: None,
-                            },
-                            line,
-                        });
                     }
                     let args = vec![arg];
                     if needs_builtin_arg_check(&word, &args) && !self.is_declared_sub(&word) {
@@ -8537,7 +8578,7 @@ impl<'a> Parser<'a> {
                             return Err(err);
                         }
                     }
-                    let callee_name = if word == "fc" && !self.is_declared_sub("fc") {
+                    let callee_name = if word == "fc" {
                         if matches!(
                             args[0].kind,
                             ExprKind::Binary { .. }

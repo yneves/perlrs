@@ -9599,7 +9599,8 @@ fn ensure_perlio_layer_loaded(vm: &mut Vm, layer_spec: &str) -> VmResult<Option<
                 crate::stdlib::ensure_perlio_layer_nowarnings(vm);
                 let trailing = &rest[close_idx + 1..];
                 if !trailing.is_empty() {
-                    return Ok(Some((22, format!("Unknown PerlIO layer \"{}\"", trailing.trim()))));
+                    let t = trailing.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+                    return Ok(Some((22, format!("Unknown PerlIO layer \"{}\"", t))));
                 }
             }
         } else if let Some(rest) = p.strip_prefix("via(") {
@@ -9613,9 +9614,10 @@ fn ensure_perlio_layer_loaded(vm: &mut Vm, layer_spec: &str) -> VmResult<Option<
                 }
                 let trailing = &rest[close_idx + 1..];
                 if !trailing.is_empty() {
-                    return Ok(Some((22, format!("Unknown PerlIO layer \"{}\"", trailing.trim()))));
+                    let t = trailing.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+                    return Ok(Some((22, format!("Unknown PerlIO layer \"{}\"", t))));
                 }
-                let via_pkg = rest[..close_idx].trim();
+                let via_pkg = rest[..close_idx].trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
                 if via_pkg.is_empty() {
                     return Ok(Some((22, "Cannot find package ''".to_owned())));
                 }

@@ -606,6 +606,11 @@ fn bytes_to_string_lossy_exact(bytes: Vec<u8>, max_alloc: Option<usize>) -> Opti
     }
 }
 
+#[inline]
+fn trim_perlio_ascii_ws(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
+}
+
 /// Split a PerlIO layer specification on `:` characters outside parentheses,
 /// preserving nested package names like `:via(Foo::Bar)` intact.
 pub fn split_perlio_layers(spec: &str) -> Vec<&str> {
@@ -620,7 +625,7 @@ pub fn split_perlio_layers(spec: &str) -> Vec<&str> {
                 if depth > 0 {
                     depth -= 1;
                     if depth == 0 {
-                        let seg = spec[start..=i].trim();
+                        let seg = trim_perlio_ascii_ws(&spec[start..=i]);
                         if !seg.is_empty() {
                             out.push(seg);
                         }
@@ -629,7 +634,7 @@ pub fn split_perlio_layers(spec: &str) -> Vec<&str> {
                 }
             }
             b':' if depth == 0 => {
-                let seg = spec[start..i].trim();
+                let seg = trim_perlio_ascii_ws(&spec[start..i]);
                 if !seg.is_empty() {
                     out.push(seg);
                 }
@@ -638,7 +643,7 @@ pub fn split_perlio_layers(spec: &str) -> Vec<&str> {
             _ => {}
         }
     }
-    let tail = spec[start..].trim();
+    let tail = trim_perlio_ascii_ws(&spec[start..]);
     if !tail.is_empty() {
         out.push(tail);
     }
@@ -1557,7 +1562,7 @@ impl IoObj {
 
     #[inline(never)]
     pub fn binmode_layer(&mut self, layer: &str) -> Result<(), (i32, String)> {
-        let trimmed = layer.trim();
+        let trimmed = trim_perlio_ascii_ws(layer);
         if trimmed.is_empty() {
             self.utf8_layer = false;
             self.crlf_layer = false;
