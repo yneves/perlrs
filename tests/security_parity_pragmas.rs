@@ -2811,3 +2811,166 @@ print join("|", (fc Obj::), (fc Obj (1, 2))), "\n";
         assert_ne!(r.exit_code, 0, "expected active Obj:: syntax error for: {bad_objcc_act}");
     }
 }
+
+#[test]
+fn final_closure_v16_r2_g25_to_g28_state_ref_postinc_assign_fc_proto_dyn_obj() {
+    // G25: Overridden outer expressions on `\state $x++/--` and `\state Obj $x++/--`.
+    let g25 = r#"
+use strict;
+package Obj { sub state { my $w=wantarray?"L":"S"; wantarray?("OL:$w",@_):"OS:$w:".join(",",@_) } }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *state = sub { my $w=wantarray?"L":"S"; wantarray?("ML:$w",@_):"MS:$w:".join(",",@_) }; }
+use feature "state";
+my $x = 5; my @a1 = \state $x++ + 1;
+my $y = 5; my @a2 = \state Obj $y++ + 1;
+my $z = 5; my @a3 = \state $z-- + 1;
+my $t1 = 5; my @a4 = \state $t1++ ? 10 : 20;
+my $t2 = 5; my @a5 = \state Obj $t2++ ? 10 : 20;
+my $s = "aa"; my @a6 = \state $s++ =~ /a/;
+print join("|",
+    join(",", map { $$_ } @a1).":".$x,
+    join(",", map { $$_ } @a2).":".$y,
+    join(",", map { $$_ } @a3).":".$z,
+    join(",", map { $$_ } @a4).":".$t1,
+    join(",", map { $$_ } @a5).":".$t2,
+    join(",", map { $$_ } @a6).":".$s,
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g25), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g25 stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "ML:L,6:6|OL:L,Obj,6:6|ML:L,6:4|ML:L,10:6|OL:L,Obj,10:6|ML:L,1:ab"
+    );
+
+    // G26: List-context comma expressions with outer scalar assignment on state / state Obj / fc Obj.
+    let g26 = r#"
+use strict;
+package Obj {
+    sub state { my $w=wantarray?"L":"S"; wantarray?("OL:$w",@_):"OS:$w:".join(",",@_) }
+    sub fc    { my $w=wantarray?"L":"S"; wantarray?("OL:$w",@_):"OS:$w:".join(",",@_) }
+}
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *state = sub { my $w=wantarray?"L":"S"; wantarray?("ML:$w",@_):"MS:$w:".join(",",@_) }; }
+use feature "state";
+use feature "fc";
+my $x = 7;
+my $r1; my @a1 = ($r1 = state $x + 1, 20);
+my $r2 = "PRE:"; my @a2 = ($r2 .= state $x + 1, 20);
+my $r3; my @a3 = ($r3 = state Obj $x + 1, 20);
+my $r4; my @a4 = ($r4 = fc Obj + 1, 20);
+my $r5; my @a5 = ("P", $r5 = state $x + 1, 20);
+print join("|",
+    join(",", @a1),
+    join(",", @a2),
+    join(",", @a3),
+    join(",", @a4),
+    join(",", @a5),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g26), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g26 stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "MS:S:8,20|PRE:MS:S:8,20|OS:S:Obj,8,20|OS:S:Obj,1,20|P,MS:S:8,20"
+    );
+
+    // G27: Prototyped `sub fc ($)/($$)/(\@)/()` coercion + active `fc @arr` scalar context.
+    let g27_p1 = r#"
+use strict;
+sub fc ($) { "P1:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my @arr = (10, 20, 30);
+print join("|", (fc @arr), fc(@arr)), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g27_p1), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g27_p1 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "P1:3|P1:3");
+
+    let g27_p2 = r#"
+use strict;
+sub fc ($$) { "P2:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my @a = (10, 20);
+my @b = (30, 40, 50);
+print join("|", (fc @a, @b), fc(@a, @b)), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g27_p2), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g27_p2 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "P2:2,3|P2:2,3");
+
+    let g27_pref = r#"
+use strict;
+sub fc (\@) { "PREF:" . ref($_[0]) . ":" . join(",", @{$_[0]}) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my @arr = (10, 20);
+print join("|", (fc @arr), fc(@arr)), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g27_pref), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g27_pref stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "PREF:ARRAY:10,20|PREF:ARRAY:10,20");
+
+    let g27_p0_err = r#"
+use strict;
+sub fc () { "Z0" }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my $x = fc "A";
+print $x, "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g27_p0_err), b"", Some(4096));
+    assert_ne!(r.exit_code, 0, "expected 0-arg proto fc error");
+
+    let g27_p0_ok = r#"
+use strict;
+sub fc () { "Z0" }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my $x = fc;
+my $y = fc();
+print "$x|$y\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g27_p0_ok), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g27_p0_ok stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "Z0|Z0");
+
+    let g27_act = r#"
+use strict;
+use feature "fc";
+my @arr = (10, 20, 30);
+print join("|", (fc @arr), fc(@arr)), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g27_act), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g27_act stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "3|3");
+
+    // G28: Dynamic `*Obj = sub { ... }` installed in BEGIN with `fc Obj (1, 2)`.
+    let g28_ov = r#"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *Obj = sub { "SUBOBJ:" . join(",", @_) }; }
+use feature "fc";
+print fc Obj (1, 2), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_ov), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_ov stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "MAIN:SUBOBJ:1,2");
+
+    let g28_act = r#"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { *Obj = sub { "SUBOBJ:" . join(",", @_) }; }
+use feature "fc";
+print fc Obj (1, 2), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_act), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_act stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "subobj:1,2");
+}

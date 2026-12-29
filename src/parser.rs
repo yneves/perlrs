@@ -8256,7 +8256,10 @@ impl<'a> Parser<'a> {
                             return Err(err);
                         }
                     }
-                    if !self.sub_protos.is_empty() && self.lookup_sub_proto(&word).is_some() {
+                    if !self.sub_protos.is_empty()
+                        && !(word == "fc" && self.feature_fc)
+                        && self.lookup_sub_proto(&word).is_some()
+                    {
                         self.apply_known_proto_arg_checks(&word, &mut args, line)?;
                     }
                     if matches!(word.as_str(), "tie" | "CORE::tie" | "untie" | "CORE::untie" | "tied" | "CORE::tied") {
@@ -8310,7 +8313,8 @@ impl<'a> Parser<'a> {
                 }
                 // Strict 0-arg builtins or `()`-prototyped subs (never consume trailing `+ 1` etc.)
                 if is_zero_arg_builtin(&word)
-                    || self.lookup_sub_proto(&word) == Some("")
+                    || (self.lookup_sub_proto(&word) == Some("")
+                        && !(word == "fc" && self.feature_fc))
                 {
                     return Ok(Expr {
                         kind: ExprKind::Call {
@@ -8331,7 +8335,10 @@ impl<'a> Parser<'a> {
                 if is_unary_proto && !(word == "fc" && self.feature_fc) && self.starts_term() {
                     let arg = self.parse_expr(45)?;
                     let mut args = vec![arg];
-                    if !self.sub_protos.is_empty() && self.lookup_sub_proto(&word).is_some() {
+                    if !self.sub_protos.is_empty()
+                        && !(word == "fc" && self.feature_fc)
+                        && self.lookup_sub_proto(&word).is_some()
+                    {
                         self.apply_known_proto_arg_checks(&word, &mut args, line)?;
                     }
                     let callee_name = if word == "fc" && !self.is_declared_sub("fc") {
@@ -8396,7 +8403,10 @@ impl<'a> Parser<'a> {
                             return Err(err);
                         }
                     }
-                    if !self.sub_protos.is_empty() && self.lookup_sub_proto(&word).is_some() {
+                    if !self.sub_protos.is_empty()
+                        && !(word == "fc" && self.feature_fc)
+                        && self.lookup_sub_proto(&word).is_some()
+                    {
                         self.apply_known_proto_arg_checks(&word, &mut args, line)?;
                     }
                     if matches!(word.as_str(), "tie" | "CORE::tie" | "untie" | "CORE::untie" | "tied" | "CORE::tied") {
