@@ -9901,6 +9901,12 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
     let mut set_std = false;
     let mut in_layer: Option<String> = None;
     let mut out_layer: Option<String> = None;
+    let normalize_open_layers = |raw: &str| -> String {
+        raw.split_ascii_whitespace()
+            .map(|l| format!(":{}", l.strip_prefix(':').unwrap_or(l)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     while i < args.len() {
         let key = args[i].to_perl_string(&vm.heap, &vm.interner).into_owned();
         if key == ":std" {
@@ -9908,7 +9914,8 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
             i += 1;
         } else if matches!(key.as_str(), "IN" | "OUT" | "IO") {
             if i + 1 < args.len() {
-                let val = args[i + 1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                let raw_val = args[i + 1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+                let val = normalize_open_layers(&raw_val);
                 if key == "IN" || key == "IO" {
                     vm.set_live_hint_str_checked("open<", Some(&val))?;
                     in_layer = Some(val.clone());
@@ -9922,16 +9929,18 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
                 i += 1;
             }
         } else {
-            let bare = key.strip_prefix(':').unwrap_or(&key);
+            // Mirror Perl 5.34 `open.pm`: `/^:?(utf8|locale|encoding\(.+\))$/` allows at most
+            // one trailing `\n` (`$` without `/s`) and no internal newlines inside `encoding(...)`.
+            let trimmed_nl = key.strip_suffix('\n').unwrap_or(&key);
+            let bare = trimmed_nl.strip_prefix(':').unwrap_or(trimmed_nl);
             let is_implicit_io = bare == "utf8"
                 || bare == "locale"
                 || (bare.starts_with("encoding(")
                     && bare.ends_with(')')
                     && bare.len() > 10
-                    && !bare[9..bare.len() - 1].contains(')')
                     && !bare.contains('\n'));
             if is_implicit_io {
-                let layer = format!(":{}", bare);
+                let layer = normalize_open_layers(&format!(":{}", bare));
                 vm.set_live_hint_str_checked("open<", Some(&layer))?;
                 vm.set_live_hint_str_checked("open>", Some(&layer))?;
                 in_layer = Some(layer.clone());

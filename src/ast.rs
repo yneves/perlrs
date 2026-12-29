@@ -178,6 +178,7 @@ pub struct Program {
     pub data_section: Option<String>,
     pub typed_my_classes: Vec<(String, String, u32, usize)>,
     pub typed_field_checks: Vec<(String, String, String, u32, usize)>,
+    pub typed_state_pkgs: Vec<(u32, String, String)>,
     pub lex_warnings: Vec<(u32, String)>,
     pub has_format: bool,
     pub has_tie_or_overload: bool,
@@ -462,4 +463,39 @@ pub enum SpecialConst {
     Package,
     Sub,
     Class,
+}
+
+/// Stable key identifying the target of a declared-package typed `state Obj $var/@var/%var/(...)`.
+pub fn typed_state_decl_key(target: &Expr) -> Option<String> {
+    fn var_sigil_ch(s: VarSigil) -> char {
+        match s {
+            VarSigil::Scalar => '$',
+            VarSigil::Array => '@',
+            VarSigil::Hash => '%',
+            VarSigil::Code => '&',
+            VarSigil::Glob => '*',
+        }
+    }
+    match &target.kind {
+        ExprKind::Var { sigil, name } => Some(format!("{}{}", var_sigil_ch(*sigil), name)),
+        ExprKind::List(items) => {
+            let mut out = String::from("(");
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                match &it.kind {
+                    ExprKind::Var { sigil, name } => {
+                        out.push(var_sigil_ch(*sigil));
+                        out.push_str(name);
+                    }
+                    ExprKind::Undef => out.push_str("undef"),
+                    _ => return None,
+                }
+            }
+            out.push(')');
+            Some(out)
+        }
+        _ => None,
+    }
 }

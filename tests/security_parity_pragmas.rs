@@ -2051,3 +2051,188 @@ print join("|", @out), "\n";
         );
     }
 }
+
+#[test]
+fn final_closure_v15_r3_g3_g4_g6_fc_assign_strict_glob_comma_typed_state_identity_encode_open() {
+    // G3 (P1): list/return/push wantarray on `fc Obj + $a = 5`, `fc Obj * $a = 5`,
+    // strict overridden `fc Obj *foo`, trailing comma `fc Obj + 1, 99`, and exact non-lvalue errors.
+    let g3_ov = r#"
+use strict;
+package Obj;
+sub fc {
+    my $w = wantarray ? "L" : defined(wantarray) ? "S" : "V";
+    wantarray ? ("W:$w", @_) : "W:$w:" . join(",", @_);
+}
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my $a = 1;
+my @x1 = fc Obj + $a = 5;
+sub f { return fc Obj + $a = 6 }
+my @x2 = f();
+my @arr = ("p");
+push @arr, fc Obj + $a = 7;
+my $g = 2;
+my $x3 = do { no strict "refs"; fc Obj * $g = 5 };
+my $x4 = fc Obj *foo;
+my $x5 = fc Obj *foo ? "Y" : "N";
+my $x6 = fc Obj + 1, 99;
+my @x7 = fc Obj + 1, 99;
+print join("|",
+    join(",", @x1), join(",", @x2), join(",", @arr),
+    $x3, $g, $x4, $x5, $x6, join(",", @x7),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g3_ov), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g3_ov stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "W:L,Obj,5|W:L,Obj,6|p,W:L,Obj,7|W:S:Obj,*main::5|2|W:S:Obj,*main::foo|W:S:Obj,Y|W:S:Obj,1,99|W:L,Obj,1,99"
+    );
+
+    let g3_errs = [
+        (
+            r#"package Obj; sub fc{"OF"} package main; use feature "fc"; my $a=1; my $x = fc Obj - $a = 5;"#,
+            "Can't modify fc in scalar assignment",
+        ),
+        (
+            r#"package Obj; sub fc{"OF"} package main; BEGIN{$INC{"feature.pm"}=1;*feature::import=sub{};} use feature "fc"; my $a=1; my $x = fc Obj - $a = 5;"#,
+            "Can't modify negation (-) in scalar assignment",
+        ),
+        (
+            r#"package Obj; sub fc{"OF"} package main; BEGIN{$INC{"feature.pm"}=1;*feature::import=sub{};} use feature "fc"; my $x = fc Obj + 1 = 5;"#,
+            "Can't modify constant item in scalar assignment",
+        ),
+        (
+            r#"package Obj; sub fc{"OF"} package main; BEGIN{$INC{"feature.pm"}=1;*feature::import=sub{};} use feature "fc"; my $a=1; my $x = fc Obj + 1 + $a = 5;"#,
+            "Can't modify addition (+) in scalar assignment",
+        ),
+        (
+            r#"use strict; package Obj; sub fc{"OF"} package main; use feature "fc"; my $x = fc Obj *foo ? "Y" : "N";"#,
+            "not allowed while \"strict subs\" in use",
+        ),
+    ];
+    for (code, needle) in g3_errs {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(code), b"", Some(4096));
+        assert_eq!(r.exit_code, 255, "g3_err must fail: {code}");
+        assert!(
+            r.stderr.contains(needle),
+            "g3_err stderr missing '{needle}': {}",
+            r.stderr
+        );
+    }
+
+    // G4 (P1): active typed `state Obj $var/@var/%var` comma precedence & ref/inc/push/keys identity,
+    // plus overridden `state Obj (%foo)`, comma args, list return, and `\state Obj $x`.
+    let g4_act = r#"
+use strict;
+use feature "state";
+package Obj;
+sub state { "OS:" . join(",", @_) }
+package main;
+my $c1 = state Obj $a, 99;
+my $c2 = state Obj % h, 99;
+my $c3 = state Obj @ a, 99;
+my @c4 = state Obj $b, 99;
+my $c5 = state Obj $d = 1, my $y = 99;
+sub f_ref { my $r = \state Obj $x; $$r++; $$r }
+sub f_inc { ++state Obj $x }
+sub f_incp { ++(state Obj $x) }
+sub f_push { push state Obj @pa, 1 }
+my $refs = ref(\state Obj @ra) . "/" . ref(\state Obj %rh);
+my $ks = scalar(keys state Obj %kh);
+print join("|",
+    defined($c1) ? $c1 : "U", $c2, $c3,
+    join(",", map { defined ? $_ : "U" } @c4),
+    "$c5/$y",
+    f_ref() . "," . f_ref(),
+    f_inc() . "," . f_inc(),
+    f_incp() . "," . f_incp(),
+    f_push() . "," . f_push(),
+    $refs, $ks,
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g4_act), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g4_act stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "U|0|0|U|1/99|1,2|1,2|1,2|1,2|ARRAY/HASH|0"
+    );
+
+    let g4_ov = r#"
+use strict;
+package Obj;
+sub state {
+    my $w = wantarray ? "L" : "S";
+    wantarray ? ("W:$w", @_) : "W:$w:" . join(",", @_);
+}
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "state";
+my %foo = (a => 1);
+my $p1 = state Obj (%foo);
+my $v = 7;
+my $p2 = state Obj $v, 99;
+my @p3 = state Obj $v, 99;
+my $p4 = state Obj $v = 1, my $y = 99;
+my $r1 = \state Obj $v;
+sub f_ret { return state Obj $v + 2 }
+my @p5 = f_ret();
+print join("|",
+    $p1, $p2, join(",", @p3), "$p4/$y", ref($r1) . ":" . $$r1, join(",", @p5),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g4_ov), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g4_ov stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "W:S:Obj,a,1|W:S:Obj,7,99|W:L,Obj,7,99|W:S:Obj,1,99/99|SCALAR:W:S:Obj,1|W:L,Obj,3"
+    );
+
+    // G6 (P1): big5-hkscs precedence over big5-eten, gb2312_raw -> gb2312-raw,
+    // `use open ":utf8\n"` acceptance, and `use open IO => ":encoding( utf-8 )"` whitespace split.
+    let g6_enc = r#"
+my @out;
+for my $s ("hk-big5", "hkscs-big5", "x-hk-big5", "x-hkscs-big5", "big5", "gb2312_raw", "gb-2312_raw") {
+    my $b = "";
+    open(my $fh, ">:encoding($s)", \$b) or die "open failed: $s";
+    my @l = PerlIO::get_layers($fh, details => 1);
+    push @out, $l[-2];
+}
+print join("|", @out), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g6_enc), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g6_enc stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "big5-hkscs|big5-hkscs|big5-hkscs|big5-hkscs|big5-eten|gb2312-raw|euc-cn"
+    );
+
+    let g6_open_ok = r#"
+use open ":utf8\n";
+use open ":encoding(utf8)\n";
+my $b = "";
+open(my $fh, ">", \$b) or die;
+my @l = PerlIO::get_layers($fh, details => 1);
+print $l[-2], "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g6_open_ok), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g6_open_ok stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "utf8");
+
+    let g6_open_ws = r#"
+use open IO => ":encoding( utf-8 )";
+my $b = "";
+open(my $fh, ">", \$b);
+my @l = PerlIO::get_layers($fh, details => 1);
+print "N=", scalar(@l), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g6_open_ws), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g6_open_ws stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "N=0");
+    assert!(
+        r.stderr.contains("Cannot find encoding \" :utf-8 :\""),
+        "g6_open_ws stderr={}",
+        r.stderr
+    );
+}

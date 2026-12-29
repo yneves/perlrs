@@ -5292,7 +5292,7 @@ impl Vm {
             })
             .collect();
         for (s, fk, fb, _) in &compiled.deferred_feature_checks {
-            if !fk.starts_with("strict_vars:") {
+            if !fk.starts_with("strict_vars:") && !fk.starts_with("strict_subs_active:") {
                 if let Some(&(fpkg, fsym)) = fb.as_ref() {
                     needed_sub_checks.push((*s, fpkg, fsym));
                 }
@@ -5877,6 +5877,22 @@ impl Vm {
             }
             if pending_phase_abort.is_none() && !compiled.deferred_feature_checks.is_empty() {
                 for (slot, feat_key, sub_fallback, msg) in &compiled.deferred_feature_checks {
+                    if let Some(raw_key) = feat_key.strip_prefix("strict_subs_active:") {
+                        let (h_bits, active) = self
+                            .hint_snapshots
+                            .get((hint_base + *slot) as usize)
+                            .map_or((0, false), |(b, m)| {
+                                (
+                                    *b,
+                                    m.iter()
+                                        .any(|(k, v)| k == raw_key && v.is_truthy(&self.heap)),
+                                )
+                            });
+                        if active && (h_bits & 0x0200) != 0 {
+                            return Err(msg.clone());
+                        }
+                        continue;
+                    }
                     if let Some(rest) = feat_key.strip_prefix("strict_vars:") {
                         if let Some((sig_s, raw_key)) = rest.split_once(':') {
                             let (h_bits, active) = self
@@ -11463,6 +11479,7 @@ impl Vm {
                 data_section: None,
                 typed_my_classes: Vec::new(),
                 typed_field_checks: Vec::new(),
+                typed_state_pkgs: Vec::new(),
                 lex_warnings: Vec::new(),
                 has_format: false,
                 has_tie_or_overload: false,
@@ -15215,7 +15232,10 @@ impl Vm {
             self.clear_glob_slots(dst_gid);
             return;
         }
-        if v.is_small_str() || matches!(v.as_heap().and_then(|id| self.heap.get(id)), Some(HeapObj::Str(_))) {
+        if !v.is_undef()
+            && (v.as_heap().is_none()
+                || matches!(v.as_heap().and_then(|id| self.heap.get(id)), Some(HeapObj::Str(_))))
+        {
             let (pkg, name) = match self.heap.get(dst_gid) {
                 Some(HeapObj::Glob(g)) => (g.package, g.name),
                 _ => return,
@@ -15486,8 +15506,11 @@ impl Vm {
             }
             return;
         }
-        // Symbolic typeglob alias `*Bar = "Foo"` (including stash aliases `*Left:: = "Right::"`)
-        if v.is_small_str() || matches!(v.as_heap().and_then(|id| self.heap.get(id)), Some(HeapObj::Str(_))) {
+        // Symbolic typeglob alias `*Bar = "Foo"` (including numeric `*Bar = 5` and stash aliases `*Left:: = "Right::"`)
+        if !v.is_undef()
+            && (v.as_heap().is_none()
+                || matches!(v.as_heap().and_then(|id| self.heap.get(id)), Some(HeapObj::Str(_))))
+        {
             let name_s = v.to_perl_string(&self.heap, &self.interner).into_owned();
             let dst_name_str = self.interner.resolve(name).to_owned();
             let is_dst_stash = name == SymId::EMPTY || dst_name_str.ends_with("::");
@@ -43098,6 +43121,7 @@ impl Vm {
             data_section: None,
             typed_my_classes: Vec::new(),
             typed_field_checks: Vec::new(),
+            typed_state_pkgs: Vec::new(),
             lex_warnings: Vec::new(),
             has_format: false,
             has_tie_or_overload: false,

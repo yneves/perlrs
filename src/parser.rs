@@ -86,6 +86,7 @@ pub struct Parser<'a> {
     defined_formats: HashSet<String>,
     declared_packages: Rc<HashSet<String>>,
     typed_my_classes: Vec<(String, String, u32, usize)>,
+    typed_state_pkgs: Vec<(u32, String, String)>,
     typed_var_types: HashMap<String, (String, usize)>,
     begin_count: usize,
     pending_begin_stmts: Vec<Stmt>,
@@ -265,6 +266,7 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::new(HashSet::new()),
             typed_my_classes: Vec::new(),
+            typed_state_pkgs: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
@@ -409,6 +411,7 @@ impl<'a> Parser<'a> {
             data_section: parser.data_section,
             typed_my_classes: parser.typed_my_classes,
             typed_field_checks,
+            typed_state_pkgs: parser.typed_state_pkgs,
             lex_warnings: parser.lex_warnings,
             has_format,
             has_tie_or_overload,
@@ -460,6 +463,7 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::new(HashSet::new()),
             typed_my_classes: Vec::new(),
+            typed_state_pkgs: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
@@ -6999,36 +7003,23 @@ impl<'a> Parser<'a> {
             self.bump();
         }
         // Typed lexical: `my Foo $obj`, `my Foo:: $obj`, `my __PACKAGE__ $obj`, `my Foo ($a, $b)`
-        // Also whitespace after sigil: `my Foo $ obj`, `my Foo @ arr`, `my Foo % hash`.
-        // For `state` with a declared package followed by a single variable (`state Obj $foo`,
-        // `state Obj $ foo`, `state Obj @bar`, `state Obj %baz`), defer to `\x00indirect_state_pkg_typed_var`
-        // so active `use feature 'state'` declares a typed state var while overridden `feature::import`
-        // dispatches `Obj->state($foo/@bar/%baz)`.
+        // Also whitespace after sigil: `my Foo $ obj`, `my Foo @ arr`, `my Foo % hash`,
+        // `state Obj $foo`, `state Obj $ foo`, `state Obj @bar`, `state Obj %baz`, `state Obj (%foo)`.
         let mut typed_decl_cls: Option<String> = None;
         if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State) {
             if let TokenKind::Ident(class_name) = self.peek().kind.clone() {
                 let norm_cls = class_name.trim_end_matches("::").to_owned();
-                let is_state_decl_pkg_var = kind == DeclKind::State
-                    && self.declared_packages.contains(&norm_cls)
-                    && (matches!(
-                        self.peek_at(1).kind,
-                        TokenKind::VarScalar(_) | TokenKind::VarArray(_) | TokenKind::VarHash(_)
-                    ) || (matches!(
-                        self.peek_at(1).kind,
-                        TokenKind::Dollar | TokenKind::At | TokenKind::Percent
-                    ) && matches!(self.peek_at(2).kind, TokenKind::Ident(_))));
-                let next_is_var = !is_state_decl_pkg_var
-                    && (matches!(
-                        self.peek_at(1).kind,
-                        TokenKind::VarScalar(_)
-                            | TokenKind::VarArray(_)
-                            | TokenKind::VarHash(_)
-                            | TokenKind::LParen
-                            | TokenKind::Backslash
-                    ) || (matches!(
-                        self.peek_at(1).kind,
-                        TokenKind::Dollar | TokenKind::At | TokenKind::Percent
-                    ) && matches!(self.peek_at(2).kind, TokenKind::Ident(_))));
+                let next_is_var = matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::VarScalar(_)
+                        | TokenKind::VarArray(_)
+                        | TokenKind::VarHash(_)
+                        | TokenKind::LParen
+                        | TokenKind::Backslash
+                ) || (matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::Dollar | TokenKind::At | TokenKind::Percent
+                ) && matches!(self.peek_at(2).kind, TokenKind::Ident(_)));
                 if next_is_var {
                     self.bump();
                     typed_decl_cls = Some(norm_cls.clone());
@@ -7163,34 +7154,37 @@ impl<'a> Parser<'a> {
                         self.current_file, line, cls_name
                     ));
                 }
-                let direct_typed_var = match self.peek().kind.clone() {
-                    TokenKind::VarScalar(s) => Some((VarSigil::Scalar, s, false)),
-                    TokenKind::VarArray(s) => Some((VarSigil::Array, s, false)),
-                    TokenKind::VarHash(s) => Some((VarSigil::Hash, s, false)),
-                    TokenKind::Dollar if matches!(self.peek_at(1).kind, TokenKind::Ident(_)) => {
-                        if let TokenKind::Ident(s) = self.peek_at(1).kind.clone() {
-                            Some((VarSigil::Scalar, s, true))
-                        } else {
-                            None
+                if matches!(self.peek().kind, TokenKind::Star | TokenKind::Percent) {
+                    let is_star = matches!(self.bump().kind, TokenKind::Star);
+                    let sigil = if is_star { VarSigil::Glob } else { VarSigil::Hash };
+                    let term = match self.peek().kind.clone() {
+                        TokenKind::Int(n) => {
+                            self.bump();
+                            Expr {
+                                kind: ExprKind::Var {
+                                    sigil,
+                                    name: n.to_string(),
+                                },
+                                line,
+                            }
                         }
-                    }
-                    TokenKind::At if matches!(self.peek_at(1).kind, TokenKind::Ident(_)) => {
-                        if let TokenKind::Ident(s) = self.peek_at(1).kind.clone() {
-                            Some((VarSigil::Array, s, true))
-                        } else {
-                            None
+                        TokenKind::Ident(s) => {
+                            self.bump();
+                            Expr {
+                                kind: ExprKind::Var { sigil, name: s },
+                                line,
+                            }
                         }
-                    }
-                    _ => None,
-                };
-                if let Some((sigil, vname, two_toks)) = direct_typed_var {
-                    self.bump();
-                    if two_toks {
-                        self.bump();
-                    }
-                    let term = Expr {
-                        kind: ExprKind::Var { sigil, name: vname },
-                        line,
+                        _ => {
+                            let inner = self.parse_primary()?;
+                            Expr {
+                                kind: ExprKind::Deref {
+                                    sigil,
+                                    operand: Box::new(inner),
+                                },
+                                line,
+                            }
+                        }
                     };
                     let first_arg = self.parse_expr_rest(term, 11)?;
                     let mut extra_args = vec![first_arg];
@@ -7201,74 +7195,8 @@ impl<'a> Parser<'a> {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
                                 kind: ExprKind::Bareword(
-                                    "\x00indirect_state_pkg_typed_var".to_owned(),
+                                    "\x00indirect_state_pkg_args".to_owned(),
                                 ),
-                                line,
-                            }),
-                            args: extra_args,
-                            filehandle: Some(Box::new(Expr {
-                                kind: ExprKind::Str(cls_name),
-                                line,
-                            })),
-                        },
-                        line,
-                    });
-                }
-                if matches!(self.peek().kind, TokenKind::Star | TokenKind::Percent) {
-                    let is_star = matches!(self.bump().kind, TokenKind::Star);
-                    let sigil = if is_star { VarSigil::Glob } else { VarSigil::Hash };
-                    let (term, is_typed_hash_ident) = match self.peek().kind.clone() {
-                        TokenKind::Int(n) => {
-                            self.bump();
-                            (
-                                Expr {
-                                    kind: ExprKind::Var {
-                                        sigil,
-                                        name: n.to_string(),
-                                    },
-                                    line,
-                                },
-                                false,
-                            )
-                        }
-                        TokenKind::Ident(s) => {
-                            self.bump();
-                            (
-                                Expr {
-                                    kind: ExprKind::Var { sigil, name: s },
-                                    line,
-                                },
-                                !is_star,
-                            )
-                        }
-                        _ => {
-                            let inner = self.parse_primary()?;
-                            (
-                                Expr {
-                                    kind: ExprKind::Deref {
-                                        sigil,
-                                        operand: Box::new(inner),
-                                    },
-                                    line,
-                                },
-                                false,
-                            )
-                        }
-                    };
-                    let first_arg = self.parse_expr_rest(term, 11)?;
-                    let mut extra_args = vec![first_arg];
-                    if self.eat(&TokenKind::Comma) && self.starts_list_arg() {
-                        extra_args.extend(flatten_comma(self.parse_expr(11)?));
-                    }
-                    let marker = if is_typed_hash_ident {
-                        "\x00indirect_state_pkg_typed_var"
-                    } else {
-                        "\x00indirect_state_pkg_args"
-                    };
-                    return Ok(Expr {
-                        kind: ExprKind::Call {
-                            callee: Box::new(Expr {
-                                kind: ExprKind::Bareword(marker.to_owned()),
                                 line,
                             }),
                             args: extra_args,
@@ -7556,6 +7484,15 @@ impl<'a> Parser<'a> {
             );
             self.declared_ref_nodes.set(budget);
             return res.map_err(|_| self.expr_depth_overflow_err());
+        }
+        if kind == DeclKind::State && ref_count == 0 {
+            if let Some(cls) = typed_decl_cls.as_ref() {
+                if self.declared_packages.contains(cls) {
+                    if let Some(key) = typed_state_decl_key(&t) {
+                        self.typed_state_pkgs.push((line, key, cls.clone()));
+                    }
+                }
+            }
         }
         Ok(Expr {
             kind: ExprKind::Decl {
@@ -10943,6 +10880,7 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::clone(&self.declared_packages),
             typed_my_classes: Vec::new(),
+            typed_state_pkgs: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),
@@ -11042,6 +10980,7 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::clone(&self.declared_packages),
             typed_my_classes: Vec::new(),
+            typed_state_pkgs: Vec::new(),
             typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),

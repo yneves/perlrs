@@ -1075,7 +1075,11 @@ fn resolve_perlio_encoding_alias(lc: &str, depth: u8) -> Option<&'static str> {
         if tail.len() >= 8 && tail.starts_with("shift") && tail.ends_with("jis") {
             return Some("shiftjis");
         }
-        // `\bGB[-_]?2312(?!-?raw)`
+        // `\bGB[-_]?2312(?!-?raw)` — note `gb2312_raw` (with `_` only after 2312) resolves to
+        // canonical `gb2312-raw` via `Encode::Alias`'s underscore-to-hyphen rule.
+        if lc.starts_with("gb2312_") && lc[7..].trim_start_matches('_') == "raw" {
+            return Some("gb2312-raw");
+        }
         if let Some(after_gb) = tail.strip_prefix("gb") {
             let after_sep = after_gb
                 .strip_prefix('-')
@@ -1104,6 +1108,17 @@ fn resolve_perlio_encoding_alias(lc: &str, depth: u8) -> Option<&'static str> {
     if enc_ends_with_word_lit(lc, "ks_c_5601-1987") {
         return Some("cp949");
     }
+    // `Encode::Alias::define_alias` unshifts rules so `big5-hkscs` (`hk-big5`/`hkscs-big5`)
+    // has higher precedence than `big5-eten` (`big5`).
+    if enc_ends_with_word_lit(lc, "big5hk")
+        || enc_ends_with_word_lit(lc, "big5-hk")
+        || enc_ends_with_word_lit(lc, "big5hkscs")
+        || enc_ends_with_word_lit(lc, "big5-hkscs")
+        || enc_strip_word_suffix_opt_sep(lc, "hk", "big5")
+        || enc_strip_word_suffix_opt_sep(lc, "hkscs", "big5")
+    {
+        return Some("big5-hkscs");
+    }
     if enc_ends_with_word_lit(lc, "big5")
         || enc_ends_with_word_lit(lc, "big-5")
         || enc_ends_with_word_lit(lc, "big5et")
@@ -1113,15 +1128,6 @@ fn resolve_perlio_encoding_alias(lc: &str, depth: u8) -> Option<&'static str> {
         || enc_strip_word_suffix_opt_sep(lc, "tca", "big5")
     {
         return Some("big5-eten");
-    }
-    if enc_ends_with_word_lit(lc, "big5hk")
-        || enc_ends_with_word_lit(lc, "big5-hk")
-        || enc_ends_with_word_lit(lc, "big5hkscs")
-        || enc_ends_with_word_lit(lc, "big5-hkscs")
-        || enc_strip_word_suffix_opt_sep(lc, "hk", "big5")
-        || enc_strip_word_suffix_opt_sep(lc, "hkscs", "big5")
-    {
-        return Some("big5-hkscs");
     }
     if enc_ends_with_word_lit(lc, "utf-8") || lc.contains("cp65001") {
         return Some("utf-8-strict");
