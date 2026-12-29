@@ -8764,7 +8764,7 @@ impl<'a> Parser<'a> {
                         if self.at(&TokenKind::LParen)
                             && matches!(self.peek_at(1).kind, TokenKind::RParen)
                             && !matches!(
-                                self.peek_at(2).kind,
+                                &self.peek_at(2).kind,
                                 TokenKind::Plus
                                     | TokenKind::Minus
                                     | TokenKind::Star
@@ -8787,6 +8787,14 @@ impl<'a> Parser<'a> {
                                     | TokenKind::OrOr
                                     | TokenKind::SlashSlash
                                     | TokenKind::Question
+                            )
+                            && !matches!(
+                                &self.peek_at(2).kind,
+                                TokenKind::Ident(w)
+                                    if matches!(
+                                        w.as_str(),
+                                        "x" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "isa"
+                                    )
                             )
                         {
                             self.bump();
@@ -19219,14 +19227,45 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
 fn is_paren_pragma_guard(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Decl { kind: DeclKind::State, .. } => true,
-        ExprKind::Call { callee, .. } => {
-            matches!(&callee.kind, ExprKind::Bareword(w) if w.starts_with("\x00unparen_fc"))
+        ExprKind::Call { callee, .. } => matches!(
+            &callee.kind,
+            ExprKind::Bareword(w)
+                if w.starts_with("\x00unparen_fc") || w == "\x00indirect_fc_pkg_paren"
+        ),
+        ExprKind::Unary { op: UnOp::Ref, operand } => is_paren_pragma_guard(operand),
+        ExprKind::Binary { op, lhs, rhs } => {
+            is_paren_pragma_guard(lhs)
+                || (matches!(
+                    op,
+                    BinOp::Assign
+                        | BinOp::AddAssign
+                        | BinOp::SubAssign
+                        | BinOp::MulAssign
+                        | BinOp::DivAssign
+                        | BinOp::ModAssign
+                        | BinOp::PowAssign
+                        | BinOp::ConcatAssign
+                        | BinOp::RepeatAssign
+                        | BinOp::AndAssign
+                        | BinOp::OrAssign
+                        | BinOp::DefOrAssign
+                        | BinOp::BitAndAssign
+                        | BinOp::BitOrAssign
+                        | BinOp::BitXorAssign
+                        | BinOp::StrBitAndAssign
+                        | BinOp::StrBitOrAssign
+                        | BinOp::StrBitXorAssign
+                        | BinOp::ShlAssign
+                        | BinOp::ShrAssign
+                ) && is_paren_pragma_guard(rhs))
         }
-        ExprKind::Binary { lhs, .. } => is_paren_pragma_guard(lhs),
         ExprKind::Match { target: Some(t), .. }
         | ExprKind::Subst { target: Some(t), .. }
         | ExprKind::Translit { target: Some(t), .. } => is_paren_pragma_guard(t),
         ExprKind::Ternary { cond, .. } => is_paren_pragma_guard(cond),
+        ExprKind::TernaryChain { branches, .. } => branches
+            .first()
+            .is_some_and(|(cond, _, _)| is_paren_pragma_guard(cond)),
         _ => false,
     }
 }

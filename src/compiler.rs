@@ -13525,16 +13525,16 @@ impl<'a> Compiler<'a> {
                 if self.cur().saw_use_feature_fc
                     && extract_fc_dyn_obj_outer(expr).is_some() =>
             {
-                let (cls_owned, inner_expr, tight_only) = {
-                    let (cls, inner, tight) = extract_fc_dyn_obj_outer(expr).unwrap();
-                    (cls.to_owned(), inner, tight)
-                };
+                let dyn_fc = extract_fc_dyn_obj_outer(expr)
+                    .map(|(cls, inner, tight)| (cls.to_owned(), inner, tight));
                 let cur_pkg = self.cur().package;
                 let fc_sym = self.interner.intern("fc");
                 let fc_proto = self.sub_protos.get(&(cur_pkg, fc_sym)).map(String::as_str);
                 let fc_is_unary = fc_proto.is_some_and(is_unary_proto_str_compiler);
                 let fc_is_zero = fc_proto == Some("");
-                if !cls_owned.ends_with("::") && !fc_is_zero && (tight_only || !fc_is_unary) {
+                if let Some((cls_owned, inner_expr, tight_only)) = dyn_fc.filter(|(c, _, t)| {
+                    !c.ends_with("::") && !fc_is_zero && (*t || !fc_is_unary)
+                }) {
                     let obj_sym = self.interner.intern(&cls_owned);
                     let cur_slot = self.active_hint_slot;
                     let sid = self.cur().sub.id;
@@ -40713,6 +40713,26 @@ fn rewrite_leftmost_bareword_to_call(e: &Expr) -> Expr {
             },
             line: e.line,
         },
+        ExprKind::TernaryChain { branches, else_expr } => {
+            if let Some(((cond, then_expr, bline), rest)) = branches.split_first() {
+                let mut new_branches = Vec::with_capacity(branches.len());
+                new_branches.push((
+                    rewrite_leftmost_bareword_to_call(cond),
+                    then_expr.clone(),
+                    *bline,
+                ));
+                new_branches.extend_from_slice(rest);
+                Expr {
+                    kind: ExprKind::TernaryChain {
+                        branches: new_branches,
+                        else_expr: else_expr.clone(),
+                    },
+                    line: e.line,
+                }
+            } else {
+                e.clone()
+            }
+        }
         _ => e.clone(),
     }
 }

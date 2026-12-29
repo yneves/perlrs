@@ -3200,13 +3200,14 @@ my $r4 = fc Obj (1, 2) == 10;
 my $r5 = fc Obj && "RIGHT";
 my @a1 = (fc Obj ? "Y" : "N", 20);
 my $r6; my @a2 = ($r6 = fc Obj ? "Y" : "N", 20);
-print join("|", $r1, $r2, $r3, $r4, $r5, scalar(@a1) . ":" . $a1[0], scalar(@a2) . ":" . $r6 . ":" . $a2[0]), "\n";
+my $joined = join("|", (fc Obj (1, 2) + 5), (fc Obj:: (1, 2) + 5), (fc Obj (1, 2) ? "Y" : "N"), (fc Obj && "R"));
+print join("|", $r1, $r2, $r3, $r4, $r5, scalar(@a1) . ":" . $a1[0], scalar(@a2) . ":" . $r6 . ":" . $a2[0], $joined), "\n";
 "##;
     let r = execute_captured_with_config(RunConfig::default().with_eval(g28_dyn_num), b"", Some(4096));
     assert_eq!(r.exit_code, 0, "g28_dyn_num stderr={}", r.stderr);
     assert_eq!(
         r.stdout.trim(),
-        "MAIN:15|OBJ:Obj,7|MAIN:Y|MAIN:1|MAIN:RIGHT|1:MAIN:Y,20|1:MAIN:Y,20:MAIN:Y,20"
+        "MAIN:15|OBJ:Obj,7|MAIN:Y|MAIN:1|MAIN:RIGHT|1:MAIN:Y,20|1:MAIN:Y,20:MAIN:Y,20|MAIN:15|OBJ:Obj,7|MAIN:Y|MAIN:R"
     );
 
     let g28_dyn_falsy = r##"
