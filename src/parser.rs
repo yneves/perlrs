@@ -3229,6 +3229,66 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
+                    ExprKind::Float(_) | ExprKind::Int(_) | ExprKind::VStr(_) => {
+                        // Versioned `use constant 1.03 { fc => 12 }` or `use constant 1.03 fc => 12`:
+                        // register constant sub names ahead of time so subsequent statements on
+                        // the same or later lines see the `()` prototype.
+                        let mut k = 0usize;
+                        if self.peek_at(k).kind == TokenKind::LParen {
+                            k += 1;
+                        }
+                        if self.peek_at(k).kind == TokenKind::Plus {
+                            k += 1;
+                        }
+                        if self.peek_at(k).kind == TokenKind::LBrace {
+                            let mut depth = 0usize;
+                            let mut expect_key = true;
+                            let mut inner_depth = 0usize;
+                            loop {
+                                let tk = self.peek_at(k).kind.clone();
+                                if tk == TokenKind::Eof {
+                                    break;
+                                }
+                                match tk {
+                                    TokenKind::LBrace => depth += 1,
+                                    TokenKind::RBrace => {
+                                        if depth <= 1 {
+                                            break;
+                                        }
+                                        depth -= 1;
+                                    }
+                                    TokenKind::LParen | TokenKind::LBracket if depth == 1 => {
+                                        inner_depth += 1;
+                                    }
+                                    TokenKind::RParen | TokenKind::RBracket
+                                        if depth == 1 && inner_depth > 0 =>
+                                    {
+                                        inner_depth -= 1;
+                                    }
+                                    TokenKind::FatArrow | TokenKind::Comma
+                                        if depth == 1 && inner_depth == 0 =>
+                                    {
+                                        if expect_key && k > 0 {
+                                            if let TokenKind::Ident(cname) | TokenKind::Str(cname) =
+                                                &self.peek_at(k - 1).kind
+                                            {
+                                                self.register_declared_sub(&cname.clone(), Some(""));
+                                            }
+                                            expect_key = false;
+                                        } else {
+                                            expect_key = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                k += 1;
+                            }
+                        } else if let TokenKind::Ident(cname) | TokenKind::Str(cname) =
+                            &self.peek_at(k).kind
+                        {
+                            self.register_declared_sub(&cname.clone(), Some(""));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -5116,18 +5176,20 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let atom0 = self.parse_expr(52)?;
                 let tail = collect_tail(self)?;
+                let mid_tail = collect_mid_tail(self)?;
                 let end_tok_idx = self.pos;
-                let mut ovr_ops = Vec::with_capacity(1 + tail.len());
+                let mut ovr_ops = Vec::with_capacity(1 + tail.len() + mid_tail.len());
                 ovr_ops.push((BinOp::Div, 51, 52, atom0));
                 ovr_ops.extend(tail);
+                ovr_ops.extend(mid_tail);
                 let mut p_ovr = 0;
                 let ovr_expr = fold_pratt(make_ovr_fc(), &ovr_ops, &mut p_ovr, 0, line);
                 if let Some(raw_slice) = self.raw_slice_for_token_range(slash_tok_idx, end_tok_idx)
                 {
-                    if let Some(act_arg) =
+                    if let Some(act_expr) =
                         self.try_parse_active_fc_dual_slice(&raw_slice, line, None)
                     {
-                        return Ok(Some(make_dual("both", ovr_expr, act_arg)));
+                        return Ok(Some(make_dual("both_raw", ovr_expr, act_expr)));
                     }
                 }
                 Ok(Some(make_dual(
@@ -5320,7 +5382,7 @@ impl<'a> Parser<'a> {
                                         Some(rx_expr),
                                     ) {
                                         return Ok(Some(make_dual(
-                                            "ovr_err_regex",
+                                            "ovr_err_raw",
                                             Expr {
                                                 kind: ExprKind::Undef,
                                                 line,
@@ -5487,6 +5549,7 @@ impl<'a> Parser<'a> {
                             .lookup_sub_proto(&raw_flags)
                             .is_some_and(is_unary_proto_str);
                         let mut ovr_compile_err = false;
+                        let mut ovr_prepend_concat: Option<Expr> = None;
                         let (ovr_arg0, act_rhs0) = match op_tok {
                             TokenKind::Star => {
                                 self.bump(); // consume '*'
@@ -5513,34 +5576,74 @@ impl<'a> Parser<'a> {
                                         let raw_f = self
                                             .raw_slice_for_token_range(flt_idx, flt_idx + 1)
                                             .unwrap_or_else(|| f.to_string());
-                                        let ovr_expr_f =
-                                            if let Some((ip, fp)) = raw_f.split_once('.') {
+                                        let ovr_expr_f = if !raw_f.contains('.')
+                                            || raw_f.starts_with('.')
+                                        {
+                                            ovr_compile_err = true;
+                                            Expr {
+                                                kind: ExprKind::Undef,
+                                                line,
+                                            }
+                                        } else if let Some((ip, fp)) = raw_f.split_once('.') {
+                                            let fp_clean = fp.replace('_', "");
+                                            let fp_expr_opt = if fp_clean.starts_with('0')
+                                                && fp_clean.len() > 1
+                                                && !fp_clean.contains(['e', 'E'])
+                                            {
+                                                u64::from_str_radix(&fp_clean[1..], 8)
+                                                    .ok()
+                                                    .and_then(|v| i64::try_from(v).ok())
+                                                    .map(|v| Expr {
+                                                        kind: ExprKind::Int(v),
+                                                        line,
+                                                    })
+                                            } else if let Ok(iv) = fp_clean.parse::<i64>() {
+                                                Some(Expr {
+                                                    kind: ExprKind::Int(iv),
+                                                    line,
+                                                })
+                                            } else if let Ok(fv) = fp_clean.parse::<f64>() {
+                                                if fv.is_finite()
+                                                    && fv.fract() == 0.0
+                                                    && fv >= (i64::MIN as f64)
+                                                    && fv <= (i64::MAX as f64)
+                                                {
+                                                    Some(Expr {
+                                                        kind: ExprKind::Int(fv as i64),
+                                                        line,
+                                                    })
+                                                } else {
+                                                    Some(Expr {
+                                                        kind: ExprKind::Float(fv),
+                                                        line,
+                                                    })
+                                                }
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(fp_expr) = fp_expr_opt {
+                                                ovr_prepend_concat = Some(fp_expr);
                                                 Expr {
-                                                    kind: ExprKind::Binary {
-                                                        op: BinOp::Concat,
-                                                        lhs: Box::new(Expr {
-                                                            kind: ExprKind::Var {
-                                                                sigil: VarSigil::Glob,
-                                                                name: format!("main::{}", ip),
-                                                            },
-                                                            line,
-                                                        }),
-                                                        rhs: Box::new(Expr {
-                                                            kind: ExprKind::Str(fp.to_owned()),
-                                                            line,
-                                                        }),
+                                                    kind: ExprKind::Var {
+                                                        sigil: VarSigil::Glob,
+                                                        name: format!("main::{}", ip),
                                                     },
                                                     line,
                                                 }
                                             } else {
+                                                ovr_compile_err = true;
                                                 Expr {
-                                                    kind: ExprKind::Var {
-                                                        sigil: VarSigil::Glob,
-                                                        name: format!("main::{}", raw_f),
-                                                    },
+                                                    kind: ExprKind::Undef,
                                                     line,
                                                 }
-                                            };
+                                            }
+                                        } else {
+                                            ovr_compile_err = true;
+                                            Expr {
+                                                kind: ExprKind::Undef,
+                                                line,
+                                            }
+                                        };
                                         (
                                             ovr_expr_f,
                                             Expr {
@@ -5741,6 +5844,23 @@ impl<'a> Parser<'a> {
                                         }
                                         (ovr_cand, act_atom)
                                     }
+                                } else if self.peek_at(1).kind == TokenKind::LBrace {
+                                    self.bump();
+                                    self.bump();
+                                    let inner = self.parse_expr(0)?;
+                                    self.expect_token(&TokenKind::RBrace, "'}'")?;
+                                    let ovr_a = Expr {
+                                        kind: ExprKind::Deref {
+                                            sigil: VarSigil::Hash,
+                                            operand: Box::new(inner.clone()),
+                                        },
+                                        line,
+                                    };
+                                    let act_a = Expr {
+                                        kind: ExprKind::HashRef(flatten_comma(inner)),
+                                        line,
+                                    };
+                                    (ovr_a, act_a)
                                 } else {
                                     self.bump();
                                     let rhs_atom = self.parse_expr(52)?;
@@ -5759,14 +5879,27 @@ impl<'a> Parser<'a> {
                         let tight_tail = collect_tail(self)?;
                         let mid_tail = collect_mid_tail(self)?;
                         let (ovr_first_arg, ovr_outer_mid) = if is_unary {
+                            let mut ovr_tight = Vec::with_capacity(
+                                tight_tail.len() + usize::from(ovr_prepend_concat.is_some()),
+                            );
+                            if let Some(fp_expr) = ovr_prepend_concat {
+                                ovr_tight.push((BinOp::Concat, 49, 50, fp_expr));
+                            }
+                            ovr_tight.extend(tight_tail.iter().cloned());
                             let mut p_ovr = 0;
                             (
-                                fold_pratt(ovr_arg0, &tight_tail, &mut p_ovr, 0, line),
+                                fold_pratt(ovr_arg0, &ovr_tight, &mut p_ovr, 0, line),
                                 Some(&mid_tail),
                             )
                         } else {
-                            let mut ovr_all_tail =
-                                Vec::with_capacity(tight_tail.len() + mid_tail.len());
+                            let mut ovr_all_tail = Vec::with_capacity(
+                                tight_tail.len()
+                                    + mid_tail.len()
+                                    + usize::from(ovr_prepend_concat.is_some()),
+                            );
+                            if let Some(fp_expr) = ovr_prepend_concat {
+                                ovr_all_tail.push((BinOp::Concat, 49, 50, fp_expr));
+                            }
                             ovr_all_tail.extend(tight_tail.iter().cloned());
                             ovr_all_tail.extend(mid_tail.iter().cloned());
                             let mut p_ovr = 0;
@@ -5842,7 +5975,7 @@ impl<'a> Parser<'a> {
                         }
                         if ovr_compile_err {
                             return Ok(Some(make_dual(
-                                "ovr_err_regex",
+                                "ovr_err_raw",
                                 Expr {
                                     kind: ExprKind::Undef,
                                     line,
@@ -5999,7 +6132,7 @@ impl<'a> Parser<'a> {
                     let act_expr = fold_pratt(act_fc, &mid_tail, &mut p_mid, 0, line);
                     if ovr_needs_arg {
                         return Ok(Some(make_dual(
-                            "ovr_err_regex",
+                            "ovr_err_raw",
                             Expr {
                                 kind: ExprKind::Undef,
                                 line,
@@ -6623,11 +6756,25 @@ impl<'a> Parser<'a> {
         } else {
             let atom0 = sub_p.parse_expr(52).ok()?;
             let tight_tail = collect_tail_sub(&mut sub_p).ok()?;
+            let mid_tail = collect_mid_sub(&mut sub_p).ok()?;
             if !sub_p.at(&TokenKind::Eof) || !sub_p.deferred_errors.is_empty() {
                 return None;
             }
             let mut p_act = 0;
-            fold_sub(atom0, &tight_tail, &mut p_act, 0, line)
+            let act_fc_arg = fold_sub(atom0, &tight_tail, &mut p_act, 0, line);
+            let act_fc = Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Bareword("CORE::fc".to_owned()),
+                        line,
+                    }),
+                    args: vec![act_fc_arg],
+                    filehandle: None,
+                },
+                line,
+            };
+            let mut p_mid = 0;
+            fold_sub(act_fc, &mid_tail, &mut p_mid, 0, line)
         };
         if has_proto_arity_error(&result, &self.sub_protos, &self.current_package) {
             return None;
@@ -9681,8 +9828,13 @@ impl<'a> Parser<'a> {
             _ => false,
         };
         let is_decl_ref = ref_count > 0 || list_has_ref;
-        let defer_state_no_declrefs =
-            kind == DeclKind::State && is_decl_ref && !self.feature_declared_refs;
+        let defer_state_no_declrefs = kind == DeclKind::State
+            && is_decl_ref
+            && !self.feature_declared_refs
+            && typed_decl_cls.is_none();
+        let defer_state_declref_dual = kind == DeclKind::State
+            && is_decl_ref
+            && (self.feature_declared_refs || typed_decl_cls.is_some());
         let mut defer_state_bad_var_err: Option<String> = None;
         // Validate package-qualified variable names in `my`/`our`/`state`
         if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State)
@@ -9710,10 +9862,10 @@ impl<'a> Parser<'a> {
             record_lexical_arrays(&target, &mut self.lexical_arrays);
         }
         if is_decl_ref && !defer_state_no_declrefs {
-            if !self.feature_declared_refs {
+            if !self.feature_declared_refs && typed_decl_cls.is_none() {
                 return Err(self.err_at_line("The experimental declared_refs feature is not enabled", line));
             }
-            if !self.no_warn_declared_refs {
+            if !self.no_warn_declared_refs && !defer_state_declref_dual {
                 self.push_experimental_warning("Declaring references is experimental", line);
             }
             if ref_count > 0 && self.at(&TokenKind::StarStar) {
@@ -9738,6 +9890,7 @@ impl<'a> Parser<'a> {
         // Parse and validate optional variable attributes like `my $x :shared` / `my $y :Attr(foo)`.
         // Do not swallow a ternary `:` (e.g. `1 ? state \$x : "no"` or `1 ? state $_ : "no"`).
         let can_have_var_attrs = !defer_state_no_declrefs
+            && !defer_state_declref_dual
             && defer_state_bad_var_err.is_none()
             && (kind != DeclKind::State
                 || matches!(target.kind, ExprKind::Var { .. } | ExprKind::List(_)))
@@ -9944,6 +10097,44 @@ impl<'a> Parser<'a> {
                     kind: DeclKind::State,
                     target: Box::new(ref_expr),
                     typed_pkg: Some("\x00state_no_declrefs".into()),
+                },
+                line,
+            });
+        }
+        if defer_state_declref_dual {
+            let mut budget = self.declared_ref_nodes.get();
+            if ref_count > 1 {
+                let extra = ref_count - 1;
+                let item_n = match &t.kind {
+                    ExprKind::List(items) => items.len().max(1),
+                    _ => 1,
+                };
+                let added = extra.saturating_mul(item_n);
+                budget = budget.saturating_add(added);
+                if added > 2048 || budget > 4096 {
+                    return Err(self.expr_depth_overflow_err());
+                }
+                self.declared_ref_nodes.set(budget);
+            }
+            let mut ref_expr = t;
+            for _ in 0..ref_count {
+                ref_expr = Expr {
+                    kind: ExprKind::Unary {
+                        op: UnOp::Ref,
+                        operand: Box::new(ref_expr),
+                    },
+                    line,
+                };
+            }
+            let sentinel = format!(
+                "\x00state_declref:{}",
+                typed_decl_cls.as_deref().unwrap_or("")
+            );
+            return Ok(Expr {
+                kind: ExprKind::Decl {
+                    kind: DeclKind::State,
+                    target: Box::new(ref_expr),
+                    typed_pkg: Some(sentinel.into_boxed_str()),
                 },
                 line,
             });

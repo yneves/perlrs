@@ -2831,30 +2831,72 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                // Fuse `use Mod 0.9 qw(fred);` where parser split `0.9` into `Use.args` and `qw(fred)` into next stmt on same line!
+                // Fuse `use Mod 0.9 qw(fred);` / `use constant 1.03 { fc => 12 };` where parser split
+                // the module version into `Use.args` and the import list/hashref into the next stmt.
                 if let StmtKind::Use { negated: false, module, version: None, args: Some(ver_expr) } = &stmt.kind {
                     if !module.is_empty() && extract_use_module_version_arg(ver_expr, is_pragma_module(module)).is_some() {
                         if let Some(next_stmt) = stmts.get(i + 1) {
                             if next_stmt.line == stmt.line {
-                                if let StmtKind::Expr(import_expr) = &next_stmt.kind {
-                                    if matches!(
-                                        import_expr.kind,
-                                        ExprKind::Qw(_)
-                                            | ExprKind::List(_)
-                                            | ExprKind::Str(_)
-                                            | ExprKind::Binary { op: BinOp::Comma, .. }
-                                    ) {
-                                        self.compile_use_stmt_with_mod_ver(
-                                            false,
-                                            module,
-                                            None,
-                                            Some(ver_expr),
-                                            Some(import_expr),
-                                            stmt.line,
-                                        )?;
-                                        skip_next = true;
-                                        continue;
+                                let fused_import: Option<Expr> = match &next_stmt.kind {
+                                    StmtKind::Expr(import_expr)
+                                        if matches!(
+                                            import_expr.kind,
+                                            ExprKind::Qw(_)
+                                                | ExprKind::List(_)
+                                                | ExprKind::Str(_)
+                                                | ExprKind::HashRef(_)
+                                                | ExprKind::Binary { op: BinOp::Comma, .. }
+                                        ) =>
+                                    {
+                                        Some(import_expr.clone())
                                     }
+                                    StmtKind::Expr(Expr {
+                                        kind: ExprKind::Unary { op: UnOp::Pos, operand },
+                                        ..
+                                    }) if matches!(operand.kind, ExprKind::HashRef(_)) => {
+                                        Some((**operand).clone())
+                                    }
+                                    StmtKind::Block(body)
+                                        if module == "constant" && body.len() == 1 =>
+                                    {
+                                        if let StmtKind::Expr(inner) = &body[0].kind {
+                                            let mut items = Vec::new();
+                                            fn push_comma_items(e: &Expr, out: &mut Vec<Expr>) {
+                                                if let ExprKind::Binary {
+                                                    op: BinOp::Comma,
+                                                    lhs,
+                                                    rhs,
+                                                } = &e.kind
+                                                {
+                                                    push_comma_items(lhs, out);
+                                                    push_comma_items(rhs, out);
+                                                } else {
+                                                    out.push(e.clone());
+                                                }
+                                            }
+                                            push_comma_items(inner, &mut items);
+                                            Some(Expr {
+                                                kind: ExprKind::HashRef(items),
+                                                line: next_stmt.line,
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(import_expr) = fused_import {
+                                    self.register_use_imports(module, Some(&import_expr));
+                                    self.compile_use_stmt_with_mod_ver(
+                                        false,
+                                        module,
+                                        None,
+                                        Some(ver_expr),
+                                        Some(&import_expr),
+                                        stmt.line,
+                                    )?;
+                                    skip_next = true;
+                                    continue;
                                 }
                             }
                         }
@@ -9799,6 +9841,23 @@ impl<'a> Compiler<'a> {
                 self.cur().sub.emit(Op::PushList { src: r }, line);
                 self.cur().free_to(r);
             }
+        } else if matches!(
+            &operand.kind,
+            ExprKind::Decl { kind: DeclKind::State, typed_pkg, .. }
+                if is_state_declref_dual(typed_pkg.as_deref())
+        ) {
+            let ExprKind::Decl { target, .. } = &operand.kind else {
+                unreachable!()
+            };
+            let active_inner = unwrap_state_declref_active(target, line);
+            let r = self.cur().alloc_reg();
+            let prev_saw = self.cur().saw_use_feature_state;
+            self.cur().saw_use_feature_state = false;
+            let res = self.compile_unary_ref_cold(&active_inner, Context::Scalar, r, line);
+            self.cur().saw_use_feature_state = prev_saw;
+            res?;
+            self.cur().sub.emit(Op::PushList { src: r }, line);
+            self.cur().free_to(r);
         } else {
             let r = self.cur().alloc_reg();
             let prev_saw = self.cur().saw_use_feature_state;
@@ -12924,7 +12983,21 @@ impl<'a> Compiler<'a> {
                             ExprKind::List(items) => items.clone(),
                             _ => vec![target.as_ref().clone()],
                         };
-                        if state_is_zero && !call_args.is_empty() {
+                        if let Some(cls) = state_typed_pkg_cls(typed_pkg.as_deref()) {
+                            let meth_expr = Expr {
+                                kind: ExprKind::MethodCall {
+                                    invocant: Box::new(Expr {
+                                        kind: ExprKind::Str(cls.to_owned()),
+                                        line,
+                                    }),
+                                    method: MethodName::Static("state".to_owned()),
+                                    args: call_args,
+                                    super_call: false,
+                                },
+                                line,
+                            };
+                            self.compile_expr(&meth_expr, ctx, dst)?;
+                        } else if state_is_zero && !call_args.is_empty() {
                             self.deferred_feature_checks.push((
                                 cur_slot,
                                 "feature_state".to_owned(),
@@ -12972,6 +13045,105 @@ impl<'a> Compiler<'a> {
                             deferred_err_msg,
                         ));
                         self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                        let end_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_done, end_pc);
+                        return Ok(());
+                    }
+                    if is_state_declref_dual(typed_pkg.as_deref()) {
+                        let active_expr = unwrap_state_declref_active(target, line);
+                        if !self.cur().saw_use_feature_state {
+                            return self.compile_expr(&active_expr, ctx, dst);
+                        }
+                        let cur_pkg = self.cur().package;
+                        let state_sym = self.interner.intern("state");
+                        let cur_slot = self.active_hint_slot;
+                        let sid = self.cur().sub.id;
+                        let state_proto = self.sub_protos.get(&(cur_pkg, state_sym)).cloned();
+                        let state_is_zero = state_proto.as_deref() == Some("");
+                        let prev_strict_len = self.deferred_strict_errors.len();
+                        let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                        self.pragma_nostate_call_pcs
+                            .push((sid, j_has_state as u32, cur_pkg, ctx));
+                        let call_args: Vec<Expr> = match &target.kind {
+                            ExprKind::List(items) => items.clone(),
+                            _ => vec![target.as_ref().clone()],
+                        };
+                        if let Some(cls) = state_typed_pkg_cls(typed_pkg.as_deref()) {
+                            let meth_expr = Expr {
+                                kind: ExprKind::MethodCall {
+                                    invocant: Box::new(Expr {
+                                        kind: ExprKind::Str(cls.to_owned()),
+                                        line,
+                                    }),
+                                    method: MethodName::Static("state".to_owned()),
+                                    args: call_args,
+                                    super_call: false,
+                                },
+                                line,
+                            };
+                            self.compile_expr(&meth_expr, ctx, dst)?;
+                        } else if state_is_zero && !call_args.is_empty() {
+                            self.deferred_feature_checks.push((
+                                cur_slot,
+                                "feature_state".to_owned(),
+                                None,
+                                format!(
+                                    "Too many arguments for {}::state at {} line {}\n",
+                                    self.interner.resolve(cur_pkg),
+                                    self.current_file,
+                                    line
+                                ),
+                            ));
+                            self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                        } else {
+                            if let Some(ref proto) = state_proto {
+                                let fq = format!("{}::state", self.interner.resolve(cur_pkg));
+                                if let Err(e) = self.compile_user_sub_args_with_proto(
+                                    &call_args,
+                                    proto,
+                                    &fq,
+                                    line,
+                                ) {
+                                    self.deferred_feature_checks.push((
+                                        cur_slot,
+                                        "feature_state".to_owned(),
+                                        None,
+                                        e,
+                                    ));
+                                    self.cur().sub.emit(Op::ClearList, line);
+                                }
+                            } else {
+                                self.compile_list_args(&call_args, line)?;
+                            }
+                            self.emit_call_named_or_closure_lexsub(
+                                cur_pkg, state_sym, false, ctx, dst, line,
+                            );
+                        }
+                        self.drain_nostate_strict_vars(prev_strict_len);
+                        let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                        let decl_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_has_state, decl_pc);
+                        let prev_saw = self.cur().saw_use_feature_state;
+                        self.cur().saw_use_feature_state = false;
+                        let act_res = if ctx == Context::List {
+                            self.cur().sub.emit(Op::ClearList, line);
+                            let r = self.compile_list_expr(&active_expr);
+                            if r.is_ok() {
+                                let tmp = self.cur().alloc_reg();
+                                self.cur().sub.emit(Op::NewArrayFromList { dst: tmp }, line);
+                                self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                                self.cur().sub.emit(Op::PopListTo { dst }, line);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                                self.cur().sub.emit(Op::ClearReg { reg: tmp }, line);
+                                self.cur().free_to(tmp);
+                            }
+                            r
+                        } else {
+                            self.compile_expr(&active_expr, ctx, dst)
+                        };
+                        self.cur().saw_use_feature_state = prev_saw;
+                        act_res?;
                         let end_pc = self.cur().sub.ops.len() as u32;
                         self.cur().sub.patch_jump(j_done, end_pc);
                         return Ok(());
@@ -17119,7 +17291,7 @@ impl<'a> Compiler<'a> {
                                     fc_sym,
                                 ));
                                 let prev_strict_ovr = self.deferred_strict_errors.len();
-                                if mode == "ovr_err_regex" || mode == "ovr_err_slash" {
+                                if mode == "ovr_err_regex" || mode == "ovr_err_raw" || mode == "ovr_err_slash" {
                                     let emsg = if mode == "ovr_err_slash" {
                                         format!(
                                             "Search pattern not terminated at {} line {}.\n",
@@ -18262,7 +18434,10 @@ impl<'a> Compiler<'a> {
                                     target.kind,
                                     ExprKind::Var { .. }
                                         | ExprKind::List(_)
-                                        | ExprKind::Unary { op: UnOp::PreInc | UnOp::PreDec, .. }
+                                        | ExprKind::Unary {
+                                            op: UnOp::PreInc | UnOp::PreDec | UnOp::Ref,
+                                            ..
+                                        }
                                 ))
                         {
                             let cur_pkg = self.cur().package;
@@ -18371,6 +18546,19 @@ impl<'a> Compiler<'a> {
                                     deferred_err_msg,
                                 ));
                                 self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                if let Some(jsd) = j_state_done {
+                                    let end_pc = self.cur().sub.ops.len() as u32;
+                                    self.cur().sub.patch_jump(jsd, end_pc);
+                                }
+                                return Ok(());
+                            }
+                            if is_state_declref_dual(typed_pkg.as_deref()) {
+                                let active_inner = unwrap_state_declref_active(target, line);
+                                let prev_saw = self.cur().saw_use_feature_state;
+                                self.cur().saw_use_feature_state = false;
+                                let res = self.compile_unary_ref_cold(&active_inner, ctx, dst, line);
+                                self.cur().saw_use_feature_state = prev_saw;
+                                res?;
                                 if let Some(jsd) = j_state_done {
                                     let end_pc = self.cur().sub.ops.len() as u32;
                                     self.cur().sub.patch_jump(jsd, end_pc);
@@ -24775,7 +24963,7 @@ impl<'a> Compiler<'a> {
                             fc_sym,
                         ));
                         let prev_strict_ovr = self.deferred_strict_errors.len();
-                        if mode == "ovr_err_regex" || mode == "ovr_err_slash" {
+                        if mode == "ovr_err_regex" || mode == "ovr_err_raw" || mode == "ovr_err_slash" {
                             let emsg = if mode == "ovr_err_slash" {
                                 format!(
                                     "Search pattern not terminated at {} line {}.\n",
@@ -25537,6 +25725,19 @@ impl<'a> Compiler<'a> {
                     && expr_has_top_my_decl(rhs)
                 {
                     return Err(self.err_at("This use of my() in false conditional is no longer allowed", line));
+                }
+                if ctx == Context::List {
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.compile_list_short_circuit_inner(op, lhs, rhs, line)?;
+                    let tmp = self.cur().alloc_reg();
+                    self.cur().sub.emit(Op::NewArrayFromList { dst: tmp }, line);
+                    self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                    self.cur().sub.emit(Op::PopListTo { dst }, line);
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                    self.cur().sub.emit(Op::ClearReg { reg: tmp }, line);
+                    self.cur().free_to(tmp);
+                    return Ok(());
                 }
                 self.compile_expr(lhs, Context::Scalar, dst)?;
                 let skip_op = match op {
@@ -27547,6 +27748,169 @@ impl<'a> Compiler<'a> {
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_done, end_pc);
                             return Ok(());
+                        } else if let Some(deferred_err_msg) =
+                            state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                        {
+                            let cur_pkg = self.cur().package;
+                            let state_sym = self.interner.intern("state");
+                            let cur_slot = self.active_hint_slot;
+                            let prev_strict_len = self.deferred_strict_errors.len();
+                            let typed_cls =
+                                state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned);
+                            let sid = self.cur().sub.id;
+                            let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                            self.pragma_nostate_call_pcs
+                                .push((sid, j_has_state as u32, cur_pkg, ctx));
+                            if let Some(cls) = typed_cls.as_ref() {
+                                let meth_expr = Expr {
+                                    kind: ExprKind::MethodCall {
+                                        invocant: Box::new(Expr {
+                                            kind: ExprKind::Str(cls.clone()),
+                                            line,
+                                        }),
+                                        method: MethodName::Static("state".to_owned()),
+                                        args: vec![target.as_ref().clone()],
+                                        super_call: false,
+                                    },
+                                    line,
+                                };
+                                self.compile_assign(&meth_expr, rhs, ctx, dst, line)?;
+                            } else if self.lvalue_subs.contains(&(cur_pkg, state_sym)) {
+                                let pkg_name = self.interner.resolve(cur_pkg).to_owned();
+                                let lv_call = Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Bareword(format!(
+                                                "{}::state",
+                                                pkg_name
+                                            )),
+                                            line,
+                                        }),
+                                        args: vec![target.as_ref().clone()],
+                                        filehandle: None,
+                                    },
+                                    line,
+                                };
+                                self.compile_assign(&lv_call, rhs, ctx, dst, line)?;
+                            } else {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "feature_state".to_owned(),
+                                    None,
+                                    format!(
+                                        "Can't modify non-lvalue subroutine call of &{}::state in scalar assignment at {} line {}.\n",
+                                        self.interner.resolve(cur_pkg),
+                                        self.current_file,
+                                        line
+                                    ),
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            }
+                            self.drain_nostate_strict_vars(prev_strict_len);
+                            let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                            let decl_pc = self.cur().sub.ops.len() as u32;
+                            self.cur().sub.patch_jump(j_has_state, decl_pc);
+                            self.deferred_feature_checks.push((
+                                cur_slot,
+                                "!feature_state".to_owned(),
+                                None,
+                                deferred_err_msg,
+                            ));
+                            self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            let end_pc = self.cur().sub.ops.len() as u32;
+                            self.cur().sub.patch_jump(j_done, end_pc);
+                            return Ok(());
+                        } else if is_state_declref_dual(typed_pkg.as_deref()) {
+                            let cur_pkg = self.cur().package;
+                            let state_sym = self.interner.intern("state");
+                            let cur_slot = self.active_hint_slot;
+                            let prev_strict_len = self.deferred_strict_errors.len();
+                            let typed_cls =
+                                state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned);
+                            let sid = self.cur().sub.id;
+                            let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                            self.pragma_nostate_call_pcs
+                                .push((sid, j_has_state as u32, cur_pkg, ctx));
+                            if let Some(cls) = typed_cls.as_ref() {
+                                let meth_expr = Expr {
+                                    kind: ExprKind::MethodCall {
+                                        invocant: Box::new(Expr {
+                                            kind: ExprKind::Str(cls.clone()),
+                                            line,
+                                        }),
+                                        method: MethodName::Static("state".to_owned()),
+                                        args: vec![target.as_ref().clone()],
+                                        super_call: false,
+                                    },
+                                    line,
+                                };
+                                self.compile_assign(&meth_expr, rhs, ctx, dst, line)?;
+                            } else if self.lvalue_subs.contains(&(cur_pkg, state_sym)) {
+                                let pkg_name = self.interner.resolve(cur_pkg).to_owned();
+                                let lv_call = Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Bareword(format!(
+                                                "{}::state",
+                                                pkg_name
+                                            )),
+                                            line,
+                                        }),
+                                        args: vec![target.as_ref().clone()],
+                                        filehandle: None,
+                                    },
+                                    line,
+                                };
+                                self.compile_assign(&lv_call, rhs, ctx, dst, line)?;
+                            } else {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "feature_state".to_owned(),
+                                    None,
+                                    format!(
+                                        "Can't modify non-lvalue subroutine call of &{}::state in scalar assignment at {} line {}.\n",
+                                        self.interner.resolve(cur_pkg),
+                                        self.current_file,
+                                        line
+                                    ),
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            }
+                            self.drain_nostate_strict_vars(prev_strict_len);
+                            let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                            let decl_pc = self.cur().sub.ops.len() as u32;
+                            self.cur().sub.patch_jump(j_has_state, decl_pc);
+                            let active_lhs = unwrap_state_declref_active(target, line);
+                            if !self.cur().saw_use_feature_refaliasing {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    format!(
+                                        "Experimental aliasing via reference not enabled at {} line {}.\n",
+                                        self.current_file, line
+                                    ),
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            } else {
+                                let prev_saw = self.cur().saw_use_feature_state;
+                                self.cur().saw_use_feature_state = false;
+                                let act_res =
+                                    self.compile_assign(&active_lhs, rhs, ctx, dst, line);
+                                self.cur().saw_use_feature_state = prev_saw;
+                                if let Err(e) = act_res {
+                                    self.deferred_feature_checks.push((
+                                        cur_slot,
+                                        "!feature_state".to_owned(),
+                                        None,
+                                        e,
+                                    ));
+                                    self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                }
+                            }
+                            let end_pc = self.cur().sub.ops.len() as u32;
+                            self.cur().sub.patch_jump(j_done, end_pc);
+                            return Ok(());
                         } else {
                             let msg = format!(
                                 "syntax error at {} line {}, near \"state\"\n",
@@ -27559,6 +27923,19 @@ impl<'a> Compiler<'a> {
                                 msg,
                             ));
                         }
+                    } else if let Some(deferred_err_msg) =
+                        state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                    {
+                        return Err(deferred_err_msg);
+                    } else if is_state_declref_dual(typed_pkg.as_deref()) {
+                        if !self.cur().saw_use_feature_refaliasing {
+                            return Err(format!(
+                                "Experimental aliasing via reference not enabled at {} line {}.\n",
+                                self.current_file, line
+                            ));
+                        }
+                        let active_lhs = unwrap_state_declref_active(target, line);
+                        return self.compile_assign(&active_lhs, rhs, ctx, dst, line);
                     } else if matches!(
                         target.kind,
                         ExprKind::Bareword(_) | ExprKind::HashRef(_) | ExprKind::DoBlock(_)
@@ -32553,7 +32930,7 @@ impl<'a> Compiler<'a> {
                         fc_sym,
                     ));
                     let prev_strict_ovr = self.deferred_strict_errors.len();
-                    if mode == "ovr_err_regex" || mode == "ovr_err_slash" {
+                    if mode == "ovr_err_regex" || mode == "ovr_err_raw" || mode == "ovr_err_slash" {
                         let emsg = if mode == "ovr_err_slash" {
                             format!(
                                 "Search pattern not terminated at {} line {}.\n",
@@ -35258,7 +35635,7 @@ impl<'a> Compiler<'a> {
                     ));
                     // Overridden branch (`!feature_fc`).
                     let prev_strict_ovr = self.deferred_strict_errors.len();
-                    if mode == "ovr_err_regex" || mode == "ovr_err_slash" {
+                    if mode == "ovr_err_regex" || mode == "ovr_err_raw" || mode == "ovr_err_slash" {
                         let emsg = if mode == "ovr_err_slash" {
                             format!(
                                 "Search pattern not terminated at {} line {}.\n",
@@ -35349,7 +35726,7 @@ impl<'a> Compiler<'a> {
                             msg,
                         ));
                         self.cur().sub.emit(Op::LoadUndef { dst }, line);
-                    } else if mode == "both_raw" {
+                    } else if mode == "both_raw" || mode == "ovr_err_raw" {
                         if ctx == Context::List {
                             self.cur().sub.emit(Op::ClearList, line);
                             self.compile_list_expr(&args[2])?;
@@ -45054,7 +45431,79 @@ fn extract_fc_dyn_obj_outer(e: &Expr) -> Option<(&str, Expr, bool)> {
 }
 
 fn state_typed_pkg_cls(typed_pkg: Option<&str>) -> Option<&str> {
-    typed_pkg.filter(|tp| !tp.starts_with('\x00'))
+    typed_pkg.and_then(|tp| {
+        if let Some(cls) = tp.strip_prefix("\x00state_declref:") {
+            (!cls.is_empty()).then_some(cls)
+        } else if tp.starts_with('\x00') {
+            None
+        } else {
+            Some(tp)
+        }
+    })
+}
+
+fn is_state_declref_dual(typed_pkg: Option<&str>) -> bool {
+    typed_pkg.is_some_and(|tp| tp.starts_with("\x00state_declref:"))
+}
+
+fn unwrap_state_declref_active(target: &Expr, line: u32) -> Expr {
+    let mut cur = target;
+    let mut ref_count = 0usize;
+    while let ExprKind::Unary { op: UnOp::Ref, operand } = &cur.kind {
+        ref_count += 1;
+        cur = operand;
+    }
+    if ref_count > 0 {
+        let mut out = Expr {
+            kind: ExprKind::Decl {
+                kind: DeclKind::State,
+                target: Box::new(cur.clone()),
+                typed_pkg: None,
+            },
+            line,
+        };
+        for _ in 0..ref_count {
+            out = Expr {
+                kind: ExprKind::Unary {
+                    op: UnOp::Ref,
+                    operand: Box::new(out),
+                },
+                line,
+            };
+        }
+        return out;
+    }
+    if let ExprKind::List(items) = &target.kind {
+        let mapped: Vec<Expr> = items
+            .iter()
+            .map(|it| {
+                if matches!(it.kind, ExprKind::Unary { op: UnOp::Ref, .. }) {
+                    unwrap_state_declref_active(it, line)
+                } else {
+                    Expr {
+                        kind: ExprKind::Decl {
+                            kind: DeclKind::State,
+                            target: Box::new(it.clone()),
+                            typed_pkg: None,
+                        },
+                        line,
+                    }
+                }
+            })
+            .collect();
+        return Expr {
+            kind: ExprKind::List(mapped),
+            line,
+        };
+    }
+    Expr {
+        kind: ExprKind::Decl {
+            kind: DeclKind::State,
+            target: Box::new(target.clone()),
+            typed_pkg: None,
+        },
+        line,
+    }
 }
 
 fn state_deferred_err(typed_pkg: Option<&str>, current_file: &str, line: u32) -> Option<String> {
@@ -45145,11 +45594,13 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
             ExprKind::Decl { kind: DeclKind::State, target, typed_pkg }
                 if !top
                     && typed_pkg.as_deref().is_some_and(|tp| {
-                        tp == "\x00state_no_declrefs" || tp.starts_with("\x00state_bad_var:")
+                        tp == "\x00state_no_declrefs"
+                            || tp.starts_with("\x00state_bad_var:")
+                            || tp.starts_with("\x00state_declref:")
                     })
                     && !matches!(target.kind, ExprKind::List(_)) =>
             {
-                Some((None, (**target).clone()))
+                Some((state_typed_pkg_cls(typed_pkg.as_deref()), (**target).clone()))
             }
             ExprKind::Decl { kind: DeclKind::State, target, typed_pkg }
                 if !matches!(target.kind, ExprKind::List(_))
@@ -45164,7 +45615,10 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
                     && typed_pkg.as_deref() != Some("\x00state_no_declrefs")
                     && !typed_pkg
                         .as_deref()
-                        .is_some_and(|tp| tp.starts_with("\x00state_bad_var:"))
+                        .is_some_and(|tp| {
+                            tp.starts_with("\x00state_bad_var:")
+                                || tp.starts_with("\x00state_declref:")
+                        })
                     && (typed_pkg.is_some() || !top) =>
             {
                 Some((typed_pkg.as_deref(), (**target).clone()))

@@ -194,6 +194,9 @@ pub struct Lexer {
     use_constant_hash_expect_key: bool,
     use_constant_hash_inner_depth: usize,
     declared_subs_lex: Vec<String>,
+    current_package: String,
+    pending_pkg_prev: Option<String>,
+    pkg_scope_stack: Vec<String>,
     saw_feature_fc: bool,
     feature_fc_scope_stack: Vec<bool>,
     in_use_feature: bool,
@@ -272,6 +275,9 @@ impl Lexer {
             use_constant_hash_expect_key: true,
             use_constant_hash_inner_depth: 0,
             declared_subs_lex: Vec::new(),
+            current_package: "main".to_owned(),
+            pending_pkg_prev: None,
+            pkg_scope_stack: Vec::new(),
             saw_feature_fc: false,
             feature_fc_scope_stack: Vec::new(),
             in_use_feature: false,
@@ -354,6 +360,7 @@ impl Lexer {
         protos: &std::collections::HashMap<String, String>,
         current_pkg: &str,
     ) {
+        self.current_package = current_pkg.to_owned();
         for sub in declared {
             let short = if let Some(s) = sub.strip_prefix("main::") {
                 if current_pkg == "main" {
@@ -414,13 +421,37 @@ impl Lexer {
                         self.no_feature_had_arg = false;
                         if tok.kind == TokenKind::LBrace {
                             self.feature_fc_scope_stack.push(self.saw_feature_fc);
+                            let saved_pkg = self
+                                .pending_pkg_prev
+                                .take()
+                                .unwrap_or_else(|| self.current_package.clone());
+                            self.pkg_scope_stack.push(saved_pkg);
                         } else if tok.kind == TokenKind::RBrace {
+                            self.pending_pkg_prev = None;
                             if let Some(prev) = self.feature_fc_scope_stack.pop() {
                                 self.saw_feature_fc = prev;
                             }
+                            if let Some(prev_pkg) = self.pkg_scope_stack.pop() {
+                                self.current_package = prev_pkg;
+                            }
+                        } else {
+                            self.pending_pkg_prev = None;
                         }
                     }
                     _ => {}
+                }
+                if n >= 1
+                    && matches!(&self.tokens[n - 1].kind, TokenKind::Ident(w) if w == "package")
+                    && (n == 1
+                        || matches!(
+                            self.tokens[n - 2].kind,
+                            TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace
+                        ))
+                {
+                    if let TokenKind::Ident(pkg_name) = &tok.kind {
+                        self.pending_pkg_prev = Some(self.current_package.clone());
+                        self.current_package = pkg_name.clone();
+                    }
                 }
                 let enables_fc_name = |name: &str| -> bool {
                     matches!(
@@ -521,45 +552,54 @@ impl Lexer {
                         }
                         _ => {}
                     }
-                } else if n >= 2
-                    && matches!(&self.tokens[n - 2].kind, TokenKind::Ident(w) if w == "use")
-                    && matches!(&self.tokens[n - 1].kind, TokenKind::Ident(w) if w == "constant")
-                {
-                    if let Some(cname) = extract_const_key(&tok.kind) {
-                        if !self.const_subs.iter().any(|s| s == cname) {
-                            self.const_subs.push(cname.to_owned());
-                        }
-                    } else if matches!(tok.kind, TokenKind::LBrace) {
-                        self.in_use_constant_hash = 1;
-                        self.use_constant_hash_expect_key = true;
-                        self.use_constant_hash_inner_depth = 0;
+                } else {
+                    let is_use_version_tok = |k: &TokenKind| -> bool {
+                        matches!(k, TokenKind::Float(_) | TokenKind::Int(_) | TokenKind::VStr(_))
+                            || matches!(
+                                k,
+                                TokenKind::Ident(w)
+                                    if w.starts_with('v')
+                                        && w.len() >= 2
+                                        && w.as_bytes()[1].is_ascii_digit()
+                            )
+                    };
+                    // Match `use constant [ver] [(] [+] ({...} | cname)`.
+                    let mut cidx = n;
+                    let mut saw_plus = false;
+                    let mut saw_lparen = false;
+                    if cidx >= 1 && matches!(self.tokens[cidx - 1].kind, TokenKind::Plus) {
+                        saw_plus = true;
+                        cidx -= 1;
                     }
-                } else if n >= 3
-                    && matches!(&self.tokens[n - 3].kind, TokenKind::Ident(w) if w == "use")
-                    && matches!(&self.tokens[n - 2].kind, TokenKind::Ident(w) if w == "constant")
-                    && matches!(self.tokens[n - 1].kind, TokenKind::Plus | TokenKind::LParen)
-                {
-                    if matches!(tok.kind, TokenKind::LBrace) {
-                        self.in_use_constant_hash = 1;
-                        self.use_constant_hash_expect_key = true;
-                        self.use_constant_hash_inner_depth = 0;
-                    } else if matches!(self.tokens[n - 1].kind, TokenKind::LParen) {
-                        if let Some(cname) = extract_const_key(&tok.kind) {
-                            if !self.const_subs.iter().any(|s| s == cname) {
-                                self.const_subs.push(cname.to_owned());
+                    if cidx >= 1 && matches!(self.tokens[cidx - 1].kind, TokenKind::LParen) {
+                        saw_lparen = true;
+                        cidx -= 1;
+                    }
+                    if cidx >= 3
+                        && is_use_version_tok(&self.tokens[cidx - 1].kind)
+                        && matches!(&self.tokens[cidx - 2].kind, TokenKind::Ident(w) if w == "constant")
+                        && matches!(&self.tokens[cidx - 3].kind, TokenKind::Ident(w) if w == "use")
+                    {
+                        cidx -= 1;
+                    }
+                    if cidx >= 2
+                        && matches!(&self.tokens[cidx - 1].kind, TokenKind::Ident(w) if w == "constant")
+                        && matches!(&self.tokens[cidx - 2].kind, TokenKind::Ident(w) if w == "use")
+                    {
+                        if matches!(tok.kind, TokenKind::LBrace) {
+                            self.in_use_constant_hash = 1;
+                            self.use_constant_hash_expect_key = true;
+                            self.use_constant_hash_inner_depth = 0;
+                        } else if !saw_plus && (!saw_lparen || !is_use_version_tok(&tok.kind)) {
+                            if let Some(cname) = extract_const_key(&tok.kind) {
+                                if !is_use_version_tok(&tok.kind)
+                                    && !self.const_subs.iter().any(|s| s == cname)
+                                {
+                                    self.const_subs.push(cname.to_owned());
+                                }
                             }
                         }
                     }
-                } else if n >= 4
-                    && matches!(&self.tokens[n - 4].kind, TokenKind::Ident(w) if w == "use")
-                    && matches!(&self.tokens[n - 3].kind, TokenKind::Ident(w) if w == "constant")
-                    && matches!(self.tokens[n - 2].kind, TokenKind::LParen)
-                    && matches!(self.tokens[n - 1].kind, TokenKind::Plus)
-                    && matches!(tok.kind, TokenKind::LBrace)
-                {
-                    self.in_use_constant_hash = 1;
-                    self.use_constant_hash_expect_key = true;
-                    self.use_constant_hash_inner_depth = 0;
                 }
                 if n >= 1
                     && matches!(&self.tokens[n - 1].kind, TokenKind::Ident(w) if w == "use")
@@ -1357,9 +1397,11 @@ impl Lexer {
                         _ => None,
                     };
                     if let Some(raw_g) = glob_name {
+                        let pkg_prefix = format!("{}::", self.current_package);
                         let short = raw_g
                             .strip_prefix("main::")
                             .or_else(|| raw_g.strip_prefix("::"))
+                            .or_else(|| raw_g.strip_prefix(pkg_prefix.as_str()))
                             .unwrap_or(raw_g);
                         if !self.const_subs.iter().any(|s| s == short) {
                             self.const_subs.push(short.to_owned());
@@ -1774,19 +1816,58 @@ impl Lexer {
                                             let mut k = j + 1;
                                             let mut in_cls = false;
                                             let mut found = false;
-                                            while k < self.chars.len()
-                                                && !matches!(self.chars[k], '\n' | '\r')
-                                            {
-                                                if self.chars[k] == '\\' {
+                                            let mut seen_semi = false;
+                                            let mut seen_semi_before_nl = false;
+                                            while k < self.chars.len() {
+                                                let ch = self.chars[k];
+                                                if ch == '\\' {
                                                     k += 2;
                                                     continue;
                                                 }
-                                                if self.chars[k] == '[' && !in_cls {
+                                                if ch == '[' && !in_cls {
                                                     in_cls = true;
-                                                } else if self.chars[k] == ']' && in_cls {
+                                                } else if ch == ']' && in_cls {
                                                     in_cls = false;
-                                                } else if self.chars[k] == '/' && !in_cls {
-                                                    found = true;
+                                                } else if ch == ';' && !in_cls {
+                                                    seen_semi = true;
+                                                } else if matches!(ch, '\n' | '\r') && !in_cls {
+                                                    if seen_semi {
+                                                        seen_semi_before_nl = true;
+                                                    }
+                                                } else if ch == '/' && !in_cls {
+                                                    if seen_semi_before_nl {
+                                                        let mut t = k + 1;
+                                                        while t < self.chars.len()
+                                                            && matches!(
+                                                                self.chars[t],
+                                                                'm' | 's' | 'i' | 'x' | 'p'
+                                                                    | 'o' | 'd' | 'u' | 'a'
+                                                                    | 'l' | 'n' | 'g' | 'c'
+                                                            )
+                                                        {
+                                                            t += 1;
+                                                        }
+                                                        while t < self.chars.len()
+                                                            && matches!(self.chars[t], ' ' | '\t')
+                                                        {
+                                                            t += 1;
+                                                        }
+                                                        if t >= self.chars.len()
+                                                            || matches!(
+                                                                self.chars[t],
+                                                                '\n' | '\r' | ';' | ',' | ')'
+                                                                    | ']' | '}' | '#' | '+'
+                                                                    | '-' | '*' | '/' | '%'
+                                                                    | '^' | '&' | '|' | '?'
+                                                                    | ':' | '=' | '<' | '>'
+                                                                    | '.' | '!'
+                                                            )
+                                                        {
+                                                            found = true;
+                                                        }
+                                                    } else {
+                                                        found = true;
+                                                    }
                                                     break;
                                                 }
                                                 k += 1;
@@ -3679,17 +3760,24 @@ impl Lexer {
                 // `fc / 2 + /i + 1/`: flag-like lead char followed by whitespace and more regex
                 // text terminated by a closing `/` (as opposed to a genuine division `1 / 2` in
                 // `fc /a+/i + 1 / 2`, where `/` is followed by a division RHS term).
+                let allow_semi_in_rx = prev_is_ws
+                    || !matches!(chars[close_pos - 1], '+' | '*' | '?');
                 let mut k = i;
                 while k < chars.len() && matches!(chars[k], ' ' | '\t') {
                     k += 1;
                 }
                 if k < chars.len()
                     && (chars[k] != '/' || k > i)
-                    && !matches!(chars[k], '\n' | '\r' | ';')
+                    && !matches!(chars[k], '\n' | '\r')
+                    && (allow_semi_in_rx || chars[k] != ';')
                 {
                     let mut m = k;
                     let mut in_cls2 = false;
-                    while m < chars.len() && !matches!(chars[m], '\n' | '\r' | ';') {
+                    let mut crossed_semi = false;
+                    while m < chars.len()
+                        && !matches!(chars[m], '\n' | '\r')
+                        && (allow_semi_in_rx || chars[m] != ';')
+                    {
                         if chars[m] == '\\' {
                             m += 2;
                             continue;
@@ -3698,6 +3786,8 @@ impl Lexer {
                             in_cls2 = true;
                         } else if chars[m] == ']' && in_cls2 {
                             in_cls2 = false;
+                        } else if chars[m] == ';' && !in_cls2 {
+                            crossed_semi = true;
                         } else if chars[m] == '/' && !in_cls2 {
                             let mut t = m + 1;
                             while t < chars.len()
@@ -3727,6 +3817,7 @@ impl Lexer {
                                 true
                             } else {
                                 match chars[t] {
+                                    '/' if crossed_semi && flags_end > m + 1 => false,
                                     '\n' | '\r' | ';' | ',' | ')' | ']' | '}' | '#' | '+'
                                     | '*' | '/' | '%' | '^' | '&' | '|' | '?' | ':' | '='
                                     | '<' | '>' | '.' | '!' => true,
@@ -3736,7 +3827,8 @@ impl Lexer {
                                             && flags_end == m + 1
                                             && matches!(
                                                 chars[k],
-                                                '+' | '-' | '*' | '%' | ',' | '&' | '|' | '?' | ':'
+                                                '+' | '-' | '*' | '%' | ',' | '&' | '|' | '?'
+                                                    | ':' | '=' | '<' | '>' | '!'
                                             )
                                             && chars.get(t + 1).is_some_and(|c| {
                                                 c.is_ascii_digit()

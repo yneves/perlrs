@@ -1906,6 +1906,11 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
         "constant" => {
             let pkg = vm.interner.intern("constant");
             register_native_if_absent(vm, pkg, "import", constant_import, false);
+            let ver_sym = vm.interner.intern("VERSION");
+            if !vm.get_global_scalar(pkg, ver_sym).is_defined(&vm.heap) {
+                let ver_val = vm.heap.alloc_str("1.33".to_owned());
+                vm.set_global_scalar(pkg, ver_sym, ver_val);
+            }
         }
         "lib" => {
             let pkg = vm.interner.intern("lib");
