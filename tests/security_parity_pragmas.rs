@@ -1403,3 +1403,144 @@ print "G6_V14_R3_OK\n";
     assert_eq!(r.exit_code, 0, "g6 stderr={}", r.stderr);
     assert_eq!(r.stdout.trim(), "G6_V14_R3_OK");
 }
+
+#[test]
+fn final_closure_v14_r4_g7_g8_g9_xterm_list_args_state_array_hash_ucs_alias_parity() {
+    // G7 (P1): declared-package indirect say/fc XTERM list args (+1, -1, *3, %2) & compile errors
+    let g7_nosub = r#"
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+package Obj;
+sub say { "OS:" . join(",", @_[1..$#_]) }
+sub fc  { "OF:" . join(",", @_[1..$#_]) }
+package main;
+use feature "say", "fc";
+print join("|",
+    (say Obj + 1, "z"),
+    (say Obj - 1, "z"),
+    (fc Obj + 1, "z"),
+    (fc Obj - 1, "z"),
+    (say Obj * 3),
+    (fc Obj * 3),
+    (say Obj % 2),
+    (fc Obj % 2),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g7_nosub), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g7_nosub stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "OS:1,z|OS:-1,z|OF:1,z|OF:-1,z|OS:*main::3|OF:*main::3|OS:|OF:"
+    );
+
+    let g7_sub = r#"
+BEGIN {
+    $INC{"feature.pm"} = 1;
+    *feature::import = sub {};
+    *say = sub { "MS:" . join(",", @_) };
+    *fc  = sub { "MF:" . join(",", @_) };
+}
+package Obj;
+sub say { "OS:" . join(",", @_[1..$#_]) }
+sub fc  { "OF:" . join(",", @_[1..$#_]) }
+package main;
+use feature "say", "fc";
+print join("|",
+    (say Obj + 1, "z"),
+    (say Obj - 1, "z"),
+    (fc Obj + 1, "z"),
+    (fc Obj - 1, "z"),
+    (say Obj * 3),
+    (fc Obj * 3),
+    (say Obj % 2),
+    (fc Obj % 2),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g7_sub), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g7_sub stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "OS:1,z|OS:-1,z|OF:1,z|OF:-1,z|OS:*main::3|OF:*main::3|OS:|OF:"
+    );
+
+    // G7 active `use feature "say"`: `say Obj + 1, "z"` writes to closed fh `Obj` (not STDOUT)
+    let g7_active_say = r#"
+package Obj;
+package main;
+use feature "say";
+my @r = (say Obj + 1, "z");
+print "R=", join("|", map { defined($_) ? $_ : "" } @r), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g7_active_say), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g7_active_say stderr={}", r.stderr);
+    assert_eq!(r.stdout, "R=\n");
+
+    // G7 active `use feature "fc"` still evaluates `fc(Obj / 2)` etc. cleanly
+    let g7_active_fc = r#"
+package Obj;
+package main;
+use feature "fc";
+print join("|", (fc Obj / 2), (fc Obj ** 2), (fc Obj x 2), (fc Obj & 1), (fc Obj << 1), (fc Obj // 1)), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g7_active_fc), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g7_active_fc stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "0|0|objobj|0|0|obj");
+
+    // G8 (P1): `BEGIN *state` list arity on `@a`/`%h` + indirect `state Obj` XTERM `* 3` / `% 2`
+    let g8_sub = r#"
+BEGIN {
+    $INC{"feature.pm"} = 1;
+    *feature::import = sub {};
+    *state = sub { "MS:" . scalar(@_) . ":" . join(",", @_) };
+}
+package Obj;
+sub state { "OT:" . join(",", @_[1..$#_]) }
+package main;
+use feature "state";
+my @a = (1, 2);
+my %h = (k => 1);
+my @r1 = (state @a, "x");
+my @r2 = (9, state @a, "x");
+my @r3 = (state %h, "x");
+my @r4 = (9, state %h, "x");
+print join("|", @r1), "\n";
+print join("|", @r2), "\n";
+print join("|", @r3), "\n";
+print join("|", @r4), "\n";
+print join("|", (state Obj * 3), (state Obj % 2), (state Obj + 1, "z")), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g8_sub), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g8_sub stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout,
+        "MS:3:1,2,x\n9|MS:3:1,2,x\nMS:3:k,1,x\n9|MS:3:k,1,x\nOT:*main::3|OT:|OT:1,z\n"
+    );
+
+    // G7 & G8 XTERM compile-time syntax errors under overridden `feature::import`
+    for kw in ["say", "fc", "state"] {
+        for op in ["/", "**", "x", "&", "<<", "<", "<=", "//"] {
+            let code = format!(
+                r#"BEGIN {{ $INC{{"feature.pm"}} = 1; *feature::import = sub {{}}; }} package Obj; sub {kw} {{ 1 }} package main; use feature "{kw}"; my $r = ({kw} Obj {op} 2);"#
+            );
+            let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+            assert_ne!(r.exit_code, 0, "expected compile error for `{kw} Obj {op} 2`");
+        }
+    }
+
+    // G9 (P1): UCS-2/UCS-4 trailing-hyphen/underscore and `@euro` Perl 5.34 Encode::Alias parity
+    let g9 = r#"
+my @good = (
+    "ucs2-", "ucs-2-", "ucs4-", "ucs-4-",
+    "ucs2_", "ucs-2_", "ucs4_", "ucs-4_",
+    "ucs2-@euro", "ucs-4_@euro@euro@euro@euro@euro"
+);
+for my $e (@good) {
+    my $ok = open(my $fh, "<:encoding($e)", "/dev/null") ? 1 : 0;
+    die "G9_GOOD_REJECTED:$e\n" unless $ok;
+    close($fh);
+}
+print "G9_V14_R4_OK\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g9), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g9 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "G9_V14_R4_OK");
+}

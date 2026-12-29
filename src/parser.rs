@@ -7113,6 +7113,67 @@ impl<'a> Parser<'a> {
             ) || matches!(&target.kind, ExprKind::HashRef(items) if items.len() == 1))
         {
             let is_decl_pkg = matches!(&target.kind, ExprKind::Bareword(s) if s.starts_with("\x00pkg:"));
+            if is_decl_pkg {
+                let cls_name = match &target.kind {
+                    ExprKind::Bareword(raw) => raw[5..].to_owned(),
+                    _ => unreachable!(),
+                };
+                // Declared-package `state Obj <op> rhs` in Perl 5.34 XTERM mode:
+                // `* rhs` -> typeglob `*main::<rhs>`, `% rhs` -> hash `%<rhs>`,
+                // `/`, `**`, `x`, `&`, `&.`, `<<`, `<`, `<=`, `//` -> compile-time syntax error.
+                if matches!(
+                    self.peek().kind,
+                    TokenKind::Slash
+                        | TokenKind::StarStar
+                        | TokenKind::Amp
+                        | TokenKind::AmpDot
+                        | TokenKind::Shl
+                        | TokenKind::Lt
+                        | TokenKind::Le
+                        | TokenKind::SlashSlash
+                        | TokenKind::Regex(_)
+                ) || matches!(&self.peek().kind, TokenKind::Ident(w) if w == "x")
+                {
+                    return Err(format!(
+                        "syntax error at {} line {}, near \"state {}\"\n",
+                        self.current_file, line, cls_name
+                    ));
+                }
+                if matches!(self.peek().kind, TokenKind::Star | TokenKind::Percent)
+                    && matches!(self.peek_at(1).kind, TokenKind::Int(_) | TokenKind::Ident(_))
+                {
+                    let is_star = matches!(self.bump().kind, TokenKind::Star);
+                    let sym_name = match self.bump().kind {
+                        TokenKind::Int(n) => n.to_string(),
+                        TokenKind::Ident(s) => s,
+                        _ => unreachable!(),
+                    };
+                    let mut extra_args = vec![Expr {
+                        kind: ExprKind::Var {
+                            sigil: if is_star { VarSigil::Glob } else { VarSigil::Hash },
+                            name: sym_name,
+                        },
+                        line,
+                    }];
+                    if self.eat(&TokenKind::Comma) && self.starts_list_arg() {
+                        extra_args.extend(flatten_comma(self.parse_expr(11)?));
+                    }
+                    return Ok(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("\x00indirect_state_pkg_args".to_owned()),
+                                line,
+                            }),
+                            args: extra_args,
+                            filehandle: Some(Box::new(Expr {
+                                kind: ExprKind::Str(cls_name),
+                                line,
+                            })),
+                        },
+                        line,
+                    });
+                }
+            }
             let has_indirect_args = self.peek_at_starts_print_arg(0)
                 || (is_decl_pkg
                     && matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus)
