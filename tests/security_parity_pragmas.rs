@@ -3031,4 +3031,18 @@ print $a, "\n";
 "#;
     let r = execute_captured_with_config(RunConfig::default().with_eval(g28_nosub_err), b"", Some(4096));
     assert_ne!(r.exit_code, 0, "expected bareword error for dynobj fc Obj + 1 without sub fc");
+
+    let g28_list_and_proto = r#"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc ($) { "P1:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *Obj = sub { "SUBOBJ:" . join(",", @_) }; }
+use feature "fc";
+my @a = (fc Obj + 1, 99);
+print join("|", (fc Obj + 1), @a), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_list_and_proto), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_list_and_proto stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "P1:SUBOBJ:1|P1:SUBOBJ:1,99");
 }

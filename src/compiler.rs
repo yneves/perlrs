@@ -9872,20 +9872,14 @@ impl<'a> Compiler<'a> {
                     SymId(u32::MAX),
                     fc_sym,
                 ));
-                let meth_expr = Expr {
-                    kind: ExprKind::MethodCall {
-                        invocant: Box::new(Expr {
-                            kind: ExprKind::Str(cls_owned),
-                            line,
-                        }),
-                        method: MethodName::Static("fc".to_owned()),
-                        args: vec![arg_expr],
-                        super_call: false,
-                    },
-                    line,
-                };
                 let mr = self.cur().alloc_reg();
-                self.compile_expr(&meth_expr, Context::List, mr)?;
+                self.compile_fc_pkg_xterm_overridden_cold(
+                    &cls_owned,
+                    vec![arg_expr],
+                    Context::List,
+                    mr,
+                    line,
+                )?;
                 if let Some(s) = saved {
                     let tmp = self.cur().alloc_reg();
                     self.cur().sub.emit(Op::NewArrayFromList { dst: tmp }, line);
@@ -11913,20 +11907,14 @@ impl<'a> Compiler<'a> {
                     SymId(u32::MAX),
                     fc_sym,
                 ));
-                let meth_expr = Expr {
-                    kind: ExprKind::MethodCall {
-                        invocant: Box::new(Expr {
-                            kind: ExprKind::Str(cls_owned),
-                            line,
-                        }),
-                        method: MethodName::Static("fc".to_owned()),
-                        args: vec![arg_expr],
-                        super_call: false,
-                    },
-                    line,
-                };
                 let mr = self.cur().alloc_reg();
-                self.compile_expr(&meth_expr, Context::List, mr)?;
+                self.compile_fc_pkg_xterm_overridden_cold(
+                    &cls_owned,
+                    vec![arg_expr],
+                    Context::List,
+                    mr,
+                    line,
+                )?;
                 if let Some(s) = saved {
                     let tmp = self.cur().alloc_reg();
                     self.cur().sub.emit(Op::NewArrayFromList { dst: tmp }, line);
@@ -13809,19 +13797,13 @@ impl<'a> Compiler<'a> {
                     SymId(u32::MAX),
                     fc_sym,
                 ));
-                let meth_expr = Expr {
-                    kind: ExprKind::MethodCall {
-                        invocant: Box::new(Expr {
-                            kind: ExprKind::Str(cls_owned),
-                            line,
-                        }),
-                        method: MethodName::Static("fc".to_owned()),
-                        args: vec![arg_expr],
-                        super_call: false,
-                    },
+                self.compile_fc_pkg_xterm_overridden_cold(
+                    &cls_owned,
+                    vec![arg_expr],
+                    ctx,
+                    dst,
                     line,
-                };
-                self.compile_expr(&meth_expr, ctx, dst)?;
+                )?;
                 let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                 let active_pc = self.cur().sub.ops.len() as u32;
                 self.cur().sub.patch_jump(j_has_feat, active_pc);
@@ -18287,19 +18269,13 @@ impl<'a> Compiler<'a> {
                     SymId(u32::MAX),
                     fc_sym,
                 ));
-                let meth_expr = Expr {
-                    kind: ExprKind::MethodCall {
-                        invocant: Box::new(Expr {
-                            kind: ExprKind::Str(cls_owned),
-                            line,
-                        }),
-                        method: MethodName::Static("fc".to_owned()),
-                        args: vec![arg_expr],
-                        super_call: false,
-                    },
+                self.compile_fc_pkg_xterm_overridden_cold(
+                    &cls_owned,
+                    vec![arg_expr],
+                    ctx,
+                    dst,
                     line,
-                };
-                self.compile_expr(&meth_expr, ctx, dst)?;
+                )?;
                 let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                 let active_pc = self.cur().sub.ops.len() as u32;
                 self.cur().sub.patch_jump(j_has_feat, active_pc);
@@ -19744,6 +19720,122 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
+    fn compile_fc_pkg_xterm_overridden_cold(
+        &mut self,
+        cls: &str,
+        method_args: Vec<Expr>,
+        ctx: Context,
+        dst: Reg,
+        line: u32,
+    ) -> Result<(), String> {
+        let cur_pkg = self.cur().package;
+        let fc_sym = self.interner.intern("fc");
+        let cur_slot = self.active_hint_slot;
+        let sid = self.cur().sub.id;
+        let meth_expr = Expr {
+            kind: ExprKind::MethodCall {
+                invocant: Box::new(Expr {
+                    kind: ExprKind::Str(cls.to_owned()),
+                    line,
+                }),
+                method: MethodName::Static("fc".to_owned()),
+                args: method_args.clone(),
+                super_call: false,
+            },
+            line,
+        };
+        if cls.ends_with("::") || method_args.is_empty() {
+            return self.compile_expr(&meth_expr, ctx, dst);
+        }
+        let obj_sym = self.interner.intern(cls);
+        let j_obj_is_sub = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+        self.pragma_bare_feat_pcs.push((
+            sid,
+            j_obj_is_sub as u32,
+            cur_slot,
+            cur_pkg,
+            obj_sym,
+        ));
+        self.compile_expr(&meth_expr, ctx, dst)?;
+        let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+        let obj_sub_pc = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(j_obj_is_sub, obj_sub_pc);
+        let j_fc_is_sub = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+        self.pragma_bare_feat_pcs.push((
+            sid,
+            j_fc_is_sub as u32,
+            cur_slot,
+            cur_pkg,
+            fc_sym,
+        ));
+        let err_msg = format!(
+            "Bareword found where operator expected at {} line {}, near \"fc {}\"\n",
+            self.current_file, line, cls
+        );
+        let er = self.cur().alloc_reg();
+        let eidx = self.cur().sub.add_const_str(err_msg);
+        self.cur().sub.emit(Op::LoadStr { dst: er, idx: eidx }, line);
+        self.cur().sub.emit(Op::ClearList, line);
+        self.cur().sub.emit(Op::PushList { src: er }, line);
+        self.cur().sub.emit(
+            Op::CallBuiltin {
+                dst,
+                id: BuiltinId::Die as u16,
+                fh_reg: u16::MAX,
+                ctx: Context::Void,
+            },
+            line,
+        );
+        self.cur().free_to(er);
+        let fc_sub_pc = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(j_fc_is_sub, fc_sub_pc);
+        let call_obj = Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Bareword(cls.to_owned()),
+                    line,
+                }),
+                args: method_args,
+                filehandle: None,
+            },
+            line,
+        };
+        let proto_opt = self.sub_protos.get(&(cur_pkg, fc_sym)).cloned();
+        if let Some(ref proto) = proto_opt {
+            let fq = format!("{}::fc", self.interner.resolve(cur_pkg));
+            if let Err(e) = self.compile_user_sub_args_with_proto(
+                std::slice::from_ref(&call_obj),
+                proto,
+                &fq,
+                line,
+            ) {
+                let er2 = self.cur().alloc_reg();
+                let eidx2 = self.cur().sub.add_const_str(e);
+                self.cur().sub.emit(Op::LoadStr { dst: er2, idx: eidx2 }, line);
+                self.cur().sub.emit(Op::ClearList, line);
+                self.cur().sub.emit(Op::PushList { src: er2 }, line);
+                self.cur().sub.emit(
+                    Op::CallBuiltin {
+                        dst,
+                        id: BuiltinId::Die as u16,
+                        fh_reg: u16::MAX,
+                        ctx: Context::Void,
+                    },
+                    line,
+                );
+                self.cur().free_to(er2);
+            }
+        } else {
+            self.compile_list_args(std::slice::from_ref(&call_obj), line)?;
+        }
+        self.emit_call_named_or_closure_lexsub(cur_pkg, fc_sym, false, ctx, dst, line);
+        let end_pc = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(j_done, end_pc);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
     fn try_compile_pragma_list_sub_items(
         &mut self,
         items: &[Expr],
@@ -19796,19 +19888,13 @@ impl<'a> Compiler<'a> {
                     SymId(u32::MAX),
                     fc_sym,
                 ));
-                let meth_expr = Expr {
-                    kind: ExprKind::MethodCall {
-                        invocant: Box::new(Expr {
-                            kind: ExprKind::Str(cls_owned),
-                            line,
-                        }),
-                        method: MethodName::Static("fc".to_owned()),
-                        args: method_args,
-                        super_call: false,
-                    },
+                self.compile_fc_pkg_xterm_overridden_cold(
+                    &cls_owned,
+                    method_args,
+                    ctx,
+                    dst,
                     line,
-                };
-                self.compile_expr(&meth_expr, ctx, dst)?;
+                )?;
                 let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                 let active_pc = self.cur().sub.ops.len() as u32;
                 self.cur().sub.patch_jump(j_has_feat, active_pc);
@@ -21040,19 +21126,13 @@ impl<'a> Compiler<'a> {
                     SymId(u32::MAX),
                     fc_sym,
                 ));
-                let meth_expr = Expr {
-                    kind: ExprKind::MethodCall {
-                        invocant: Box::new(Expr {
-                            kind: ExprKind::Str(cls_owned),
-                            line,
-                        }),
-                        method: MethodName::Static("fc".to_owned()),
-                        args: vec![arg_expr],
-                        super_call: false,
-                    },
+                self.compile_fc_pkg_xterm_overridden_cold(
+                    &cls_owned,
+                    vec![arg_expr],
+                    ctx,
+                    dst,
                     line,
-                };
-                self.compile_expr(&meth_expr, ctx, dst)?;
+                )?;
                 let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                 let active_pc = self.cur().sub.ops.len() as u32;
                 self.cur().sub.patch_jump(j_has_feat, active_pc);
