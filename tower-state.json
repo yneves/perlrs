@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T05:36:13.427Z",
-  "seq": 1122,
-  "clearances": [
-    {
-      "id": "clr-71487683e6bd",
-      "flightId": "v14-r2-split-parity-tests",
-      "flightName": "v14-r2-split-parity-tests",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".github/workflows/security-formal.yml",
-        "fbw/repo.map.fbw",
-        "tests/security_parity.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T05:36:13.427Z",
-      "initialAcquiredAtMs": 1798522573427,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T05:41:13.427Z",
-      "expiresAtMs": 1798522873427,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T05:36:45.949Z",
+  "seq": 1123,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
