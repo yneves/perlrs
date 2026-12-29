@@ -190,6 +190,7 @@ pub struct Lexer {
     begin_overload_const: Option<(OverloadConstKind, bool)>,
     last_multiline_str: Option<(char, u32, u32, String)>,
     const_subs: Vec<String>,
+    in_use_constant_hash: usize,
     declared_subs_lex: Vec<String>,
     saw_feature_fc: bool,
     feature_fc_scope_stack: Vec<bool>,
@@ -262,6 +263,7 @@ impl Lexer {
             begin_overload_const: None,
             last_multiline_str: None,
             const_subs: Vec::new(),
+            in_use_constant_hash: 0,
             declared_subs_lex: Vec::new(),
             saw_feature_fc: false,
             feature_fc_scope_stack: Vec::new(),
@@ -399,28 +401,62 @@ impl Lexer {
                     match &tok.kind {
                         TokenKind::Str(s) | TokenKind::Ident(s) => {
                             self.no_feature_had_arg = true;
-                            if s == "fc" {
+                            if enables_fc_name(s) {
                                 self.saw_feature_fc = false;
                             }
                         }
                         TokenKind::Qw(words) => {
                             self.no_feature_had_arg = true;
-                            if words.iter().any(|w| w == "fc") {
+                            if words.iter().any(|w| enables_fc_name(w)) {
                                 self.saw_feature_fc = false;
                             }
                         }
                         _ => {}
                     }
                 }
-                if n >= 2
+                if self.in_use_constant_hash > 0 {
+                    match &tok.kind {
+                        TokenKind::LBrace => {
+                            self.in_use_constant_hash += 1;
+                        }
+                        TokenKind::RBrace => {
+                            self.in_use_constant_hash -= 1;
+                        }
+                        TokenKind::FatArrow | TokenKind::Comma
+                            if self.in_use_constant_hash == 1 && n >= 1 =>
+                        {
+                            if let TokenKind::Ident(cname) | TokenKind::Str(cname) =
+                                &self.tokens[n - 1].kind
+                            {
+                                if !self.const_subs.iter().any(|s| s == cname) {
+                                    self.const_subs.push(cname.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if n >= 2
                     && matches!(&self.tokens[n - 2].kind, TokenKind::Ident(w) if w == "use")
                     && matches!(&self.tokens[n - 1].kind, TokenKind::Ident(w) if w == "constant")
                 {
-                    if let TokenKind::Ident(cname) | TokenKind::Str(cname) = &tok.kind {
-                        if !self.const_subs.iter().any(|s| s == cname) {
-                            self.const_subs.push(cname.clone());
+                    match &tok.kind {
+                        TokenKind::Ident(cname) | TokenKind::Str(cname) => {
+                            if !self.const_subs.iter().any(|s| s == cname) {
+                                self.const_subs.push(cname.clone());
+                            }
                         }
+                        TokenKind::LBrace => {
+                            self.in_use_constant_hash = 1;
+                        }
+                        _ => {}
                     }
+                } else if n >= 3
+                    && matches!(&self.tokens[n - 3].kind, TokenKind::Ident(w) if w == "use")
+                    && matches!(&self.tokens[n - 2].kind, TokenKind::Ident(w) if w == "constant")
+                    && matches!(self.tokens[n - 1].kind, TokenKind::Plus)
+                    && matches!(tok.kind, TokenKind::LBrace)
+                {
+                    self.in_use_constant_hash = 1;
                 }
                 if n >= 1
                     && matches!(&self.tokens[n - 1].kind, TokenKind::Ident(w) if w == "use")
@@ -441,12 +477,17 @@ impl Lexer {
                         TokenKind::Float(f) if *f >= 5.016 => {
                             self.saw_feature_fc = true;
                         }
+                        TokenKind::Float(f) if *f >= 5.0 && *f < 5.016 => {
+                            self.saw_feature_fc = false;
+                        }
                         TokenKind::VStr(vs) => {
                             let mut it = vs.chars();
                             let maj = it.next().map(|c| c as u32).unwrap_or(0);
                             let min = it.next().map(|c| c as u32).unwrap_or(0);
                             if maj > 5 || (maj == 5 && min >= 16) {
                                 self.saw_feature_fc = true;
+                            } else if maj == 5 && min < 16 {
+                                self.saw_feature_fc = false;
                             }
                         }
                         _ => {}
@@ -468,8 +509,8 @@ impl Lexer {
                     && matches!(self.tokens[n - 1].kind, TokenKind::Dot)
                 {
                     match &tok.kind {
-                        TokenKind::Int(m) if *m >= 16 => self.saw_feature_fc = true,
-                        TokenKind::Float(f) if *f >= 16.0 => self.saw_feature_fc = true,
+                        TokenKind::Int(m) => self.saw_feature_fc = *m >= 16,
+                        TokenKind::Float(f) => self.saw_feature_fc = *f >= 16.0,
                         _ => {}
                     }
                 }
@@ -1181,6 +1222,29 @@ impl Lexer {
                     if let TokenKind::Ident(ref sub_name) = self.tokens[len - 2].kind {
                         if !self.const_subs.iter().any(|s| s == sub_name) {
                             self.const_subs.push(sub_name.clone());
+                        }
+                    }
+                } else if len >= 4
+                    && matches!(self.tokens[len - 1].kind, TokenKind::LParen)
+                    && matches!(&self.tokens[len - 2].kind, TokenKind::Ident(k) if k == "sub")
+                    && matches!(self.tokens[len - 3].kind, TokenKind::Eq)
+                {
+                    let glob_name: Option<&str> = match &self.tokens[len - 4].kind {
+                        TokenKind::VarGlob(g) => Some(g.as_str()),
+                        TokenKind::Ident(g)
+                            if len >= 5 && matches!(self.tokens[len - 5].kind, TokenKind::Star) =>
+                        {
+                            Some(g.as_str())
+                        }
+                        _ => None,
+                    };
+                    if let Some(raw_g) = glob_name {
+                        let short = raw_g
+                            .strip_prefix("main::")
+                            .or_else(|| raw_g.strip_prefix("::"))
+                            .unwrap_or(raw_g);
+                        if !self.const_subs.iter().any(|s| s == short) {
+                            self.const_subs.push(short.to_owned());
                         }
                     }
                 }
@@ -3505,11 +3569,15 @@ impl Lexer {
                                     '\n' | '\r' | ';' | ',' | ')' | ']' | '}' | '#' | '+'
                                     | '*' | '/' | '%' | '^' | '&' | '|' | '?' | ':' | '='
                                     | '<' | '>' | '.' | '!' => true,
-                                    '-' => !chars.get(t + 1).is_some_and(|c| {
-                                        c.is_ascii_digit()
-                                            || c.is_ascii_alphabetic()
-                                            || matches!(c, '_' | '$' | '@' | '%' | '(')
-                                    }),
+                                    '-' => {
+                                        let looks_like_div_neg_rhs = t > m + 1
+                                            && chars.get(t + 1).is_some_and(|c| {
+                                                c.is_ascii_digit()
+                                                    || c.is_ascii_alphabetic()
+                                                    || matches!(c, '_' | '$' | '@' | '%' | '(')
+                                            });
+                                        !looks_like_div_neg_rhs
+                                    }
                                     c if c.is_ascii_alphabetic() || c == '_' => {
                                         let mut kw = String::new();
                                         let mut u = t;
@@ -3645,7 +3713,7 @@ impl Lexer {
         }
 
         if word == "sub" && !after_arrow {
-            if let Some(decl @ ("my" | "our" | "state")) = self.prev_word.as_deref() {
+            if let Some(decl @ ("my" | "our")) = self.prev_word.as_deref() {
                 if matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Ident(k)) if k == decl) {
                     self.check_lexical_sub_missing_name(decl)?;
                 }

@@ -25273,6 +25273,19 @@ impl Vm {
                     self.list_buf.push(val);
                 }
             }
+        } else if tgt.is_undef() {
+            for idx_v in indices {
+                if is_hash {
+                    self.list_buf.push(idx_v);
+                    self.list_buf.push(Value::UNDEF);
+                } else {
+                    let raw_idx = idx_v.to_i64(&self.heap);
+                    let key_v = Value::from_i64(raw_idx, &mut self.heap);
+                    self.heap.release(idx_v);
+                    self.list_buf.push(key_v);
+                    self.list_buf.push(Value::UNDEF);
+                }
+            }
         } else {
             for idx_v in indices { self.heap.release(idx_v); }
         }

@@ -4534,3 +4534,257 @@ fn final_closure_v17_r4_g12_to_g16_lexer_dori_fc_state_args() {
         );
     }
 }
+
+/// PT-01/SE-01: Overridden and active `use feature "fc"` / `use feature "state"` parity across
+/// `fc / 2 + /i /-1` lexer disambiguation, hashref `use constant { fc => ... }` & `BEGIN *fc`,
+/// lexical version downgrades (`use v5.14`, `use 5.014`, `no feature ":all"`), `fc //i` `* 2` &
+/// `/ 2` / `/a/i` dispatch, rvalue undef arrow-deref & undef kv-slice parity, and overridden
+/// `sub state` literal/call/builtin/anon-sub/do-block args and `:lvalue` list-assignment LHS.
+#[test]
+fn final_closure_v17_r5_g17_to_g20_lexer_fc_kvslice_state() {
+    const OVR: &str = "BEGIN { $INC{\"feature.pm\"} = 1; *feature::import = sub {}; } ";
+
+    for (label, code, expected) in [
+        // G17(1): fc / 2 + /i /-1 and /-$y vs active fc /a+/i / -2
+        (
+            "g17_1_ovr_i_ws_neg1",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ 12 }} local $_ = \"i \"; print fc / 2 + /i /-1, \"\\n\";"),
+            "6\n",
+        ),
+        (
+            "g17_1_ovr_i_ws_negy",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ 12 }} my $y = 1; local $_ = \"i \"; print fc / 2 + /i /-$y, \"\\n\";"),
+            "6\n",
+        ),
+        (
+            "g17_1_act_div_neg2",
+            "use feature \"fc\"; sub fc () { 12 } local $_ = \"aaa\"; print fc /a+/i / -2, \"\\n\";".to_owned(),
+            "-0.5\n",
+        ),
+        (
+            "g17_1_act_sub_div_neg2",
+            "use feature \"fc\"; local $_ = \"aaa\"; print fc /a+/i - 1 / -2, \"\\n\";".to_owned(),
+            "1.5\n",
+        ),
+        // G17(2): hashref use constant { fc => 12 } and BEGIN { *fc = sub () { 12 } }
+        (
+            "g17_2_const_hash_div",
+            format!("{OVR}use constant {{ fc => 12 }}; use feature \"fc\"; print fc / 2, \"\\n\";"),
+            "6\n",
+        ),
+        (
+            "g17_2_const_hash_plus_rx",
+            format!("{OVR}use constant {{ fc => 12 }}; use feature \"fc\"; local $_ = \"i \"; print fc / 2 + /i /, \"\\n\";"),
+            "7\n",
+        ),
+        (
+            "g17_2_const_plushash_div",
+            format!("{OVR}use constant +{{ fc => 12 }}; use feature \"fc\"; print fc / 2, \"\\n\";"),
+            "6\n",
+        ),
+        (
+            "g17_2_begin_glob_div",
+            format!("{OVR}BEGIN {{ *fc = sub () {{ 12 }}; }} use feature \"fc\"; print fc / 2, \"\\n\";"),
+            "6\n",
+        ),
+        (
+            "g17_2_begin_glob_plus_rx",
+            format!("{OVR}BEGIN {{ *fc = sub () {{ 12 }}; }} use feature \"fc\"; local $_ = \"i \"; print fc / 2 + /i /, \"\\n\";"),
+            "7\n",
+        ),
+        // G17(3): lexical version downgrades & no feature bundles
+        (
+            "g17_3_v516_v514",
+            "use v5.16; { use v5.14; sub fc () { 12 } my $x = fc / 2; print \"$x|\"; } local $_ = \"A\"; print fc /A/, \"\\n\";".to_owned(),
+            "6|1\n",
+        ),
+        (
+            "g17_3_feat_5014",
+            "use feature \"fc\"; { use 5.014; sub fc () { 12 } my $x = fc / 2; print \"$x\\n\"; }".to_owned(),
+            "6\n",
+        ),
+        (
+            "g17_3_no_feat_all",
+            "use feature \"fc\"; { no feature \":all\"; sub fc () { 12 } my $x = fc / 2; print \"$x\\n\"; }".to_owned(),
+            "6\n",
+        ),
+        // G18: fc //i * 2, /a/i, and active fc //i * 2 & / 2
+        (
+            "g18_ovr_unproto_star2",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ \"N=\" . scalar(@_) . \":$_[0]\" }} my $r = fc //i * 2; print \"$r\\n\";"),
+            "N=1:*main::2\n",
+        ),
+        (
+            "g18_ovr_unary_star2",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i ($) {{ \"N=\" . scalar(@_) . \":$_[0]\" }} my $r = fc //i * 2; print \"$r\\n\";"),
+            "N=1:*main::2\n",
+        ),
+        (
+            "g18_ovr_unproto_star2_add",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ \"N=\" . scalar(@_) . \":$_[0]\" }} my $r = fc //i * 2 + 1; print \"$r\\n\";"),
+            "N=1:1\n",
+        ),
+        (
+            "g18_ovr_unproto_rxa_i",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ \"I:$_[0]\" }} local $_ = \"A\"; my $r = fc //i /a/i; print \"$r\\n\";"),
+            "I:1\n",
+        ),
+        (
+            "g18_ovr_proto0_slash2",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i () {{ 10 }} my $r = fc //i / 2; print \"$r\\n\";"),
+            "5\n",
+        ),
+        (
+            "g18_act_unproto_star2_and_slash2",
+            "use feature \"fc\"; sub fc () { undef } sub i { 10 } my $a = fc //i * 2; my $b = fc //i / 2; print \"$a|$b\\n\";".to_owned(),
+            "2|0.5\n",
+        ),
+        // G19: undef kv-slice length & defined kv-slice arrow deref & overridden fc %
+        (
+            "g19_undef_kv_hash_and_arr",
+            "my $h; my @a = %$h{k}; my $ar; my @b = %$ar[0]; print scalar(@a), \"|\", scalar(@b), \"\\n\";".to_owned(),
+            "2|2\n",
+        ),
+        (
+            "g19_strict_undef_kv_hash",
+            "use strict; my $h; my @a = %$h{k}; print scalar(@a), \"\\n\";".to_owned(),
+            "2\n",
+        ),
+        (
+            "g19_defined_kv_arrow",
+            "my $h = { k => { k2 => \"ABC\" } }; my $r = %$h{k}->{k2}; print \"$r\\n\";".to_owned(),
+            "ABC\n",
+        ),
+        (
+            "g19_ovr_fc_pct_arrow",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ 10 }} my %h = (k => {{ k2 => 3 }}); my $r = fc % $h{{k}}->{{k2}}; print \"$r\\n\";"),
+            "1\n",
+        ),
+        // G20(1): overridden sub state literal expression args
+        (
+            "g20_1_lit_exprs",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<$_[0]>\" }} my $b = \"b\"; print join(\"|\", (state 40 + 2), (state 6 * 7), (state 1.5 + 2.5), (state \"a\" . $b), (state \"abc\" =~ /b/)), \"\\n\";"),
+            "<42>|<42>|<4>|<ab>|<1>\n",
+        ),
+        (
+            "g20_1_unproto_list_add",
+            format!("{OVR}use feature \"state\"; sub state {{ \"<\" . join(\",\", @_) . \">\" }} my @a = (state 40 + 2, 99); print join(\"|\", @a), \"\\n\";"),
+            "<42,99>\n",
+        ),
+        // G20(2): overridden sub state call/builtin/proto0/anon-sub/do-block/ternary args
+        (
+            "g20_2_calls_and_anonsub",
+            format!("{OVR}use feature \"state\"; sub f {{ $_[0] + 1 }} sub g () {{ 7 }} sub state ($) {{ \"<$_[0]>\" }} print join(\"|\", (state f(6)), (state uc(\"ab\")), (state length(\"abcd\")), (state g), (state g + 1), (state do {{ 42 }}), (state eval {{ 43 }}), (state (1 ? 2 : 3)), (state sub {{ 44 }}->())), \"\\n\";"),
+            "<7>|<AB>|<4>|<7>|<8>|<42>|<43>|<2>|<44>\n",
+        ),
+        (
+            "g20_2_anonsub_ref",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<\" . $_[0]->() . \">\" }} print state sub {{ 42 }}, \"\\n\";"),
+            "<42>\n",
+        ),
+        (
+            "g20_2_unproto_do_list",
+            format!("{OVR}use feature \"state\"; sub state {{ \"<\" . join(\",\", @_) . \">\" }} my @a = (state do {{ 42 }}, 99); print join(\"|\", @a), \"\\n\";"),
+            "<42,99>\n",
+        ),
+        // G20(3): overridden :lvalue list-assignment LHS
+        (
+            "g20_3_unary_lv_list",
+            format!("{OVR}use feature \"state\"; my $slot = \"a\"; my $y = \"z\"; sub state ($) :lvalue {{ $slot }} my $n1 = ((state $x) = (\"b\")); my $a = \"$slot|$n1\"; my $n2 = ((state($x)) = (\"d\")); my $b = \"$slot|$n2\"; (state $x, $y) = (\"e\", \"c\"); print \"$a|$b|$slot|$y\\n\";"),
+            "b|1|d|1|e|c\n",
+        ),
+        (
+            "g20_3_unproto_lv_list",
+            format!("{OVR}use feature \"state\"; my $slot = \"a\"; my $y = \"z\"; sub state :lvalue {{ $slot }} (state $x, $y) = (\"b\", \"c\"); print \"$slot|$y\\n\";"),
+            "b|z\n",
+        ),
+        (
+            "g20_3_expr_arg_lv_list",
+            format!("{OVR}use feature \"state\"; my $slot = \"a\"; sub state ($) :lvalue {{ $slot }} my $x = 1; (state $x + 1) = (\"B\"); print \"$slot\\n\";"),
+            "B\n",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "{label} failed: stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "{label} mismatch");
+    }
+
+    for (label, bad) in [
+        (
+            "g18_ovr_unproto_slash2_err",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ 10 }} my $r = fc //i / 2;"),
+        ),
+        (
+            "g18_ovr_unary_slash2_err",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i ($) {{ 10 }} my $r = fc //i / 2;"),
+        ),
+        (
+            "g18_ovr_unproto_amp_err",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ 10 }} my $r = fc //i & 1;"),
+        ),
+        (
+            "g19_act_fc_pct_arrow_k2_err",
+            "use feature \"fc\"; my %h = (k => { k2 => \"ABC\" }); local $_ = \"XYZ\"; my $r = fc % $h{k}->{k2};".to_owned(),
+        ),
+        (
+            "g19_act_fc_pct_arrow_0_err",
+            "use feature \"fc\"; my %h = (k => [\"ABC\"]); local $_ = \"XYZ\"; my $r = fc % $h{k}->[0];".to_owned(),
+        ),
+        (
+            "g19_act_fc0_pct_arrow_k2_err",
+            "use feature \"fc\"; sub fc () { 10 } my %h = (k => { k2 => \"ABC\" }); local $_ = \"XYZ\"; my $r = fc % $h{k}->{k2};".to_owned(),
+        ),
+        (
+            "g19_act_fc0_pct_arrow_k2_k3_err",
+            "use feature \"fc\"; sub fc () { 10 } my %h = (k => { k2 => { k3 => \"ABC\" } }); local $_ = \"XYZ\"; my $r = fc % $h{k}->{k2}->{k3};".to_owned(),
+        ),
+        (
+            "g19_plain_pct_arrow_k2_err",
+            "my %h = (k => { k2 => \"ABC\" }); my $r = % $h{k}->{k2};".to_owned(),
+        ),
+        (
+            "g19_plain_undef_arrow_err",
+            "my $r = (undef)->{k};".to_owned(),
+        ),
+        (
+            "g19_plain_sub_undef_arrow_err",
+            "sub f { undef } my $r = f()->{k};".to_owned(),
+        ),
+        (
+            "g20_1_act_lit_add_err",
+            "use feature \"state\"; sub state ($) { \"<$_[0]>\" } print state 40 + 2;".to_owned(),
+        ),
+        (
+            "g20_2_act_uc_err",
+            "use feature \"state\"; sub state ($) { 1 } print state uc(\"ab\");".to_owned(),
+        ),
+        (
+            "g20_2_act_anonsub_err",
+            "use feature \"state\"; sub state ($) { 1 } print state sub { 42 };".to_owned(),
+        ),
+        (
+            "g20_3_ovr_nonlv_list_err",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ 1 }} (state $x) = (\"b\");"),
+        ),
+        (
+            "g20_3_act_lv_list_err",
+            "use feature \"state\"; my $slot = \"a\"; sub state ($) :lvalue { $slot } (state $x) = (\"b\");".to_owned(),
+        ),
+        (
+            "g20_3_act_lv_list_paren_err",
+            "use feature \"state\"; my $slot = \"a\"; sub state ($) :lvalue { $slot } (state($x)) = (\"b\");".to_owned(),
+        ),
+        (
+            "g20_3_act_lv_list_two_err",
+            "use feature \"state\"; my $slot = \"a\"; my $y; sub state ($) :lvalue { $slot } (state $x, $y) = (\"b\", \"c\");".to_owned(),
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert!(
+            !r.stderr.contains("fc_proto0_dual"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}

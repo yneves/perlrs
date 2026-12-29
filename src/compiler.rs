@@ -4368,10 +4368,12 @@ impl<'a> Compiler<'a> {
                         line,
                     );
                 }
-                if req_ver >= (5, 9, 5) {
+                {
                     let h_sym = self.interner.intern("^H");
                     let hh_r = self.cur().alloc_reg();
                     let vr = self.cur().alloc_reg();
+                    let kr = self.cur().alloc_reg();
+                    let dr = self.cur().alloc_reg();
                     self.cur().sub.emit(
                         Op::GetGlobalContainer {
                             dst: hh_r,
@@ -4383,19 +4385,31 @@ impl<'a> Compiler<'a> {
                     );
                     let one_idx = self.cur().sub.add_const_str("1".to_owned());
                     self.cur().sub.emit(Op::LoadStr { dst: vr, idx: one_idx }, line);
-                    let mut feats: Vec<&str> = vec!["feature_say", "feature_state"];
-                    if req_ver >= (5, 15, 0) {
-                        feats.push("feature_fc");
-                    }
-                    if req_ver >= (5, 27, 0) {
-                        feats.push("feature_bitwise");
-                    }
-                    for fk in feats {
+                    let feat_rules: [(&str, bool); 4] = [
+                        ("feature_say", req_ver >= (5, 9, 5)),
+                        ("feature_state", req_ver >= (5, 9, 5)),
+                        ("feature_fc", req_ver >= (5, 15, 0)),
+                        ("feature_bitwise", req_ver >= (5, 27, 0)),
+                    ];
+                    for (fk, enabled) in feat_rules {
                         let kidx = self.cur().sub.add_const_str(fk.to_owned());
-                        self.cur().sub.emit(
-                            Op::HashSetConst { target: hh_r, key_idx: kidx, val: vr },
-                            line,
-                        );
+                        if enabled {
+                            self.cur().sub.emit(
+                                Op::HashSetConst { target: hh_r, key_idx: kidx, val: vr },
+                                line,
+                            );
+                        } else {
+                            self.cur().sub.emit(Op::LoadStr { dst: kr, idx: kidx }, line);
+                            self.cur().sub.emit(
+                                Op::IndexDelete {
+                                    dst: dr,
+                                    target: hh_r,
+                                    key: kr,
+                                    is_hash: true,
+                                },
+                                line,
+                            );
+                        }
                     }
                 }
             }
@@ -4446,6 +4460,11 @@ impl<'a> Compiler<'a> {
                 self.cur().current_sub_mode = true;
                 self.cur().saw_use_feature_fc = true;
                 self.cur().saw_feature_fc_ever = true;
+            } else {
+                self.cur().saw_use_feature_fc = false;
+            }
+            if req_ver < (5, 9, 5) {
+                self.cur().saw_use_feature_state = false;
             }
             if req_ver >= (5, 27, 0) {
                 self.cur().bitwise_mode = true;
@@ -10121,16 +10140,29 @@ impl<'a> Compiler<'a> {
                 let prev_fc = self.deferred_feature_checks.len();
                 self.compile_list_expr_inner(expr)?;
                 if cls_owned_opt.is_none() {
-                    self.deferred_feature_checks.truncate(prev_fc);
-                    self.deferred_feature_checks.push((
-                        cur_slot,
-                        "feature_state".to_owned(),
-                        Some((cur_pkg, state_sym)),
-                        format!(
-                            "syntax error at {} line {}, near \"state\"\n",
-                            self.current_file, line
-                        ),
-                    ));
+                    let state_predeclared = self
+                        .named_subs
+                        .iter()
+                        .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
+                    let mut k = prev_fc;
+                    while k < self.deferred_feature_checks.len() {
+                        if self.deferred_feature_checks[k].1 == "feature_state" {
+                            self.deferred_feature_checks.remove(k);
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    if !state_predeclared {
+                        self.deferred_feature_checks.push((
+                            cur_slot,
+                            "feature_state".to_owned(),
+                            Some((cur_pkg, state_sym)),
+                            format!(
+                                "syntax error at {} line {}, near \"state\"\n",
+                                self.current_file, line
+                            ),
+                        ));
+                    }
                 }
                 let end_pc = self.cur().sub.ops.len() as u32;
                 self.cur().sub.patch_jump(j_done, end_pc);
@@ -13016,13 +13048,23 @@ impl<'a> Compiler<'a> {
                             self.cur().sub.patch_jump(j_has_state, decl_pc);
                             let prev_checks = self.deferred_feature_checks.len();
                             let prev_state_len = self.cur().state_vars.len();
-                            if ctx == Context::List {
-                                self.compile_list_decl(*kind, target, line)?;
+                            let active_decl_res = if ctx == Context::List {
+                                self.compile_list_decl(*kind, target, line)
                             } else {
-                                self.compile_decl(*kind, target, dst, line)?;
-                                self.emit_decl_scalar_container_fix(target, ctx, dst, line);
-                            }
+                                self.compile_decl(*kind, target, dst, line).map(|()| {
+                                    self.emit_decl_scalar_container_fix(target, ctx, dst, line);
+                                })
+                            };
                             self.deferred_feature_checks.truncate(prev_checks);
+                            if let Err(err_msg) = active_decl_res {
+                                self.deferred_feature_checks.push((
+                                    self.active_hint_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    err_msg,
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            }
                             let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
                                 [prev_state_len..]
                                 .iter()
@@ -13156,13 +13198,23 @@ impl<'a> Compiler<'a> {
                             self.cur().sub.patch_jump(j_has_state, decl_pc);
                             let prev_checks = self.deferred_feature_checks.len();
                             let prev_state_len = self.cur().state_vars.len();
-                            if ctx == Context::List {
-                                self.compile_list_decl(*kind, target, line)?;
+                            let active_decl_res = if ctx == Context::List {
+                                self.compile_list_decl(*kind, target, line)
                             } else {
-                                self.compile_decl(*kind, target, dst, line)?;
-                                self.emit_decl_scalar_container_fix(target, ctx, dst, line);
-                            }
+                                self.compile_decl(*kind, target, dst, line).map(|()| {
+                                    self.emit_decl_scalar_container_fix(target, ctx, dst, line);
+                                })
+                            };
                             self.deferred_feature_checks.truncate(prev_checks);
+                            if let Err(err_msg) = active_decl_res {
+                                self.deferred_feature_checks.push((
+                                    self.active_hint_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    err_msg,
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            }
                             if typed_cls.is_none() && *sigil != VarSigil::Scalar && !state_predeclared {
                                 let msg = format!(
                                     "syntax error at {} line {}, near \"state\"\n",
@@ -13302,11 +13354,51 @@ impl<'a> Compiler<'a> {
                                 );
                                 self.cur().free_to(inv_r);
                             } else if state_predeclared {
-                                let sr = self.cur().alloc_reg();
-                                self.cur().sub.emit(Op::LoadStr { dst: sr, idx: sidx }, line);
-                                self.cur().sub.emit(Op::ClearList, line);
-                                self.cur().sub.emit(Op::PushList { src: sr }, line);
-                                self.cur().free_to(sr);
+                                let cls_sym = self.interner.intern(cls_name);
+                                let cls_is_callable = self.is_bareword_sub(cls_name)
+                                    || self.sub_protos.contains_key(&(cur_pkg, cls_sym))
+                                    || self
+                                        .named_subs
+                                        .iter()
+                                        .any(|&(p, s, _, _, _)| p == cur_pkg && s == cls_sym)
+                                    || BuiltinId::from_name(cls_name).is_some();
+                                let state_proto =
+                                    self.sub_protos.get(&(cur_pkg, state_sym)).cloned();
+                                if cls_is_callable {
+                                    let bw_expr = Expr {
+                                        kind: ExprKind::Bareword(cls_name.to_owned()),
+                                        line,
+                                    };
+                                    if let Some(ref proto) = state_proto {
+                                        let fq =
+                                            format!("{}::state", self.interner.resolve(cur_pkg));
+                                        if let Err(e) = self.compile_user_sub_args_with_proto(
+                                            std::slice::from_ref(&bw_expr),
+                                            proto,
+                                            &fq,
+                                            line,
+                                        ) {
+                                            self.deferred_feature_checks.push((
+                                                cur_slot,
+                                                "feature_state".to_owned(),
+                                                None,
+                                                e,
+                                            ));
+                                            self.cur().sub.emit(Op::ClearList, line);
+                                        }
+                                    } else {
+                                        self.compile_list_args(
+                                            std::slice::from_ref(&bw_expr),
+                                            line,
+                                        )?;
+                                    }
+                                } else {
+                                    let sr = self.cur().alloc_reg();
+                                    self.cur().sub.emit(Op::LoadStr { dst: sr, idx: sidx }, line);
+                                    self.cur().sub.emit(Op::ClearList, line);
+                                    self.cur().sub.emit(Op::PushList { src: sr }, line);
+                                    self.cur().free_to(sr);
+                                }
                                 self.emit_call_named_or_closure_lexsub(
                                     cur_pkg, state_sym, false, ctx, dst, line,
                                 );
@@ -13410,7 +13502,9 @@ impl<'a> Compiler<'a> {
                                 self.cur().sub.patch_jump(j_done, end_pc);
                             }
                             return Ok(());
-                        } else if matches!(target.kind, ExprKind::DoBlock(_)) {
+                        } else if matches!(target.kind, ExprKind::DoBlock(_))
+                            && typed_pkg.as_deref() == Some("\x00indirect_block")
+                        {
                             let cur_pkg = self.cur().package;
                             let state_sym = self.interner.intern("state");
                             let cur_slot = self.active_hint_slot;
@@ -13489,19 +13583,50 @@ impl<'a> Compiler<'a> {
                             let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             let decl_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_has_state, decl_pc);
+                            let active_err = match &target.kind {
+                                ExprKind::AnonSub { .. } => {
+                                    format!(
+                                        "Missing name in \"state sub\" at {} line {}.\n",
+                                        self.current_file, line
+                                    )
+                                }
+                                ExprKind::Call { callee, .. } => match &callee.kind {
+                                    ExprKind::Bareword(cname) => format!(
+                                        "No such class {} at {} line {}, near \"state {}\"\n",
+                                        cname, self.current_file, line, cname
+                                    ),
+                                    _ => format!(
+                                        "Can't declare constant item in \"state\" at {} line {}.\n",
+                                        self.current_file, line
+                                    ),
+                                },
+                                _ => format!(
+                                    "Can't declare constant item in \"state\" at {} line {}.\n",
+                                    self.current_file, line
+                                ),
+                            };
                             self.deferred_feature_checks.push((
                                 cur_slot,
                                 "!feature_state".to_owned(),
                                 None,
-                                format!(
-                                    "Can't declare constant item in \"state\" at {} line {}.\n",
-                                    self.current_file, line
-                                ),
+                                active_err,
                             ));
                             self.cur().sub.emit(Op::LoadUndef { dst }, line);
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_done, end_pc);
                             return Ok(());
+                        }
+                    } else if matches!(target.kind, ExprKind::AnonSub { .. }) {
+                        return Err(format!(
+                            "Missing name in \"state sub\" at {} line {}.\n",
+                            self.current_file, line
+                        ));
+                    } else if let ExprKind::Call { callee, .. } = &target.kind {
+                        if let ExprKind::Bareword(cname) = &callee.kind {
+                            return Err(format!(
+                                "No such class {} at {} line {}, near \"state {}\"\n",
+                                cname, self.current_file, line, cname
+                            ));
                         }
                     } else if matches!(
                         target.kind,
@@ -13671,7 +13796,10 @@ impl<'a> Compiler<'a> {
                 }
                 let mark = self.cur().next_reg;
                 let target_r = if *is_arrow {
-                    if is_rvalue_list_index(target) {
+                    if is_rvalue_list_index(target)
+                        || (matches!(target.kind, ExprKind::Call { .. })
+                            && !self.expr_is_lvalue_sub_call(target))
+                    {
                         let tr = self.cur().alloc_reg();
                         self.compile_rvalue_list_index_deref_cold(target, *is_hash, tr, line)?;
                         tr
@@ -13963,7 +14091,14 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     if cls_owned_opt.is_none() {
-                        self.deferred_feature_checks.truncate(prev_fc);
+                        let mut k = prev_fc;
+                        while k < self.deferred_feature_checks.len() {
+                            if self.deferred_feature_checks[k].1 == "feature_state" {
+                                self.deferred_feature_checks.remove(k);
+                            } else {
+                                k += 1;
+                            }
+                        }
                         if !state_predeclared {
                             self.deferred_feature_checks.push((
                                 cur_slot,
@@ -14518,8 +14653,12 @@ impl<'a> Compiler<'a> {
                 let cur_slot = self.active_hint_slot;
                 let state_sym = self.interner.intern("state");
                 let sid = self.cur().sub.id;
+                let state_predeclared = self
+                    .named_subs
+                    .iter()
+                    .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
                 let j_active = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                if cls_owned_opt.is_some() {
+                if cls_owned_opt.is_some() || state_predeclared {
                     self.pragma_nostate_call_pcs
                         .push((sid, j_active as u32, cur_pkg, ctx));
                 } else {
@@ -14554,16 +14693,25 @@ impl<'a> Compiler<'a> {
                 let prev_fc = self.deferred_feature_checks.len();
                 self.compile_expr_ternary_cold_inner(cond, then_expr, else_expr, ctx, dst, line)?;
                 if cls_owned_opt.is_none() {
-                    self.deferred_feature_checks.truncate(prev_fc);
-                    self.deferred_feature_checks.push((
-                        cur_slot,
-                        "feature_state".to_owned(),
-                        Some((cur_pkg, state_sym)),
-                        format!(
-                            "syntax error at {} line {}, near \"state\"\n",
-                            self.current_file, line
-                        ),
-                    ));
+                    let mut k = prev_fc;
+                    while k < self.deferred_feature_checks.len() {
+                        if self.deferred_feature_checks[k].1 == "feature_state" {
+                            self.deferred_feature_checks.remove(k);
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    if !state_predeclared {
+                        self.deferred_feature_checks.push((
+                            cur_slot,
+                            "feature_state".to_owned(),
+                            Some((cur_pkg, state_sym)),
+                            format!(
+                                "syntax error at {} line {}, near \"state\"\n",
+                                self.current_file, line
+                            ),
+                        ));
+                    }
                 }
                 if ctx == Context::List && !list_capable {
                     self.cur().sub.emit(Op::ClearList, line);
@@ -16463,6 +16611,25 @@ impl<'a> Compiler<'a> {
                 self.compile_decl(kind, &idx_t, dst, line)?;
                 self.compile_expr(target, Context::Scalar, dst)?;
             }
+            ExprKind::Ternary { .. } if kind == DeclKind::State => {
+                return Err(format!(
+                    "Can't declare conditional expression in \"state\" at {} line {}.\n",
+                    self.current_file, line
+                ));
+            }
+            ExprKind::Deref { sigil, .. } if kind == DeclKind::State => {
+                let deref_kind = match sigil {
+                    VarSigil::Scalar => "scalar dereference",
+                    VarSigil::Array => "array dereference",
+                    VarSigil::Hash => "hash dereference",
+                    VarSigil::Code => "subroutine dereference",
+                    VarSigil::Glob => "glob dereference",
+                };
+                return Err(format!(
+                    "Can't declare {} in \"state\" at {} line {}.\n",
+                    deref_kind, self.current_file, line
+                ));
+            }
             ExprKind::List(items) => {
                 for it in items {
                     self.compile_decl(kind, &it, dst, line)?;
@@ -16833,15 +17000,23 @@ impl<'a> Compiler<'a> {
                                     fc_sym,
                                 ));
                                 let prev_strict_ovr = self.deferred_strict_errors.len();
-                                if mode == "ovr_err_regex" {
+                                if mode == "ovr_err_regex" || mode == "ovr_err_slash" {
+                                    let emsg = if mode == "ovr_err_slash" {
+                                        format!(
+                                            "Search pattern not terminated at {} line {}.\n",
+                                            self.current_file, line
+                                        )
+                                    } else {
+                                        format!(
+                                            "syntax error at {} line {}, near \"/\"\n",
+                                            self.current_file, line
+                                        )
+                                    };
                                     self.deferred_feature_checks.push((
                                         cur_slot,
                                         "feature_fc".to_owned(),
                                         None,
-                                        format!(
-                                            "syntax error at {} line {}, near \"/\"\n",
-                                            self.current_file, line
-                                        ),
+                                        emsg,
                                     ));
                                     self.cur().sub.emit(Op::LoadUndef { dst }, line);
                                 } else {
@@ -19829,8 +20004,12 @@ impl<'a> Compiler<'a> {
                 let cur_slot = self.active_hint_slot;
                 let state_sym = self.interner.intern("state");
                 let sid = self.cur().sub.id;
+                let state_predeclared = self
+                    .named_subs
+                    .iter()
+                    .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
                 let j_active = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                if cls_owned_opt.is_some() {
+                if cls_owned_opt.is_some() || state_predeclared {
                     self.pragma_nostate_call_pcs
                         .push((sid, j_active as u32, cur_pkg, ctx));
                 } else {
@@ -19865,16 +20044,25 @@ impl<'a> Compiler<'a> {
                 let prev_fc = self.deferred_feature_checks.len();
                 self.compile_expr_ternary_chain_inner(branches, else_expr, ctx, dst)?;
                 if cls_owned_opt.is_none() {
-                    self.deferred_feature_checks.truncate(prev_fc);
-                    self.deferred_feature_checks.push((
-                        cur_slot,
-                        "feature_state".to_owned(),
-                        Some((cur_pkg, state_sym)),
-                        format!(
-                            "syntax error at {} line {}, near \"state\"\n",
-                            self.current_file, line
-                        ),
-                    ));
+                    let mut k = prev_fc;
+                    while k < self.deferred_feature_checks.len() {
+                        if self.deferred_feature_checks[k].1 == "feature_state" {
+                            self.deferred_feature_checks.remove(k);
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    if !state_predeclared {
+                        self.deferred_feature_checks.push((
+                            cur_slot,
+                            "feature_state".to_owned(),
+                            Some((cur_pkg, state_sym)),
+                            format!(
+                                "syntax error at {} line {}, near \"state\"\n",
+                                self.current_file, line
+                            ),
+                        ));
+                    }
                 }
                 if ctx == Context::List && !list_capable {
                     self.cur().sub.emit(Op::ClearList, line);
@@ -21172,7 +21360,8 @@ impl<'a> Compiler<'a> {
         match &expr.kind {
             ExprKind::Decl { kind: DeclKind::State, target, typed_pkg } => {
                 typed_pkg.as_deref() == Some("\x00bare_state_args")
-                    || (!matches!(target.kind, ExprKind::List(_) | ExprKind::DoBlock(_))
+                    || (!matches!(target.kind, ExprKind::List(_))
+                        && typed_pkg.as_deref() != Some("\x00indirect_block")
                         && !matches!(&target.kind, ExprKind::Bareword(b) if b.starts_with("\x00pkg:")))
             }
             ExprKind::Unary { op: UnOp::PostInc | UnOp::PostDec, operand } => matches!(
@@ -22510,8 +22699,12 @@ impl<'a> Compiler<'a> {
                     let mut hoisted_items = Vec::with_capacity(1 + hoisted_rest.len());
                     hoisted_items.push(first.clone());
                     hoisted_items.extend(hoisted_rest);
+                    let state_predeclared = self
+                        .named_subs
+                        .iter()
+                        .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
                     let j_active = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                    if cls_owned_opt.is_some() {
+                    if cls_owned_opt.is_some() || state_predeclared {
                         self.pragma_nostate_call_pcs
                             .push((sid, j_active as u32, cur_pkg, ctx));
                     } else {
@@ -22911,8 +23104,12 @@ impl<'a> Compiler<'a> {
                     let mut hoisted_items = Vec::with_capacity(1 + hoisted_rest.len());
                     hoisted_items.push(first.clone());
                     hoisted_items.extend(hoisted_rest);
+                    let state_predeclared = self
+                        .named_subs
+                        .iter()
+                        .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
                     let j_active = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                    if cls_owned_opt.is_some() {
+                    if cls_owned_opt.is_some() || state_predeclared {
                         self.pragma_nostate_call_pcs
                             .push((sid, j_active as u32, cur_pkg, ctx));
                     } else {
@@ -22980,9 +23177,11 @@ impl<'a> Compiler<'a> {
                             } else {
                                 None
                             }
+                        } else if typed_pkg.as_deref() == Some("\x00indirect_block") {
+                            None
                         } else {
                             match &target.kind {
-                                ExprKind::List(_) | ExprKind::DoBlock(_) => None,
+                                ExprKind::List(_) => None,
                                 ExprKind::Bareword(b) if b.starts_with("\x00pkg:") => None,
                                 ExprKind::Bareword(b) => {
                                     let s = b.strip_prefix("\x00autoq:").unwrap_or(b.as_str());
@@ -24384,15 +24583,23 @@ impl<'a> Compiler<'a> {
                             fc_sym,
                         ));
                         let prev_strict_ovr = self.deferred_strict_errors.len();
-                        if mode == "ovr_err_regex" {
+                        if mode == "ovr_err_regex" || mode == "ovr_err_slash" {
+                            let emsg = if mode == "ovr_err_slash" {
+                                format!(
+                                    "Search pattern not terminated at {} line {}.\n",
+                                    self.current_file, line
+                                )
+                            } else {
+                                format!(
+                                    "syntax error at {} line {}, near \"/\"\n",
+                                    self.current_file, line
+                                )
+                            };
                             self.deferred_feature_checks.push((
                                 cur_slot,
                                 "feature_fc".to_owned(),
                                 None,
-                                format!(
-                                    "syntax error at {} line {}, near \"/\"\n",
-                                    self.current_file, line
-                                ),
+                                emsg,
                             ));
                             self.cur().sub.emit(Op::LoadUndef { dst }, line);
                         } else {
@@ -25008,7 +25215,14 @@ impl<'a> Compiler<'a> {
                 let prev_fc = self.deferred_feature_checks.len();
                 self.compile_binary_inner(op, lhs, rhs, ctx, dst, line)?;
                 if cls_owned_opt.is_none() {
-                    self.deferred_feature_checks.truncate(prev_fc);
+                    let mut k = prev_fc;
+                    while k < self.deferred_feature_checks.len() {
+                        if self.deferred_feature_checks[k].1 == "feature_state" {
+                            self.deferred_feature_checks.remove(k);
+                        } else {
+                            k += 1;
+                        }
+                    }
                     if !state_predeclared {
                         self.deferred_feature_checks.push((
                             cur_slot,
@@ -26491,7 +26705,163 @@ impl<'a> Compiler<'a> {
                 return self.compile_assign(&items[0], rhs, ctx, dst, line);
             }
             if list_contains_state_decl(items) {
-                return Err(self.err_at("Initialization of state variables in list currently forbidden", line));
+                if !self.cur().saw_use_feature_state {
+                    return Err(self.err_at("Initialization of state variables in list currently forbidden", line));
+                }
+                let cur_pkg = self.cur().package;
+                let state_sym = self.interner.intern("state");
+                let cur_slot = self.active_hint_slot;
+                let sid = self.cur().sub.id;
+                let state_proto = self.sub_protos.get(&(cur_pkg, state_sym)).cloned();
+                let state_is_unary_or_zero = state_proto
+                    .as_deref()
+                    .is_some_and(|p| p.is_empty() || is_unary_proto_str_compiler(p));
+                let state_predeclared = self
+                    .named_subs
+                    .iter()
+                    .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
+                let state_is_lvalue = self.lvalue_subs.contains(&(cur_pkg, state_sym));
+                let prev_strict_len = self.deferred_strict_errors.len();
+                let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_nostate_call_pcs
+                    .push((sid, j_has_state as u32, cur_pkg, ctx));
+                if state_predeclared && !state_is_lvalue {
+                    self.deferred_feature_checks.push((
+                        cur_slot,
+                        "feature_state".to_owned(),
+                        None,
+                        format!(
+                            "Can't modify non-lvalue subroutine call of &{}::state in list assignment at {} line {}.\n",
+                            self.interner.resolve(cur_pkg),
+                            self.current_file,
+                            line
+                        ),
+                    ));
+                    self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                } else {
+                    let mut rewritten_items: Vec<Expr> = Vec::with_capacity(items.len());
+                    let mut arity_err: Option<String> = None;
+                    let mut idx = 0usize;
+                    while idx < items.len() {
+                        if let ExprKind::Decl { kind: DeclKind::State, target, typed_pkg } = &items[idx].kind {
+                            let is_bare = typed_pkg.as_deref() == Some("\x00bare_state");
+                            let is_paren_list = matches!(&target.kind, ExprKind::List(_)) && !is_bare;
+                            let call_args: Vec<Expr> = if is_bare {
+                                Vec::new()
+                            } else if let ExprKind::List(sub_items) = &target.kind {
+                                sub_items.clone()
+                            } else if !state_is_unary_or_zero {
+                                let mut a = Vec::with_capacity(items.len() - idx);
+                                a.push((**target).clone());
+                                a.extend_from_slice(&items[idx + 1..]);
+                                idx = items.len() - 1;
+                                a
+                            } else {
+                                vec![(**target).clone()]
+                            };
+                            if let Some(ref proto) = state_proto {
+                                let (min_a, max_a) = proto_arg_bounds_compiler(proto);
+                                let fq = format!("{}::state", self.interner.resolve(cur_pkg));
+                                if call_args.len() < min_a {
+                                    arity_err = Some(format!(
+                                        "Not enough arguments for {} at {} line {}.\n",
+                                        fq, self.current_file, line
+                                    ));
+                                } else if max_a.is_some_and(|m| call_args.len() > m) {
+                                    arity_err = Some(format!(
+                                        "Too many arguments for {} at {} line {}.\n",
+                                        fq, self.current_file, line
+                                    ));
+                                }
+                            }
+                            let _ = is_paren_list;
+                            rewritten_items.push(Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword("state".to_owned()),
+                                        line: items[idx].line,
+                                    }),
+                                    args: call_args,
+                                    filehandle: None,
+                                },
+                                line: items[idx].line,
+                            });
+                        } else if let Some((None, arg_expr)) =
+                            extract_typed_state_pkg_outer(&items[idx])
+                        {
+                            let call_args: Vec<Expr> = if !state_is_unary_or_zero {
+                                let mut a = Vec::with_capacity(items.len() - idx);
+                                a.push(arg_expr);
+                                a.extend_from_slice(&items[idx + 1..]);
+                                idx = items.len() - 1;
+                                a
+                            } else {
+                                vec![arg_expr]
+                            };
+                            if let Some(ref proto) = state_proto {
+                                let (min_a, max_a) = proto_arg_bounds_compiler(proto);
+                                let fq = format!("{}::state", self.interner.resolve(cur_pkg));
+                                if call_args.len() < min_a {
+                                    arity_err = Some(format!(
+                                        "Not enough arguments for {} at {} line {}.\n",
+                                        fq, self.current_file, line
+                                    ));
+                                } else if max_a.is_some_and(|m| call_args.len() > m) {
+                                    arity_err = Some(format!(
+                                        "Too many arguments for {} at {} line {}.\n",
+                                        fq, self.current_file, line
+                                    ));
+                                }
+                            }
+                            rewritten_items.push(Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword("state".to_owned()),
+                                        line: items[idx].line,
+                                    }),
+                                    args: call_args,
+                                    filehandle: None,
+                                },
+                                line: items[idx].line,
+                            });
+                        } else {
+                            rewritten_items.push(items[idx].clone());
+                        }
+                        idx += 1;
+                    }
+                    if let Some(err) = arity_err {
+                        self.deferred_feature_checks.push((
+                            cur_slot,
+                            "feature_state".to_owned(),
+                            None,
+                            err,
+                        ));
+                        self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                    } else {
+                        let rewritten_lhs = Expr {
+                            kind: ExprKind::List(rewritten_items),
+                            line,
+                        };
+                        self.compile_assign(&rewritten_lhs, rhs, ctx, dst, line)?;
+                    }
+                }
+                self.drain_nostate_strict_vars(prev_strict_len);
+                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let decl_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_has_state, decl_pc);
+                self.deferred_feature_checks.push((
+                    cur_slot,
+                    "!feature_state".to_owned(),
+                    None,
+                    format!(
+                        "Initialization of state variables in list currently forbidden at {} line {}.\n",
+                        self.current_file, line
+                    ),
+                ));
+                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_done, end_pc);
+                return Ok(());
             }
         }
         match &lhs.kind {
@@ -31942,15 +32312,23 @@ impl<'a> Compiler<'a> {
                         fc_sym,
                     ));
                     let prev_strict_ovr = self.deferred_strict_errors.len();
-                    if mode == "ovr_err_regex" {
+                    if mode == "ovr_err_regex" || mode == "ovr_err_slash" {
+                        let emsg = if mode == "ovr_err_slash" {
+                            format!(
+                                "Search pattern not terminated at {} line {}.\n",
+                                self.current_file, line
+                            )
+                        } else {
+                            format!(
+                                "syntax error at {} line {}, near \"/\"\n",
+                                self.current_file, line
+                            )
+                        };
                         self.deferred_feature_checks.push((
                             cur_slot,
                             "feature_fc".to_owned(),
                             None,
-                            format!(
-                                "syntax error at {} line {}, near \"/\"\n",
-                                self.current_file, line
-                            ),
+                            emsg,
                         ));
                     } else {
                         match self.fold_fc_proto0_dual_ovr_lvalue(&args[1], "substitution", line) {
@@ -34629,15 +35007,23 @@ impl<'a> Compiler<'a> {
                     ));
                     // Overridden branch (`!feature_fc`).
                     let prev_strict_ovr = self.deferred_strict_errors.len();
-                    if mode == "ovr_err_regex" {
+                    if mode == "ovr_err_regex" || mode == "ovr_err_slash" {
+                        let emsg = if mode == "ovr_err_slash" {
+                            format!(
+                                "Search pattern not terminated at {} line {}.\n",
+                                self.current_file, line
+                            )
+                        } else {
+                            format!(
+                                "syntax error at {} line {}, near \"/\"\n",
+                                self.current_file, line
+                            )
+                        };
                         self.deferred_feature_checks.push((
                             cur_slot,
                             "feature_fc".to_owned(),
                             None,
-                            format!(
-                                "syntax error at {} line {}, near \"/\"\n",
-                                self.current_file, line
-                            ),
+                            emsg,
                         ));
                         self.cur().sub.emit(Op::LoadUndef { dst }, line);
                     } else if ctx == Context::List {
@@ -44462,14 +44848,21 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
     fn extract_inner(e: &Expr, top: bool) -> Option<(Option<&str>, Expr)> {
         match &e.kind {
             ExprKind::Decl { kind: DeclKind::State, target, typed_pkg }
+                if !top
+                    && typed_pkg.as_deref() == Some("\x00bare_state_args")
+                    && matches!(&target.kind, ExprKind::List(items) if items.len() == 1) =>
+            {
+                let ExprKind::List(items) = &target.kind else {
+                    unreachable!()
+                };
+                Some((None, items[0].clone()))
+            }
+            ExprKind::Decl { kind: DeclKind::State, target, typed_pkg }
                 if !matches!(target.kind, ExprKind::List(_))
-                    && (typed_pkg.is_some()
-                        || (!top
-                            && matches!(
-                                target.kind,
-                                ExprKind::Var { .. }
-                                    | ExprKind::Unary { op: UnOp::PreInc | UnOp::PreDec, .. }
-                            ))) =>
+                    && typed_pkg.as_deref() != Some("\x00bare_state")
+                    && typed_pkg.as_deref() != Some("\x00bare_state_args")
+                    && typed_pkg.as_deref() != Some("\x00indirect_block")
+                    && (typed_pkg.is_some() || !top) =>
             {
                 Some((typed_pkg.as_deref(), (**target).clone()))
             }
@@ -44953,7 +45346,7 @@ fn list_contains_state_decl(items: &[Expr]) -> bool {
     items.iter().any(|it| match &it.kind {
         ExprKind::Decl { kind: DeclKind::State, .. } => true,
         ExprKind::List(sub) => list_contains_state_decl(sub),
-        _ => false,
+        _ => extract_typed_state_pkg_outer(it).is_some(),
     })
 }
 
@@ -44981,6 +45374,18 @@ fn is_list_slice_target(target: &Expr, is_hash: bool) -> bool {
 
 fn is_rvalue_list_index(e: &Expr) -> bool {
     matches!(
+        &e.kind,
+        ExprKind::Slice { is_kv: true, .. } | ExprKind::Undef
+    ) || matches!(
+        &e.kind,
+        ExprKind::List(items)
+            if items.len() == 1
+                && matches!(items[0].kind, ExprKind::Undef | ExprKind::Slice { is_kv: true, .. })
+    ) || matches!(
+        &e.kind,
+        ExprKind::Index { target, is_arrow: true, .. }
+            if is_rvalue_list_index(target)
+    ) || matches!(
         &e.kind,
         ExprKind::Slice { target, is_hash: false, is_kv: false, .. }
             if is_list_slice_target(target, false)
