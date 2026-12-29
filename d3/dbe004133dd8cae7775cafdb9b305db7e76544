@@ -1,0 +1,18 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-final-v14-r3-stress-polish",
+  "clearanceId": "clr-212d853a95b6",
+  "commitSha": "d3dbe004133dd8cae7775cafdb9b305db7e76544",
+  "treeSha": "ce31e522fc3f05ed5af90aa9687eea93e2db610a",
+  "zones": [
+    "src/compiler.rs",
+    "src/parser.rs",
+    "tests/security_parity_pragmas.rs"
+  ],
+  "mapHash": "4912a1598689dff54cef0a14846e4e051a5443bf66fbfec40a3b0dae6e94587f",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-29T06:18:32.185Z"
+}
