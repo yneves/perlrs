@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T18:29:42.097Z",
-  "seq": 1411,
-  "clearances": [
-    {
-      "id": "clr-cb183ca15889",
-      "flightId": "v17-r5-pkg-sentinel",
-      "flightName": "v17-r5-pkg-sentinel",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T18:29:42.097Z",
-      "initialAcquiredAtMs": 1798568982097,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T18:34:42.097Z",
-      "expiresAtMs": 1798569282097,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T18:29:58.918Z",
+  "seq": 1412,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
