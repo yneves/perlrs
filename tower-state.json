@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T23:47:37.749Z",
-  "seq": 1527,
-  "clearances": [
-    {
-      "id": "clr-80971445dee4",
-      "flightId": "land-v18-r5-eval-pkg-and-star1dot",
-      "flightName": "land-v18-r5-eval-pkg-and-star1dot",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T23:47:37.749Z",
-      "initialAcquiredAtMs": 1798588057749,
-      "renewCount": 0,
-      "ownerPid": 97444,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T23:52:37.749Z",
-      "expiresAtMs": 1798588357749,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T23:48:01.099Z",
+  "seq": 1528,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2616,6 +2593,19 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v18-r5-extra-stress-fix landed c143c02d touching zones [src/compiler.rs, src/parser.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-47b7233f66",
+      "ts": "2026-12-29T23:48:01.099Z",
+      "kind": "LANDED",
+      "flightId": "land-v18-r5-eval-pkg-and-star1dot",
+      "headSha": "8c44d7243cd73e858909ebf1725f13c6fa417dc8",
+      "zones": [
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v18-r5-eval-pkg-and-star1dot landed 8c44d724 touching zones [src/parser.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
