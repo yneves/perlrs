@@ -1,9 +1,36 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T03:21:09.277Z",
-  "seq": 1086,
-  "clearances": [],
+  "updatedAt": "2026-12-29T03:42:41.642Z",
+  "seq": 1087,
+  "clearances": [
+    {
+      "id": "clr-ffe7343b84ca",
+      "flightId": "fix-v13-r4-g7-g12-to-g15",
+      "flightName": "fix-v13-r4-g7-g12-to-g15",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/ast.rs",
+        "src/bytecode.rs",
+        "src/compiler.rs",
+        "src/gc.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/security_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-29T03:42:41.642Z",
+      "initialAcquiredAtMs": 1798515761642,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-29T03:47:41.642Z",
+      "expiresAtMs": 1798516061642,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
