@@ -10022,11 +10022,34 @@ impl<'a> Compiler<'a> {
             if let Some((cls_opt, arg_expr)) = extract_typed_state_pkg_outer(expr) {
                 let cur_pkg = self.cur().package;
                 let state_sym = self.interner.intern("state");
+                let tighter_than_unary = matches!(
+                    &expr.kind,
+                    ExprKind::Binary {
+                        op: BinOp::Pow
+                            | BinOp::Mul
+                            | BinOp::Div
+                            | BinOp::Mod
+                            | BinOp::Repeat
+                            | BinOp::Add
+                            | BinOp::Sub
+                            | BinOp::Concat
+                            | BinOp::Shl
+                            | BinOp::Shr
+                            | BinOp::Match
+                            | BinOp::NotMatch,
+                        ..
+                    } | ExprKind::Match { target: Some(_), .. }
+                        | ExprKind::Subst { target: Some(_), .. }
+                        | ExprKind::Translit { target: Some(_), .. }
+                );
                 let state_is_unary_or_zero = cls_opt.is_none()
                     && self
                         .sub_protos
                         .get(&(cur_pkg, state_sym))
-                        .is_some_and(|p| p.is_empty() || is_unary_proto_str_compiler(p));
+                        .is_some_and(|p| {
+                            p.is_empty()
+                                || (!tighter_than_unary && is_unary_proto_str_compiler(p))
+                        });
                 if !state_is_unary_or_zero {
                 let cls_owned_opt = cls_opt.map(str::to_owned);
                 let cur_slot = self.active_hint_slot;

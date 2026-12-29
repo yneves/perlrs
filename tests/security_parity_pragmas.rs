@@ -4681,6 +4681,11 @@ fn final_closure_v17_r5_g17_to_g20_lexer_fc_kvslice_state() {
             format!("{OVR}use feature \"state\"; sub state {{ \"<\" . join(\",\", @_) . \">\" }} my @a = (state 40 + 2, 99); print join(\"|\", @a), \"\\n\";"),
             "<42,99>\n",
         ),
+        (
+            "g20_1_unary_list_multi_ret_add",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ (\"S\", $_[0]) }} my @a = (state 40 + 2, 99); print join(\":\", @a), \"\\n\";"),
+            "S:42:99\n",
+        ),
         // G20(2): overridden sub state call/builtin/proto0/anon-sub/do-block/ternary args
         (
             "g20_2_calls_and_anonsub",
