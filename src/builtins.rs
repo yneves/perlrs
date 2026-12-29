@@ -10013,14 +10013,23 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             let trimmed_m = mode.trim();
             let default_layer = if trimmed_m.starts_with('>') || trimmed_m.starts_with("+>") {
                 vm.current_frame_hint_str("open>").or_else(|| vm.open_out_layer.clone())
-            } else if trimmed_m.starts_with('<') || trimmed_m.is_empty() {
+            } else if trimmed_m.starts_with('<') || trimmed_m.starts_with("+<") || trimmed_m.is_empty() {
                 vm.current_frame_hint_str("open<").or_else(|| vm.open_in_layer.clone())
             } else {
                 None
             };
             if let Some(dl) = default_layer {
-                if ensure_perlio_layer_loaded(vm, &dl)?.is_none() {
-                    let _ = new_io.binmode_layer(&dl);
+                if let Some((eno, msg)) = ensure_perlio_layer_loaded(vm, &dl)? {
+                    set_os_errno(vm, eno);
+                    let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+                    let _ = vm.emit_runtime_warning(wmsg);
+                    return Ok(Value::UNDEF);
+                }
+                if let Err((eno, msg)) = new_io.binmode_layer(&dl) {
+                    set_os_errno(vm, eno);
+                    let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+                    let _ = vm.emit_runtime_warning(wmsg);
+                    return Ok(Value::UNDEF);
                 }
             }
         }
@@ -10494,10 +10503,19 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             let _ = vm.emit_runtime_warning(wmsg);
             return Ok(Value::UNDEF);
         }
-    } else if base_mode == "<" {
+    } else if base_mode == "<" || base_mode == "+<" || base_mode == "-|" {
         if let Some(dl) = vm.current_frame_hint_str("open<").or_else(|| vm.open_in_layer.clone()) {
-            if ensure_perlio_layer_loaded(vm, &dl)?.is_none() {
-                let _ = io_obj.binmode_layer(&dl);
+            if let Some((eno, msg)) = ensure_perlio_layer_loaded(vm, &dl)? {
+                set_os_errno(vm, eno);
+                let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+                let _ = vm.emit_runtime_warning(wmsg);
+                return Ok(Value::UNDEF);
+            }
+            if let Err((eno, msg)) = io_obj.binmode_layer(&dl) {
+                set_os_errno(vm, eno);
+                let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+                let _ = vm.emit_runtime_warning(wmsg);
+                return Ok(Value::UNDEF);
             }
         } else if (vm.unicode_flags & 8) != 0 {
             if vm.current_file() == vm.main_file_name {
@@ -10506,10 +10524,19 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 io_obj.binmode = true;
             }
         }
-    } else if base_mode == ">" || base_mode == ">>" {
+    } else if base_mode == ">" || base_mode == ">>" || base_mode == "+>" || base_mode == "+>>" || base_mode == "|-" {
         if let Some(dl) = vm.current_frame_hint_str("open>").or_else(|| vm.open_out_layer.clone()) {
-            if ensure_perlio_layer_loaded(vm, &dl)?.is_none() {
-                let _ = io_obj.binmode_layer(&dl);
+            if let Some((eno, msg)) = ensure_perlio_layer_loaded(vm, &dl)? {
+                set_os_errno(vm, eno);
+                let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+                let _ = vm.emit_runtime_warning(wmsg);
+                return Ok(Value::UNDEF);
+            }
+            if let Err((eno, msg)) = io_obj.binmode_layer(&dl) {
+                set_os_errno(vm, eno);
+                let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+                let _ = vm.emit_runtime_warning(wmsg);
+                return Ok(Value::UNDEF);
             }
         } else if (vm.unicode_flags & 16) != 0 {
             if vm.current_file() == vm.main_file_name {

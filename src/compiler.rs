@@ -695,6 +695,7 @@ pub struct CompiledProgram {
     pub pragma_noint_op_pcs: Vec<(u32, u32)>,
     pub pragma_nobitwise_op_pcs: Vec<(u32, u32)>,
     pub pragma_nofc_call_pcs: Vec<(u32, u32)>,
+    pub begin_pre_warn_masks: Vec<u32>,
 }
 
 pub struct Compiler<'a> {
@@ -764,6 +765,7 @@ pub struct Compiler<'a> {
     pragma_noint_op_pcs: Vec<(u32, u32)>,
     pragma_nobitwise_op_pcs: Vec<(u32, u32)>,
     pragma_nofc_call_pcs: Vec<(u32, u32)>,
+    begin_pre_warn_masks: Vec<u32>,
     compile_fatal_errors: Vec<String>,
     pub compile_warnings: Vec<String>,
     pub emit_debug_lines: bool,
@@ -853,6 +855,7 @@ impl<'a> Compiler<'a> {
             pragma_noint_op_pcs: Vec::new(),
             pragma_nobitwise_op_pcs: Vec::new(),
             pragma_nofc_call_pcs: Vec::new(),
+            begin_pre_warn_masks: Vec::new(),
             compile_fatal_errors: Vec::new(),
             compile_warnings: Vec::new(),
             begin_require_resolver: None,
@@ -1627,6 +1630,7 @@ impl<'a> Compiler<'a> {
             pragma_noint_op_pcs: self.pragma_noint_op_pcs,
             pragma_nobitwise_op_pcs: self.pragma_nobitwise_op_pcs,
             pragma_nofc_call_pcs: self.pragma_nofc_call_pcs,
+            begin_pre_warn_masks: self.begin_pre_warn_masks,
         })
     }
 
@@ -1846,6 +1850,7 @@ impl<'a> Compiler<'a> {
             pragma_noint_op_pcs: self.pragma_noint_op_pcs,
             pragma_nobitwise_op_pcs: self.pragma_nobitwise_op_pcs,
             pragma_nofc_call_pcs: self.pragma_nofc_call_pcs,
+            begin_pre_warn_masks: self.begin_pre_warn_masks,
         })
     }
 
@@ -2057,7 +2062,9 @@ impl<'a> Compiler<'a> {
         // Fallback: package global (classic Perl dynamic/package variables!)
         let pkg = self.cur().package;
         let sym = self.interner.intern(name);
-        if ((self.cur().strict_flags | self.cur().strict_ever_enabled) & 4) != 0
+        if (((self.cur().strict_flags | self.cur().strict_ever_enabled) & 4) != 0
+            || self.active_hint_slot > 0
+            || self.stack[0].sub.is_eval)
             && matches!(sigil, VarSigil::Scalar | VarSigil::Array | VarSigil::Hash)
             && !is_strict_vars_exempt(sigil, name, self.cur().utf8_mode)
             && !self.vars_declared.contains(&(pkg, sigil, name.to_owned()))
@@ -2190,8 +2197,19 @@ impl<'a> Compiler<'a> {
 
     #[inline(never)]
     fn push_begin_with_hints(&mut self, fid: u32) {
+        let pre_mask = if self.cur().uses_warnings {
+            self.cur().warnings_mask
+        } else {
+            self.cur().warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
+        };
+        self.push_begin_with_hints_mask(fid, pre_mask);
+    }
+
+    #[inline(never)]
+    fn push_begin_with_hints_mask(&mut self, fid: u32, pre_warn_mask: u32) {
         let bidx = self.begin_ids.len();
         self.begin_ids.push(fid);
+        self.begin_pre_warn_masks.push(pre_warn_mask);
         let cur_sub_id = self.cur().sub.id;
         let cur_pc = self.cur().sub.ops.len();
         self.begin_pcs.push((cur_sub_id, cur_pc));
@@ -2202,6 +2220,15 @@ impl<'a> Compiler<'a> {
         self.active_hint_slot = slot;
         let pc = self.cur().sub.ops.len() as u32;
         self.cur().sub.hint_ranges.push((pc, slot));
+        let eff = if self.cur().uses_warnings
+            || (self.cur().sub.is_eval && (self.cur().warnings_mask & !warn_flags::SPECIAL_BITS) != 0)
+        {
+            self.cur().warnings_mask
+        } else {
+            self.cur().warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
+        };
+        let line = self.cur().current_line;
+        self.cur().sub.emit(Op::SetWarnings { mask: eff }, line);
     }
 
     fn push_scope(&mut self) {
@@ -2390,9 +2417,27 @@ impl<'a> Compiler<'a> {
         if let Some(st) = self.cur().scope_stack.pop() {
             self.hint_events.push(crate::bytecode::CompileHintEvent::PopScope);
             if let Some(prev_slot) = self.hint_scope_stack.pop() {
-                self.active_hint_slot = prev_slot;
-                let pc = self.cur().sub.ops.len() as u32;
-                self.cur().sub.hint_ranges.push((pc, prev_slot));
+                if self.active_hint_slot != prev_slot {
+                    let post_slot = self.next_hint_slot;
+                    self.next_hint_slot += 1;
+                    self.hint_events.push(crate::bytecode::CompileHintEvent::Snapshot(post_slot));
+                    self.active_hint_slot = post_slot;
+                    let pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.hint_ranges.push((pc, post_slot));
+                    let eff = if st.saved_uses_warnings
+                        || (self.cur().sub.is_eval
+                            && (st.saved_warnings_mask & !warn_flags::SPECIAL_BITS) != 0)
+                    {
+                        st.saved_warnings_mask
+                    } else {
+                        st.saved_warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
+                    };
+                    self.cur().sub.emit(Op::SetWarnings { mask: eff }, line);
+                } else {
+                    self.active_hint_slot = prev_slot;
+                    let pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.hint_ranges.push((pc, prev_slot));
+                }
             }
             if st.has_try {
                 self.cur().sub.emit(Op::PopTry, line);
@@ -3585,6 +3630,11 @@ impl<'a> Compiler<'a> {
         args: Option<&Expr>,
         line: u32,
     ) -> Result<(), String> {
+        let pre_warn_mask = if self.cur().uses_warnings {
+            self.cur().warnings_mask
+        } else {
+            self.cur().warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
+        };
         let negated = &negated;
         let version = version.map(|s| s.to_owned());
         let is_empty_import = matches!(
@@ -3918,17 +3968,7 @@ impl<'a> Compiler<'a> {
                 fc.patch_gotos();
                 shrink_compiled_sub(&mut fc.sub);
                 self.subs[fid as usize] = fc.sub;
-                self.push_begin_with_hints(fid);
-                if matches!(module, "strict" | "warnings" | "feature" | "locale") {
-                    let eff = if self.cur().uses_warnings {
-                        self.cur().warnings_mask
-                    } else if module == "warnings" {
-                        self.cur().warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
-                    } else {
-                        self.cur().warnings_mask & warn_flags::SPECIAL_BITS
-                    };
-                    self.cur().sub.emit(Op::SetWarnings { mask: eff }, line);
-                }
+                self.push_begin_with_hints_mask(fid, pre_warn_mask);
                 if !*negated {
                     if !skip_import {
                         self.register_use_imports(module, args);
@@ -11173,7 +11213,9 @@ impl<'a> Compiler<'a> {
                     }
                     return Ok(());
                 }
-                if ((self.cur().strict_flags | self.cur().strict_ever_enabled) & 2) != 0
+                if (((self.cur().strict_flags | self.cur().strict_ever_enabled) & 2) != 0
+                    || self.active_hint_slot > 0
+                    || self.stack[0].sub.is_eval)
                     && !self.allow_bareword_expr
                     && !self.bareword_fh_ptrs.contains(&(expr as *const Expr as usize))
                     && !matches!(
@@ -11184,13 +11226,18 @@ impl<'a> Compiler<'a> {
                     && BuiltinId::from_name(w).is_none()
                 {
                     let msg = self.err_bareword_strict_subs_cold(w, line);
+                    let wsym = self.interner.intern(w);
                     if !self
                         .deferred_strict_errors
                         .iter()
                         .any(|(s, b, _, m)| *s == self.active_hint_slot && *b == 0x0200 && m == &msg)
                     {
-                        self.deferred_strict_errors
-                            .push((self.active_hint_slot, 0x0200, None, msg));
+                        self.deferred_strict_errors.push((
+                            self.active_hint_slot,
+                            0x0200,
+                            Some((cur_pkg, b'&', wsym)),
+                            msg,
+                        ));
                     }
                 }
                 // Treat bareword as string constant or zero-arg sub call if needed
@@ -23510,7 +23557,14 @@ impl<'a> Compiler<'a> {
             self.pending_warn_undef_return = false;
             self.hint_events.push(crate::bytecode::CompileHintEvent::PopScope);
             if let Some(restored) = self.hint_scope_stack.pop() {
-                self.active_hint_slot = restored;
+                if self.active_hint_slot != restored {
+                    let post_slot = self.next_hint_slot;
+                    self.next_hint_slot += 1;
+                    self.hint_events.push(crate::bytecode::CompileHintEvent::Snapshot(post_slot));
+                    self.active_hint_slot = post_slot;
+                } else {
+                    self.active_hint_slot = restored;
+                }
             }
             let fid = res?;
             descs.push(ReCodeSubDesc {
@@ -27102,6 +27156,7 @@ impl<'a> Compiler<'a> {
         self.subs.push(pre_sub);
 
         self.begin_ids.insert(0, pre_fid);
+        self.begin_pre_warn_masks.insert(0, 0);
         if !self.begin_pcs.is_empty() {
             self.begin_pcs.insert(0, (main_id, 0));
         }

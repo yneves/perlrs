@@ -1178,39 +1178,232 @@ fn export_symbols_inner(
         }
     }
     let is_default_import = requested.is_empty();
-    let names: Vec<String> = if is_default_import {
-        default_exports
-    } else {
-        requested
+    if is_default_import {
+        for n in default_exports {
+            export_single_symbol(vm, from_pkg, to_pkg, &n, None)?;
+        }
+        return Ok(());
+    }
+    let names: Vec<String> = requested
+        .iter()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .collect();
+
+    let resolve_export_tag = |vm: &mut Vm,
+                              tag: &str,
+                              explicit_colon: bool,
+                              prefetched: Option<Value>|
+     -> VmResult<Vec<String>> {
+        let tag_ref_val: Option<(Value, bool)> = if let Some(pv) = prefetched {
+            Some((pv, true))
+        } else if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
+            if let Some(tie_obj) = vm.tied_hashes.get_live(tags_id, &vm.heap) {
+                vm.heap.retain(tie_obj);
+                let kv = vm.heap.alloc_str(tag.to_owned());
+                let mut tag_exists = true;
+                if explicit_colon {
+                    if let Some(er) = vm.call_tied_container_method(
+                        tie_obj,
+                        SymId::EXISTS_METHOD,
+                        &[kv],
+                        Context::Scalar,
+                    ) {
+                        match er {
+                            Ok(ev) => {
+                                tag_exists = ev.is_truthy(&vm.heap);
+                                vm.heap.release(ev);
+                            }
+                            Err(e) => {
+                                vm.heap.release(kv);
+                                vm.heap.release(tie_obj);
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+                let fetch_res = if tag_exists {
+                    vm.call_tied_container_method(
+                        tie_obj,
+                        SymId::FETCH,
+                        &[kv],
+                        Context::Scalar,
+                    )
+                } else {
+                    None
+                };
+                vm.heap.release(kv);
+                vm.heap.release(tie_obj);
+                match fetch_res {
+                    Some(Ok(v)) if v.is_defined(&vm.heap) => Some((v, true)),
+                    Some(Ok(v)) => {
+                        vm.heap.release(v);
+                        None
+                    }
+                    Some(Err(e)) => return Err(e),
+                    None => None,
+                }
+            } else {
+                match vm.heap.get(tags_id) {
+                    Some(HeapObj::Hash(m)) => m
+                        .get(tag)
+                        .copied()
+                        .filter(|v| v.is_defined(&vm.heap))
+                        .map(|v| (v, false)),
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
+        if tag_ref_val.is_none() && explicit_colon {
+            let from_s = vm.interner.resolve(from_pkg).to_owned();
+            return Err(vm.err_at(&format!(
+                "\"{}\" is not defined in %{}::EXPORT_TAGS",
+                tag, from_s
+            )));
+        }
+        let Some((v, owned)) = tag_ref_val else {
+            return Ok(Vec::new());
+        };
+        let Some(aid) = v.as_ref_target(&vm.heap) else {
+            if owned {
+                vm.heap.release(v);
+            }
+            return Err(vm.err_at("Not an ARRAY reference"));
+        };
+        let res_vals = if let Some(atie) = vm.tied_arrays.get_live(aid, &vm.heap) {
+            vm.heap.retain(atie);
+            let sz = match call_tied_inc_method(vm, atie, "FETCHSIZE", &[]) {
+                Ok(Some(sv)) => {
+                    let raw_sz = sv.to_i64(&vm.heap);
+                    vm.heap.release(sv);
+                    if raw_sz < 0 || raw_sz > i32::MAX as i64 {
+                        vm.heap.release(atie);
+                        if owned {
+                            vm.heap.release(v);
+                        }
+                        let msg = if raw_sz < 0 {
+                            "FETCHSIZE returned a negative value"
+                        } else {
+                            "FETCHSIZE returned an out-of-range value"
+                        };
+                        return Err(vm.err_at(msg));
+                    }
+                    raw_sz as usize
+                }
+                Ok(None) => 0,
+                Err(e) => {
+                    vm.heap.release(atie);
+                    if owned {
+                        vm.heap.release(v);
+                    }
+                    return Err(e);
+                }
+            };
+            let mut out = Vec::new();
+            for idx in 0..sz {
+                let iv = Value::from_i48_unchecked(idx as i64);
+                match call_tied_inc_method(vm, atie, "FETCH", &[iv]) {
+                    Ok(Some(ev)) => {
+                        out.push(ev.to_perl_string(&vm.heap, &vm.interner).into_owned());
+                        vm.heap.release(ev);
+                    }
+                    Ok(None) => out.push(String::new()),
+                    Err(e) => {
+                        vm.heap.release(atie);
+                        if owned {
+                            vm.heap.release(v);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            vm.heap.release(atie);
+            out
+        } else if let Some(HeapObj::Array(a)) = vm.heap.get(aid) {
+            a.iter()
+                .map(|x| x.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                .collect()
+        } else {
+            if owned {
+                vm.heap.release(v);
+            }
+            return Err(vm.err_at("Not an ARRAY reference"));
+        };
+        if owned {
+            vm.heap.release(v);
+        }
+        Ok(res_vals)
+    };
+    let match_export_regex = |pat_str: &str, allowed_set: &HashSet<String>| -> VmResult<Vec<String>> {
+        let rx = crate::regex_engine::CompiledRegex::compile(
+            pat_str,
+            crate::regex_engine::RegexFlags::default(),
+        )
+        .map_err(|e| format!("Invalid Exporter regex /{}/: {}", pat_str, e))?;
+        let mut matched: Vec<String> = allowed_set
             .iter()
-            .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-            .collect()
+            .filter(|cand| rx.find_from(cand, 0).is_some())
+            .cloned()
+            .collect();
+        matched.sort();
+        Ok(matched)
     };
 
-    for n in names {
-        if is_default_import {
-            export_single_symbol(vm, from_pkg, to_pkg, &n, None)?;
+    let mut effective_names: Vec<String> = Vec::with_capacity(names.len() + 1);
+    if depth == 0 && names.first().is_some_and(|s| s.trim().starts_with('!')) {
+        effective_names.push(":DEFAULT".to_owned());
+    }
+    effective_names.extend(names);
+
+    let mut to_export: Vec<String> = Vec::new();
+
+    for raw_n in effective_names {
+        let n = raw_n.trim().to_owned();
+        if let Some(neg) = n.strip_prefix('!') {
+            let neg_syms: Vec<String> = if neg == ":DEFAULT" {
+                default_exports.clone()
+            } else if let Some(tag) = neg.strip_prefix(':') {
+                resolve_export_tag(vm, tag, true, None)?
+            } else if neg.starts_with('/') && neg.ends_with('/') && neg.len() >= 2 {
+                match_export_regex(&neg[1..neg.len() - 1], &allowed)?
+            } else {
+                vec![neg.to_owned()]
+            };
+            let mut rm: HashSet<String> = HashSet::new();
+            for ns in neg_syms {
+                let norm = ns.strip_prefix('&').unwrap_or(&ns).to_owned();
+                rm.insert(norm);
+                rm.insert(ns);
+            }
+            to_export.retain(|sym| {
+                let norm = sym.strip_prefix('&').unwrap_or(sym);
+                !rm.contains(sym.as_str()) && !rm.contains(norm)
+            });
             continue;
         }
-        let short = n.strip_prefix('&').unwrap_or(&n);
-        if short == ":DEFAULT" {
-            if seen.insert(":DEFAULT".to_owned()) {
-                export_symbols_inner(vm, from_pkg, to_pkg, &[], depth + 1, max_depth, seen)?;
-            }
+        if n == ":DEFAULT" {
+            to_export.extend(default_exports.iter().cloned());
+            continue;
+        }
+        if n.starts_with('/') && n.ends_with('/') && n.len() >= 2 {
+            let matched = match_export_regex(&n[1..n.len() - 1], &allowed)?;
+            to_export.extend(matched);
             continue;
         }
         let mut prefetched_tag_val: Option<Value> = None;
-        let explicit_colon_tag = short.strip_prefix(':');
+        let explicit_colon_tag = n.strip_prefix(':');
         let is_bare_posix_tag = explicit_colon_tag.is_none()
+            && !n.starts_with('&')
             && vm.interner.resolve(from_pkg) == "POSIX"
-            && short.ends_with("_h");
+            && n.ends_with("_h");
         let tag_opt = if let Some(t) = explicit_colon_tag {
             Some(t)
         } else if is_bare_posix_tag {
             if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
                 if let Some(tie_obj) = vm.tied_hashes.get_live(tags_id, &vm.heap) {
                     vm.heap.retain(tie_obj);
-                    let kv = vm.heap.alloc_str(short.to_owned());
+                    let kv = vm.heap.alloc_str(n.clone());
                     let exists_res = vm.call_tied_container_method(
                         tie_obj,
                         SymId::EXISTS_METHOD,
@@ -1261,13 +1454,13 @@ fn export_symbols_inner(
                     };
                     vm.heap.release(kv);
                     vm.heap.release(tie_obj);
-                    if found { Some(short) } else { None }
+                    if found { Some(n.as_str()) } else { None }
                 } else {
                     match vm.heap.get(tags_id) {
                         Some(HeapObj::Hash(m))
-                            if m.get(short).is_some_and(|v| v.is_defined(&vm.heap)) =>
+                            if m.get(n.as_str()).is_some_and(|v| v.is_defined(&vm.heap)) =>
                         {
-                            Some(short)
+                            Some(n.as_str())
                         }
                         _ => None,
                     }
@@ -1279,155 +1472,20 @@ fn export_symbols_inner(
             None
         };
         if let Some(tag) = tag_opt {
-            if !seen.insert(format!(":{}", tag)) {
-                if let Some(pv) = prefetched_tag_val.take() {
-                    vm.heap.release(pv);
-                }
-                continue;
-            }
-            // Export tag from `%EXPORT_TAGS` (supports both `:tag` and bare POSIX `*_h` tags, plus tied `%EXPORT_TAGS`)
-            let tag_ref_val: Option<(Value, bool)> = if let Some(pv) = prefetched_tag_val.take() {
-                Some((pv, true))
-            } else if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
-                if let Some(tie_obj) = vm.tied_hashes.get_live(tags_id, &vm.heap) {
-                    vm.heap.retain(tie_obj);
-                    let kv = vm.heap.alloc_str(tag.to_owned());
-                    let mut tag_exists = true;
-                    if explicit_colon_tag.is_some() {
-                        if let Some(er) = vm.call_tied_container_method(
-                            tie_obj,
-                            SymId::EXISTS_METHOD,
-                            &[kv],
-                            Context::Scalar,
-                        ) {
-                            match er {
-                                Ok(ev) => {
-                                    tag_exists = ev.is_truthy(&vm.heap);
-                                    vm.heap.release(ev);
-                                }
-                                Err(e) => {
-                                    vm.heap.release(kv);
-                                    vm.heap.release(tie_obj);
-                                    return Err(e);
-                                }
-                            }
-                        }
-                    }
-                    let fetch_res = if tag_exists {
-                        vm.call_tied_container_method(
-                            tie_obj,
-                            SymId::FETCH,
-                            &[kv],
-                            Context::Scalar,
-                        )
-                    } else {
-                        None
-                    };
-                    vm.heap.release(kv);
-                    vm.heap.release(tie_obj);
-                    match fetch_res {
-                        Some(Ok(v)) if v.is_defined(&vm.heap) => Some((v, true)),
-                        Some(Ok(v)) => {
-                            vm.heap.release(v);
-                            None
-                        }
-                        Some(Err(e)) => return Err(e),
-                        None => None,
-                    }
-                } else {
-                    match vm.heap.get(tags_id) {
-                        Some(HeapObj::Hash(m)) => m
-                            .get(tag)
-                            .copied()
-                            .filter(|v| v.is_defined(&vm.heap))
-                            .map(|v| (v, false)),
-                        _ => None,
-                    }
-                }
-            } else {
-                None
-            };
-            if tag_ref_val.is_none() && explicit_colon_tag.is_some() {
-                let from_s = vm.interner.resolve(from_pkg).to_owned();
-                return Err(vm.err_at(&format!(
-                    "\"{}\" is not defined in %{}::EXPORT_TAGS",
-                    tag, from_s
-                )));
-            }
-            let tag_vals: Vec<String> = if let Some((v, owned)) = tag_ref_val {
-                let res_vals = if let Some(aid) = v.as_ref_target(&vm.heap) {
-                    if let Some(atie) = vm.tied_arrays.get_live(aid, &vm.heap) {
-                        vm.heap.retain(atie);
-                        let sz = match call_tied_inc_method(vm, atie, "FETCHSIZE", &[]) {
-                            Ok(Some(sv)) => {
-                                let raw_sz = sv.to_i64(&vm.heap);
-                                vm.heap.release(sv);
-                                if raw_sz < 0 || raw_sz > i32::MAX as i64 {
-                                    vm.heap.release(atie);
-                                    if owned {
-                                        vm.heap.release(v);
-                                    }
-                                    let msg = if raw_sz < 0 {
-                                        "FETCHSIZE returned a negative value"
-                                    } else {
-                                        "FETCHSIZE returned an out-of-range value"
-                                    };
-                                    return Err(vm.err_at(msg));
-                                }
-                                raw_sz as usize
-                            }
-                            Ok(None) => 0,
-                            Err(e) => {
-                                vm.heap.release(atie);
-                                if owned {
-                                    vm.heap.release(v);
-                                }
-                                return Err(e);
-                            }
-                        };
-                        let mut out = Vec::new();
-                        for idx in 0..sz {
-                            let iv = Value::from_i48_unchecked(idx as i64);
-                            match call_tied_inc_method(vm, atie, "FETCH", &[iv]) {
-                                Ok(Some(ev)) => {
-                                    out.push(ev.to_perl_string(&vm.heap, &vm.interner).into_owned());
-                                    vm.heap.release(ev);
-                                }
-                                Ok(None) => out.push(String::new()),
-                                Err(e) => {
-                                    vm.heap.release(atie);
-                                    if owned {
-                                        vm.heap.release(v);
-                                    }
-                                    return Err(e);
-                                }
-                            }
-                        }
-                        vm.heap.release(atie);
-                        out
-                    } else if let Some(HeapObj::Array(a)) = vm.heap.get(aid) {
-                        a.iter()
-                            .map(|x| x.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
-                if owned {
-                    vm.heap.release(v);
-                }
-                res_vals
-            } else {
-                Vec::new()
-            };
-            for tv in tag_vals {
-                export_single_symbol(vm, from_pkg, to_pkg, &tv, Some(&allowed))?;
-            }
+            let tag_vals = resolve_export_tag(
+                vm,
+                tag,
+                explicit_colon_tag.is_some(),
+                prefetched_tag_val.take(),
+            )?;
+            to_export.extend(tag_vals);
             continue;
         }
-        export_single_symbol(vm, from_pkg, to_pkg, &n, Some(&allowed))?;
+        to_export.push(n);
+    }
+    let _ = seen;
+    for sym in to_export {
+        export_single_symbol(vm, from_pkg, to_pkg, &sym, Some(&allowed))?;
     }
     Ok(())
 }
@@ -7398,6 +7456,8 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
             vm.apply_warnings_pragma_hints_strs(negated, &wargs);
             if negated {
                 vm.warnings_unimport_seq = vm.warnings_unimport_seq.wrapping_add(1);
+            } else {
+                vm.warnings_import_seq = vm.warnings_import_seq.wrapping_add(1);
             }
             Ok(())
         }
@@ -9720,6 +9780,12 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
                                 return Ok(false);
                             }
                             return Err(e);
+                        }
+                        let raw_enc = rest[..close_idx].trim();
+                        if !crate::gc::is_known_perlio_encoding(raw_enc) {
+                            let w = format!("Cannot find encoding \"{}\" at {} line {}.\n", raw_enc, vm.current_file(), vm.current_line());
+                            let _ = vm.emit_runtime_warning(w);
+                            return Ok(false);
                         }
                         ensure_perlio_layer_nowarnings(vm);
                         let trailing = &rest[close_idx + 1..];

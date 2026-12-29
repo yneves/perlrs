@@ -1389,6 +1389,7 @@ pub struct Vm {
     pub bootstrapping_core_utf8: bool,
     pub cg_require_done_mod: Option<SymId>,
     pub pending_utf8_source_decoded: bool,
+    pub warnings_import_seq: u64,
     pub warnings_unimport_seq: u64,
     pub module_reg_err: Option<String>,
     pub vars_imported: HashSet<(SymId, u8, SymId)>,
@@ -1521,7 +1522,7 @@ pub struct Vm {
     pub elem_ref_cells: HashMap<(GcId, u32, u64), (GcId, u32)>,
     pub sub_proto_cache: HashMap<(SymId, SymId), String>,
     pub sub_proto_cache_bytes: usize,
-    pub require_compile_hints: Option<Box<Vec<Option<(i64, Vec<(String, Value)>)>>>>,
+    pub require_compile_hints: Option<Box<Vec<Option<(i64, Vec<(String, Value)>, Value)>>>>,
     pub utf8_regex_ids: Option<Box<HashSet<(GcId, u32)>>>,
     pub eval_utf8_subs: Option<Box<HashSet<usize>>>,
     pub env_hash_id: GcId,
@@ -1674,6 +1675,7 @@ impl Vm {
             bootstrapping_core_utf8: false,
             cg_require_done_mod: None,
             pending_utf8_source_decoded: false,
+            warnings_import_seq: 0,
             warnings_unimport_seq: 0,
             module_reg_err: None,
             vars_imported: HashSet::default(),
@@ -5332,25 +5334,40 @@ impl Vm {
                     *slot += hint_base;
                 }
             }
+            const HINT_WARN_BITS_LOOP: u32 = crate::bytecode::warn_flags::UNICODE_STRINGS
+                | crate::bytecode::warn_flags::LOCALE
+                | crate::bytecode::warn_flags::STRICT_REFS;
             let mut scope_stack: Vec<(i64, Vec<(String, Value)>)> = Vec::new();
+            let mut wb_scope_stack: Vec<Value> = Vec::new();
             let mut ran_begins = false;
-            let mut last_begin_noop_warnings = false;
-            let mut noop_no_warnings_stack: Vec<(bool, bool)> = vec![(false, false)];
-            let mut last_begin_noop_bitwise = false;
-            let mut warnings_noop_slots: HashSet<u32> = HashSet::default();
-            let mut no_warnings_noop_slots: HashSet<u32> = HashSet::default();
-            let mut no_warnings_noop_wb_nonempty: HashSet<u32> = HashSet::default();
+            let mut noop_warn_mask_stack: Vec<Option<u32>> = vec![None];
+            let mut noop_bitwise_stack: Vec<bool> = vec![false];
+            let mut warn_noop_restore_masks: HashMap<u32, u32> = HashMap::default();
             let mut bitwise_noop_slots: HashSet<u32> = HashSet::default();
+            let mut last_snapshot_slot: Option<u32> = None;
             let needed_vars_slots: HashSet<u32> = compiled
                 .deferred_strict_errors
                 .iter()
-                .filter(|(_, _, vc, _)| vc.is_some())
+                .filter(|(_, _, vc, _)| vc.is_some_and(|(_, sig, _)| sig != b'&'))
                 .map(|(s, _, _, _)| *s)
+                .collect();
+            let needed_sub_checks: Vec<(u32, SymId, SymId)> = compiled
+                .deferred_strict_errors
+                .iter()
+                .filter_map(|(s, _, vc, _)| {
+                    vc.and_then(|(p, sig, sym)| if sig == b'&' { Some((*s, p, sym)) } else { None })
+                })
                 .collect();
             let mut vars_imported_at_slot: HashMap<u32, HashSet<(SymId, u8, SymId)>> =
                 HashMap::default();
+            let mut subs_defined_at_slot: HashSet<(u32, SymId, SymId)> = HashSet::default();
             if needed_vars_slots.contains(&0) {
                 vars_imported_at_slot.insert(0, self.vars_imported.clone());
+            }
+            for &(slot_s, spkg, ssym) in &needed_sub_checks {
+                if slot_s == 0 && self.find_sub_in_pkg(spkg, ssym).is_some() {
+                    subs_defined_at_slot.insert((0, spkg, ssym));
+                }
             }
             let feature_sym_hint = self.interner.intern("feature");
             for ev in compiled.hint_events {
@@ -5361,8 +5378,11 @@ impl Vm {
                         } else {
                             scope_stack.push((0, Vec::new()));
                         }
-                        let cur_nw = noop_no_warnings_stack.last().copied().unwrap_or((false, false));
-                        noop_no_warnings_stack.push(cur_nw);
+                        wb_scope_stack.push(self.snapshot_live_warning_bits());
+                        let cur_wm = noop_warn_mask_stack.last().copied().unwrap_or(None);
+                        noop_warn_mask_stack.push(cur_wm);
+                        let cur_bw = noop_bitwise_stack.last().copied().unwrap_or(false);
+                        noop_bitwise_stack.push(cur_bw);
                     }
                     crate::bytecode::CompileHintEvent::PopScope => {
                         if let Some(saved) = scope_stack.pop() {
@@ -5370,8 +5390,14 @@ impl Vm {
                                 self.restore_and_release_live_hints(saved);
                             }
                         }
-                        if noop_no_warnings_stack.len() > 1 {
-                            noop_no_warnings_stack.pop();
+                        if let Some(saved_wb) = wb_scope_stack.pop() {
+                            self.restore_and_release_warning_bits(saved_wb);
+                        }
+                        if noop_warn_mask_stack.len() > 1 {
+                            noop_warn_mask_stack.pop();
+                        }
+                        if noop_bitwise_stack.len() > 1 {
+                            noop_bitwise_stack.pop();
                         }
                     }
                     crate::bytecode::CompileHintEvent::Snapshot(slot) => {
@@ -5394,29 +5420,30 @@ impl Vm {
                                     for s in scope_stack {
                                         self.release_hint_snapshot(s);
                                     }
+                                    for saved_wb in wb_scope_stack {
+                                        self.heap.release(saved_wb);
+                                    }
                                     return Err(e);
                                 }
                             }
                             self.set_hint_snapshot(idx, snap);
                         }
+                        last_snapshot_slot = Some(slot);
                         if needed_vars_slots.contains(&slot) {
                             vars_imported_at_slot.insert(slot, self.vars_imported.clone());
                         }
-                        if last_begin_noop_warnings {
-                            warnings_noop_slots.insert(hint_base + slot);
-                            last_begin_noop_warnings = false;
-                        }
-                        let (noop_nw, noop_nw_nonempty) =
-                            noop_no_warnings_stack.last().copied().unwrap_or((false, false));
-                        if noop_nw {
-                            no_warnings_noop_slots.insert(hint_base + slot);
-                            if noop_nw_nonempty {
-                                no_warnings_noop_wb_nonempty.insert(hint_base + slot);
+                        for &(slot_s, spkg, ssym) in &needed_sub_checks {
+                            if slot_s == slot && self.find_sub_in_pkg(spkg, ssym).is_some() {
+                                subs_defined_at_slot.insert((slot, spkg, ssym));
                             }
                         }
-                        if last_begin_noop_bitwise {
+                        if let Some(restore_mask) =
+                            noop_warn_mask_stack.last().copied().flatten()
+                        {
+                            warn_noop_restore_masks.insert(hint_base + slot, restore_mask);
+                        }
+                        if noop_bitwise_stack.last().copied().unwrap_or(false) {
                             bitwise_noop_slots.insert(hint_base + slot);
-                            last_begin_noop_bitwise = false;
                         }
                     }
                     crate::bytecode::CompileHintEvent::RunBegin(i) => {
@@ -5430,6 +5457,65 @@ impl Vm {
                             self.interner.resolve(self.sub_at(begin_fid as usize).name) == "UNITCHECK";
                         if abort_remaining_begins && !is_unitcheck {
                             continue;
+                        }
+                        if !is_unitcheck
+                            && pending_phase_abort.is_none()
+                            && !compiled.deferred_strict_errors.is_empty()
+                        {
+                            if let Some(cur_snap) = last_snapshot_slot {
+                                let mut prior_errs = String::new();
+                                for (eslot, bit, vars_check, msg) in &compiled.deferred_strict_errors {
+                                    if *eslot > cur_snap {
+                                        continue;
+                                    }
+                                    if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
+                                        if vsig == b'&' {
+                                            if subs_defined_at_slot.contains(&(*eslot, vpkg, vsym)) {
+                                                continue;
+                                            }
+                                        } else {
+                                            let imported = vars_imported_at_slot
+                                                .get(eslot)
+                                                .map_or_else(
+                                                    || self.vars_imported.contains(&(vpkg, vsig, vsym)),
+                                                    |snap| snap.contains(&(vpkg, vsig, vsym)),
+                                                );
+                                            if imported {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    let h_bits = self
+                                        .hint_snapshots
+                                        .get((hint_base + *eslot) as usize)
+                                        .map_or(0, |(b, _)| *b);
+                                    if (h_bits & *bit) != 0 {
+                                        prior_errs.push_str(msg);
+                                    }
+                                }
+                                if !prior_errs.is_empty() {
+                                    let bline = self.sub_at(begin_fid as usize).lines.first().copied().unwrap_or(1);
+                                    for saved in scope_stack {
+                                        if !saved.1.is_empty() {
+                                            self.release_hint_snapshot(saved);
+                                        }
+                                    }
+                                    for saved_wb in wb_scope_stack {
+                                        self.heap.release(saved_wb);
+                                    }
+                                    if is_main {
+                                        if self.has_live_h_glob() {
+                                            self.clear_live_hints_only();
+                                        }
+                                        self.restore_and_release_warning_bits(Value::UNDEF);
+                                    }
+                                    prior_errs.push_str(&format!(
+                                        "BEGIN not safe after errors--compilation aborted at {} line {}.\n",
+                                        file_name, bline
+                                    ));
+                                    return Err(prior_errs);
+                                }
+                            }
                         }
                         let prev_bpc = self.current_begin_pc;
                         if let Some(&(sub_id, pc)) = compiled.begin_pcs.get(i) {
@@ -5532,7 +5618,7 @@ impl Vm {
                             } else {
                                 None
                             };
-                            let prev_wb_bytes = if is_no_warnings_begin {
+                            let prev_wb_bytes = if is_use_warnings_begin || is_no_warnings_begin {
                                 if prev_wb.is_defined(&self.heap) {
                                     Some(prev_wb.to_perl_string(&self.heap, &self.interner).into_owned())
                                 } else {
@@ -5541,6 +5627,7 @@ impl Vm {
                             } else {
                                 None
                             };
+                            let prev_wimp_seq = self.warnings_import_seq;
                             let prev_wunimp_seq = self.warnings_unimport_seq;
                             let saved_cg_done = self.cg_require_done_mod.take();
                             let bres = self.exec_func(begin_fid, Vec::new(), begin_upvals, Context::Void);
@@ -5552,10 +5639,35 @@ impl Vm {
                             };
                             let wb_cleared = (after_wb != prev_wb || begin_writes_wb) && after_wb_empty;
                             if is_use_warnings_begin {
-                                if after_wb_empty {
-                                    last_begin_noop_warnings = true;
-                                } else if let Some(top) = noop_no_warnings_stack.last_mut() {
-                                    *top = (false, false);
+                                let is_noop = if self.warnings_import_seq == prev_wimp_seq {
+                                    let after_wb_bytes = if after_wb.is_defined(&self.heap) {
+                                        Some(after_wb.to_perl_string(&self.heap, &self.interner).into_owned())
+                                    } else {
+                                        None
+                                    };
+                                    after_wb_bytes == prev_wb_bytes || after_wb_empty
+                                } else {
+                                    false
+                                };
+                                if let Some(top) = noop_warn_mask_stack.last_mut() {
+                                    if is_noop {
+                                        if top.is_none() {
+                                            let pre_mask = compiled
+                                                .begin_pre_warn_masks
+                                                .get(i)
+                                                .copied()
+                                                .unwrap_or(0)
+                                                & !HINT_WARN_BITS_LOOP;
+                                            let restore = if after_wb_empty {
+                                                pre_mask & crate::bytecode::warn_flags::SPECIAL_BITS
+                                            } else {
+                                                pre_mask
+                                            };
+                                            *top = Some(restore);
+                                        }
+                                    } else {
+                                        *top = None;
+                                    }
                                 }
                             }
                             if is_no_warnings_begin {
@@ -5570,11 +5682,24 @@ impl Vm {
                                 } else {
                                     false
                                 };
-                                if let Some(top) = noop_no_warnings_stack.last_mut() {
+                                if let Some(top) = noop_warn_mask_stack.last_mut() {
                                     if is_noop {
-                                        *top = (true, !after_wb_empty);
+                                        if top.is_none() {
+                                            let pre_mask = compiled
+                                                .begin_pre_warn_masks
+                                                .get(i)
+                                                .copied()
+                                                .unwrap_or(0)
+                                                & !HINT_WARN_BITS_LOOP;
+                                            let restore = if after_wb_empty {
+                                                pre_mask & crate::bytecode::warn_flags::SPECIAL_BITS
+                                            } else {
+                                                pre_mask
+                                            };
+                                            *top = Some(restore);
+                                        }
                                     } else {
-                                        *top = (false, false);
+                                        *top = None;
                                     }
                                 }
                             }
@@ -5595,8 +5720,8 @@ impl Vm {
                                             | "feature_all"
                                     )
                                 });
-                                if !has_bw {
-                                    last_begin_noop_bitwise = true;
+                                if let Some(top) = noop_bitwise_stack.last_mut() {
+                                    *top = !has_bw;
                                 }
                                 self.release_hint_snapshot(snap_now);
                             }
@@ -5634,14 +5759,9 @@ impl Vm {
                                 if fid == u32::MAX {
                                     self.declare_perl_sub_stub(spkg, sname);
                                 } else {
-                                    let (noop_nw_now, noop_nw_nonempty_now) =
-                                        noop_no_warnings_stack.last().copied().unwrap_or((false, false));
-                                    if noop_nw_now {
-                                        const HINT_WARN_BITS: u32 = crate::bytecode::warn_flags::UNICODE_STRINGS
-                                            | crate::bytecode::warn_flags::LOCALE
-                                            | crate::bytecode::warn_flags::STRICT_REFS;
-                                        const WARN_OFF_BITS: u32 =
-                                            crate::bytecode::warn_flags::SPECIAL_BITS & !HINT_WARN_BITS;
+                                    if let Some(restore_mask_now) =
+                                        noop_warn_mask_stack.last().copied().flatten()
+                                    {
                                         if let Some(sub) = self.subs.get_mut((fid + offset) as usize) {
                                             let is_proto_stub = sub.ops.len() == 1
                                                 && matches!(
@@ -5652,12 +5772,11 @@ impl Vm {
                                                     == (crate::bytecode::warn_flags::PROTOTYPE_OFF
                                                         | crate::bytecode::warn_flags::REDEFINE_OFF);
                                             if !is_proto_stub {
-                                                sub.warnings_mask &= !WARN_OFF_BITS;
-                                                if noop_nw_nonempty_now {
-                                                    sub.uses_warnings = true;
-                                                    sub.warnings_mask |= crate::bytecode::warn_flags::REDEFINE
-                                                        | crate::bytecode::warn_flags::PROTOTYPE;
-                                                }
+                                                sub.warnings_mask =
+                                                    (sub.warnings_mask & HINT_WARN_BITS_LOOP) | restore_mask_now;
+                                                sub.uses_warnings = (restore_mask_now
+                                                    & !crate::bytecode::warn_flags::SPECIAL_BITS)
+                                                    != 0;
                                             }
                                         }
                                     }
@@ -5679,21 +5798,33 @@ impl Vm {
                     self.release_hint_snapshot(saved);
                 }
             }
-            if is_main && self.has_live_h_glob() {
-                self.clear_live_hints_only();
+            for saved_wb in wb_scope_stack {
+                self.heap.release(saved_wb);
+            }
+            if is_main {
+                if self.has_live_h_glob() {
+                    self.clear_live_hints_only();
+                }
+                self.restore_and_release_warning_bits(Value::UNDEF);
             }
             if pending_phase_abort.is_none() && !compiled.deferred_strict_errors.is_empty() {
                 let mut active_errs = String::new();
                 for (slot, bit, vars_check, msg) in &compiled.deferred_strict_errors {
                     if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
-                        let imported = vars_imported_at_slot
-                            .get(slot)
-                            .map_or_else(
-                                || self.vars_imported.contains(&(vpkg, vsig, vsym)),
-                                |snap| snap.contains(&(vpkg, vsig, vsym)),
-                            );
-                        if imported {
-                            continue;
+                        if vsig == b'&' {
+                            if subs_defined_at_slot.contains(&(*slot, vpkg, vsym)) {
+                                continue;
+                            }
+                        } else {
+                            let imported = vars_imported_at_slot
+                                .get(slot)
+                                .map_or_else(
+                                    || self.vars_imported.contains(&(vpkg, vsig, vsym)),
+                                    |snap| snap.contains(&(vpkg, vsig, vsym)),
+                                );
+                            if imported {
+                                continue;
+                            }
                         }
                     }
                     let h_bits = self
@@ -5785,7 +5916,6 @@ impl Vm {
             const HINT_WARN_BITS: u32 = crate::bytecode::warn_flags::UNICODE_STRINGS
                 | crate::bytecode::warn_flags::LOCALE
                 | crate::bytecode::warn_flags::STRICT_REFS;
-            const WARN_OFF_BITS: u32 = crate::bytecode::warn_flags::SPECIAL_BITS & !HINT_WARN_BITS;
             for sub in &mut self.subs[offset as usize..] {
                 if sub.hint_ranges.is_empty() {
                     continue;
@@ -5800,15 +5930,12 @@ impl Vm {
                     } else if (sub.warnings_mask & crate::bytecode::warn_flags::STRICT_REFS) != 0 {
                         sub.warnings_mask &= !crate::bytecode::warn_flags::STRICT_REFS;
                     }
-                    if no_warnings_noop_slots.contains(&init_slot) {
-                        sub.warnings_mask &= !WARN_OFF_BITS;
-                        if no_warnings_noop_wb_nonempty.contains(&init_slot) {
-                            sub.uses_warnings = true;
-                            sub.warnings_mask |= crate::bytecode::warn_flags::ALL;
-                        }
+                    if let Some(&restore_mask) = warn_noop_restore_masks.get(&init_slot) {
+                        sub.warnings_mask = (sub.warnings_mask & HINT_WARN_BITS) | restore_mask;
+                        sub.uses_warnings =
+                            (restore_mask & !crate::bytecode::warn_flags::SPECIAL_BITS) != 0;
                     }
                 }
-                let mut last_non_hint_warn_mask = sub.warnings_mask & !HINT_WARN_BITS;
                 for (pc, op) in sub.ops.iter_mut().enumerate() {
                     let pc_u32 = pc as u32;
                     let slot = sub
@@ -5840,22 +5967,11 @@ impl Vm {
                             {
                                 *mask &= !crate::bytecode::warn_flags::LOCALE;
                             }
-                            if warnings_noop_slots.contains(&s) {
-                                *mask &= crate::bytecode::warn_flags::SPECIAL_BITS;
-                            } else if no_warnings_noop_slots.contains(&s) {
-                                let restore = if last_non_hint_warn_mask != 0 {
-                                    last_non_hint_warn_mask
-                                } else if no_warnings_noop_wb_nonempty.contains(&s) {
-                                    crate::bytecode::warn_flags::ALL
-                                } else {
-                                    0
-                                };
-                                *mask = (*mask & HINT_WARN_BITS) | restore;
-                                if no_warnings_noop_wb_nonempty.contains(&s) {
+                            if let Some(&restore_mask) = warn_noop_restore_masks.get(&s) {
+                                *mask = (*mask & HINT_WARN_BITS) | restore_mask;
+                                if (restore_mask & !crate::bytecode::warn_flags::SPECIAL_BITS) != 0 {
                                     sub.uses_warnings = true;
                                 }
-                            } else {
-                                last_non_hint_warn_mask = *mask & !HINT_WARN_BITS;
                             }
                         }
                         Op::CallNamed { dst, ctx, .. }
@@ -10661,6 +10777,37 @@ impl Vm {
     }
 
     #[inline(never)]
+    pub fn snapshot_live_warning_bits(&mut self) -> Value {
+        let wb_sym = self.interner.intern("^WARNING_BITS");
+        let cur = self.get_global_scalar(SymId::MAIN, wb_sym);
+        self.heap.retain(cur);
+        cur
+    }
+
+    #[inline(never)]
+    pub fn restore_and_release_warning_bits(&mut self, saved: Value) {
+        let wb_sym = self.interner.intern("^WARNING_BITS");
+        let cur = self.get_global_scalar(SymId::MAIN, wb_sym);
+        if cur != saved {
+            let blocked = self
+                .stashes
+                .get(&(SymId::MAIN, wb_sym))
+                .copied()
+                .and_then(|gid| match self.heap.get(gid) {
+                    Some(HeapObj::Glob(g)) => g.scalar,
+                    _ => None,
+                })
+                .is_some_and(|cid| {
+                    self.is_readonly(cid) || self.tied_scalars.contains_live(cid, &self.heap)
+                });
+            if !blocked {
+                self.set_global_scalar(SymId::MAIN, wb_sym, saved);
+            }
+        }
+        self.heap.release(saved);
+    }
+
+    #[inline(never)]
     pub fn snapshot_live_hints(&mut self) -> (i64, Vec<(String, Value)>) {
         let h_sym = self.interner.intern("^H");
         let bits = self.get_global_scalar(SymId::MAIN, h_sym).to_i64(&self.heap);
@@ -10710,8 +10857,9 @@ impl Vm {
             .require_compile_hints
             .as_mut()
             .and_then(|stk| stk.last_mut().and_then(|slot| slot.take()));
-        if let Some(saved) = pending {
-            self.restore_live_hints_inner(saved);
+        if let Some((bits, entries, saved_wb)) = pending {
+            self.restore_live_hints_inner((bits, entries));
+            self.restore_and_release_warning_bits(saved_wb);
         }
     }
 
@@ -10756,6 +10904,7 @@ impl Vm {
     pub fn save_and_clear_live_hints(&mut self) -> (i64, Vec<(String, Value)>) {
         const REQUIRE_HINT_SENTINEL: i64 = 1i64 << 62;
         let saved = self.snapshot_live_hints();
+        let saved_wb = self.snapshot_live_warning_bits();
         let mut cloned_entries = Vec::with_capacity(saved.1.len());
         for (k, v) in &saved.1 {
             self.heap.retain(*v);
@@ -10763,8 +10912,9 @@ impl Vm {
         }
         self.require_compile_hints
             .get_or_insert_with(|| Box::new(Vec::new()))
-            .push(Some((saved.0 & !REQUIRE_HINT_SENTINEL, cloned_entries)));
+            .push(Some((saved.0 & !REQUIRE_HINT_SENTINEL, cloned_entries, saved_wb)));
         self.clear_live_hints_only();
+        self.restore_and_release_warning_bits(Value::UNDEF);
         (saved.0 | REQUIRE_HINT_SENTINEL, saved.1)
     }
 
@@ -10784,16 +10934,17 @@ impl Vm {
             match popped {
                 Some(None) => {
                     // Already restored before required file's runtime body executed;
-                    // preserve any runtime modifications to $^H / %^H.
+                    // preserve any runtime modifications to $^H / %^H / ${^WARNING_BITS}.
                     for (_, v) in saved.1 {
                         self.heap.release(v);
                     }
                     return;
                 }
-                Some(Some(unused)) => {
-                    for (_, v) in unused.1 {
+                Some(Some((_, unused_entries, saved_wb))) => {
+                    for (_, v) in unused_entries {
                         self.heap.release(v);
                     }
+                    self.restore_and_release_warning_bits(saved_wb);
                 }
                 None => {}
             }
@@ -36740,6 +36891,7 @@ impl Vm {
             None
         };
         let subs_before = self.subs.len();
+        let saved_live_wb = self.snapshot_live_warning_bits();
         let saved_live_hints = if !self.hint_snapshots.is_empty() || self.has_live_h_glob() {
             let s = self.snapshot_live_hints();
             if let Some(slot) = self.frame_hint_slot(fidx) {
@@ -36780,6 +36932,7 @@ impl Vm {
         } else if self.has_live_h_glob() {
             self.clear_live_hints_only();
         }
+        self.restore_and_release_warning_bits(saved_live_wb);
         match compile_res {
             Ok(eval_fid) => {
                 if let Some(ref ename) = eval_debug_name {
@@ -50123,6 +50276,7 @@ impl<'a> VmReEvalHook<'a> {
             .len()
             .checked_sub(1)
             .and_then(|fi| self.vm.frame_hint_slot(fi));
+        let saved_live_wb = self.vm.snapshot_live_warning_bits();
         let saved_live_hints = if !self.vm.hint_snapshots.is_empty() || self.vm.has_live_h_glob() {
             let s = self.vm.snapshot_live_hints();
             if let Some(slot) = caller_hint_slot {
@@ -50144,6 +50298,7 @@ impl<'a> VmReEvalHook<'a> {
         } else if self.vm.has_live_h_glob() {
             self.vm.clear_live_hints_only();
         }
+        self.vm.restore_and_release_warning_bits(saved_live_wb);
         let fid = match compile_res {
             Ok(f) => f,
             Err(e) => {
@@ -50811,6 +50966,7 @@ mod re_eval_lane4_tests {
             pragma_noint_op_pcs: Vec::new(),
             pragma_nobitwise_op_pcs: Vec::new(),
             pragma_nofc_call_pcs: Vec::new(),
+            begin_pre_warn_masks: Vec::new(),
         };
         let (off, _) = vm
             .install_compiled_program(prog, SymId::MAIN, "-e", None, false, false)

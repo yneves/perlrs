@@ -616,7 +616,18 @@ pub fn split_perlio_layers(spec: &str) -> Vec<&str> {
     for (i, &b) in bytes.iter().enumerate() {
         match b {
             b'(' => depth = depth.saturating_add(1),
-            b')' => depth = depth.saturating_sub(1),
+            b')' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        let seg = spec[start..=i].trim();
+                        if !seg.is_empty() {
+                            out.push(seg);
+                        }
+                        start = i + 1;
+                    }
+                }
+            }
             b':' if depth == 0 => {
                 let seg = spec[start..i].trim();
                 if !seg.is_empty() {
@@ -632,6 +643,92 @@ pub fn split_perlio_layers(spec: &str) -> Vec<&str> {
         out.push(tail);
     }
     out
+}
+
+/// Validates whether an encoding name in `:encoding(...)` is a recognized standard encoding.
+pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
+    let norm: String = raw_enc
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '_' && *c != '-' && *c != ' ')
+        .collect();
+    if norm.is_empty() {
+        return false;
+    }
+    matches!(
+        norm.as_str(),
+        "utf8"
+            | "utf8strict"
+            | "ascii"
+            | "usascii"
+            | "asciictrl"
+            | "latin1"
+            | "iso88591"
+            | "iso88592"
+            | "iso88593"
+            | "iso88594"
+            | "iso88595"
+            | "iso88596"
+            | "iso88597"
+            | "iso88598"
+            | "iso88599"
+            | "iso885910"
+            | "iso885911"
+            | "iso885913"
+            | "iso885914"
+            | "iso885915"
+            | "iso885916"
+            | "cp1250"
+            | "cp1251"
+            | "cp1252"
+            | "cp1253"
+            | "cp1254"
+            | "cp1255"
+            | "cp1256"
+            | "cp1257"
+            | "cp1258"
+            | "windows1250"
+            | "windows1251"
+            | "windows1252"
+            | "windows1253"
+            | "windows1254"
+            | "windows1255"
+            | "windows1256"
+            | "windows1257"
+            | "windows1258"
+            | "cp437"
+            | "cp850"
+            | "cp852"
+            | "cp866"
+            | "utf16"
+            | "utf16le"
+            | "utf16be"
+            | "utf32"
+            | "utf32le"
+            | "utf32be"
+            | "ucs2"
+            | "ucs2le"
+            | "ucs2be"
+            | "koi8r"
+            | "koi8u"
+            | "macroman"
+            | "shiftjis"
+            | "sjis"
+            | "eucjp"
+            | "euckr"
+            | "gbk"
+            | "gb2312"
+            | "gb18030"
+            | "big5"
+            | "big5eten"
+            | "raw"
+            | "bytes"
+            | "locale"
+            | "iso2022jp"
+            | "7bitjis"
+            | "mimeheader"
+    )
 }
 
 impl IoObj {
@@ -1074,6 +1171,9 @@ impl IoObj {
                 && !p[9..p.len() - 1].contains(')')
             {
                 let raw_enc = p[9..p.len() - 1].trim();
+                if !is_known_perlio_encoding(raw_enc) {
+                    return Err((22, format!("Cannot find encoding \"{}\"", raw_enc)));
+                }
                 let canon = if raw_enc.eq_ignore_ascii_case("latin1")
                     || raw_enc.eq_ignore_ascii_case("latin-1")
                 {

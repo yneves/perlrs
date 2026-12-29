@@ -12001,3 +12001,169 @@ print "G57_V13_OK\n";
     assert_eq!(res.exit_code, 0, "g57_v13 stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "G57_V13_OK");
 }
+
+#[test]
+fn final_closure_v13_r2_g1_to_g6_strict_blocks_dynamic_open_warnings_and_exporter() {
+    // G1 & G2: block-scoped use vars / use Config, dynamic strict via BEGIN/$^H/wrapper,
+    // and post-error BEGIN abort (LATE_BEGIN_RAN must never execute).
+    let g1_g2 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    package MyStrictV13;
+    sub import { require strict; strict->import(); }
+    $INC{"MyStrictV13.pm"} = 1;
+}
+# G1: block-scoped package imports persist after PopScope
+{
+    my $a = eval q{ package G1A; use strict; { use vars '$foo'; } my $x = $foo; 1 } ? 1 : 0;
+    my $b = eval q{ package G1B; use strict; { use Config; } my $x = $Config{osname}; 1 } ? 1 : 0;
+    my $c = eval q{ package G1C; use strict; if (1) { use vars '$foo'; } my $x = $foo; 1 } ? 1 : 0;
+    my $d = eval q{ package G1D; use strict; my $x = $foo; { use vars '$foo'; } 1 } ? 1 : 0;
+    ok_eq("g1_block_scoped_vars", "$a:$b:$c:$d", "1:1:1:0");
+}
+# G2: dynamic strict via BEGIN/strict->import, BEGIN/$^H, wrapper module, and post-error BEGIN abort
+{
+    my $v1 = eval q{ package G2V1; BEGIN { require strict; strict->import('vars'); } $u = 1; 1 } ? 1 : 0;
+    my $s1 = eval q{ package G2S1; BEGIN { require strict; strict->import('subs'); } my $x = BARE_G2; 1 } ? 1 : 0;
+    my $r1 = eval q{ package G2R1; BEGIN { require strict; strict->import('refs'); } my $n = 'x'; $$n = 1; 1 } ? 1 : 0;
+    my $v2 = eval q{ package G2V2; BEGIN { $^H |= 0x400; } $u = 1; 1 } ? 1 : 0;
+    my $s2 = eval q{ package G2S2; BEGIN { $^H |= 0x200; } my $x = BARE_G2B; 1 } ? 1 : 0;
+    my $r2 = eval q{ package G2R2; BEGIN { $^H |= 0x002; } my $n = 'x'; $$n = 1; 1 } ? 1 : 0;
+    my $w1 = eval q{ package G2W1; use MyStrictV13; $u = 1; 1 } ? 1 : 0;
+    my $w2 = eval q{ package G2W2; use MyStrictV13; my $x = BARE_G2C; 1 } ? 1 : 0;
+    my $w3 = eval q{ package G2W3; use MyStrictV13; my $n = 'x'; $$n = 1; 1 } ? 1 : 0;
+    my $r_out = eval q{ package G2RO; { BEGIN { $^H |= 0x002; } } my $n = 'g2_ok'; $$n = 1; 1 } ? 1 : 0;
+    our $late_ran = 0;
+    my $ab = eval q{ package G2AB; use strict; my $x = $undef_g2; BEGIN { $main::late_ran = 1; } 1 } ? 1 : 0;
+    ok_eq("g2_dynamic_strict_and_abort", "$v1:$s1:$r1:$v2:$s2:$r2:$w1:$w2:$w3:$r_out:$ab:$late_ran", "0:0:0:0:0:0:0:0:0:1:0:0");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G1_G2_V13R2_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g1_g2), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g1_g2 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G1_G2_V13R2_OK");
+
+    // G3: use open default layer validation, unknown :encoding(...) rejection, and adjacent :encoding(utf8)raw
+    let g3 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    my $a = eval q{ use open IO => ':via(Foo::Bar'; open(my $fh, '<', '/dev/null') ? 1 : 0 } // -1;
+    my $b = eval q{ use open IO => ':via(NoSuchPkgV13)'; open(my $fh, '<', '/dev/null') ? 1 : 0 } // -1;
+    my $c = eval q{ use open IO => ':via(Foo::Bar)junk'; open(my $fh, '<', '/dev/null') ? 1 : 0 } // -1;
+    my $d = eval q{ use open IO => ':encoding(utf8)junk'; open(my $fh, '<', '/dev/null') ? 1 : 0 } // -1;
+    my $e = eval q{ use open IO => ':boguslayer'; open(my $fh, '<', '/dev/null') ? 1 : 0 } // -1;
+    my $f = eval q{ use open OUT => ':via(Foo::Bar'; open(my $fh, '>', '/dev/null') ? 1 : 0 } // -1;
+    my $g = eval { open(my $fh, '<:encoding(nonexistent_xyz_999)', '/dev/null') ? 1 : 0 } // -1;
+    my $h = eval { open(my $fh, '<:encoding(utf8)raw', '/dev/null') ? 1 : 0 } // -1;
+    my $i = eval { open(my $fh, '<:encoding(utf8!)', '/dev/null') ? 1 : 0 } // -1;
+    my $j = eval q{ use open IO => ':boguslayer'; my $buf = "x"; open(my $fh, '+<', \$buf) ? 1 : 0 } // -1;
+    ok_eq("g3_use_open_and_encoding", "$a:$b:$c:$d:$e:$f:$g:$h:$i:$j", "0:0:0:0:0:0:0:1:0:0");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G3_V13R2_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g3), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g3 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G3_V13R2_OK");
+
+    // G4: exact warning category restoration (no over-enabling ALL) + scope-stacked noop warnings::import & feature::import
+    let g4 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    require warnings;
+    local *warnings::unimport = sub {};
+    my $w_uninit = 0;
+    my $w_num = 0;
+    local $SIG{__WARN__} = sub { $w_uninit++ if $_[0] =~ /uninitialized/; $w_num++ if $_[0] =~ /isn't numeric/; };
+    eval q{
+        use warnings 'numeric';
+        no warnings 'numeric';
+        sub g4_num_only { my $x; my $y = $x + 1; my $z = "abc" + 1; }
+        g4_num_only();
+    };
+    ok_eq("g4_exact_category_no_over_enable", "$w_uninit:$w_num", "0:1");
+}
+{
+    require warnings;
+    local *warnings::import = sub {};
+    my $w = 0;
+    local $SIG{__WARN__} = sub { $w++ if $_[0] =~ /uninitialized/; };
+    eval q{
+        use warnings;
+        use strict;
+        my $x; my $y = $x + 1;
+        sub g4_noop_imp { my $a; my $b = $a + 1; }
+        g4_noop_imp();
+    };
+    ok_eq("g4_noop_warnings_import_across_strict", "$w", "0");
+}
+{
+    require feature;
+    local *feature::import = sub {};
+    my $r = eval q{ use feature 'bitwise'; use strict; ("a" | "b") } // 'ERR';
+    ok_eq("g4_noop_bitwise_across_strict", "$r", "c");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G4_V13R2_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g4), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g4 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G4_V13R2_OK");
+
+    // G5 & G6: Exporter &:all / &:DEFAULT rejection, non-arrayref %EXPORT_TAGS croak, !sym negation, /pat/ regex imports
+    let g5_g6 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    package G5Mod;
+    require Exporter;
+    our @ISA = ('Exporter');
+    our @EXPORT = ('def_a', 'def_b');
+    our @EXPORT_OK = ('foo_one', 'foo_two', 'bar_one');
+    our %EXPORT_TAGS = (
+        all => ['def_a', 'def_b', 'foo_one'],
+        bad_hash => { a => 1 },
+        bad_scal => \1,
+    );
+    sub def_a { 1 }
+    sub def_b { 2 }
+    sub foo_one { 10 }
+    sub foo_two { 20 }
+    sub bar_one { 30 }
+    $INC{"G5Mod.pm"} = 1;
+}
+{
+    my $a = eval q{ package G5U1; use G5Mod '&:all'; 1 } ? 1 : 0;
+    my $b = eval q{ package G5U2; use G5Mod '&:DEFAULT'; 1 } ? 1 : 0;
+    my $c = eval q{ package G5U3; use G5Mod ':bad_hash'; 1 } ? 1 : 0;
+    my $d = eval q{ package G5U4; use G5Mod ':bad_scal'; 1 } ? 1 : 0;
+    my $e = eval q{ package G5U5; use G5Mod qw(:all !def_b); (def_a() . ':' . foo_one() . ':' . (defined(&def_b) ? 1 : 0)) } // "ERR:$@";
+    my $f = eval q{ package G5U6; use G5Mod qw(:DEFAULT !def_b); (def_a() . ':' . (defined(&def_b) ? 1 : 0)) } // "ERR:$@";
+    my $g = eval q{ package G5U7; use G5Mod qw(/foo_/); (foo_one() + foo_two()) . ':' . (defined(&bar_one) ? 1 : 0) } // "ERR:$@";
+    my $h = eval q{ package G5U8; use G5Mod qw(:DEFAULT !def_b def_b); def_a() . ':' . def_b() } // "ERR:$@";
+    my $i = eval q{ package G5U9; use G5Mod qw(!:DEFAULT :all); def_a() . ':' . def_b() . ':' . foo_one() } // "ERR:$@";
+    ok_eq("g5_g6_exporter", "$a:$b:$c:$d:$e:$f:$g:$h:$i", "0:0:0:0:1:10:0:1:0:30:0:1:2:1:2:10");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G5_G6_V13R2_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g5_g6), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g5_g6 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G5_G6_V13R2_OK");
+}
