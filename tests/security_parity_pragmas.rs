@@ -4162,3 +4162,375 @@ fn final_closure_v17_r3_g7_to_g11_fc_lvalue_lexer_dori_state_bare_proto() {
         assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
     }
 }
+
+/// PT-01/SE-01: Overridden and active `use feature "fc"` / `use feature "state"` parity across
+/// trailing-whitespace regexes after `fc / 2`, lexical brace scoping of `use`/`no feature "fc"`,
+/// `fc //i` binary/parenthesized/lvalue forms with zero sentinel leakage, overridden `sub fc` and
+/// `BEGIN *fc` binary/match/subst/tr precedence, active `fc %` chained subscript rejection,
+/// parenthesized zero-arg `state()` lvalue operations, and overridden `sub state` non-var/expr args.
+#[test]
+fn final_closure_v17_r4_g12_to_g16_lexer_dori_fc_state_args() {
+    const OVR: &str = "BEGIN { $INC{\"feature.pm\"} = 1; *feature::import = sub {}; } ";
+
+    for (label, code, expected) in [
+        // G12(1): trailing-ws flag-like regexes after fc / 2
+        (
+            "g12_add_i_sp",
+            format!("{OVR}sub fc () {{ 12 }} use feature \"fc\"; local $_ = \"i \"; print fc / 2 + /i /, \"\\n\";"),
+            "7\n",
+        ),
+        (
+            "g12_add_im_sp",
+            format!("{OVR}sub fc () {{ 12 }} use feature \"fc\"; local $_ = \"im \"; print fc / 2 + /im /, \"\\n\";"),
+            "7\n",
+        ),
+        (
+            "g12_add_a_tab",
+            format!("{OVR}sub fc () {{ 12 }} use feature \"fc\"; local $_ = \"a\\t\"; print fc / 2 + /a\\t/, \"\\n\";"),
+            "7\n",
+        ),
+        (
+            "g12_join_i_sp",
+            format!("{OVR}sub fc () {{ 12 }} use feature \"fc\"; local $_ = \"i \"; print join(\"|\", fc / 2, /i /), \"\\n\";"),
+            "6|1\n",
+        ),
+        (
+            "g12_eq_i_sp",
+            format!("{OVR}sub fc () {{ 12 }} use feature \"fc\"; local $_ = \"i \"; my $x = fc / 2 == /i /; print \"[$x]\\n\";"),
+            "[]\n",
+        ),
+        (
+            "g12_act_regex_div",
+            "sub fc () { 12 } use feature \"fc\"; local $_ = \"aaa\"; print fc /a+/i / 2, \"\\n\";".to_owned(),
+            "0.5\n",
+        ),
+        // G12(2): lexical brace scoping of use/no feature "fc"
+        (
+            "g12_block_no_fc",
+            "use feature \"fc\"; { no feature \"fc\"; } sub fc () { 12 } local $_ = \"A\"; print fc /A/, \"\\n\";".to_owned(),
+            "1\n",
+        ),
+        (
+            "g12_block_use_fc",
+            "sub fc () { 12 } { use feature \"fc\"; local $_ = \"A\"; print fc /A/, \"|\"; } print fc / 2, \"\\n\";".to_owned(),
+            "1|6\n",
+        ),
+        (
+            "g12_sub_no_fc",
+            "use feature \"fc\"; sub f { no feature \"fc\"; return 1; } sub fc () { 12 } local $_ = \"A\"; print f(), \"|\", fc /A/, \"\\n\";".to_owned(),
+            "1|1\n",
+        ),
+        (
+            "g12_no_all_div",
+            "use feature \"fc\"; no feature \":all\"; sub fc () { 12 } my $x = fc / 2; print \"$x\\n\";".to_owned(),
+            "6\n",
+        ),
+        // G13(1): zero-arg sub i () followed by binary ops after fc //i
+        (
+            "g13_zarg_add",
+            format!("{OVR}sub fc () {{ undef }} sub i () {{ 10 }} use feature \"fc\"; print fc //i + 5, \"\\n\";"),
+            "15\n",
+        ),
+        (
+            "g13_zarg_sub",
+            format!("{OVR}sub fc () {{ undef }} sub i () {{ 10 }} use feature \"fc\"; print fc //i - 5, \"\\n\";"),
+            "5\n",
+        ),
+        (
+            "g13_zarg_mod",
+            format!("{OVR}sub fc () {{ undef }} sub i () {{ 10 }} use feature \"fc\"; print fc //i % 3, \"\\n\";"),
+            "1\n",
+        ),
+        (
+            "g13_zarg_mul",
+            format!("{OVR}sub fc () {{ undef }} sub i () {{ 10 }} use feature \"fc\"; print fc //i * 2, \"\\n\";"),
+            "20\n",
+        ),
+        // G13(2): parenthesized args on unprototyped sub i after fc //i
+        (
+            "g13_paren_list",
+            format!("{OVR}sub fc () {{ undef }} sub i {{ \"I:\" . join(\",\", @_) }} use feature \"fc\"; my @a = (fc //i (5, 6), 7); print join(\"|\", @a), \"\\n\";"),
+            "I:5,6|7\n",
+        ),
+        (
+            "g13_paren_infix_add",
+            format!("{OVR}sub fc () {{ undef }} sub i {{ \"I:\" . join(\",\", @_) }} use feature \"fc\"; my @a = (fc //i (5, 6) + 1, 7); print join(\"|\", @a), \"\\n\";"),
+            "1|7\n",
+        ),
+        // G13(3): (fc //i) as lvalue target (constant undef folding)
+        (
+            "g13_lv_asgn",
+            format!("{OVR}sub fc () {{ undef }} my $s = \"abc\"; sub i () :lvalue {{ $s }} use feature \"fc\"; (fc //i) = 99; print \"$s\\n\";"),
+            "99\n",
+        ),
+        (
+            "g13_lv_const_undef",
+            format!("{OVR}use constant fc => undef; my $s = \"abc\"; sub i () :lvalue {{ $s }} use feature \"fc\"; (fc //i) = 99; print \"$s\\n\";"),
+            "99\n",
+        ),
+        (
+            "g13_lv_unary_arg",
+            format!("{OVR}sub fc () {{ undef }} my $s = \"abc\"; sub i ($) :lvalue {{ $s }} use feature \"fc\"; (fc //i 5) = 99; print \"$s\\n\";"),
+            "99\n",
+        ),
+        (
+            "g13_lv_addasgn",
+            format!("{OVR}sub fc () {{ undef }} my $s = 10; sub i () :lvalue {{ $s }} use feature \"fc\"; (fc //i) += 5; print \"$s\\n\";"),
+            "15\n",
+        ),
+        (
+            "g13_lv_postinc",
+            format!("{OVR}sub fc () {{ undef }} my $s = 10; sub i () :lvalue {{ $s }} use feature \"fc\"; my $r = (fc //i)++; print \"$r|$s\\n\";"),
+            "10|11\n",
+        ),
+        (
+            "g13_lv_preinc",
+            format!("{OVR}sub fc () {{ undef }} my $s = 10; sub i () :lvalue {{ $s }} use feature \"fc\"; my $r = ++(fc //i); print \"$r|$s\\n\";"),
+            "11|11\n",
+        ),
+        (
+            "g13_lv_subst",
+            format!("{OVR}sub fc () {{ undef }} my $s = \"abc\"; sub i () :lvalue {{ $s }} use feature \"fc\"; (fc //i) =~ s/b/B/; print \"$s\\n\";"),
+            "aBc\n",
+        ),
+        (
+            "g13_lv_tr",
+            format!("{OVR}sub fc () {{ undef }} my $s = \"abc\"; sub i () :lvalue {{ $s }} use feature \"fc\"; (fc //i) =~ tr/b/B/; print \"$s\\n\";"),
+            "aBc\n",
+        ),
+        // G14(1): overridden sub fc with binary/comparison/match/subst/tr & BEGIN *fc
+        (
+            "g14_add_unproto",
+            format!("{OVR}sub fc {{ \"FC:$_[0]\" }} use feature \"fc\"; my $x = 10; my $r = fc $x + 5; print \"$r\\n\";"),
+            "FC:15\n",
+        ),
+        (
+            "g14_cat_unproto",
+            format!("{OVR}sub fc {{ \"FC:$_[0]\" }} use feature \"fc\"; my $x = \"abc\"; my $r = (fc $x . \"!\"); print \"$r\\n\";"),
+            "FC:abc!\n",
+        ),
+        (
+            "g14_mul_unary",
+            format!("{OVR}sub fc ($) {{ \"FC:$_[0]\" }} use feature \"fc\"; my $x = 10; my $r = (fc $x * 5); print \"$r\\n\";"),
+            "FC:50\n",
+        ),
+        (
+            "g14_match_unproto",
+            format!("{OVR}sub fc {{ \"FC:$_[0]\" }} use feature \"fc\"; my $x = \"abc\"; my $r = (fc $x =~ /b/); print \"$r\\n\";"),
+            "FC:1\n",
+        ),
+        (
+            "g14_subst_unproto",
+            format!("{OVR}sub fc {{ \"FC:$_[0]\" }} use feature \"fc\"; my $x = \"abc\"; my $r = (fc $x =~ s/b/B/); print \"$r|$x\\n\";"),
+            "FC:1|aBc\n",
+        ),
+        (
+            "g14_tr_unproto",
+            format!("{OVR}sub fc {{ \"FC:$_[0]\" }} use feature \"fc\"; my $x = \"abc\"; my $r = (fc $x =~ tr/b/B/); print \"$r|$x\\n\";"),
+            "FC:1|aBc\n",
+        ),
+        (
+            "g14_lv_subst",
+            format!("{OVR}my $lv = \"xyz\"; sub fc :lvalue {{ $lv }} use feature \"fc\"; my $x = \"abc\"; my $r = (fc $x =~ s/b/B/); print \"$r|$lv|$x\\n\";"),
+            "xyz|xyz|aBc\n",
+        ),
+        (
+            "g14_eq_unproto",
+            format!("{OVR}sub fc {{ \"FC:$_[0]\" }} use feature \"fc\"; my $x = 10; my $r = (fc $x == 10); print \"$r\\n\";"),
+            "FC:1\n",
+        ),
+        (
+            "g14_begin_star_act",
+            "BEGIN { *fc = sub { \"FC:$_[0]\" }; } use feature \"fc\"; my $x = \"ABC\"; print fc($x), \"|\", (fc $x // 8), \"\\n\";".to_owned(),
+            "abc|abc\n",
+        ),
+        (
+            "g14_begin_star_ovr",
+            format!("{OVR}BEGIN {{ *fc = sub {{ \"FC:$_[0]\" }}; }} use feature \"fc\"; my $x = 10; my $r = (fc $x != 5); print \"$r\\n\";"),
+            "FC:1\n",
+        ),
+        // G15: parenthesized zero-arg state() lvalue inc/dec/subst/tr/assign
+        (
+            "g15_subst_ovr",
+            format!("{OVR}my $slot = \"abc\"; sub state () :lvalue {{ $slot }} use feature \"state\"; state() =~ s/b/B/; print \"$slot\\n\";"),
+            "aBc\n",
+        ),
+        (
+            "g15_tr_ovr",
+            format!("{OVR}my $slot = \"abc\"; sub state () :lvalue {{ $slot }} use feature \"state\"; state() =~ tr/b/B/; print \"$slot\\n\";"),
+            "aBc\n",
+        ),
+        (
+            "g15_preinc_ovr",
+            format!("{OVR}my $slot = 10; sub state () :lvalue {{ $slot }} use feature \"state\"; my $r = ++state(); print \"$r|$slot\\n\";"),
+            "11|11\n",
+        ),
+        (
+            "g15_predec_ovr",
+            format!("{OVR}my $slot = 10; sub state () :lvalue {{ $slot }} use feature \"state\"; my $r = --state(); print \"$r|$slot\\n\";"),
+            "9|9\n",
+        ),
+        (
+            "g15_postinc_ovr",
+            format!("{OVR}my $slot = 10; sub state () :lvalue {{ $slot }} use feature \"state\"; my $r = state()++; print \"$r|$slot\\n\";"),
+            "10|11\n",
+        ),
+        (
+            "g15_postdec_ovr",
+            format!("{OVR}my $slot = 10; sub state () :lvalue {{ $slot }} use feature \"state\"; my $r = state()--; print \"$r|$slot\\n\";"),
+            "10|9\n",
+        ),
+        (
+            "g15_paren_asgn_ovr",
+            format!("{OVR}my $slot = 10; sub state () :lvalue {{ $slot }} use feature \"state\"; (state()) = 99; print \"$slot\\n\";"),
+            "99\n",
+        ),
+        (
+            "g15_asgn_act",
+            "my $slot = 10; sub state () :lvalue { $slot } use feature \"state\"; state() = 99; (state()) = 88; print \"$slot\\n\";".to_owned(),
+            "10\n",
+        ),
+        // G16: overridden state non-var/literal/negative/unary/expression args
+        (
+            "g16_int_unary",
+            format!("{OVR}sub state ($) {{ \"S:$_[0]\" }} use feature \"state\"; my @a = (state 42, 99); print join(\"|\", @a), \"\\n\";"),
+            "S:42|99\n",
+        ),
+        (
+            "g16_int_opt",
+            format!("{OVR}sub state (;$) {{ \"S:\" . join(\",\", @_) }} use feature \"state\"; my @a = (state 42, 99); print join(\"|\", @a), \"\\n\";"),
+            "S:42|99\n",
+        ),
+        (
+            "g16_str_unary",
+            format!("{OVR}sub state ($) {{ \"S:$_[0]\" }} use feature \"state\"; my @a = (state \"hi\", 99); print join(\"|\", @a), \"\\n\";"),
+            "S:hi|99\n",
+        ),
+        (
+            "g16_arr_unary",
+            format!("{OVR}sub state ($) {{ \"S:\" . ref($_[0]) }} use feature \"state\"; print state [1,2], \"\\n\";"),
+            "S:ARRAY\n",
+        ),
+        (
+            "g16_hash_unary",
+            format!("{OVR}sub state ($) {{ \"S:\" . ref($_[0]) }} use feature \"state\"; print state {{a=>1}}, \"\\n\";"),
+            "S:HASH\n",
+        ),
+        (
+            "g16_int_unproto",
+            format!("{OVR}sub state {{ \"S:\" . join(\",\", @_) }} use feature \"state\"; my @a = (state 42, 99); print join(\"|\", @a), \"\\n\";"),
+            "S:42,99\n",
+        ),
+        (
+            "g16_asgn_two",
+            format!("{OVR}sub state ($$) {{ \"S:$_[0]:$_[1]\" }} use feature \"state\"; my $r = state 10, 20; print \"$r\\n\";"),
+            "S:10:20\n",
+        ),
+        (
+            "g16_neg_unary",
+            format!("{OVR}sub state ($) {{ \"S:$_[0]\" }} use feature \"state\"; print state -5, \"\\n\";"),
+            "S:-5\n",
+        ),
+        (
+            "g16_neg_unproto",
+            format!("{OVR}sub state {{ \"S:\" . join(\",\", @_) }} use feature \"state\"; print state -5, \"\\n\";"),
+            "S:-5,\n",
+        ),
+        (
+            "g16_undef_unary",
+            format!("{OVR}sub state ($) {{ \"S:\" . (defined($_[0]) ? $_[0] : \"U\") }} use feature \"state\"; print state undef, \"\\n\";"),
+            "S:U\n",
+        ),
+        (
+            "g16_not_unary",
+            format!("{OVR}sub state ($) {{ \"S:$_[0]\" }} use feature \"state\"; print state !0, \"\\n\";"),
+            "S:1\n",
+        ),
+        (
+            "g16_add_unary",
+            format!("{OVR}sub state ($) {{ \"S:$_[0]\" }} use feature \"state\"; my $x = 3; print state $x + 1, \"\\n\";"),
+            "S:4\n",
+        ),
+        (
+            "g16_add_two_list",
+            format!("{OVR}sub state ($$) {{ \"S:\" . join(\",\", @_) }} use feature \"state\"; my $x = 3; print state $x + 1, \"\\n\";"),
+            "S:4,\n",
+        ),
+        (
+            "g16_subst_lv",
+            format!("{OVR}my $s = \"abc\"; sub state ($) :lvalue {{ $s }} use feature \"state\"; my $x = \"xyz\"; state $x =~ s/y/Y/; print \"$s|$x\\n\";"),
+            "abc|xYz\n",
+        ),
+        (
+            "g16_subst_nlv",
+            format!("{OVR}sub state ($) {{ \"S:$_[0]\" }} use feature \"state\"; my $x = \"xyz\"; my $r = (state $x =~ s/y/Y/); print \"$r|$x\\n\";"),
+            "S:1|xYz\n",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(
+            (r.exit_code, r.stdout.as_str()),
+            (0, expected),
+            "case {label} failed: rc={} stdout={:?} stderr={:?}",
+            r.exit_code,
+            r.stdout,
+            r.stderr
+        );
+    }
+
+    // Negative / rejection checks & zero internal sentinel leak
+    for (label, bad) in [
+        (
+            "g13_zarg_bad_term",
+            format!("{OVR}sub fc () {{ undef }} sub i () {{ 10 }} use feature \"fc\"; print fc //i 5, \"\\n\";"),
+        ),
+        (
+            "g13_lv_nonconst_err",
+            format!("{OVR}my $u; sub fc () {{ $u }} my $s = \"abc\"; sub i () :lvalue {{ $s }} use feature \"fc\"; (fc //i) = 99;"),
+        ),
+        (
+            "g13_lv_nonlv_err",
+            format!("{OVR}sub fc () {{ undef }} my $s = \"abc\"; sub i () {{ $s }} use feature \"fc\"; (fc //i) = 99;"),
+        ),
+        (
+            "g13_lv_active_err",
+            "sub fc () { undef } my $s = \"abc\"; sub i () :lvalue { $s } use feature \"fc\"; (fc //i) = 99;".to_owned(),
+        ),
+        (
+            "g14_kv_hash_act",
+            "use feature \"fc\"; my %h = (k => { k2 => \"ABC\" }); local $_ = \"XYZ\"; print fc % $h{k}{k2}, \"\\n\";".to_owned(),
+        ),
+        (
+            "g14_kv_arr_act",
+            "use feature \"fc\"; my %h = (k => [\"ABC\"]); local $_ = \"XYZ\"; print fc % $h{k}[0], \"\\n\";".to_owned(),
+        ),
+        (
+            "g15_subst_act_err",
+            "my $slot = \"abc\"; sub state () :lvalue { $slot } use feature \"state\"; state() =~ s/b/B/;".to_owned(),
+        ),
+        (
+            "g15_tr_act_err",
+            "my $slot = \"abc\"; sub state () :lvalue { $slot } use feature \"state\"; state() =~ tr/b/B/;".to_owned(),
+        ),
+        (
+            "g16_zarg_arr_err",
+            format!("{OVR}sub state () {{ \"S:\" . join(\",\", @_) }} use feature \"state\"; print state [1,2], \"\\n\";"),
+        ),
+        (
+            "g16_two_eq_err",
+            format!("{OVR}sub state ($$) {{ \"S:\" . join(\",\", @_) }} use feature \"state\"; my $x = 3; print (state $x == 3), \"\\n\";"),
+        ),
+        (
+            "g16_act_lit_err",
+            "sub state ($) { \"S:$_[0]\" } use feature \"state\"; my @a = (state 42, 99);".to_owned(),
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert!(
+            !r.stderr.contains("fc_proto0_dual"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}

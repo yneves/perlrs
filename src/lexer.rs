@@ -192,6 +192,7 @@ pub struct Lexer {
     const_subs: Vec<String>,
     declared_subs_lex: Vec<String>,
     saw_feature_fc: bool,
+    feature_fc_scope_stack: Vec<bool>,
     in_use_feature: bool,
     in_no_feature: bool,
     no_feature_had_arg: bool,
@@ -263,6 +264,7 @@ impl Lexer {
             const_subs: Vec::new(),
             declared_subs_lex: Vec::new(),
             saw_feature_fc: false,
+            feature_fc_scope_stack: Vec::new(),
             in_use_feature: false,
             in_no_feature: false,
             no_feature_had_arg: false,
@@ -354,6 +356,13 @@ impl Lexer {
                         self.in_use_feature = false;
                         self.in_no_feature = false;
                         self.no_feature_had_arg = false;
+                        if tok.kind == TokenKind::LBrace {
+                            self.feature_fc_scope_stack.push(self.saw_feature_fc);
+                        } else if tok.kind == TokenKind::RBrace {
+                            if let Some(prev) = self.feature_fc_scope_stack.pop() {
+                                self.saw_feature_fc = prev;
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -401,6 +410,16 @@ impl Lexer {
                             }
                         }
                         _ => {}
+                    }
+                }
+                if n >= 2
+                    && matches!(&self.tokens[n - 2].kind, TokenKind::Ident(w) if w == "use")
+                    && matches!(&self.tokens[n - 1].kind, TokenKind::Ident(w) if w == "constant")
+                {
+                    if let TokenKind::Ident(cname) | TokenKind::Str(cname) = &tok.kind {
+                        if !self.const_subs.iter().any(|s| s == cname) {
+                            self.const_subs.push(cname.clone());
+                        }
                     }
                 }
                 if n >= 1
@@ -3440,7 +3459,10 @@ impl Lexer {
                 while k < chars.len() && matches!(chars[k], ' ' | '\t') {
                     k += 1;
                 }
-                if k < chars.len() && chars[k] != '/' && !matches!(chars[k], '\n' | '\r' | ';') {
+                if k < chars.len()
+                    && (chars[k] != '/' || k > i)
+                    && !matches!(chars[k], '\n' | '\r' | ';')
+                {
                     let mut m = k;
                     let mut in_cls2 = false;
                     while m < chars.len() && !matches!(chars[m], '\n' | '\r' | ';') {
