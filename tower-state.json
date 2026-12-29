@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T13:48:36.234Z",
-  "seq": 1297,
-  "clearances": [],
+  "updatedAt": "2026-12-29T13:52:28.832Z",
+  "seq": 1298,
+  "clearances": [
+    {
+      "id": "clr-63d7e926239b",
+      "flightId": "final-v16-r4-paren-guard",
+      "flightName": "final-v16-r4-paren-guard",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-29T13:52:28.832Z",
+      "initialAcquiredAtMs": 1798552348832,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-29T13:57:28.832Z",
+      "expiresAtMs": 1798552648832,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
