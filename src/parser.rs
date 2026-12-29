@@ -120,16 +120,17 @@ impl Parser<'static> {
         source: &str,
         begin_require_resolver: Option<&dyn Fn(&str) -> Option<String>>,
     ) -> Result<Program, String> {
-        Parser::parse_source_core(source, &[], &[], false, false, begin_require_resolver)
+        Parser::parse_source_core(source, &[], &[], "main", false, false, begin_require_resolver)
             .map_err(|(e, _)| e)
     }
 
     pub fn parse_source_partial(source: &str) -> Result<Program, (String, Vec<Stmt>)> {
-        Parser::parse_source_core(source, &[], &[], false, false, None)
+        Parser::parse_source_core(source, &[], &[], "main", false, false, None)
     }
 
     pub fn parse_source_with_subs(source: &str, extra_subs: &[String]) -> Result<Program, String> {
-        Parser::parse_source_core(source, extra_subs, &[], false, false, None).map_err(|(e, _)| e)
+        Parser::parse_source_core(source, extra_subs, &[], "main", false, false, None)
+            .map_err(|(e, _)| e)
     }
 
     pub fn parse_source_with_subs_utf8(
@@ -137,7 +138,7 @@ impl Parser<'static> {
         extra_subs: &[String],
         utf8_mode: bool,
     ) -> Result<Program, String> {
-        Parser::parse_source_core(source, extra_subs, &[], utf8_mode, true, None)
+        Parser::parse_source_core(source, extra_subs, &[], "main", utf8_mode, true, None)
             .map_err(|(e, _)| e)
     }
 
@@ -145,10 +146,19 @@ impl Parser<'static> {
         source: &str,
         extra_subs: &[String],
         extra_protos: &[(String, String)],
+        initial_pkg: &str,
         utf8_mode: bool,
     ) -> Result<Program, String> {
-        Parser::parse_source_core(source, extra_subs, extra_protos, utf8_mode, true, None)
-            .map_err(|(e, _)| e)
+        Parser::parse_source_core(
+            source,
+            extra_subs,
+            extra_protos,
+            initial_pkg,
+            utf8_mode,
+            true,
+            None,
+        )
+        .map_err(|(e, _)| e)
     }
 
     #[inline(never)]
@@ -162,6 +172,7 @@ impl<'a> Parser<'a> {
         source: &str,
         extra_subs: &[String],
         extra_protos: &[(String, String)],
+        initial_pkg: &str,
         utf8_mode: bool,
         in_eval: bool,
         begin_require_resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
@@ -182,26 +193,22 @@ impl<'a> Parser<'a> {
         let mut sub_protos = HashMap::new();
         for (name, proto) in extra_protos {
             sub_protos.insert(name.clone(), proto.clone());
-            if !name.contains("::") {
-                sub_protos.insert(format!("main::{}", name), proto.clone());
-            } else if let Some(short) = name.strip_prefix("main::") {
-                sub_protos.insert(short.to_owned(), proto.clone());
-            } else if let Some(short) = name.strip_prefix("::") {
-                sub_protos.insert(short.to_owned(), proto.clone());
-                sub_protos.insert(format!("main::{}", short), proto.clone());
-            }
         }
         let track_fc_spans = src_ref.contains("fc");
         let mut lexer = Lexer::new_with_utf8(src_ref, utf8_mode);
         if !sub_protos.is_empty() {
             let mut seed_decl: HashSet<String> = HashSet::new();
-            for s in extra_subs {
-                seed_decl.insert(s.clone());
-            }
+            let pkg_prefix = format!("{}::", initial_pkg);
             for k in sub_protos.keys() {
-                seed_decl.insert(k.clone());
+                if initial_pkg == "main" {
+                    if !k.contains("::") || k.starts_with("main::") {
+                        seed_decl.insert(k.clone());
+                    }
+                } else if k.starts_with(&pkg_prefix) {
+                    seed_decl.insert(k.clone());
+                }
             }
-            lexer.seed_known_subs(&seed_decl, &sub_protos, "main");
+            lexer.seed_known_subs(&seed_decl, &sub_protos, initial_pkg);
         }
         if track_fc_spans {
             lexer.enable_spans();
@@ -285,7 +292,7 @@ impl<'a> Parser<'a> {
             declared_subs: Rc::new(declared_subs),
             sub_protos: Rc::new(sub_protos),
             lex_subs: Rc::new(HashMap::new()),
-            current_package: "main".to_owned(),
+            current_package: initial_pkg.to_owned(),
             current_file: "-".to_owned(),
             expr_depth: 0,
             stmt_depth: 0,
@@ -6685,13 +6692,114 @@ impl<'a> Parser<'a> {
                             }
                             _ => unreachable!(),
                         };
-                        let tight_tail = collect_tail(self)?;
+                        let mut tight_tail = collect_tail(self)?;
+                        let mut ovr_trailing_sub_expr: Option<Expr> = None;
+                        if ovr_trailing_dot
+                            && tight_tail.len() == 1
+                            && matches!(tight_tail[0].0, BinOp::Mul | BinOp::Mod)
+                            && matches!(tight_tail[0].3.kind, ExprKind::HashRef(_))
+                            && matches!(self.peek().kind, TokenKind::LBrace | TokenKind::LBracket)
+                        {
+                            let first_op = tight_tail[0].0;
+                            let base_deref = {
+                                let opnd = match &tight_tail[0].3.kind {
+                                    ExprKind::HashRef(items) if !items.is_empty() => {
+                                        let mut acc = items[0].clone();
+                                        for it in &items[1..] {
+                                            acc = Expr {
+                                                kind: ExprKind::Binary {
+                                                    op: BinOp::Comma,
+                                                    lhs: Box::new(acc),
+                                                    rhs: Box::new(it.clone()),
+                                                },
+                                                line,
+                                            };
+                                        }
+                                        acc
+                                    }
+                                    _ => tight_tail[0].3.clone(),
+                                };
+                                Expr {
+                                    kind: ExprKind::Deref {
+                                        sigil: if matches!(first_op, BinOp::Mul) {
+                                            VarSigil::Glob
+                                        } else {
+                                            VarSigil::Hash
+                                        },
+                                        operand: Box::new(opnd),
+                                    },
+                                    line,
+                                }
+                            };
+                            let is_hash = matches!(self.peek().kind, TokenKind::LBrace);
+                            self.bump();
+                            let idx_expr = if is_hash {
+                                let k = self.parse_hash_slice_key_expr()?;
+                                self.expect_token(&TokenKind::RBrace, "'}'")?;
+                                k
+                            } else {
+                                let k = self.parse_expr(0)?;
+                                self.expect_token(&TokenKind::RBracket, "']'")?;
+                                k
+                            };
+                            let mut sub_node = if matches!(first_op, BinOp::Mod) {
+                                Expr {
+                                    kind: ExprKind::Slice {
+                                        target: Box::new(base_deref),
+                                        indices: Box::new(idx_expr),
+                                        is_hash,
+                                        is_kv: true,
+                                    },
+                                    line,
+                                }
+                            } else {
+                                Expr {
+                                    kind: ExprKind::Index {
+                                        target: Box::new(base_deref),
+                                        index: Box::new(idx_expr),
+                                        is_hash,
+                                        is_arrow: false,
+                                    },
+                                    line,
+                                }
+                            };
+                            act_compile_err = Some("act_err_kv_subscript");
+                            if matches!(self.peek().kind, TokenKind::LBrace | TokenKind::LBracket)
+                            {
+                                return Err(format!(
+                                    "syntax error at {} line {}, near \"}}\"\n",
+                                    self.current_file, line
+                                ));
+                            }
+                            if self.at(&TokenKind::Arrow) {
+                                sub_node = self.parse_expr_rest(sub_node, 52)?;
+                            }
+                            ovr_trailing_sub_expr = Some(sub_node);
+                            tight_tail.extend(collect_tail(self)?);
+                        }
                         let mid_tail = collect_mid_tail(self)?;
                         let mut ovr_tail_src: Vec<(BinOp, u8, u8, Expr)> =
                             Vec::with_capacity(tight_tail.len() + 1);
                         let mut ovr_mid_skip = 0usize;
                         if ovr_trailing_dot {
-                            if let Some((first_op, _, _, first_rhs)) = tight_tail.first() {
+                            if let Some(sub_node) = ovr_trailing_sub_expr {
+                                ovr_tail_src.push((BinOp::Concat, 49, 50, sub_node));
+                                ovr_tail_src.extend(tight_tail[1..].iter().cloned());
+                            } else if let Some((first_op, _, _, first_rhs)) = tight_tail.first() {
+                                let fold_hashref_block = |items: &[Expr]| -> Expr {
+                                    let mut acc = items[0].clone();
+                                    for it in &items[1..] {
+                                        acc = Expr {
+                                            kind: ExprKind::Binary {
+                                                op: BinOp::Comma,
+                                                lhs: Box::new(acc),
+                                                rhs: Box::new(it.clone()),
+                                            },
+                                            line,
+                                        };
+                                    }
+                                    acc
+                                };
                                 let rhs_term_opt = match first_op {
                                     BinOp::Add => Some(Expr {
                                         kind: ExprKind::Unary {
@@ -6722,10 +6830,10 @@ impl<'a> Parser<'a> {
                                             },
                                             line,
                                         },
-                                        ExprKind::HashRef(items) if items.len() == 1 => Expr {
+                                        ExprKind::HashRef(items) if !items.is_empty() => Expr {
                                             kind: ExprKind::Deref {
                                                 sigil: VarSigil::Glob,
-                                                operand: Box::new(items[0].clone()),
+                                                operand: Box::new(fold_hashref_block(items)),
                                             },
                                             line,
                                         },
@@ -6745,10 +6853,10 @@ impl<'a> Parser<'a> {
                                             },
                                             line,
                                         },
-                                        ExprKind::HashRef(items) if items.len() == 1 => Expr {
+                                        ExprKind::HashRef(items) if !items.is_empty() => Expr {
                                             kind: ExprKind::Deref {
                                                 sigil: VarSigil::Hash,
-                                                operand: Box::new(items[0].clone()),
+                                                operand: Box::new(fold_hashref_block(items)),
                                             },
                                             line,
                                         },

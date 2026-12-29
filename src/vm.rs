@@ -4482,9 +4482,14 @@ impl Vm {
                     if let Some(&gid) = self.stashes.get(&(spkg, sname)) {
                         if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
                             if let Some(cv) = g.code {
-                                if spkg == pkg || spkg == SymId::MAIN {
+                                if spkg == SymId::MAIN {
                                     if seen_extra.insert(bare_s.to_owned()) {
                                         extra_subs.push(bare_s.to_owned());
+                                    }
+                                } else {
+                                    let fq = format!("{}::{}", self.interner.resolve(spkg), bare_s);
+                                    if seen_extra.insert(fq.clone()) {
+                                        extra_subs.push(fq);
                                     }
                                 }
                                 if let Some(p_str) = qual_p {
@@ -4677,14 +4682,21 @@ impl Vm {
                 _ => None,
             })
             .is_some_and(|v| v.is_truthy(&self.heap));
+        let eval_pkg = self.interner.resolve(pkg).to_owned();
         let mut eval_sub_protos: Vec<(String, String)> = Vec::new();
         for &(spkg, sname, ref proto) in &existing_protos {
-            if spkg == pkg || spkg == SymId::MAIN {
-                let bare = self.interner.resolve(sname);
-                if bare == "fc" && caller_feature_fc {
-                    continue;
-                }
+            let bare = self.interner.resolve(sname);
+            if bare == "fc" && caller_feature_fc {
+                continue;
+            }
+            if spkg == SymId::MAIN {
                 eval_sub_protos.push((bare.to_owned(), proto.clone()));
+                eval_sub_protos.push((format!("main::{}", bare), proto.clone()));
+            } else {
+                eval_sub_protos.push((
+                    format!("{}::{}", self.interner.resolve(spkg), bare),
+                    proto.clone(),
+                ));
             }
         }
         let compiled = {
@@ -4692,6 +4704,7 @@ impl Vm {
                 code,
                 &extra_subs,
                 &eval_sub_protos,
+                &eval_pkg,
                 utf8_mode,
             ) {
                 Ok(p) => p,

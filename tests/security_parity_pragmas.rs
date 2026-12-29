@@ -5956,11 +5956,16 @@ fn final_closure_v18_r5_g16_to_g19_fc_stmt_const_star_lval() {
             "hi:77",
         ),
         (
+            "g16_eval_pkg_isolation_and_proto_shadowing",
+            r#"sub bar () { 10 } sub fc ($) { 99 } sub baz () { 12 } package Foo; sub bar ($) { $_[0] + 1 } sub fc () { 12 } my $a = eval q{ bar 5 }; my $b = eval q{ fc / 2 }; my $c = eval q{ baz / 2 }; print "$a|$b|$c";"#.to_owned(),
+            "6|6|0",
+        ),
+        (
             "g18_star_1dot_derefs_and_sigils",
             format!(
-                r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $x = 5; my $r = \$x; my $ar = [1, 2]; my $hr = {{ a => 1, b => 2 }}; my $gr = \*main::z; my @a = (1, 2, 3); print join("|", +(fc //i *1. ${{\$x}}), +(fc //i *1. $$r), +(fc //i *1. @{{[1, 2]}}), +(fc //i *1. @$ar), +(fc //i *1. %{{$hr}}), +(fc //i *1. *{{$gr}}), +(fc //i *1. $#a), +(fc //i *1. v65.66));"#
+                r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $x = 5; my $r = \$x; my $ar = [1, 2]; my $hr = {{ a => 99, b => 2 }}; my $gr = \*main::z; my @a = (1, 2, 3); print join("|", +(fc //i *1. ${{\$x}}), +(fc //i *1. $$r), +(fc //i *1. @{{[1, 2]}}), +(fc //i *1. @$ar), +(fc //i *1. %{{$hr}}), +(fc //i *1. *{{$gr}}), +(fc //i *1. *{{$gr, $gr}}), +(fc //i *1. %{{$hr, $hr}}), +(fc //i *1. %{{$hr}}{{a}}), +(fc //i *1. *{{$gr}}{{NAME}}), +(fc //i *1. $#a), +(fc //i *1. v65.66));"#
             ),
-            "I:*main::15|I:*main::15|I:*main::12|I:*main::12|I:*main::12|I:*main::1*main::z|I:*main::12|I:*main::1AB",
+            "I:*main::15|I:*main::15|I:*main::12|I:*main::12|I:*main::12|I:*main::1*main::z|I:*main::1*main::z|I:*main::12|I:*main::199|I:*main::1z|I:*main::12|I:*main::1AB",
         ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
