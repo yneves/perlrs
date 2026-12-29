@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T02:27:44.521Z",
-  "seq": 1068,
-  "clearances": [
-    {
-      "id": "clr-e31eb742e48b",
-      "flightId": "fix-v13-r2-edge-cases",
-      "flightName": "fix-v13-r2-edge-cases",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/gc.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T02:27:44.521Z",
-      "initialAcquiredAtMs": 1798511264521,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T02:32:44.521Z",
-      "expiresAtMs": 1798511564521,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T02:28:36.995Z",
+  "seq": 1069,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
