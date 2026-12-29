@@ -3204,6 +3204,16 @@ impl Lexer {
         };
 
         let after_arrow = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Arrow));
+        let after_sigil = matches!(
+            self.tokens.last().map(|t| &t.kind),
+            Some(
+                TokenKind::Dollar
+                    | TokenKind::At
+                    | TokenKind::Percent
+                    | TokenKind::Star
+                    | TokenKind::Amp
+            )
+        );
         let after_decl_kw = matches!(self.prev_word.as_deref(), Some("sub" | "package"));
         if self.prev_word.as_deref() == Some("sub")
             && self.tokens.len() >= 2
@@ -3220,6 +3230,7 @@ impl Lexer {
         }
         if is_quote_op
             && !after_arrow
+            && !after_sigil
             && !after_decl_kw
             && !self.in_attr_list
             && !word.contains("::")

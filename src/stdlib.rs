@@ -9928,7 +9928,8 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
                 || (bare.starts_with("encoding(")
                     && bare.ends_with(')')
                     && bare.len() > 10
-                    && !bare[9..bare.len() - 1].contains(')'));
+                    && !bare[9..bare.len() - 1].contains(')')
+                    && !bare.contains('\n'));
             if is_implicit_io {
                 let layer = format!(":{}", bare);
                 vm.set_live_hint_str_checked("open<", Some(&layer))?;

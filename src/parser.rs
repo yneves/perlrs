@@ -6999,20 +6999,38 @@ impl<'a> Parser<'a> {
             self.bump();
         }
         // Typed lexical: `my Foo $obj`, `my Foo:: $obj`, `my __PACKAGE__ $obj`, `my Foo ($a, $b)`
+        // Also whitespace after sigil: `my Foo $ obj`, `my Foo @ arr`, `my Foo % hash`.
+        // For `state` with a declared package followed by a single variable (`state Obj $foo`,
+        // `state Obj $ foo`, `state Obj @bar`, `state Obj %baz`), defer to `\x00indirect_state_pkg_typed_var`
+        // so active `use feature 'state'` declares a typed state var while overridden `feature::import`
+        // dispatches `Obj->state($foo/@bar/%baz)`.
         let mut typed_decl_cls: Option<String> = None;
         if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State) {
             if let TokenKind::Ident(class_name) = self.peek().kind.clone() {
-                let next_is_var = matches!(
-                    self.peek_at(1).kind,
-                    TokenKind::VarScalar(_)
-                        | TokenKind::VarArray(_)
-                        | TokenKind::VarHash(_)
-                        | TokenKind::LParen
-                        | TokenKind::Backslash
-                );
+                let norm_cls = class_name.trim_end_matches("::").to_owned();
+                let is_state_decl_pkg_var = kind == DeclKind::State
+                    && self.declared_packages.contains(&norm_cls)
+                    && (matches!(
+                        self.peek_at(1).kind,
+                        TokenKind::VarScalar(_) | TokenKind::VarArray(_) | TokenKind::VarHash(_)
+                    ) || (matches!(
+                        self.peek_at(1).kind,
+                        TokenKind::Dollar | TokenKind::At | TokenKind::Percent
+                    ) && matches!(self.peek_at(2).kind, TokenKind::Ident(_))));
+                let next_is_var = !is_state_decl_pkg_var
+                    && (matches!(
+                        self.peek_at(1).kind,
+                        TokenKind::VarScalar(_)
+                            | TokenKind::VarArray(_)
+                            | TokenKind::VarHash(_)
+                            | TokenKind::LParen
+                            | TokenKind::Backslash
+                    ) || (matches!(
+                        self.peek_at(1).kind,
+                        TokenKind::Dollar | TokenKind::At | TokenKind::Percent
+                    ) && matches!(self.peek_at(2).kind, TokenKind::Ident(_))));
                 if next_is_var {
                     self.bump();
-                    let norm_cls = class_name.trim_end_matches("::").to_owned();
                     typed_decl_cls = Some(norm_cls.clone());
                     if !self.declared_packages.contains(&norm_cls) {
                         self.typed_my_classes.push((
@@ -7028,7 +7046,6 @@ impl<'a> Parser<'a> {
                         TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
                     )
                 {
-                    let norm_cls = class_name.trim_end_matches("::").to_owned();
                     if !self.declared_packages.contains(&norm_cls) {
                         return Err(format!(
                             "No such class {} at {} line {}, near \"{} {}\"\n",
@@ -7146,6 +7163,57 @@ impl<'a> Parser<'a> {
                         self.current_file, line, cls_name
                     ));
                 }
+                let direct_typed_var = match self.peek().kind.clone() {
+                    TokenKind::VarScalar(s) => Some((VarSigil::Scalar, s, false)),
+                    TokenKind::VarArray(s) => Some((VarSigil::Array, s, false)),
+                    TokenKind::VarHash(s) => Some((VarSigil::Hash, s, false)),
+                    TokenKind::Dollar if matches!(self.peek_at(1).kind, TokenKind::Ident(_)) => {
+                        if let TokenKind::Ident(s) = self.peek_at(1).kind.clone() {
+                            Some((VarSigil::Scalar, s, true))
+                        } else {
+                            None
+                        }
+                    }
+                    TokenKind::At if matches!(self.peek_at(1).kind, TokenKind::Ident(_)) => {
+                        if let TokenKind::Ident(s) = self.peek_at(1).kind.clone() {
+                            Some((VarSigil::Array, s, true))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((sigil, vname, two_toks)) = direct_typed_var {
+                    self.bump();
+                    if two_toks {
+                        self.bump();
+                    }
+                    let term = Expr {
+                        kind: ExprKind::Var { sigil, name: vname },
+                        line,
+                    };
+                    let first_arg = self.parse_expr_rest(term, 11)?;
+                    let mut extra_args = vec![first_arg];
+                    if self.eat(&TokenKind::Comma) && self.starts_list_arg() {
+                        extra_args.extend(flatten_comma(self.parse_expr(11)?));
+                    }
+                    return Ok(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(
+                                    "\x00indirect_state_pkg_typed_var".to_owned(),
+                                ),
+                                line,
+                            }),
+                            args: extra_args,
+                            filehandle: Some(Box::new(Expr {
+                                kind: ExprKind::Str(cls_name),
+                                line,
+                            })),
+                        },
+                        line,
+                    });
+                }
                 if matches!(self.peek().kind, TokenKind::Star | TokenKind::Percent) {
                     let is_star = matches!(self.bump().kind, TokenKind::Star);
                     let sigil = if is_star { VarSigil::Glob } else { VarSigil::Hash };
@@ -7193,7 +7261,7 @@ impl<'a> Parser<'a> {
                         extra_args.extend(flatten_comma(self.parse_expr(11)?));
                     }
                     let marker = if is_typed_hash_ident {
-                        "\x00indirect_state_pkg_typed_hash"
+                        "\x00indirect_state_pkg_typed_var"
                     } else {
                         "\x00indirect_state_pkg_args"
                     };
@@ -8445,6 +8513,36 @@ impl<'a> Parser<'a> {
                             ExprKind::Bareword(bname)
                                 if self.declared_packages.contains(bname.trim_end_matches("::"))
                         );
+                        if is_decl_pkg {
+                            if let TokenKind::VarGlob(gname) = self.peek().kind.clone() {
+                                self.bump();
+                                let mul_expr = Expr {
+                                    kind: ExprKind::Binary {
+                                        op: BinOp::Mul,
+                                        lhs: Box::new(arg),
+                                        rhs: Box::new(Expr {
+                                            kind: ExprKind::Bareword(gname),
+                                            line,
+                                        }),
+                                    },
+                                    line,
+                                };
+                                let mul_full = self.parse_expr_rest(mul_expr, 45)?;
+                                return Ok(Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Bareword(
+                                                "\x00unparen_fc_pkg_expr".to_owned(),
+                                            ),
+                                            line,
+                                        }),
+                                        args: vec![mul_full],
+                                        filehandle: None,
+                                    },
+                                    line,
+                                });
+                            }
+                        }
                         if self.starts_list_arg() {
                             let extra_args = flatten_comma(self.parse_expr(11)?);
                             let marker = if is_decl_pkg {

@@ -1877,3 +1877,177 @@ print "G15_V15_R1_OK\n";
     assert_eq!(r.exit_code, 0, "g15 stderr={}", r.stderr);
     assert_eq!(r.stdout.trim(), "G15_V15_R1_OK");
 }
+
+#[test]
+fn final_closure_v15_r2_g1_to_g6_fc_return_list_assign_glob_state_typed_decl_scalar_encode_canon() {
+    // G1 & G2 (P1): explicit `return`, range `..`/`...`, 10-branch `TernaryChain` (>8 branches),
+    // and list-context `wantarray` propagation for declared-package indirect `fc` XTERM expressions.
+    let g1_g2 = r#"
+package Obj;
+sub fc {
+    my $w = wantarray ? "L" : defined(wantarray) ? "S" : "V";
+    my @args = @_[1..$#_];
+    return wantarray ? ("W:$w", @args) : "W:$w:" . join(",", @args);
+}
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+sub f_tern { return fc Obj + 1 ? "Y" : "N" }
+sub f_chain { return fc Obj - 1 + 1 ? "A" : 0 ? "B" : 0 ? "C" : 0 ? "D" : 0 ? "E" : 0 ? "F" : 0 ? "G" : 0 ? "H" : 0 ? "I" : 1 ? "J" : "K" }
+sub f_range { return fc Obj + 1 .. 3 }
+sub f_eq { return fc Obj + 1 == 1 }
+sub g { join(",", @_) }
+my $rs1 = f_tern();
+my @rl1 = f_tern();
+my $rs2 = f_chain();
+my @rl2 = f_chain();
+my @rl3 = f_range();
+my @rl4 = f_eq();
+my @a1 = fc Obj + 1 .. 3;
+my @a2 = fc Obj + 1 ... 3;
+my @a3 = fc Obj + 1 ? "Y" : "N";
+my @a4 = fc Obj + 1 == 1;
+my @a5 = fc Obj + 1 && 9;
+my @a6 = fc Obj - 1 + 1 ? "A" : 0 ? "B" : 0 ? "C" : 0 ? "D" : 0 ? "E" : 0 ? "F" : 0 ? "G" : 0 ? "H" : 0 ? "I" : 1 ? "J" : "K";
+my @p; push @p, fc Obj + 1 ? "Y" : "N";
+my $c1 = g(fc Obj + 1 ? "Y" : "N");
+print join("|",
+    $rs1, join(",", @rl1), $rs2, join(",", @rl2), join(",", @rl3), join(",", @rl4),
+    join(",", @a1), join(",", @a2), join(",", @a3), join(",", @a4), join(",", @a5), join(",", @a6),
+    join(",", @p), $c1,
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g1_g2), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g1_g2 stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "W:S:Y|W:L,Y|W:S:J|W:L,J|W:L,1,2,3|W:L,1|W:L,1,2,3|W:L,1,2,3|W:L,Y|W:L,1|W:L,9|W:L,J|W:L,Y|W:L,Y"
+    );
+
+    // G3 (P1): `fc Obj + $a = 5`, `fc Obj + $a += 5`, active rejection without sentinel leak,
+    // and `fc Obj *foo ? "Y" : "N"` in both active and overridden modes.
+    let g3_ov = r#"
+package Obj;
+sub fc { "OF:" . join(",", @_[1..$#_]) }
+package main;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my $a = 1;
+my $x1 = fc Obj + $a = 5;
+my $x2 = fc Obj + $a += 3;
+my $x3 = fc Obj *foo ? "Y" : "N";
+print "$x1|$x2|$a|$x3\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g3_ov), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g3_ov stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "OF:5|OF:8|8|OF:Y");
+
+    let g3_act_assign = r#"
+package Obj;
+use feature "fc";
+my $a = 1;
+my $x = fc Obj + $a = 5;
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g3_act_assign), b"", Some(4096));
+    assert_eq!(r.exit_code, 255, "g3_act_assign must fail");
+    assert!(!r.stderr.contains('\0'), "stderr must never leak sentinel: {}", r.stderr);
+
+    let g3_act_glob = r#"
+package Obj;
+use feature "fc";
+my $x = fc Obj *foo ? "Y" : "N";
+print "[$x]\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g3_act_glob), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g3_act_glob stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "[N]");
+
+    // G4 (P1): `state Obj % foo ? "Y" : "N"`, `=~ /0/`, `state Obj $ foo`, `state Obj @ bar`,
+    // `my Obj $ baz`, plus overridden `state Obj $foo/@bar/%baz`.
+    let g4_strict_act = r#"
+use strict;
+use feature "state";
+package Obj;
+sub state { "OT:" . join(",", @_[1..$#_]) }
+package main;
+my $s1 = state Obj % foo ? "Y" : "N";
+my $s2 = state Obj % bar =~ /0/;
+state Obj $ s = 1;
+state Obj @ a = (2, 3);
+my Obj $ m = 4;
+my Obj % mh = (k => 5);
+print "$s1|$s2|$s|@a|$m|$mh{k}\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g4_strict_act), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g4_strict_act stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "N|1|1|2 3|4|5");
+
+    let g4_ov = r#"
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use strict;
+use feature "state";
+package Obj;
+sub state { "OT:" . join(",", @_[1..$#_]) }
+package main;
+my $foo = 9;
+my @bar = (2, 3);
+my %baz = (k => 1);
+print join("|", (state Obj $foo), (state Obj $ foo), (state Obj @bar), (state Obj @ bar), (state Obj %baz), (state Obj % baz)), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g4_ov), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g4_ov stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "OT:9|OT:9|OT:2,3|OT:2,3|OT:k,1|OT:k,1");
+
+    // G5 (P1): parenthesized `my`/`our`/`state` container Decl in scalar context returns count, never raw ref.
+    let g5 = r#"
+use feature "state";
+package Obj;
+package main;
+our %oh = (a => 1, b => 2);
+our @oa = (1, 2, 3);
+my $x1 = my (%h);
+my $x2 = my (@a);
+my $x3 = our (%oh);
+my $x4 = our (@oa);
+my $x5 = state (%sh);
+my $x6 = state (@sa);
+my $x7 = my ($p, %qh);
+my $x8 = state Obj (%th);
+my $x9 = my ();
+print join("|", $x1, $x2, $x3, $x4, $x5, $x6, $x7, $x8, defined($x9) ? $x9 : "U"), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g5), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g5 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "0|0|2|3|0|0|0|0|U");
+
+    // G6 (P2): canonical PerlIO::get_layers encoding names & `use open` newline rejection.
+    let g6_canon = r#"
+my @out;
+for my $s ("u t f 8", "UTF8", "utf-8", "lat in1", "cp 1252", "ucs2", "big5", "us-ascii") {
+    my $b = "";
+    open(my $fh, ">:encoding($s)", \$b) or die "open failed: $s";
+    my @l = PerlIO::get_layers($fh, details => 1);
+    push @out, $l[-2];
+}
+print join("|", @out), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g6_canon), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g6_canon stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "utf8|utf8|utf-8-strict|iso-8859-1|cp1252|UCS-2BE|big5-eten|ascii"
+    );
+
+    for bad_open in [
+        "use open \":encoding(\\nutf8\\n)\";",
+        "use open ':std', \":encoding(\\nutf8\\n)\";",
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(bad_open), b"", Some(4096));
+        assert_eq!(r.exit_code, 255, "bad_open must fail: {bad_open}");
+        assert!(
+            r.stderr.contains("Unknown PerlIO layer class"),
+            "bad_open stderr={}",
+            r.stderr
+        );
+    }
+}
