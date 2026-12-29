@@ -2322,7 +2322,12 @@ fn call_builtin_rest(
                 .get(1)
                 .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
                 .unwrap_or_default();
-            ensure_perlio_layer_loaded(vm, &layer)?;
+            if let Some((eno, msg)) = ensure_perlio_layer_loaded(vm, &layer)? {
+                set_os_errno(vm, eno);
+                let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+                let _ = vm.emit_runtime_warning(wmsg);
+                return Ok(Value::UNDEF);
+            }
             let res = if let Some(HeapObj::Io(io)) = vm.heap.get_mut(io_id) {
                 Some(io.binmode_layer(&layer))
             } else {
@@ -9541,17 +9546,77 @@ pub fn perl_vec_set(s: &mut String, off: usize, bits: usize, val: u64) {
 
 #[cold]
 #[inline(never)]
-fn ensure_perlio_layer_loaded(vm: &mut Vm, layer_spec: &str) -> VmResult<()> {
-    if layer_spec.contains("encoding(") {
-        crate::stdlib::require_module(vm, "PerlIO")?;
-        crate::stdlib::require_module(vm, "PerlIO::encoding")?;
-        crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+fn ensure_perlio_layer_loaded(vm: &mut Vm, layer_spec: &str) -> VmResult<Option<(i32, String)>> {
+    for raw in layer_spec.split(':') {
+        let p = raw.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if p.eq_ignore_ascii_case("mmap") {
+            crate::stdlib::require_module(vm, "PerlIO")?;
+            if let Err(e) = crate::stdlib::require_module(vm, "PerlIO::mmap") {
+                if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                    return Ok(Some((22, format!("Unknown PerlIO layer \"{}\"", p))));
+                }
+                return Err(e);
+            }
+        } else if p.eq_ignore_ascii_case("scalar") {
+            crate::stdlib::require_module(vm, "PerlIO")?;
+            if let Err(e) = crate::stdlib::require_module(vm, "PerlIO::scalar") {
+                if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                    return Ok(Some((22, format!("Unknown PerlIO layer \"{}\"", p))));
+                }
+                return Err(e);
+            }
+        } else if p.starts_with("encoding(") && p.ends_with(')') {
+            crate::stdlib::require_module(vm, "PerlIO")?;
+            if let Err(e) = crate::stdlib::require_module(vm, "PerlIO::encoding") {
+                if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                    return Ok(Some((22, "Unknown PerlIO layer \"encoding\"".to_owned())));
+                }
+                return Err(e);
+            }
+            if let Err(e) = crate::stdlib::require_module(vm, "Encode") {
+                if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                    return Ok(Some((22, "Unknown PerlIO layer \"encoding\"".to_owned())));
+                }
+                return Err(e);
+            }
+            crate::stdlib::ensure_perlio_layer_nowarnings(vm);
+        } else if p.starts_with("via(") && p.ends_with(')') {
+            crate::stdlib::require_module(vm, "PerlIO")?;
+            if let Err(e) = crate::stdlib::require_module(vm, "PerlIO::via") {
+                if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                    return Ok(Some((22, "Unknown PerlIO layer \"via\"".to_owned())));
+                }
+                return Err(e);
+            }
+            let via_pkg = p[4..p.len() - 1].trim();
+            if via_pkg.is_empty() {
+                return Ok(Some((22, "Cannot find package ''".to_owned())));
+            }
+            let full_pkg = format!("PerlIO::via::{}", via_pkg);
+            let pushed_sym = vm.interner.intern("PUSHED");
+            let full_sym = vm.interner.intern(&full_pkg);
+            let bare_sym = vm.interner.intern(via_pkg);
+            let has_in_mem = vm.find_sub_in_pkg(full_sym, pushed_sym).is_some()
+                || vm.find_sub_in_pkg(bare_sym, pushed_sym).is_some();
+            if !has_in_mem {
+                if let Err(e1) = crate::stdlib::require_module(vm, &full_pkg) {
+                    if !e1.starts_with("Can't locate ") && !e1.starts_with("Attempt to reload ") {
+                        return Err(e1);
+                    }
+                    if let Err(e2) = crate::stdlib::require_module(vm, via_pkg) {
+                        if !e2.starts_with("Can't locate ") && !e2.starts_with("Attempt to reload ") {
+                            return Err(e2);
+                        }
+                        return Ok(Some((22, format!("Cannot find package '{}'", via_pkg))));
+                    }
+                }
+            }
+        }
     }
-    if layer_spec.contains("via(") {
-        crate::stdlib::require_module(vm, "PerlIO")?;
-        crate::stdlib::require_module(vm, "PerlIO::via")?;
-    }
-    Ok(())
+    Ok(None)
 }
 
 #[inline(never)]
@@ -9908,7 +9973,12 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
             return Ok(Value::UNDEF);
         };
         if let Some(rest_layer) = mode.split_once(':').map(|(_, r)| r) {
-            ensure_perlio_layer_loaded(vm, rest_layer)?;
+            if let Some((eno, msg)) = ensure_perlio_layer_loaded(vm, rest_layer)? {
+                set_os_errno(vm, eno);
+                let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+                let _ = vm.emit_runtime_warning(wmsg);
+                return Ok(Value::UNDEF);
+            }
             if let Err((eno, msg)) = new_io.binmode_layer(rest_layer) {
                 set_os_errno(vm, eno);
                 let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
@@ -9925,8 +9995,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 None
             };
             if let Some(dl) = default_layer {
-                ensure_perlio_layer_loaded(vm, &dl)?;
-                let _ = new_io.binmode_layer(&dl);
+                if ensure_perlio_layer_loaded(vm, &dl)?.is_none() {
+                    let _ = new_io.binmode_layer(&dl);
+                }
             }
         }
         if let Some(existing_id) = resolve_io_id_ext(vm, args[0]) {
@@ -10373,7 +10444,12 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         vm.heap.release(target_val);
     }
     if let Some((_, rest_layer)) = mode.split_once(':') {
-        ensure_perlio_layer_loaded(vm, rest_layer)?;
+        if let Some((eno, msg)) = ensure_perlio_layer_loaded(vm, rest_layer)? {
+            set_os_errno(vm, eno);
+            let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
+            let _ = vm.emit_runtime_warning(wmsg);
+            return Ok(Value::UNDEF);
+        }
         if let Err((eno, msg)) = io_obj.binmode_layer(rest_layer) {
             set_os_errno(vm, eno);
             let wmsg = format!("{} at {} line {}.\n", msg, vm.current_file(), vm.current_line());
@@ -10382,8 +10458,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
     } else if base_mode == "<" {
         if let Some(dl) = vm.current_frame_hint_str("open<").or_else(|| vm.open_in_layer.clone()) {
-            ensure_perlio_layer_loaded(vm, &dl)?;
-            let _ = io_obj.binmode_layer(&dl);
+            if ensure_perlio_layer_loaded(vm, &dl)?.is_none() {
+                let _ = io_obj.binmode_layer(&dl);
+            }
         } else if (vm.unicode_flags & 8) != 0 {
             if vm.current_file() == vm.main_file_name {
                 io_obj.utf8_layer = true;
@@ -10393,8 +10470,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         }
     } else if base_mode == ">" || base_mode == ">>" {
         if let Some(dl) = vm.current_frame_hint_str("open>").or_else(|| vm.open_out_layer.clone()) {
-            ensure_perlio_layer_loaded(vm, &dl)?;
-            let _ = io_obj.binmode_layer(&dl);
+            if ensure_perlio_layer_loaded(vm, &dl)?.is_none() {
+                let _ = io_obj.binmode_layer(&dl);
+            }
         } else if (vm.unicode_flags & 16) != 0 {
             if vm.current_file() == vm.main_file_name {
                 io_obj.utf8_layer = true;

@@ -1034,41 +1034,173 @@ fn export_symbols_inner(
             }
             continue;
         }
+        let mut prefetched_tag_val: Option<Value> = None;
         let tag_opt = if let Some(t) = short.strip_prefix(':') {
             Some(t)
         } else if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
-            match vm.heap.get(tags_id) {
-                Some(HeapObj::Hash(m)) if m.get(short).is_some() => Some(short),
-                _ => None,
+            if let Some(tie_obj) = vm.tied_hashes.get_live(tags_id, &vm.heap) {
+                vm.heap.retain(tie_obj);
+                let kv = vm.heap.alloc_str(short.to_owned());
+                let exists_res = vm.call_tied_container_method(
+                    tie_obj,
+                    SymId::EXISTS_METHOD,
+                    &[kv],
+                    Context::Scalar,
+                );
+                let found = match exists_res {
+                    Some(Ok(v)) => {
+                        let t = v.is_truthy(&vm.heap);
+                        vm.heap.release(v);
+                        t
+                    }
+                    Some(Err(e)) => {
+                        vm.heap.release(kv);
+                        vm.heap.release(tie_obj);
+                        return Err(e);
+                    }
+                    None => match vm.tied_hashes.get_live(tags_id, &vm.heap) {
+                        Some(to2) => {
+                            vm.heap.retain(to2);
+                            let fr = vm.call_tied_container_method(
+                                to2,
+                                SymId::FETCH,
+                                &[kv],
+                                Context::Scalar,
+                            );
+                            vm.heap.release(to2);
+                            match fr {
+                                Some(Ok(v)) => {
+                                    let d = v.is_defined(&vm.heap);
+                                    if d {
+                                        prefetched_tag_val = Some(v);
+                                    } else {
+                                        vm.heap.release(v);
+                                    }
+                                    d
+                                }
+                                Some(Err(e)) => {
+                                    vm.heap.release(kv);
+                                    vm.heap.release(tie_obj);
+                                    return Err(e);
+                                }
+                                None => false,
+                            }
+                        }
+                        None => false,
+                    },
+                };
+                vm.heap.release(kv);
+                vm.heap.release(tie_obj);
+                if found { Some(short) } else { None }
+            } else {
+                match vm.heap.get(tags_id) {
+                    Some(HeapObj::Hash(m)) if m.get(short).is_some() => Some(short),
+                    _ => None,
+                }
             }
         } else {
             None
         };
         if let Some(tag) = tag_opt {
             if !seen.insert(format!(":{}", tag)) {
+                if let Some(pv) = prefetched_tag_val.take() {
+                    vm.heap.release(pv);
+                }
                 continue;
             }
-            // Export tag from `%EXPORT_TAGS` (supports both `:tag` and bare POSIX `*_h` tags)
+            // Export tag from `%EXPORT_TAGS` (supports both `:tag` and bare POSIX `*_h` tags, plus tied `%EXPORT_TAGS`)
             if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
-                let tag_vals: Vec<String> = match vm.heap.get(tags_id) {
-                    Some(HeapObj::Hash(m)) => {
-                        if let Some(v) = m.get(tag) {
-                            if let Some(aid) = v.as_ref_target(&vm.heap) {
-                                if let Some(HeapObj::Array(a)) = vm.heap.get(aid) {
-                                    a.iter()
-                                        .map(|x| x.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                                        .collect()
-                                } else {
-                                    Vec::new()
+                let tag_ref_val: Option<(Value, bool)> = if let Some(pv) = prefetched_tag_val.take() {
+                    Some((pv, true))
+                } else if let Some(tie_obj) = vm.tied_hashes.get_live(tags_id, &vm.heap) {
+                    vm.heap.retain(tie_obj);
+                    let kv = vm.heap.alloc_str(tag.to_owned());
+                    let fetch_res = vm.call_tied_container_method(
+                        tie_obj,
+                        SymId::FETCH,
+                        &[kv],
+                        Context::Scalar,
+                    );
+                    vm.heap.release(kv);
+                    vm.heap.release(tie_obj);
+                    match fetch_res {
+                        Some(Ok(v)) => Some((v, true)),
+                        Some(Err(e)) => return Err(e),
+                        None => None,
+                    }
+                } else {
+                    match vm.heap.get(tags_id) {
+                        Some(HeapObj::Hash(m)) => m.get(tag).map(|&v| (v, false)),
+                        _ => None,
+                    }
+                };
+                let tag_vals: Vec<String> = if let Some((v, owned)) = tag_ref_val {
+                    let res_vals = if let Some(aid) = v.as_ref_target(&vm.heap) {
+                        if let Some(atie) = vm.tied_arrays.get_live(aid, &vm.heap) {
+                            vm.heap.retain(atie);
+                            let sz = match call_tied_inc_method(vm, atie, "FETCHSIZE", &[]) {
+                                Ok(Some(sv)) => {
+                                    let raw_sz = sv.to_i64(&vm.heap);
+                                    vm.heap.release(sv);
+                                    if raw_sz < 0 || raw_sz > i32::MAX as i64 {
+                                        vm.heap.release(atie);
+                                        if owned {
+                                            vm.heap.release(v);
+                                        }
+                                        let msg = if raw_sz < 0 {
+                                            "FETCHSIZE returned a negative value"
+                                        } else {
+                                            "FETCHSIZE returned an out-of-range value"
+                                        };
+                                        return Err(vm.err_at(msg));
+                                    }
+                                    raw_sz as usize
                                 }
-                            } else {
-                                Vec::new()
+                                Ok(None) => 0,
+                                Err(e) => {
+                                    vm.heap.release(atie);
+                                    if owned {
+                                        vm.heap.release(v);
+                                    }
+                                    return Err(e);
+                                }
+                            };
+                            let mut out = Vec::new();
+                            for idx in 0..sz {
+                                let iv = Value::from_i48_unchecked(idx as i64);
+                                match call_tied_inc_method(vm, atie, "FETCH", &[iv]) {
+                                    Ok(Some(ev)) => {
+                                        out.push(ev.to_perl_string(&vm.heap, &vm.interner).into_owned());
+                                        vm.heap.release(ev);
+                                    }
+                                    Ok(None) => out.push(String::new()),
+                                    Err(e) => {
+                                        vm.heap.release(atie);
+                                        if owned {
+                                            vm.heap.release(v);
+                                        }
+                                        return Err(e);
+                                    }
+                                }
                             }
+                            vm.heap.release(atie);
+                            out
+                        } else if let Some(HeapObj::Array(a)) = vm.heap.get(aid) {
+                            a.iter()
+                                .map(|x| x.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                                .collect()
                         } else {
                             Vec::new()
                         }
+                    } else {
+                        Vec::new()
+                    };
+                    if owned {
+                        vm.heap.release(v);
                     }
-                    _ => Vec::new(),
+                    res_vals
+                } else {
+                    Vec::new()
                 };
                 for tv in tag_vals {
                     let sym = vm.interner.intern(&tv);
@@ -1086,6 +1218,8 @@ fn export_symbols_inner(
                         }
                     }
                 }
+            } else if let Some(pv) = prefetched_tag_val.take() {
+                vm.heap.release(pv);
             }
             continue;
         }
@@ -1190,7 +1324,10 @@ fn run_embedded_module_source(vm: &mut Vm, src: &str, file: &str, pkg: SymId) ->
     if vm.module_reg_err.is_some() {
         return false;
     }
-    match vm.run_source_in_file(src, file, pkg) {
+    let saved_hints = vm.save_and_clear_live_hints();
+    let res = vm.run_source_in_file(src, file, pkg);
+    vm.restore_and_release_live_hints(saved_hints);
+    match res {
         Ok(v) => {
             vm.heap.release(v);
             true
@@ -1433,7 +1570,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
         "strict" | "warnings" | "utf8" | "vars" | "feature" | "integer" | "bytes"
             | "overload" | "subs" | "lib" | "base" | "parent" | "constant" | "if"
             | "mro" | "Getopt::Std" | "Getopt::Long" | "PerlIO::scalar"
-            | "PerlIO::encoding" | "PerlIO::via" | "File::Glob"
+            | "PerlIO::encoding" | "PerlIO::via" | "PerlIO::mmap" | "File::Glob"
             | "locale" | "charnames" | "less" | "filetest" | "sort" | "sigtrap" | "fields"
             | "attributes" | "Attribute::Handlers" | "encoding"
             | "Tie::Array" | "Tie::StdArray"
@@ -2493,7 +2630,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             let fb_sym = vm.interner.intern("fallback");
             let _ = vm.set_global_scalar_checked(pkg, fb_sym, Value::from_i48_unchecked(0x0001));
         }
-        "PerlIO::via" | "File::Glob" => {
+        "PerlIO::via" | "PerlIO::mmap" | "File::Glob" => {
             let pkg = vm.interner.intern(mod_name);
             register_native_if_absent(vm, pkg, "import", exporter_import, false);
         }
@@ -6497,6 +6634,7 @@ fn config_import(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Valu
     if let Some(oh) = old_hid {
         vm.heap.release_id(oh);
     }
+    vm.vars_imported.insert((to_pkg, b'%', cfg_sym));
     for e in &mut vm.container_ic4 {
         e.1 = SymId::EMPTY;
     }
@@ -7045,6 +7183,9 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
             pragma_update_warning_bits(vm, negated, cats)?;
             apply_warnings_reserved_hint(vm, negated, cats);
             vm.apply_warnings_pragma_hints_strs(negated, &wargs);
+            if negated {
+                vm.warnings_unimport_seq = vm.warnings_unimport_seq.wrapping_add(1);
+            }
             Ok(())
         }
         "utf8" => {
@@ -7096,13 +7237,36 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                         })
                         .unwrap_or_default()
                 } else {
-                    raw_args
-                        .iter()
-                        .map(|&a| {
-                            let name = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                            (format!("feature_{}", name.trim_start_matches(':')), None)
-                        })
-                        .collect()
+                    let mut out: Vec<(String, Option<&'static str>)> = Vec::new();
+                    for &a in raw_args {
+                        let name = a.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                        let trimmed = name.trim_start_matches(':');
+                        out.push((format!("feature_{}", trimmed), None));
+                        if matches!(
+                            trimmed,
+                            "5.10" | "5.12" | "5.14" | "5.16" | "5.18" | "5.20" | "5.22"
+                                | "5.24" | "5.26" | "5.28" | "5.30" | "5.32" | "5.34"
+                                | "5.36" | "5.38" | "5.40" | "all"
+                        ) {
+                            out.push(("feature_say".to_owned(), None));
+                            out.push(("feature_state".to_owned(), None));
+                        }
+                        if matches!(
+                            trimmed,
+                            "5.16" | "5.18" | "5.20" | "5.22" | "5.24" | "5.26" | "5.28"
+                                | "5.30" | "5.32" | "5.34" | "5.36" | "5.38" | "5.40" | "all"
+                        ) {
+                            out.push(("feature_fc".to_owned(), None));
+                        }
+                        if matches!(
+                            trimmed,
+                            "5.27" | "5.28" | "5.30" | "5.32" | "5.34" | "5.36" | "5.38"
+                                | "5.40" | "all"
+                        ) {
+                            out.push(("feature_bitwise".to_owned(), None));
+                        }
+                    }
+                    out
                 }
             } else if raw_args.is_empty() {
                 vec![("feature_say".to_owned(), Some("1"))]
@@ -7119,6 +7283,21 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                             | "5.36" | "5.38" | "5.40" | "all"
                     ) {
                         out.push(("feature_say".to_owned(), Some("1")));
+                        out.push(("feature_state".to_owned(), Some("1")));
+                    }
+                    if matches!(
+                        trimmed,
+                        "5.16" | "5.18" | "5.20" | "5.22" | "5.24" | "5.26" | "5.28"
+                            | "5.30" | "5.32" | "5.34" | "5.36" | "5.38" | "5.40" | "all"
+                    ) {
+                        out.push(("feature_fc".to_owned(), Some("1")));
+                    }
+                    if matches!(
+                        trimmed,
+                        "5.27" | "5.28" | "5.30" | "5.32" | "5.34" | "5.36" | "5.38"
+                            | "5.40" | "all"
+                    ) {
+                        out.push(("feature_bitwise".to_owned(), Some("1")));
                     }
                 }
                 out
@@ -9285,20 +9464,110 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
         }
     }
     if set_std {
+        let check_std_layer = |vm: &mut Vm, layer_spec: &str| -> VmResult<bool> {
+            for raw in layer_spec.split(':') {
+                let p = raw.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if p.eq_ignore_ascii_case("mmap") {
+                    require_module(vm, "PerlIO")?;
+                    if let Err(e) = require_module(vm, "PerlIO::mmap") {
+                        if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                            let w = format!("Unknown PerlIO layer \"{}\" at {} line {}.\n", p, vm.current_file(), vm.current_line());
+                            let _ = vm.emit_runtime_warning(w);
+                            return Ok(false);
+                        }
+                        return Err(e);
+                    }
+                } else if p.eq_ignore_ascii_case("scalar") {
+                    require_module(vm, "PerlIO")?;
+                    if let Err(e) = require_module(vm, "PerlIO::scalar") {
+                        if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                            let w = format!("Unknown PerlIO layer \"{}\" at {} line {}.\n", p, vm.current_file(), vm.current_line());
+                            let _ = vm.emit_runtime_warning(w);
+                            return Ok(false);
+                        }
+                        return Err(e);
+                    }
+                } else if p.starts_with("encoding(") && p.ends_with(')') {
+                    require_module(vm, "PerlIO")?;
+                    if let Err(e) = require_module(vm, "PerlIO::encoding") {
+                        if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                            let w = format!("Unknown PerlIO layer \"encoding\" at {} line {}.\n", vm.current_file(), vm.current_line());
+                            let _ = vm.emit_runtime_warning(w);
+                            return Ok(false);
+                        }
+                        return Err(e);
+                    }
+                    if let Err(e) = require_module(vm, "Encode") {
+                        if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                            let w = format!("Unknown PerlIO layer \"encoding\" at {} line {}.\n", vm.current_file(), vm.current_line());
+                            let _ = vm.emit_runtime_warning(w);
+                            return Ok(false);
+                        }
+                        return Err(e);
+                    }
+                    ensure_perlio_layer_nowarnings(vm);
+                } else if p.starts_with("via(") && p.ends_with(')') {
+                    require_module(vm, "PerlIO")?;
+                    if let Err(e) = require_module(vm, "PerlIO::via") {
+                        if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                            let w = format!("Unknown PerlIO layer \"via\" at {} line {}.\n", vm.current_file(), vm.current_line());
+                            let _ = vm.emit_runtime_warning(w);
+                            return Ok(false);
+                        }
+                        return Err(e);
+                    }
+                    let via_pkg = p[4..p.len() - 1].trim();
+                    if via_pkg.is_empty() {
+                        let w = format!("Cannot find package '' at {} line {}.\n", vm.current_file(), vm.current_line());
+                        let _ = vm.emit_runtime_warning(w);
+                        return Ok(false);
+                    }
+                    let full_pkg = format!("PerlIO::via::{}", via_pkg);
+                    let pushed_sym = vm.interner.intern("PUSHED");
+                    let full_sym = vm.interner.intern(&full_pkg);
+                    let bare_sym = vm.interner.intern(via_pkg);
+                    if vm.find_sub_in_pkg(full_sym, pushed_sym).is_none()
+                        && vm.find_sub_in_pkg(bare_sym, pushed_sym).is_none()
+                    {
+                        if let Err(e1) = require_module(vm, &full_pkg) {
+                            if !e1.starts_with("Can't locate ") && !e1.starts_with("Attempt to reload ") {
+                                return Err(e1);
+                            }
+                            if let Err(e2) = require_module(vm, via_pkg) {
+                                if !e2.starts_with("Can't locate ") && !e2.starts_with("Attempt to reload ") {
+                                    return Err(e2);
+                                }
+                                let w = format!("Cannot find package '{}' at {} line {}.\n", via_pkg, vm.current_file(), vm.current_line());
+                                let _ = vm.emit_runtime_warning(w);
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        };
         if let Some(ref l) = in_layer.or_else(|| vm.get_live_hint_str("open<")) {
-            let sym = vm.interner.intern("STDIN");
-            if let Some(id) = vm.get_std_io(sym) {
-                if let Some(HeapObj::Io(io)) = vm.heap.get_mut(id) {
-                    let _ = io.binmode_layer(l);
+            if check_std_layer(vm, l)? {
+                let sym = vm.interner.intern("STDIN");
+                if let Some(id) = vm.get_std_io(sym) {
+                    if let Some(HeapObj::Io(io)) = vm.heap.get_mut(id) {
+                        let _ = io.binmode_layer(l);
+                    }
                 }
             }
         }
         if let Some(ref l) = out_layer.or_else(|| vm.get_live_hint_str("open>")) {
-            for name in ["STDOUT", "STDERR"] {
-                let sym = vm.interner.intern(name);
-                if let Some(id) = vm.get_std_io(sym) {
-                    if let Some(HeapObj::Io(io)) = vm.heap.get_mut(id) {
-                        let _ = io.binmode_layer(l);
+            if check_std_layer(vm, l)? {
+                for name in ["STDOUT", "STDERR"] {
+                    let sym = vm.interner.intern(name);
+                    if let Some(id) = vm.get_std_io(sym) {
+                        if let Some(HeapObj::Io(io)) = vm.heap.get_mut(id) {
+                            let _ = io.binmode_layer(l);
+                        }
                     }
                 }
             }

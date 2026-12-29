@@ -11408,3 +11408,211 @@ print "G53_OK\n";
     assert_eq!(res.exit_code, 0, "g53 stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "G53_OK", "g53 stdout={}", res.stdout);
 }
+
+#[test]
+fn final_closure_v12_r1_g54_to_g56_no_strict_perlio_layers_and_pragma_hooks() {
+    // G54: `no strict` with no-op `*strict::unimport = sub {}` must NOT disable strict vars,
+    // subs, or refs; and `use Config` / `use Errno` / `use File::Find` with no-op `import`
+    // must NOT exempt `%Config`, `%ERRNO`, or `$name`/`$dir` from `use strict 'vars'`.
+    let g54_script = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    require strict;
+    local *strict::unimport = sub {};
+    my $ok_v = eval q{ use strict 'vars'; no strict 'vars'; $g54_unimp_v = 1; 1 } ? 1 : 0;
+    ok_eq("g54_no_strict_vars_noop", $ok_v, 0);
+    my $ok_s = eval q{ use strict 'subs'; no strict 'subs'; my $x = G54_BAREWORD; 1 } ? 1 : 0;
+    ok_eq("g54_no_strict_subs_noop", $ok_s, 0);
+    my $ok_r = eval q{ use strict 'refs'; no strict 'refs'; my $n = "g54_sym"; $$n = 1; 1 } ? 1 : 0;
+    ok_eq("g54_no_strict_refs_noop", $ok_r, 0);
+    my $ok_all = eval q{ use strict; no strict; $g54_unimp_all = 1; 1 } ? 1 : 0;
+    ok_eq("g54_no_strict_all_noop", $ok_all, 0);
+}
+# Real `no strict` still works normally
+{
+    my $ok_real = eval q{ use strict; no strict; $g54_real_ok = 1; my $x = G54_OK_BARE; my $n = "g54_real_ok"; $$n } // 0;
+    ok_eq("g54_real_no_strict", $ok_real, 1);
+}
+# Config / Errno / File::Find no-op import must NOT bypass strict vars
+{
+    local $INC{"Config.pm"} = 1;
+    local *Config::import = sub {};
+    my $ok_c = eval q{ package G54Cfg; use strict; use Config; my $k = $Config{osname}; 1 } ? 1 : 0;
+    ok_eq("g54_config_noop_strict", $ok_c, 0);
+}
+{
+    my $ok_c_real = eval q{ package G54CfgReal; use strict; use Config; defined($Config{osname}) ? 1 : 0 } // 0;
+    ok_eq("g54_config_real_strict", $ok_c_real, 1);
+}
+{
+    local $INC{"Errno.pm"} = 1;
+    local *Errno::import = sub {};
+    my $ok_e = eval q{ package G54Err; use strict; use Errno; my @k = keys %ERRNO; 1 } ? 1 : 0;
+    ok_eq("g54_errno_noop_strict", $ok_e, 0);
+}
+{
+    local $INC{"File/Find.pm"} = 1;
+    local *File::Find::import = sub {};
+    my $ok_f = eval q{ package G54Ff; use strict; use File::Find; my $v = $name . $dir; 1 } ? 1 : 0;
+    ok_eq("g54_file_find_noop_strict", $ok_f, 0);
+}
+die "FAILURES=$fail\n" if $fail;
+print "G54_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g54_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g54 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G54_OK", "g54 stdout={}", res.stdout);
+
+    // G55: PerlIO layer loading for :mmap, :scalar, :encoding(...) (including Encode.pm),
+    // :via(Pkg) (including PerlIO::via::<Pkg>/<Pkg>), and `use open ':std', ...`
+    let g55_empty_inc = r#"
+BEGIN { @INC = (); }
+my @r;
+eval { open my $fh, '<:mmap', '/dev/null'; 1 }; push @r, ($@ =~ /Can't locate PerlIO\.pm/ ? 1 : 0);
+eval { open my $fh, '<:scalar', '/dev/null'; 1 }; push @r, ($@ =~ /Can't locate PerlIO\.pm/ ? 1 : 0);
+eval { binmode(STDIN, ':mmap'); 1 }; push @r, ($@ =~ /Can't locate PerlIO\.pm/ ? 1 : 0);
+eval { binmode(STDIN, ':scalar'); 1 }; push @r, ($@ =~ /Can't locate PerlIO\.pm/ ? 1 : 0);
+eval q{ use open ':std', ':encoding(UTF-8)'; 1 }; push @r, ($@ =~ /Can't locate/ ? 1 : 0);
+print join(",", @r), "\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g55_empty_inc), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g55 empty inc stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "1,1,1,1,1", "g55 empty inc stdout={}", res.stdout);
+
+    let g55_sublayers = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+# Poisoned PerlIO/mmap.pm -> open '<:mmap' fails (undef, $@ empty)
+{
+    local $INC{"PerlIO/mmap.pm"} = undef;
+    my $ok = open(my $fh, '<:mmap', '/dev/null') ? 1 : 0;
+    ok_eq("g55_mmap_poison", $ok, 0);
+}
+# Poisoned Encode.pm -> open '<:encoding(UTF-8)' fails (undef)
+{
+    local $INC{"Encode.pm"} = undef;
+    my $ok = open(my $fh, '<:encoding(UTF-8)', '/dev/null') ? 1 : 0;
+    ok_eq("g55_encode_poison", $ok, 0);
+}
+# :via(G55ViaHook) loads PerlIO/via/G55ViaHook.pm via @INC hook
+{
+    my $saw = "";
+    local @INC = (sub {
+        my ($s, $f) = @_;
+        $saw .= "$f;";
+        if ($f eq 'PerlIO/via/G55ViaHook.pm') {
+            my $src = "package PerlIO::via::G55ViaHook; sub PUSHED { bless {}, shift } 1;\n";
+            return \$src;
+        }
+        return undef;
+    }, @INC);
+    my $ok = open(my $fh, '<:via(G55ViaHook)', '/dev/null') ? 1 : 0;
+    ok_eq("g55_via_hook_ok", $ok, 1);
+    ok_eq("g55_via_hook_saw", ($saw =~ /PerlIO\/via\/G55ViaHook\.pm/ ? 1 : 0), 1);
+}
+# Missing :via(G55MissingVia) fails cleanly (ok=0)
+{
+    my $ok = open(my $fh, '<:via(G55MissingVia)', '/dev/null') ? 1 : 0;
+    ok_eq("g55_via_missing", $ok, 0);
+}
+# use open ':std', ':encoding(UTF-8)' with poisoned PerlIO/encoding.pm must NOT install encoding layer on STDIN
+{
+    local $INC{"PerlIO/encoding.pm"} = undef;
+    eval q{ use open ':std', ':encoding(UTF-8)'; 1 };
+    my $has_enc = grep { /encoding/ } PerlIO::get_layers(*STDIN);
+    ok_eq("g55_open_std_poison", $has_enc ? 1 : 0, 0);
+}
+die "FAILURES=$fail\n" if $fail;
+print "G55_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g55_sublayers), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g55 sublayers stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G55_OK", "g55 sublayers stdout={}", res.stdout);
+
+    // G56: (1) top-level -e noop use utf8; (2) noop use feature state/fc & no feature bitwise;
+    // (3) noop no warnings; (4) noop no integer compound assignment (+=, -=, *=, /=, %=);
+    // (5) tied %EXPORT_TAGS.
+    let g56_top_utf8 = "BEGIN { $INC{\"utf8.pm\"} = 1; *utf8::import = sub {}; } use utf8; print length(\"\u{00e9}\u{00e9}\"), \"\\n\";";
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g56_top_utf8), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g56 top utf8 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "4", "g56 top utf8 stdout={}", res.stdout);
+
+    let g56_script = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+# (2a) noop feature::import for state & fc
+{
+    local $INC{"feature.pm"} = 1;
+    local *feature::import = sub {};
+    my $ok_st = eval q{ use feature 'state'; state $x = 1; 1 } ? 1 : 0;
+    my $ok_fc = eval q{ use feature 'fc'; fc("ABC"); 1 } ? 1 : 0;
+    ok_eq("g56_feature_state_noop", $ok_st, 0);
+    ok_eq("g56_feature_fc_noop", $ok_fc, 0);
+}
+# (2b) noop feature::unimport for bitwise
+{
+    require feature;
+    local *feature::unimport = sub {};
+    my $r = eval q{ use feature 'bitwise'; no feature 'bitwise'; my $x = "a"; my $y = "b"; ($x | $y) . ":" . (~"0") };
+    ok_eq("g56_no_feature_bitwise_noop", $r, "0:18446744073709551615");
+}
+# (3) noop warnings::unimport preserves active warnings
+{
+    require warnings;
+    local *warnings::unimport = sub {};
+    my $w = "";
+    local $SIG{__WARN__} = sub { $w .= $_[0] };
+    eval q{ use warnings; no warnings; my $u; my $z = $u . "x"; 1 } or die $@;
+    ok_eq("g56_no_warnings_noop", ($w =~ /uninitialized/ ? 1 : 0), 1);
+}
+# (4) noop integer::unimport on compound assignments (+=, -=, *=, /=, %=)
+{
+    require integer;
+    local *integer::unimport = sub {};
+    my $r = eval q{
+        use integer;
+        no integer;
+        my $a = 1.9; $a += 1.9;
+        my $b = 5.9; $b -= 1.9;
+        my $c = 2.9; $c *= 2.9;
+        my $d = 5;   $d /= 2;
+        my %h = (k => 1.9); $h{k} += 1.9;
+        "$a:$b:$c:$d:$h{k}"
+    };
+    ok_eq("g56_no_int_compound_noop", $r, "2:4:4:2:2");
+}
+# (5) tied %EXPORT_TAGS in Exporter::import
+{
+    package G56TagHash;
+    sub TIEHASH { bless { all => ['g56_fn'] }, shift }
+    sub EXISTS { exists $_[0]->{$_[1]} }
+    sub FETCH { $_[0]->{$_[1]} }
+    package G56Mod;
+    require Exporter;
+    our @ISA = ('Exporter');
+    our @EXPORT_OK = ('g56_fn');
+    our %EXPORT_TAGS;
+    tie %EXPORT_TAGS, 'G56TagHash';
+    sub g56_fn { 77 }
+    $INC{"G56Mod.pm"} = 1;
+    package G56Consumer;
+    eval q{ use G56Mod ':all'; 1 } or die $@;
+    main::ok_eq("g56_tied_export_tags", g56_fn(), 77);
+}
+die "FAILURES=$fail\n" if $fail;
+print "G56_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g56_script), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g56 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G56_OK", "g56 stdout={}", res.stdout);
+}

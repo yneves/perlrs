@@ -1389,6 +1389,7 @@ pub struct Vm {
     pub bootstrapping_core_utf8: bool,
     pub cg_require_done_mod: Option<SymId>,
     pub pending_utf8_source_decoded: bool,
+    pub warnings_unimport_seq: u64,
     pub module_reg_err: Option<String>,
     pub vars_imported: HashSet<(SymId, u8, SymId)>,
     pub universal_loaded: bool,
@@ -1673,6 +1674,7 @@ impl Vm {
             bootstrapping_core_utf8: false,
             cg_require_done_mod: None,
             pending_utf8_source_decoded: false,
+            warnings_unimport_seq: 0,
             module_reg_err: None,
             vars_imported: HashSet::default(),
             universal_loaded: false,
@@ -3739,7 +3741,12 @@ impl Vm {
         file_name: &str,
     ) -> VmResult<Value> {
         self.heap.max_str_bytes = self.budget.max_str_bytes;
+        let saved_utf8_dec = self.pending_utf8_source_decoded;
+        if !source.is_ascii() {
+            self.pending_utf8_source_decoded = true;
+        }
         let res = self.exec_compiled_in_file(compiled, source, file_name, SymId::MAIN);
+        self.pending_utf8_source_decoded = saved_utf8_dec;
         self.finish_main_result(res)
     }
 
@@ -3925,7 +3932,13 @@ impl Vm {
         }
         let check_ids = compiled.check_ids.clone();
         let offset = self.subs.len() as u32;
-        let _ = self.install_compiled_program(compiled, SymId::MAIN, file_name, Some(source), true, false)?;
+        let saved_utf8_dec = self.pending_utf8_source_decoded;
+        if !source.is_ascii() {
+            self.pending_utf8_source_decoded = true;
+        }
+        let inst_res = self.install_compiled_program(compiled, SymId::MAIN, file_name, Some(source), true, false);
+        self.pending_utf8_source_decoded = saved_utf8_dec;
+        let _ = inst_res?;
         if self.re_debug {
             self.emit_split_re_debug_compile(offset as usize);
         }
@@ -5304,8 +5317,10 @@ impl Vm {
             let mut scope_stack: Vec<(i64, Vec<(String, Value)>)> = Vec::new();
             let mut ran_begins = false;
             let mut last_begin_noop_warnings = false;
+            let mut last_begin_noop_no_warnings = false;
             let mut last_begin_noop_bitwise = false;
             let mut warnings_noop_slots: HashSet<u32> = HashSet::default();
+            let mut no_warnings_noop_slots: HashSet<u32> = HashSet::default();
             let mut bitwise_noop_slots: HashSet<u32> = HashSet::default();
             let feature_sym_hint = self.interner.intern("feature");
             for ev in compiled.hint_events {
@@ -5352,6 +5367,10 @@ impl Vm {
                         if last_begin_noop_warnings {
                             warnings_noop_slots.insert(hint_base + slot);
                             last_begin_noop_warnings = false;
+                        }
+                        if last_begin_noop_no_warnings {
+                            no_warnings_noop_slots.insert(hint_base + slot);
+                            last_begin_noop_no_warnings = false;
                         }
                         if last_begin_noop_bitwise {
                             bitwise_noop_slots.insert(hint_base + slot);
@@ -5432,13 +5451,23 @@ impl Vm {
                             } else {
                                 Vec::new()
                             };
-                            let (is_use_warnings_begin, is_use_feature_begin) = {
+                            let (is_use_warnings_begin, is_no_warnings_begin, is_use_feature_begin) = {
                                 let bops = &self.sub_at(begin_fid as usize).ops;
                                 let uw = bops.iter().any(|op| {
                                     matches!(
                                         op,
                                         Op::UseModule {
                                             negated: false,
+                                            mod_sym,
+                                            ..
+                                        } if *mod_sym == SymId::WARNINGS
+                                    )
+                                });
+                                let nw = bops.iter().any(|op| {
+                                    matches!(
+                                        op,
+                                        Op::UseModule {
+                                            negated: true,
                                             mod_sym,
                                             ..
                                         } if *mod_sym == SymId::WARNINGS
@@ -5454,8 +5483,14 @@ impl Vm {
                                         } if *mod_sym == feature_sym_hint
                                     )
                                 });
-                                (uw, uf)
+                                (uw, nw, uf)
                             };
+                            let prev_warn_off = if is_no_warnings_begin {
+                                self.get_live_hint_str("__perlrs_warn_off")
+                            } else {
+                                None
+                            };
+                            let prev_wunimp_seq = self.warnings_unimport_seq;
                             let saved_cg_done = self.cg_require_done_mod.take();
                             let bres = self.exec_func(begin_fid, Vec::new(), begin_upvals, Context::Void);
                             self.cg_require_done_mod = saved_cg_done;
@@ -5467,6 +5502,13 @@ impl Vm {
                             let wb_cleared = (after_wb != prev_wb || begin_writes_wb) && after_wb_empty;
                             if is_use_warnings_begin && after_wb_empty {
                                 last_begin_noop_warnings = true;
+                            }
+                            if is_no_warnings_begin
+                                && !after_wb_empty
+                                && self.warnings_unimport_seq == prev_wunimp_seq
+                                && self.get_live_hint_str("__perlrs_warn_off") == prev_warn_off
+                            {
+                                last_begin_noop_no_warnings = true;
                             }
                             if is_use_feature_begin {
                                 let snap_now = self.snapshot_live_hints();
@@ -5548,8 +5590,23 @@ impl Vm {
             if pending_phase_abort.is_none() && !compiled.deferred_strict_errors.is_empty() {
                 let mut active_errs = String::new();
                 for (slot, bit, vars_check, msg) in &compiled.deferred_strict_errors {
-                    if let Some(vc) = vars_check {
-                        if self.vars_imported.contains(vc) {
+                    if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
+                        if self.vars_imported.contains(&(vpkg, vsig, vsym)) {
+                            continue;
+                        }
+                        let slot_exists = self.stashes.get(&(vpkg, vsym)).copied().is_some_and(|gid| {
+                            matches!(
+                                (vsig, self.heap.get(gid)),
+                                (b'$', Some(HeapObj::Glob(g))) if g.scalar.is_some()
+                            ) || matches!(
+                                (vsig, self.heap.get(gid)),
+                                (b'@', Some(HeapObj::Glob(g))) if g.array.is_some()
+                            ) || matches!(
+                                (vsig, self.heap.get(gid)),
+                                (b'%', Some(HeapObj::Glob(g))) if g.hash.is_some()
+                            )
+                        });
+                        if slot_exists {
                             continue;
                         }
                     }
@@ -5629,10 +5686,35 @@ impl Vm {
                 .iter()
                 .map(|&(sid, pc)| (sid + offset, pc))
                 .collect();
+            let pragma_nobitwise_pcs: std::collections::HashSet<(u32, u32)> = compiled
+                .pragma_nobitwise_op_pcs
+                .iter()
+                .map(|&(sid, pc)| (sid + offset, pc))
+                .collect();
             for sub in &mut self.subs[offset as usize..] {
                 if sub.hint_ranges.is_empty() {
                     continue;
                 }
+                if let Some(&(_, init_slot)) = sub.hint_ranges.first() {
+                    let init_h = self
+                        .hint_snapshots
+                        .get(init_slot as usize)
+                        .map_or(0, |(b, _)| *b);
+                    if (init_h & 0x0002) != 0 {
+                        sub.warnings_mask |= crate::bytecode::warn_flags::STRICT_REFS;
+                    } else if (sub.warnings_mask & crate::bytecode::warn_flags::STRICT_REFS) != 0 {
+                        sub.warnings_mask &= !crate::bytecode::warn_flags::STRICT_REFS;
+                    }
+                    if no_warnings_noop_slots.contains(&init_slot) {
+                        sub.uses_warnings = true;
+                        if (sub.warnings_mask & !crate::bytecode::warn_flags::SPECIAL_BITS) == 0 {
+                            sub.warnings_mask |= crate::bytecode::warn_flags::ALL
+                                & !crate::bytecode::warn_flags::SPECIAL_BITS;
+                        }
+                    }
+                }
+                let mut last_warn_bits =
+                    sub.warnings_mask & !crate::bytecode::warn_flags::SPECIAL_BITS;
                 for (pc, op) in sub.ops.iter_mut().enumerate() {
                     let pc_u32 = pc as u32;
                     let slot = sub
@@ -5644,17 +5726,17 @@ impl Vm {
                     let Some(s) = slot else {
                         continue;
                     };
-                    let h_bits = self
-                        .hint_snapshots
-                        .get(s as usize)
-                        .map_or(0, |(b, _)| *b);
+                    let (h_bits, has_bw) = self.hint_snapshots.get(s as usize).map_or((0, false), |(b, m)| {
+                        let bw = m.iter().any(|(k, v)| k == "feature_bitwise" && v.is_truthy(&self.heap));
+                        (*b, bw)
+                    });
                     let no_int = (h_bits & 0x0001) == 0;
                     let no_bytes = (h_bits & 0x0008) == 0;
                     match op {
                         Op::SetWarnings { mask } => {
-                            if (*mask & crate::bytecode::warn_flags::STRICT_REFS) != 0
-                                && (h_bits & 0x0002) == 0
-                            {
+                            if (h_bits & 0x0002) != 0 {
+                                *mask |= crate::bytecode::warn_flags::STRICT_REFS;
+                            } else if (*mask & crate::bytecode::warn_flags::STRICT_REFS) != 0 {
                                 *mask &= !crate::bytecode::warn_flags::STRICT_REFS;
                             }
                             if (*mask & crate::bytecode::warn_flags::LOCALE) != 0
@@ -5664,6 +5746,17 @@ impl Vm {
                             }
                             if warnings_noop_slots.contains(&s) {
                                 *mask &= crate::bytecode::warn_flags::SPECIAL_BITS;
+                            } else if no_warnings_noop_slots.contains(&s) {
+                                let restore = if last_warn_bits != 0 {
+                                    last_warn_bits
+                                } else {
+                                    crate::bytecode::warn_flags::ALL
+                                        & !crate::bytecode::warn_flags::SPECIAL_BITS
+                                };
+                                *mask = (*mask & crate::bytecode::warn_flags::SPECIAL_BITS) | restore;
+                                sub.uses_warnings = true;
+                            } else {
+                                last_warn_bits = *mask & !crate::bytecode::warn_flags::SPECIAL_BITS;
                             }
                         }
                         Op::BitOrNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
@@ -5674,6 +5767,29 @@ impl Vm {
                         }
                         Op::BitXorNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
                             *op = Op::BitXor { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::BitNotNum { dst, src } if bitwise_noop_slots.contains(&s) => {
+                            *op = Op::BitNot { dst: *dst, src: *src };
+                        }
+                        Op::BitOr { dst, a, b }
+                            if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::BitOrNum { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::BitAnd { dst, a, b }
+                            if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::BitAndNum { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::BitXor { dst, a, b }
+                            if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::BitXorNum { dst: *dst, a: *a, b: *b };
+                        }
+                        Op::BitNot { dst, src }
+                            if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
+                        {
+                            *op = Op::BitNotNum { dst: *dst, src: *src };
                         }
                         Op::AddInt { dst, a, b } if no_int => {
                             *op = Op::Add { dst: *dst, a: *a, b: *b };
@@ -5716,7 +5832,7 @@ impl Vm {
                         Op::BitNotInt { dst, src } if no_int => {
                             *op = Op::BitNot { dst: *dst, src: *src };
                         }
-                        Op::Add { dst, a, b }
+                        Op::Add { dst, a, b } | Op::AddNoWarnLhs { dst, a, b }
                             if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
                         {
                             *op = Op::AddInt { dst: *dst, a: *a, b: *b };
@@ -8176,7 +8292,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn call_tied_container_method(
+    pub fn call_tied_container_method(
         &mut self,
         tie_obj: Value,
         method: SymId,
@@ -50584,6 +50700,7 @@ mod re_eval_lane4_tests {
             pragma_bytes_call_pcs: Vec::new(),
             pragma_nobytes_op_pcs: Vec::new(),
             pragma_noint_op_pcs: Vec::new(),
+            pragma_nobitwise_op_pcs: Vec::new(),
         };
         let (off, _) = vm
             .install_compiled_program(prog, SymId::MAIN, "-e", None, false, false)

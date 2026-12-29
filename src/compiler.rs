@@ -43,6 +43,11 @@ struct ScopeState {
     saved_pkg: SymId,
     saved_bytes: bool,
     saved_integer: bool,
+    saved_saw_integer_pragma: bool,
+    saved_saw_use_feature_say: bool,
+    saved_saw_use_feature_state: bool,
+    saved_saw_use_feature_fc: bool,
+    saved_saw_feature_bitwise: bool,
     saved_bitwise: bool,
     saved_current_sub: bool,
     saved_utf8: bool,
@@ -52,6 +57,7 @@ struct ScopeState {
     saved_smartmatch_warn_off: bool,
     saved_strict: u8,
     saved_strict_explicit: u8,
+    saved_strict_ever_enabled: u8,
     saved_mro_c3: bool,
     saved_re_eval: bool,
 }
@@ -91,6 +97,9 @@ struct FuncCompiler {
     integer_mode: bool,
     saw_integer_pragma: bool,
     saw_use_feature_say: bool,
+    saw_use_feature_state: bool,
+    saw_use_feature_fc: bool,
+    saw_feature_bitwise: bool,
     bitwise_mode: bool,
     current_sub_mode: bool,
     utf8_mode: bool,
@@ -100,6 +109,7 @@ struct FuncCompiler {
     smartmatch_warn_off: bool,
     strict_flags: u8,
     strict_explicit: u8,
+    strict_ever_enabled: u8,
     mro_c3: bool,
     re_eval_mode: bool,
     is_lvalue: bool,
@@ -148,6 +158,9 @@ impl FuncCompiler {
             integer_mode: false,
             saw_integer_pragma: false,
             saw_use_feature_say: false,
+            saw_use_feature_state: false,
+            saw_use_feature_fc: false,
+            saw_feature_bitwise: false,
             bitwise_mode: false,
             current_sub_mode: false,
             utf8_mode: false,
@@ -157,6 +170,7 @@ impl FuncCompiler {
             smartmatch_warn_off: false,
             strict_flags: 0,
             strict_explicit: 0,
+            strict_ever_enabled: 0,
             mro_c3: false,
             re_eval_mode: false,
             is_lvalue: false,
@@ -676,6 +690,7 @@ pub struct CompiledProgram {
     pub pragma_bytes_call_pcs: Vec<(u32, u32)>,
     pub pragma_nobytes_op_pcs: Vec<(u32, u32)>,
     pub pragma_noint_op_pcs: Vec<(u32, u32)>,
+    pub pragma_nobitwise_op_pcs: Vec<(u32, u32)>,
 }
 
 pub struct Compiler<'a> {
@@ -743,6 +758,7 @@ pub struct Compiler<'a> {
     pragma_bytes_call_pcs: Vec<(u32, u32)>,
     pragma_nobytes_op_pcs: Vec<(u32, u32)>,
     pragma_noint_op_pcs: Vec<(u32, u32)>,
+    pragma_nobitwise_op_pcs: Vec<(u32, u32)>,
     compile_fatal_errors: Vec<String>,
     pub compile_warnings: Vec<String>,
     pub emit_debug_lines: bool,
@@ -830,6 +846,7 @@ impl<'a> Compiler<'a> {
             pragma_bytes_call_pcs: Vec::new(),
             pragma_nobytes_op_pcs: Vec::new(),
             pragma_noint_op_pcs: Vec::new(),
+            pragma_nobitwise_op_pcs: Vec::new(),
             compile_fatal_errors: Vec::new(),
             compile_warnings: Vec::new(),
             begin_require_resolver: None,
@@ -1598,6 +1615,7 @@ impl<'a> Compiler<'a> {
             pragma_bytes_call_pcs: self.pragma_bytes_call_pcs,
             pragma_nobytes_op_pcs: self.pragma_nobytes_op_pcs,
             pragma_noint_op_pcs: self.pragma_noint_op_pcs,
+            pragma_nobitwise_op_pcs: self.pragma_nobitwise_op_pcs,
         })
     }
 
@@ -1807,6 +1825,7 @@ impl<'a> Compiler<'a> {
             pragma_bytes_call_pcs: self.pragma_bytes_call_pcs,
             pragma_nobytes_op_pcs: self.pragma_nobytes_op_pcs,
             pragma_noint_op_pcs: self.pragma_noint_op_pcs,
+            pragma_nobitwise_op_pcs: self.pragma_nobitwise_op_pcs,
         })
     }
 
@@ -1819,6 +1838,9 @@ impl<'a> Compiler<'a> {
             fc.integer_mode = parent.integer_mode;
             fc.saw_integer_pragma = parent.saw_integer_pragma;
             fc.saw_use_feature_say = parent.saw_use_feature_say;
+            fc.saw_use_feature_state = parent.saw_use_feature_state;
+            fc.saw_use_feature_fc = parent.saw_use_feature_fc;
+            fc.saw_feature_bitwise = parent.saw_feature_bitwise;
             fc.bitwise_mode = parent.bitwise_mode;
             fc.current_sub_mode = parent.current_sub_mode;
             fc.utf8_mode = parent.utf8_mode;
@@ -1828,6 +1850,7 @@ impl<'a> Compiler<'a> {
             fc.smartmatch_warn_off = parent.smartmatch_warn_off;
             fc.strict_flags = parent.strict_flags;
             fc.strict_explicit = parent.strict_explicit;
+            fc.strict_ever_enabled = parent.strict_ever_enabled;
             fc.mro_c3 = parent.mro_c3;
             fc.re_eval_mode = parent.re_eval_mode;
             for (s, n, opkg, _, oseq) in &parent.our_vars {
@@ -2013,7 +2036,7 @@ impl<'a> Compiler<'a> {
         // Fallback: package global (classic Perl dynamic/package variables!)
         let pkg = self.cur().package;
         let sym = self.interner.intern(name);
-        if (self.cur().strict_flags & 4) != 0
+        if ((self.cur().strict_flags | self.cur().strict_ever_enabled) & 4) != 0
             && matches!(sigil, VarSigil::Scalar | VarSigil::Array | VarSigil::Hash)
             && !is_strict_vars_exempt(sigil, name, self.cur().utf8_mode)
             && !self.vars_declared.contains(&(pkg, sigil, name.to_owned()))
@@ -2179,6 +2202,11 @@ impl<'a> Compiler<'a> {
             saved_pkg: self.cur().package,
             saved_bytes: self.cur().bytes_mode,
             saved_integer: self.cur().integer_mode,
+            saved_saw_integer_pragma: self.cur().saw_integer_pragma,
+            saved_saw_use_feature_say: self.cur().saw_use_feature_say,
+            saved_saw_use_feature_state: self.cur().saw_use_feature_state,
+            saved_saw_use_feature_fc: self.cur().saw_use_feature_fc,
+            saved_saw_feature_bitwise: self.cur().saw_feature_bitwise,
             saved_bitwise: self.cur().bitwise_mode,
             saved_current_sub: self.cur().current_sub_mode,
             saved_utf8: self.cur().utf8_mode,
@@ -2188,6 +2216,7 @@ impl<'a> Compiler<'a> {
             saved_smartmatch_warn_off: self.cur().smartmatch_warn_off,
             saved_strict: self.cur().strict_flags,
             saved_strict_explicit: self.cur().strict_explicit,
+            saved_strict_ever_enabled: self.cur().strict_ever_enabled,
             saved_mro_c3: self.cur().mro_c3,
             saved_re_eval: self.cur().re_eval_mode,
         };
@@ -2372,6 +2401,11 @@ impl<'a> Compiler<'a> {
             }
             self.cur().bytes_mode = st.saved_bytes;
             self.cur().integer_mode = st.saved_integer;
+            self.cur().saw_integer_pragma = st.saved_saw_integer_pragma;
+            self.cur().saw_use_feature_say = st.saved_saw_use_feature_say;
+            self.cur().saw_use_feature_state = st.saved_saw_use_feature_state;
+            self.cur().saw_use_feature_fc = st.saved_saw_use_feature_fc;
+            self.cur().saw_feature_bitwise = st.saved_saw_feature_bitwise;
             self.cur().bitwise_mode = st.saved_bitwise;
             self.cur().current_sub_mode = st.saved_current_sub;
             self.cur().utf8_mode = st.saved_utf8;
@@ -2379,6 +2413,7 @@ impl<'a> Compiler<'a> {
             self.cur().smartmatch_warn_off = st.saved_smartmatch_warn_off;
             self.cur().strict_flags = st.saved_strict;
             self.cur().strict_explicit = st.saved_strict_explicit;
+            self.cur().strict_ever_enabled = st.saved_strict_ever_enabled;
             self.cur().mro_c3 = st.saved_mro_c3;
             self.cur().re_eval_mode = st.saved_re_eval;
         }
@@ -3690,20 +3725,20 @@ impl<'a> Compiler<'a> {
                         "Config" => {
                             if !*negated {
                                 let cur_pkg = self.cur().package;
-                                self.vars_declared.insert((cur_pkg, VarSigil::Hash, "Config".to_owned()));
+                                self.use_vars_declared.insert((cur_pkg, VarSigil::Hash, "Config".to_owned()));
                             }
                         }
                         "Errno" => {
                             if !*negated {
                                 let cur_pkg = self.cur().package;
-                                self.vars_declared.insert((cur_pkg, VarSigil::Hash, "ERRNO".to_owned()));
+                                self.use_vars_declared.insert((cur_pkg, VarSigil::Hash, "ERRNO".to_owned()));
                             }
                         }
                         "File::Find" => {
                             if !*negated {
                                 let cur_pkg = self.cur().package;
-                                self.vars_declared.insert((cur_pkg, VarSigil::Scalar, "name".to_owned()));
-                                self.vars_declared.insert((cur_pkg, VarSigil::Scalar, "dir".to_owned()));
+                                self.use_vars_declared.insert((cur_pkg, VarSigil::Scalar, "name".to_owned()));
+                                self.use_vars_declared.insert((cur_pkg, VarSigil::Scalar, "dir".to_owned()));
                             }
                         }
                         "vars" => {
@@ -3742,6 +3777,7 @@ impl<'a> Compiler<'a> {
                                     self.cur().strict_flags &= !bits;
                                 } else {
                                     self.cur().strict_flags |= bits;
+                                    self.cur().strict_ever_enabled |= bits;
                                 }
                                 self.cur().strict_explicit |= bits;
                             } else if *negated {
@@ -3750,6 +3786,7 @@ impl<'a> Compiler<'a> {
                             } else {
                                 self.cur().strict_flags = 7;
                                 self.cur().strict_explicit = 7;
+                                self.cur().strict_ever_enabled = 7;
                             }
                             if (self.cur().strict_flags & 1) != 0 {
                                 self.cur().warnings_mask |= warn_flags::STRICT_REFS;
@@ -3764,8 +3801,15 @@ impl<'a> Compiler<'a> {
                                 if cats.iter().any(|c| c == "say" || c == ":5.10" || c == ":5.12" || c == ":5.14" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
                                     self.cur().saw_use_feature_say = !*negated;
                                 }
-                                if cats.iter().any(|c| c == "bitwise" || c == ":5.27" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":all") {
+                                if cats.iter().any(|c| c == "state" || c == ":5.10" || c == ":5.12" || c == ":5.14" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
+                                    self.cur().saw_use_feature_state = !*negated;
+                                }
+                                if cats.iter().any(|c| c == "fc" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
+                                    self.cur().saw_use_feature_fc = !*negated;
+                                }
+                                if cats.iter().any(|c| c == "bitwise" || c == ":5.27" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
                                     self.cur().bitwise_mode = !*negated;
+                                    self.cur().saw_feature_bitwise = true;
                                 }
                                 if cats.iter().any(|c| c == "current_sub" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":all") {
                                     self.cur().current_sub_mode = !*negated;
@@ -3777,6 +3821,13 @@ impl<'a> Compiler<'a> {
                                         self.cur().warnings_mask |= warn_flags::UNICODE_STRINGS;
                                     }
                                 }
+                            } else if *negated {
+                                self.cur().saw_use_feature_say = false;
+                                self.cur().saw_use_feature_state = false;
+                                self.cur().saw_use_feature_fc = false;
+                                self.cur().bitwise_mode = false;
+                                self.cur().current_sub_mode = false;
+                                self.cur().warnings_mask &= !warn_flags::UNICODE_STRINGS;
                             }
                         }
                         "locale" => {
@@ -4103,6 +4154,7 @@ impl<'a> Compiler<'a> {
             let prev_refs = (self.cur().strict_flags & 1) != 0;
             if req_ver >= (5, 11, 0) {
                 self.cur().strict_flags |= 7 & !explicit;
+                self.cur().strict_ever_enabled |= 7 & !explicit;
             } else {
                 self.cur().strict_flags &= explicit;
             }
@@ -11093,7 +11145,7 @@ impl<'a> Compiler<'a> {
                     }
                     return Ok(());
                 }
-                if (self.cur().strict_flags & 2) != 0
+                if ((self.cur().strict_flags | self.cur().strict_ever_enabled) & 2) != 0
                     && !self.allow_bareword_expr
                     && !self.bareword_fh_ptrs.contains(&(expr as *const Expr as usize))
                     && !matches!(
@@ -13216,6 +13268,17 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 DeclKind::State => {
+                    if self.cur().saw_use_feature_state {
+                        let msg = format!(
+                            "syntax error at {} line {}, near \"state\"\n",
+                            self.current_file, line
+                        );
+                        self.deferred_feature_checks.push((
+                            self.active_hint_slot,
+                            "feature_state".to_owned(),
+                            msg,
+                        ));
+                    }
                     if name.starts_with('^') {
                         return Err(format!("Can't use global ${} in \"state\"\n", name));
                     }
@@ -13659,6 +13722,11 @@ impl<'a> Compiler<'a> {
                     if self.cur().bitwise_mode {
                         Op::BitNotNum { dst, src: r }
                     } else {
+                        if self.cur().saw_feature_bitwise {
+                            let pc = self.cur().sub.ops.len() as u32;
+                            let sid = self.cur().sub.id;
+                            self.pragma_nobitwise_op_pcs.push((sid, pc));
+                        }
                         Op::BitNot { dst, src: r }
                     }
                 };
@@ -16877,7 +16945,7 @@ impl<'a> Compiler<'a> {
                     return self.compile_compound_assign_ternary_cold(op, cond, then_expr, else_expr, rhs, ctx, dst, line);
                 }
                 // Fast path: `$h{$k} += $v` (dynamic register value) via single-lookup `Op::HashAddVal`!
-                if op == BinOp::AddAssign {
+                if !self.cur().saw_integer_pragma && !self.cur().integer_mode && op == BinOp::AddAssign {
                     if let ExprKind::Index { target, index, is_hash: true, is_arrow } = &lhs.kind {
                         if !matches!(&rhs.kind, ExprKind::Int(i) if i8::try_from(*i).is_ok()) {
                             let mark = self.cur().next_reg;
@@ -16900,7 +16968,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 // Fast path: `$h{$k} += imm` / `$_[0]->{n} += imm` / `$h{"p$i"} += imm` for i8 delta!
-                if matches!(op, BinOp::AddAssign | BinOp::SubAssign) {
+                if !self.cur().saw_integer_pragma && matches!(op, BinOp::AddAssign | BinOp::SubAssign) {
                     if let (
                         ExprKind::Index { target, index, is_hash: true, is_arrow },
                         ExprKind::Int(i),
@@ -16962,6 +17030,36 @@ impl<'a> Compiler<'a> {
                                     Op::AppendStr { dst: lr, src: b }
                                 }
                             } else {
+                                if !self.cur().integer_mode
+                                    && self.cur().saw_integer_pragma
+                                    && matches!(
+                                        op,
+                                        BinOp::AddAssign
+                                            | BinOp::SubAssign
+                                            | BinOp::MulAssign
+                                            | BinOp::DivAssign
+                                            | BinOp::ModAssign
+                                            | BinOp::BitAndAssign
+                                            | BinOp::BitOrAssign
+                                            | BinOp::BitXorAssign
+                                    )
+                                {
+                                    let pc = self.cur().sub.ops.len() as u32;
+                                    let sid = self.cur().sub.id;
+                                    self.pragma_noint_op_pcs.push((sid, pc));
+                                }
+                                if !self.cur().bitwise_mode
+                                    && self.cur().saw_feature_bitwise
+                                    && !self.cur().integer_mode
+                                    && matches!(
+                                        op,
+                                        BinOp::BitAndAssign | BinOp::BitOrAssign | BinOp::BitXorAssign
+                                    )
+                                {
+                                    let pc = self.cur().sub.ops.len() as u32;
+                                    let sid = self.cur().sub.id;
+                                    self.pragma_nobitwise_op_pcs.push((sid, pc));
+                                }
                                 self.make_compound_assign_op(op, lr, lr, b)
                             };
                             self.cur().sub.emit(instr, line);
@@ -17013,6 +17111,36 @@ impl<'a> Compiler<'a> {
                             Op::Move { dst, src: a }
                         }
                     } else {
+                        if !self.cur().integer_mode
+                            && self.cur().saw_integer_pragma
+                            && matches!(
+                                op,
+                                BinOp::AddAssign
+                                    | BinOp::SubAssign
+                                    | BinOp::MulAssign
+                                    | BinOp::DivAssign
+                                    | BinOp::ModAssign
+                                    | BinOp::BitAndAssign
+                                    | BinOp::BitOrAssign
+                                    | BinOp::BitXorAssign
+                            )
+                        {
+                            let pc = self.cur().sub.ops.len() as u32;
+                            let sid = self.cur().sub.id;
+                            self.pragma_noint_op_pcs.push((sid, pc));
+                        }
+                        if !self.cur().bitwise_mode
+                            && self.cur().saw_feature_bitwise
+                            && !self.cur().integer_mode
+                            && matches!(
+                                op,
+                                BinOp::BitAndAssign | BinOp::BitOrAssign | BinOp::BitXorAssign
+                            )
+                        {
+                            let pc = self.cur().sub.ops.len() as u32;
+                            let sid = self.cur().sub.id;
+                            self.pragma_nobitwise_op_pcs.push((sid, pc));
+                        }
                         self.make_compound_assign_op(op, dst, a, b)
                     };
                     self.cur().sub.emit(instr, line);
@@ -17408,6 +17536,15 @@ impl<'a> Compiler<'a> {
             let pc = self.cur().sub.ops.len() as u32;
             let sid = self.cur().sub.id;
             self.pragma_nobytes_op_pcs.push((sid, pc));
+        }
+        if !self.cur().bitwise_mode
+            && self.cur().saw_feature_bitwise
+            && !self.cur().integer_mode
+            && matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+        {
+            let pc = self.cur().sub.ops.len() as u32;
+            let sid = self.cur().sub.id;
+            self.pragma_nobitwise_op_pcs.push((sid, pc));
         }
         self.cur().sub.emit(instr, line);
         self.cur().free_to(mark);
@@ -18057,6 +18194,17 @@ impl<'a> Compiler<'a> {
             // `my @a = ...;` or `my %h = ...;`
             ExprKind::Decl { kind, target } => {
                 if *kind == DeclKind::State {
+                    if self.cur().saw_use_feature_state {
+                        let msg = format!(
+                            "syntax error at {} line {}, near \"state\"\n",
+                            self.current_file, line
+                        );
+                        self.deferred_feature_checks.push((
+                            self.active_hint_slot,
+                            "feature_state".to_owned(),
+                            msg,
+                        ));
+                    }
                     if self.compile_state_assign(target, rhs, ctx, dst, line)? {
                         return Ok(());
                     }
@@ -26535,6 +26683,17 @@ impl<'a> Compiler<'a> {
                         msg,
                     ));
                 }
+                if bid == BuiltinId::Fc && self.cur().saw_use_feature_fc && name == "fc" {
+                    let msg = format!(
+                        "String found where operator expected at {} line {}, near \"fc\"\n",
+                        self.current_file, line
+                    );
+                    self.deferred_feature_checks.push((
+                        self.active_hint_slot,
+                        "feature_fc".to_owned(),
+                        msg,
+                    ));
+                }
                 if !self.cur().bytes_mode
                     && self.cur().sub.uses_bytes
                     && fh_reg == u16::MAX
@@ -29279,8 +29438,7 @@ fn is_signature_not_proto(p: &str) -> bool {
 #[cold]
 #[inline(never)]
 fn is_strict_vars_exempt(sigil: VarSigil, name: &str, utf8_mode: bool) -> bool {
-    (sigil == VarSigil::Hash && name == "Config")
-        || (sigil == VarSigil::Array && name == "F")
+    (sigil == VarSigil::Array && name == "F")
         || (!utf8_mode && {
             let mut chars = name.chars();
             matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_ascii())
