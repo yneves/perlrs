@@ -1175,3 +1175,226 @@ print "G4_V14_R2_OK\n";
     assert_eq!(r.exit_code, 0, "g4 stderr={}", r.stderr);
     assert_eq!(r.stdout.trim(), "G4_V14_R2_OK");
 }
+
+#[test]
+fn final_closure_v14_r3_g5_g2_g3_g6_list_state_indirect_say_fc_compound_encode_parity() {
+    // G5 (P0): list-context `state` under active `use feature "state"` must reject bareword/block
+    // targets at compile time with zero internal sentinel leakage, and under overridden
+    // `feature::import` must invoke `Obj->state()` / `$o->state()` or `main::state(...)`.
+    for bad_active in [
+        r#"package Obj; package main; use feature "state"; my @r = (state Obj, "x");"#,
+        r#"use feature "state"; my $o = 1; my @r = (state {$o}, "x");"#,
+        r#"use feature "state"; my $o = 1; my @r = (state { my $t = $o; $t }, "x");"#,
+        r#"use feature "state"; my @r = (state Foo, "x");"#,
+        r#"package Obj; package main; use feature "state"; print(state Obj, "\n");"#,
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(bad_active), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "G5 active must reject: {bad_active} stdout={:?}", r.stdout);
+        assert!(
+            !r.stdout.contains("\x00pkg:") && !r.stderr.contains("\x00pkg:"),
+            "G5 sentinel leaked for: {bad_active}"
+        );
+    }
+
+    let g5_no_sub = r#"
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+package Obj;
+sub state { "M:" . join(",", @_) }
+package main;
+use feature "state";
+my $o = bless {}, "Obj";
+my @r1 = (state Obj, "x");
+my @r2 = (state {$o}, "x");
+my @r3 = (state { my $t = $o; $t }, "x");
+my @r4 = (state $o, "x");
+print join("|", @r1), "\n";
+print join("|", @r2) =~ /^M:Obj=HASH\(0x[0-9a-f]+\)\|x$/ ? "R2_OK\n" : "R2_BAD:" . join("|", @r2) . "\n";
+print join("|", @r3) =~ /^M:Obj=HASH\(0x[0-9a-f]+\)\|x$/ ? "R3_OK\n" : "R3_BAD:" . join("|", @r3) . "\n";
+print join("|", @r4) =~ /^M:Obj=HASH\(0x[0-9a-f]+\)\|x$/ ? "R4_OK\n" : "R4_BAD:" . join("|", @r4) . "\n";
+print(state Obj, "\n");
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g5_no_sub), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g5_no_sub stderr={}", r.stderr);
+    assert_eq!(r.stdout, "M:Obj|x\nR2_OK\nR3_OK\nR4_OK\nM:Obj\n");
+
+    let g5_with_sub = r#"
+BEGIN {
+    $INC{"feature.pm"} = 1;
+    *feature::import = sub {};
+    *state = sub { "S:" . scalar(@_) . ":" . join(",", map { ref($_) || $_ } @_) };
+}
+package Obj;
+sub state { "M:" . join(",", @_) }
+package main;
+use feature "state";
+my $o = bless {}, "Obj";
+my @r1 = (state Obj, "x");
+my @r2 = (state {$o}, "x");
+my @r3 = (state Foo, "x");
+my @r4 = (state $o, "x");
+print join("|", @r1), "\n";
+print join("|", @r2), "\n";
+print join("|", @r3), "\n";
+print join("|", @r4), "\n";
+print(state Obj, "\n");
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g5_with_sub), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g5_with_sub stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout,
+        "M:Obj|x\nS:2:HASH,x\nS:2:Foo,x\nS:2:Obj,x\nM:Obj\n"
+    );
+
+    // G2 (P1): indirect say/fc binary ops, declared-package precedence under BEGIN *say/*fc,
+    // and unprototyped BEGIN *fc list arity `(fc $o, "x")`.
+    let g2_no_sub = r#"
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+package Obj;
+sub fc  { 10 + (@_ - 1) * 100 }
+sub say { 20 + (@_ - 1) * 100 }
+package main;
+use feature "say", "fc";
+my $o = bless {}, "Obj";
+print join("|",
+    (say $o + 1),
+    (say $o - 1),
+    (say $o * 3),
+    (say $o . "X"),
+    (say $o == 20),
+    (say Obj + 1),
+    (say Obj - 1),
+    (say Obj * 3),
+    (say Obj . "X"),
+    (say Obj == 20),
+    (fc Obj + 1),
+    (fc Obj - 1),
+    (fc Obj * 3),
+    (fc Obj . "X"),
+    join(",", (say Obj, "x")),
+    join(",", (fc $o, "x")),
+    join(",", (fc Obj, "x")),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g2_no_sub), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g2_no_sub stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "21|19|60|20X|1|120|120|120|20X|1|110|110|110|10X|20,x|10,x|10,x"
+    );
+
+    let g2_with_sub = r#"
+BEGIN {
+    $INC{"feature.pm"} = 1;
+    *feature::import = sub {};
+    *fc  = sub { "SFC:"  . scalar(@_) . ":" . join(",", map { ref($_) || $_ } @_) };
+    *say = sub { "SSAY:" . scalar(@_) . ":" . join(",", map { ref($_) || $_ } @_) };
+}
+package Obj;
+sub fc  { 10 + (@_ - 1) * 100 }
+sub say { 20 + (@_ - 1) * 100 }
+package main;
+use feature "say", "fc";
+my $o = bless {}, "Obj";
+print join("|",
+    (say Obj + 1),
+    (say Obj - 1),
+    (say Obj * 3),
+    (say Obj . "X"),
+    (say Obj == 20),
+    (fc Obj + 1),
+    (fc Obj - 1),
+    (fc Obj * 3),
+    (fc Obj . "X"),
+    join(",", (say Obj, "x")),
+    join(",", (fc Obj, "x")),
+    join(",", (fc $o, "x")),
+    join(",", (say $o, "x")),
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g2_with_sub), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g2_with_sub stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "120|120|120|20X|1|110|110|110|10X|20,x|10,x|SFC:2:Obj,x|SSAY:2:Obj,x"
+    );
+
+    // G3 (P1): logical & non-unary compound lvalue assignments on indirect state,
+    // BEGIN *state + state {$o} = 42 rejection, and indirect state trailing arguments.
+    let g3_compound_and_args = r#"
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+package Obj;
+our $v;
+our @log;
+sub state :lvalue {
+    if (@_ > 1) { push @log, join(",", @_[1..$#_]); }
+    $v
+}
+package main;
+use feature "state";
+my $o = bless {}, "Obj";
+$Obj::v = undef; state $o //= 7;   my $a = $Obj::v;
+$Obj::v = 0;     state $o ||= 9;   my $b = $Obj::v;
+$Obj::v = 10;    state $o &&= 8;   my $c = $Obj::v;
+$Obj::v = 10;    state Obj &&= 2;  my $d = $Obj::v;
+$Obj::v = 10;    state {$o} &&= 3; my $e = $Obj::v;
+$Obj::v = 10;    state { my $t = $o; $t } &&= 4; my $f = $Obj::v;
+$Obj::v = 10;    state Obj .= "!"; my $g = $Obj::v;
+$Obj::v = 10;    state {$o} .= "!"; my $h = $Obj::v;
+$Obj::v = 10;    state { my $t = $o; $t } |= 5; my $i = $Obj::v;
+$Obj::v = 10;    state Obj ^= 2;   my $j = $Obj::v;
+$Obj::v = 10;    state {$o} >>= 2; my $k = $Obj::v;
+$Obj::v = 10;    state Obj **= 2;  my $l = $Obj::v;
+@Obj::log = ();
+state $o "hi", "yo";
+state Obj "a", "b";
+state {$o} "c", "d";
+state { my $t = $o; $t } "e", "f";
+print join("|", $a, $b, $c, $d, $e, $f, $g, $h, $i, $j, $k, $l, join(";", @Obj::log)), "\n";
+"#;
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(g3_compound_and_args),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g3_compound_and_args stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "7|9|8|2|3|4|10!|10!|15|8|2|10|hi,yo;a,b;c,d;e,f"
+    );
+
+    for bad_g3 in [
+        r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } package Obj; our $v = 10; sub state :lvalue { $v } package main; use feature "state"; state Obj //= 2;"#,
+        r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *state = sub { 1 }; } package Obj; our $v = 10; sub state :lvalue { $v } package main; use feature "state"; my $o = bless {}, "Obj"; state {$o} = 42;"#,
+        r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *state = sub { 1 }; } package Obj; our $v = 10; sub state :lvalue { $v } package main; use feature "state"; my $o = bless {}, "Obj"; state {$o} .= "!";"#,
+        r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *state = sub { 1 }; } package Obj; our $v = 10; sub state :lvalue { $v } package main; use feature "state"; my $o = bless {}, "Obj"; state {$o} &&= 2;"#,
+        r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *state = sub { 1 }; } package Obj; sub state { 1 } package main; use feature "state"; my $o = bless {}, "Obj"; state $o "hi", "yo";"#,
+        r#"use feature "state"; package Obj; sub state { 1 } package main; state Obj "hi", "yo";"#,
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(bad_g3), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "G3 expected compile error for: {bad_g3}");
+    }
+
+    // G6 (P2): vertical tab `\x0b`, unanchored `uhc`/`windows-949` suffixes, and >=5 stacked `@euro`.
+    let g6 = r#"
+my @good = (
+    "utf\x0b8", "latin\x0b1",
+    "foo-uhc", "baruhc", "foo-x-uhc", "barwindows-949", "foo-x-windows-949",
+    "utf-8@euro@euro@euro@euro@euro",
+    "iso-8859-1@euro@euro@euro@euro@euro@euro",
+);
+for my $e (@good) {
+    my $ok = open(my $fh, "<:encoding($e)", "/dev/null") ? 1 : 0;
+    die "G6_GOOD_REJECTED:$e\n" unless $ok;
+    close($fh);
+}
+my @bad = ("uhc-foo", "windows-949-foo", "@euro@euro@euro@euro@euro");
+for my $e (@bad) {
+    my $ok = open(my $fh, "<:encoding($e)", "/dev/null") ? 1 : 0;
+    die "G6_BAD_ACCEPTED:$e\n" if $ok;
+}
+print "G6_V14_R3_OK\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g6), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g6 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "G6_V14_R3_OK");
+}

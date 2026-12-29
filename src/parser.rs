@@ -7086,6 +7086,68 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_primary()?
         };
+        // After `state {$o}` or `state { ... }`, the lexer resets to term-expecting mode after `}`,
+        // so `//=` lexes as an empty `TokenKind::Regex` followed by `=`; Perl 5.34 rejects it with
+        // a compile-time syntax error in all modes.
+        if kind == DeclKind::State
+            && matches!(target.kind, ExprKind::HashRef(_) | ExprKind::DoBlock(_))
+            && matches!(&self.peek().kind, TokenKind::Regex(rt) if rt.pattern.is_empty() && rt.flags.is_empty())
+            && matches!(self.peek_at(1).kind, TokenKind::Eq)
+        {
+            return Err(format!(
+                "syntax error at {} line {}, near \"//=\"\n",
+                self.current_file, line
+            ));
+        }
+        // Indirect-object `state` with trailing arguments under overridden `feature::import`
+        // (e.g. `state $o "hi", "yo"`, `state Obj "hi", "yo"`, `state {$o} "hi", "yo"`,
+        // `state { my $t = $o; $t } "hi", "yo"`, and `state Obj + 1` / `state Obj - 1`).
+        if kind == DeclKind::State
+            && ref_count == 0
+            && typed_decl_cls.is_none()
+            && (matches!(
+                target.kind,
+                ExprKind::Var { sigil: VarSigil::Scalar, .. }
+                    | ExprKind::Bareword(_)
+                    | ExprKind::DoBlock(_)
+            ) || matches!(&target.kind, ExprKind::HashRef(items) if items.len() == 1))
+        {
+            let is_decl_pkg = matches!(&target.kind, ExprKind::Bareword(s) if s.starts_with("\x00pkg:"));
+            let has_indirect_args = self.peek_at_starts_print_arg(0)
+                || (is_decl_pkg
+                    && matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus)
+                    && self.peek_at_starts_print_arg(1));
+            if has_indirect_args {
+                let extra_args = flatten_comma(self.parse_expr(11)?);
+                let (marker, inv_expr) = match target.kind {
+                    ExprKind::Bareword(raw) if raw.starts_with("\x00pkg:") => (
+                        "\x00indirect_state_pkg_args",
+                        Expr {
+                            kind: ExprKind::Str(raw[5..].to_owned()),
+                            line,
+                        },
+                    ),
+                    ExprKind::HashRef(mut items) if items.len() == 1 => {
+                        ("\x00indirect_state_args", items.pop().unwrap())
+                    }
+                    other => (
+                        "\x00indirect_state_args",
+                        Expr { kind: other, line },
+                    ),
+                };
+                return Ok(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword(marker.to_owned()),
+                            line,
+                        }),
+                        args: extra_args,
+                        filehandle: Some(Box::new(inv_expr)),
+                    },
+                    line,
+                });
+            }
+        }
         // Validate package-qualified variable names in `my`/`our`/`state`
         if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State) {
             validate_decl_var_names(kind, &target, &self.current_file, line, self.in_eval)?;
@@ -7946,10 +8008,25 @@ impl<'a> Parser<'a> {
                                     "\x00unparen_say_fh".to_owned()
                                 }
                             }
+                            ExprKind::Binary { .. }
+                                if leftmost_bareword(&args[0]).is_some_and(|b| {
+                                    self.declared_packages.contains(b.trim_end_matches("::"))
+                                }) =>
+                            {
+                                "\x00unparen_say_pkg_expr".to_owned()
+                            }
                             _ => "\x00unparen_say".to_owned(),
                         }
                     } else if !has_paren && !args.is_empty() && filehandle.is_none() {
-                        "\x00unparen_say".to_owned()
+                        if matches!(
+                            &args[0].kind,
+                            ExprKind::Bareword(bname)
+                                if self.declared_packages.contains(bname.trim_end_matches("::"))
+                        ) {
+                            "\x00unparen_say_pkg_list".to_owned()
+                        } else {
+                            "\x00unparen_say".to_owned()
+                        }
                     } else if !has_paren
                         && filehandle.as_ref().is_some_and(|fh| !matches!(fh.kind, ExprKind::Bareword(_)))
                     {
@@ -8115,7 +8192,15 @@ impl<'a> Parser<'a> {
                         self.apply_known_proto_arg_checks(&word, &mut args, line)?;
                     }
                     let callee_name = if word == "fc" && !self.is_declared_sub("fc") {
-                        "\x00unparen_fc".to_owned()
+                        if matches!(args[0].kind, ExprKind::Binary { .. })
+                            && leftmost_bareword(&args[0]).is_some_and(|b| {
+                                self.declared_packages.contains(b.trim_end_matches("::"))
+                            })
+                        {
+                            "\x00unparen_fc_pkg_expr".to_owned()
+                        } else {
+                            "\x00unparen_fc".to_owned()
+                        }
                     } else {
                         word
                     };
@@ -8298,7 +8383,15 @@ impl<'a> Parser<'a> {
                         }
                     }
                     let callee_name = if word == "fc" && !self.is_declared_sub("fc") {
-                        "\x00unparen_fc".to_owned()
+                        if matches!(args[0].kind, ExprKind::Binary { .. })
+                            && leftmost_bareword(&args[0]).is_some_and(|b| {
+                                self.declared_packages.contains(b.trim_end_matches("::"))
+                            })
+                        {
+                            "\x00unparen_fc_pkg_expr".to_owned()
+                        } else {
+                            "\x00unparen_fc".to_owned()
+                        }
                     } else {
                         word
                     };
@@ -18456,4 +18549,16 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
     let mut next_snap = 0usize;
     let mut next_site = 0usize;
     rewrite_stmts(stmts, None, &mut next_snap, &mut next_site, false);
+}
+
+fn leftmost_bareword(e: &Expr) -> Option<&str> {
+    let mut cur = e;
+    while let ExprKind::Binary { lhs, .. } = &cur.kind {
+        cur = lhs;
+    }
+    if let ExprKind::Bareword(b) = &cur.kind {
+        Some(b.as_str())
+    } else {
+        None
+    }
 }

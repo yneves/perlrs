@@ -881,11 +881,12 @@ fn resolve_perlio_encoding_alias(lc: &str, depth: u8) -> bool {
             | "macintosh"
             | "macce"
             | "gbk"
-            | "uhc"
-            | "x-uhc"
-            | "windows-949"
-            | "x-windows-949"
     ) {
+        return true;
+    }
+
+    // `qr/(?:x-)?uhc$/i` and `qr/(?:x-)?windows-949$/i` (`Encode/Alias.pm:235-236`)
+    if lc.ends_with("uhc") || lc.ends_with("windows-949") {
         return true;
     }
 
@@ -944,9 +945,13 @@ fn resolve_perlio_encoding_alias(lc: &str, depth: u8) -> bool {
         }
     }
 
-    // `^(.+)\@euro$` -> `"$1"`
-    if let Some(prefix) = lc.strip_suffix("@euro") {
-        if !prefix.is_empty() && resolve_perlio_encoding_alias(prefix, depth + 1) {
+    // `^(.+)\@euro$` -> `"$1"` (strip iteratively so stacked `@euro` does not exhaust depth)
+    if lc.ends_with("@euro") {
+        let mut trimmed = lc;
+        while let Some(prefix) = trimmed.strip_suffix("@euro") {
+            trimmed = prefix;
+        }
+        if !trimmed.is_empty() && resolve_perlio_encoding_alias(trimmed, depth + 1) {
             return true;
         }
     }
@@ -1134,7 +1139,7 @@ fn resolve_perlio_encoding_alias(lc: &str, depth: u8) -> bool {
 pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
     let stripped: String = raw_enc
         .chars()
-        .filter(|c| !c.is_ascii_whitespace())
+        .filter(|c| !c.is_ascii_whitespace() && *c != '\x0b')
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if stripped.is_empty() {
