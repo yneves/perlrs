@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T06:48:13.798Z",
-  "seq": 1150,
-  "clearances": [
-    {
-      "id": "clr-c45c8bc329be",
-      "flightId": "land-final-v14-r4-g7-g8-g9",
-      "flightName": "land-final-v14-r4-g7-g8-g9",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/parser.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T06:48:13.798Z",
-      "initialAcquiredAtMs": 1798526893798,
-      "renewCount": 0,
-      "ownerPid": 78661,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T06:53:13.798Z",
-      "expiresAtMs": 1798527193798,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T06:48:25.024Z",
+  "seq": 1151,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2081,6 +2057,20 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-final-v14-r3-stress-polish landed d3dbe004 touching zones [src/compiler.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-b0ca361935",
+      "ts": "2026-12-29T06:48:25.024Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v14-r4-g7-g8-g9",
+      "headSha": "33559fa9a6471fa95fa3df50c0fcf0cfa3dfd0a5",
+      "zones": [
+        "src/compiler.rs",
+        "src/gc.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-final-v14-r4-g7-g8-g9 landed 33559fa9 touching zones [src/compiler.rs, src/gc.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
