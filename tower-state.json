@@ -1,35 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T08:29:50.838Z",
-  "seq": 1178,
-  "clearances": [
-    {
-      "id": "clr-2c66330b9b6b",
-      "flightId": "land-final-v15-r2-g1-to-g6",
-      "flightName": "land-final-v15-r2-g1-to-g6",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T08:29:50.838Z",
-      "initialAcquiredAtMs": 1798532990838,
-      "renewCount": 0,
-      "ownerPid": 70029,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T08:34:50.838Z",
-      "expiresAtMs": 1798533290838,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T08:30:02.090Z",
+  "seq": 1179,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2127,6 +2101,22 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-final-v15-r1-g13-g14-g15 landed d4ffb88f touching zones [src/ast.rs, src/compiler.rs, src/gc.rs, src/parser.rs, src/stdlib.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-969a926637",
+      "ts": "2026-12-29T08:30:02.090Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v15-r2-g1-to-g6",
+      "headSha": "a9f5dae2d1eec78d2f9fbcf96b4351bdbd4a0475",
+      "zones": [
+        "src/compiler.rs",
+        "src/gc.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-final-v15-r2-g1-to-g6 landed a9f5dae2 touching zones [src/compiler.rs, src/gc.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
