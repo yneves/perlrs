@@ -5292,7 +5292,52 @@ fn final_closure_v18_r2_g1_to_g5_list_sc_declrefs_fc_lexer() {
         );
     }
 
+    // Experimental declared_refs warning fires ONLY when feature_state is active (and not silenced).
+    {
+        let r_act = execute_captured_with_config(
+            RunConfig::default().with_eval(r#"use feature "state", "declared_refs"; state \$x;"#),
+            b"",
+            Some(4096),
+        );
+        assert_eq!(r_act.exit_code, 0);
+        assert!(
+            r_act.stderr.contains("Declaring references is experimental"),
+            "expected experimental warning in active mode, got {:?}",
+            r_act.stderr
+        );
+        let r_ovr = execute_captured_with_config(
+            RunConfig::default().with_eval(&format!(
+                r#"{OVR}use feature "state", "declared_refs"; sub state {{ "S" }} state \$x;"#
+            )),
+            b"",
+            Some(4096),
+        );
+        assert_eq!(r_ovr.exit_code, 0);
+        assert!(
+            r_ovr.stderr.is_empty(),
+            "expected no warning in overridden mode, got {:?}",
+            r_ovr.stderr
+        );
+        let r_nowarn = execute_captured_with_config(
+            RunConfig::default().with_eval(
+                r#"use feature "state", "declared_refs"; no warnings "experimental"; state \$x;"#,
+            ),
+            b"",
+            Some(4096),
+        );
+        assert_eq!(r_nowarn.exit_code, 0);
+        assert!(
+            r_nowarn.stderr.is_empty(),
+            "expected no warning with no warnings 'experimental', got {:?}",
+            r_nowarn.stderr
+        );
+    }
+
     for (label, bad) in [
+        (
+            "g2_active_undeclared_class_foo_ref",
+            r#"use feature "state"; state Foo \$x;"#.to_owned(),
+        ),
         (
             "g2_active_assign_no_declrefs",
             r#"use feature "state"; my $x = 1; my $y = 2; state \$x = \$y;"#.to_owned(),

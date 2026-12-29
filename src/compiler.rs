@@ -9846,9 +9846,20 @@ impl<'a> Compiler<'a> {
             ExprKind::Decl { kind: DeclKind::State, typed_pkg, .. }
                 if is_state_declref_dual(typed_pkg.as_deref())
         ) {
-            let ExprKind::Decl { target, .. } = &operand.kind else {
+            let ExprKind::Decl { target, typed_pkg, .. } = &operand.kind else {
                 unreachable!()
             };
+            if is_state_declref_warn(typed_pkg.as_deref()) {
+                self.deferred_feature_checks.push((
+                    cur_slot,
+                    "warn:feature_state".to_owned(),
+                    None,
+                    format!(
+                        "Declaring references is experimental at {} line {}.\n",
+                        self.current_file, line
+                    ),
+                ));
+            }
             let active_inner = unwrap_state_declref_active(target, line);
             let r = self.cur().alloc_reg();
             let prev_saw = self.cur().saw_use_feature_state;
@@ -13053,6 +13064,17 @@ impl<'a> Compiler<'a> {
                         let active_expr = unwrap_state_declref_active(target, line);
                         if !self.cur().saw_use_feature_state {
                             return self.compile_expr(&active_expr, ctx, dst);
+                        }
+                        if is_state_declref_warn(typed_pkg.as_deref()) {
+                            self.deferred_feature_checks.push((
+                                self.active_hint_slot,
+                                "warn:feature_state".to_owned(),
+                                None,
+                                format!(
+                                    "Declaring references is experimental at {} line {}.\n",
+                                    self.current_file, line
+                                ),
+                            ));
                         }
                         let cur_pkg = self.cur().package;
                         let state_sym = self.interner.intern("state");
@@ -18553,6 +18575,17 @@ impl<'a> Compiler<'a> {
                                 return Ok(());
                             }
                             if is_state_declref_dual(typed_pkg.as_deref()) {
+                                if is_state_declref_warn(typed_pkg.as_deref()) {
+                                    self.deferred_feature_checks.push((
+                                        self.active_hint_slot,
+                                        "warn:feature_state".to_owned(),
+                                        None,
+                                        format!(
+                                            "Declaring references is experimental at {} line {}.\n",
+                                            self.current_file, line
+                                        ),
+                                    ));
+                                }
                                 let active_inner = unwrap_state_declref_active(target, line);
                                 let prev_saw = self.cur().saw_use_feature_state;
                                 self.cur().saw_use_feature_state = false;
@@ -27821,6 +27854,17 @@ impl<'a> Compiler<'a> {
                             self.cur().sub.patch_jump(j_done, end_pc);
                             return Ok(());
                         } else if is_state_declref_dual(typed_pkg.as_deref()) {
+                            if is_state_declref_warn(typed_pkg.as_deref()) {
+                                self.deferred_feature_checks.push((
+                                    self.active_hint_slot,
+                                    "warn:feature_state".to_owned(),
+                                    None,
+                                    format!(
+                                        "Declaring references is experimental at {} line {}.\n",
+                                        self.current_file, line
+                                    ),
+                                ));
+                            }
                             let cur_pkg = self.cur().package;
                             let state_sym = self.interner.intern("state");
                             let cur_slot = self.active_hint_slot;
@@ -45432,7 +45476,10 @@ fn extract_fc_dyn_obj_outer(e: &Expr) -> Option<(&str, Expr, bool)> {
 
 fn state_typed_pkg_cls(typed_pkg: Option<&str>) -> Option<&str> {
     typed_pkg.and_then(|tp| {
-        if let Some(cls) = tp.strip_prefix("\x00state_declref:") {
+        if let Some(cls) = tp
+            .strip_prefix("\x00state_declref_w:")
+            .or_else(|| tp.strip_prefix("\x00state_declref:"))
+        {
             (!cls.is_empty()).then_some(cls)
         } else if tp.starts_with('\x00') {
             None
@@ -45443,7 +45490,13 @@ fn state_typed_pkg_cls(typed_pkg: Option<&str>) -> Option<&str> {
 }
 
 fn is_state_declref_dual(typed_pkg: Option<&str>) -> bool {
-    typed_pkg.is_some_and(|tp| tp.starts_with("\x00state_declref:"))
+    typed_pkg.is_some_and(|tp| {
+        tp.starts_with("\x00state_declref:") || tp.starts_with("\x00state_declref_w:")
+    })
+}
+
+fn is_state_declref_warn(typed_pkg: Option<&str>) -> bool {
+    typed_pkg.is_some_and(|tp| tp.starts_with("\x00state_declref_w:"))
 }
 
 fn unwrap_state_declref_active(target: &Expr, line: u32) -> Expr {
@@ -45597,6 +45650,7 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
                         tp == "\x00state_no_declrefs"
                             || tp.starts_with("\x00state_bad_var:")
                             || tp.starts_with("\x00state_declref:")
+                            || tp.starts_with("\x00state_declref_w:")
                     })
                     && !matches!(target.kind, ExprKind::List(_)) =>
             {
@@ -45613,12 +45667,11 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
                     && typed_pkg.as_deref() != Some("\x00bare_state_args")
                     && typed_pkg.as_deref() != Some("\x00indirect_block")
                     && typed_pkg.as_deref() != Some("\x00state_no_declrefs")
-                    && !typed_pkg
-                        .as_deref()
-                        .is_some_and(|tp| {
-                            tp.starts_with("\x00state_bad_var:")
-                                || tp.starts_with("\x00state_declref:")
-                        })
+                    && !typed_pkg.as_deref().is_some_and(|tp| {
+                        tp.starts_with("\x00state_bad_var:")
+                            || tp.starts_with("\x00state_declref:")
+                            || tp.starts_with("\x00state_declref_w:")
+                    })
                     && (typed_pkg.is_some() || !top) =>
             {
                 Some((typed_pkg.as_deref(), (**target).clone()))

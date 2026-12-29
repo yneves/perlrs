@@ -10126,8 +10126,15 @@ impl<'a> Parser<'a> {
                     line,
                 };
             }
+            let warn_declref =
+                self.feature_declared_refs && !self.no_warn_declared_refs && typed_decl_cls.is_none();
             let sentinel = format!(
-                "\x00state_declref:{}",
+                "{}{}",
+                if warn_declref {
+                    "\x00state_declref_w:"
+                } else {
+                    "\x00state_declref:"
+                },
                 typed_decl_cls.as_deref().unwrap_or("")
             );
             return Ok(Expr {
