@@ -3896,6 +3896,16 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             for (cname, cval) in int_consts {
                 register_const(vm, pkg, cname, Value::from_i48_unchecked(cval as i64), true);
             }
+            let ok_int_consts = [
+                ("IPPROTO_IP", 0i64),
+                ("IPPROTO_TCP", 6i64),
+                ("IPPROTO_UDP", 17i64),
+                ("TCP_NODELAY", 1i64),
+            ];
+            for (cname, cval) in ok_int_consts {
+                register_const(vm, pkg, cname, Value::from_i48_unchecked(cval), false);
+            }
+            register_export_ok(vm, pkg, &["IPPROTO_IP", "IPPROTO_TCP", "IPPROTO_UDP", "TCP_NODELAY"]);
             let inaddr_any = vm.heap.alloc_str(raw_bytes_to_perl_str(&[0, 0, 0, 0]));
             register_const(vm, pkg, "INADDR_ANY", inaddr_any, true);
             let inaddr_loop = vm.heap.alloc_str(raw_bytes_to_perl_str(&[127, 0, 0, 1]));

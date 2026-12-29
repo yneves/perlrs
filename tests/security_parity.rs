@@ -12158,7 +12158,8 @@ sub ok_eq {
     my $g = eval q{ package G5U7; use G5Mod qw(/foo_/); (foo_one() + foo_two()) . ':' . (defined(&bar_one) ? 1 : 0) } // "ERR:$@";
     my $h = eval q{ package G5U8; use G5Mod qw(:DEFAULT !def_b def_b); def_a() . ':' . def_b() } // "ERR:$@";
     my $i = eval q{ package G5U9; use G5Mod qw(!:DEFAULT :all); def_a() . ':' . def_b() . ':' . foo_one() } // "ERR:$@";
-    ok_eq("g5_g6_exporter", "$a:$b:$c:$d:$e:$f:$g:$h:$i", "0:0:0:0:1:10:0:1:0:30:0:1:2:1:2:10");
+    my $j = eval q{ package G5U10; use Socket qw(IPPROTO_TCP TCP_NODELAY); IPPROTO_TCP() . ':' . TCP_NODELAY() } // "ERR:$@";
+    ok_eq("g5_g6_exporter", "$a:$b:$c:$d:$e:$f:$g:$h:$i:$j", "0:0:0:0:1:10:0:1:0:30:0:1:2:1:2:10:6:1");
 }
 die "FAILURES=$fail\n" if $fail;
 print "G5_G6_V13R2_OK\n";
