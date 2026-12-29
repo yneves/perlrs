@@ -3035,9 +3035,115 @@ impl Lexer {
                 | "getpeername" | "shutdown" | "send" | "recv" | "socketpair"
                 | "last" | "next" | "redo" | "goto" | "CORE::dump" | "new" | "package" | "sub" | "elsif"
                 | "ok" | "is" | "isnt" | "like" | "unlike" | "cmp_ok" | "pass" | "fail" | "diag" | "note"
-        ) || (word == "fc" && !self.const_subs.iter().any(|s| s == "fc"));
+        ) || (word == "fc"
+            && (!self.const_subs.iter().any(|s| s == "fc")
+                || self.fc_slash_looks_like_regex()));
 
         Ok(TokenKind::Ident(word))
+    }
+
+    /// Look ahead past horizontal whitespace after `fc` (when `sub fc ()` is in `const_subs`)
+    /// to decide whether a following `/` is a regex literal (`/A/, "\n"`, `/ 2 /, "\n"`, `/A/ . "X"`)
+    /// vs a division operator (`/ 2`, `/ 2 / 5`, `/ 2, fc / 4`, `// "fallback"`).
+    fn fc_slash_looks_like_regex(&self) -> bool {
+        let chars = &self.chars;
+        let mut i = self.pos;
+        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+            i += 1;
+        }
+        if i >= chars.len() || chars[i] != '/' {
+            return false;
+        }
+        i += 1;
+        let mut in_class = false;
+        let mut found_close = false;
+        while i < chars.len() {
+            match chars[i] {
+                '\n' | '\r' => return false,
+                '\\' => {
+                    i += 2;
+                    continue;
+                }
+                '[' if !in_class => {
+                    in_class = true;
+                }
+                ']' if in_class => {
+                    in_class = false;
+                }
+                '/' if !in_class => {
+                    found_close = true;
+                    i += 1;
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if !found_close {
+            return false;
+        }
+        while i < chars.len()
+            && matches!(
+                chars[i],
+                'm' | 's'
+                    | 'i'
+                    | 'x'
+                    | 'p'
+                    | 'o'
+                    | 'd'
+                    | 'u'
+                    | 'a'
+                    | 'l'
+                    | 'n'
+                    | 'g'
+                    | 'c'
+            )
+        {
+            i += 1;
+        }
+        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            return true;
+        }
+        match chars[i] {
+            '\n' | '\r' | ';' | ',' | ')' | ']' | '}' | ':' | '?' | '.' | '&'
+            | '|' | '=' | '!' | '<' | '>' | '+' | '-' | '*' | '%' | '^' | '#'
+            | '/' => true,
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let mut kw = String::new();
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || chars[i] == '_')
+                {
+                    kw.push(chars[i]);
+                    i += 1;
+                }
+                matches!(
+                    kw.as_str(),
+                    "and"
+                        | "or"
+                        | "xor"
+                        | "if"
+                        | "unless"
+                        | "while"
+                        | "until"
+                        | "for"
+                        | "foreach"
+                        | "when"
+                        | "eq"
+                        | "ne"
+                        | "lt"
+                        | "le"
+                        | "gt"
+                        | "ge"
+                        | "cmp"
+                        | "x"
+                        | "isa"
+                )
+            }
+            _ => false,
+        }
     }
 
     #[cold]

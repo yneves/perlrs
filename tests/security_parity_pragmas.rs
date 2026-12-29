@@ -3181,3 +3181,157 @@ print $x;
     assert_eq!(r.exit_code, 0, "g31_r_ok stderr={}", r.stderr);
     assert_eq!(r.stdout.trim(), "aXc|abd");
 }
+
+#[test]
+fn final_closure_v16_r4_g28_g30_dynobj_outer_ops_and_fc_proto0_regex_prec() {
+    // G28: Dynamic BEGIN *Obj = sub and `fc Obj:: (args)` with outer high-prec operators,
+    // logical/comparison/ternary ops, and ternary-in-comma-list contexts.
+    let g28_dyn_num = r##"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *Obj = sub { 10 }; }
+use feature "fc";
+my $r1 = fc Obj (1, 2) + 5;
+my $r2 = fc Obj:: (1, 2) + 5;
+my $r3 = fc Obj (1, 2) ? "Y" : "N";
+my $r4 = fc Obj (1, 2) == 10;
+my $r5 = fc Obj && "RIGHT";
+my @a1 = (fc Obj ? "Y" : "N", 20);
+my $r6; my @a2 = ($r6 = fc Obj ? "Y" : "N", 20);
+print join("|", $r1, $r2, $r3, $r4, $r5, scalar(@a1) . ":" . $a1[0], scalar(@a2) . ":" . $r6 . ":" . $a2[0]), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_dyn_num), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_dyn_num stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "MAIN:15|OBJ:Obj,7|MAIN:Y|MAIN:1|MAIN:RIGHT|1:MAIN:Y,20|1:MAIN:Y,20:MAIN:Y,20"
+    );
+
+    let g28_dyn_falsy = r##"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *Obj = sub { "" }; }
+use feature "fc";
+my $r1 = fc Obj (1, 2) ? "Y" : "N";
+my $r2 = fc Obj (1, 2) || "FALLBACK";
+my $r3 = fc Obj || "FALLBACK";
+print join("|", $r1, $r2, $r3), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_dyn_falsy), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_dyn_falsy stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "MAIN:N|MAIN:FALLBACK|MAIN:FALLBACK");
+
+    let g28_dyn_undef_and_eq = r##"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *Obj = sub { undef }; }
+use feature "fc";
+my $v = fc Obj (1, 2) // "FALLBACK";
+print $v, "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_dyn_undef_and_eq), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_dyn_undef stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "MAIN:FALLBACK");
+
+    let g28_dyn_str = r##"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; *Obj = sub { "A" }; }
+use feature "fc";
+print join("|", (fc Obj eq "A"), (fc Obj lt "Z" ? "Y" : "N")), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_dyn_str), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_dyn_str stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "MAIN:1|MAIN:Y");
+
+    let g28_nodyn = r##"
+use strict;
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my @a = (fc Obj ? "Y" : "N", 20);
+print join("|", (fc Obj:: (1, 2) + 5), (fc Obj (1, 2) ? "Y" : "N"), (fc Obj || "F"), (fc Obj && "R"), scalar(@a) . ":" . join(",", @a)), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_nodyn), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_nodyn stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "OBJ:Obj,7|Y|OBJ:Obj|R|2:Y,20");
+
+    // G30: Active regex parity, named-unary precedence, and overridden `%` postfix/exponentiation.
+    let g30_act = r##"
+use strict;
+sub fc () { 10 }
+use feature "fc";
+$_ = "ABC";
+my $rx1 = fc /A/;
+my $rx2 = fc /A/ . "X";
+$_ = " 2 ";
+my $rx3 = fc / 2 /;
+my $h = { a => 1 };
+print join("|",
+    $rx1, $rx2, $rx3,
+    (fc + 1 . "A"),
+    (fc + "A" . "B"),
+    (fc - "A" . "B"),
+    (fc %$h . "A"),
+    (fc %{$h} . "A"),
+    (fc % 3 . "A"),
+    (fc + 2 * 3 . "A"),
+), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g30_act), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g30_act stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "1|1x|1|1a|ab|-ab|1a|1a|0a|6a");
+
+    let g30_ovr = r##"
+use strict;
+sub fc () { 10 }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my $n = 2;
+my $a = [3];
+my %h = (k => 3);
+my $hr = { a => 1 };
+print join("|",
+    (fc % $n ** 3),
+    (fc % $a->[0]),
+    (fc % $h{k}),
+    (fc + 1 . "A"),
+    (fc + "A" . "B"),
+    (fc - "A" . "B"),
+    (fc %$hr . "A"),
+    (fc %{$hr} . "A"),
+    (fc % 3 . "A"),
+    (fc / 2 / 5),
+    (fc / 2 . "A"),
+    (fc / 2), (fc / 4),
+    (fc + 2 * 3 . "A"),
+), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g30_ovr), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g30_ovr stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "2|1|1|11A|10B|10B|10A|10A|1A|1|5A|5|2.5|16A"
+    );
+
+    for bad in [
+        r#"use strict; sub fc () { 10 } BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; $_ = "ABC"; print fc /A/, "\n";"#,
+        r#"use strict; sub fc () { 10 } use feature "fc"; my $n = 2; print fc % $n ** 3;"#,
+        r#"use strict; sub fc () { 10 } use feature "fc"; my $a = [3]; print fc % $a->[0];"#,
+        r#"use strict; sub fc () { 10 } use feature "fc"; my %h = (k => 3); print fc % $h{k};"#,
+        r#"use strict; sub fc () { 10 } use feature "fc"; print fc / 2 / 5;"#,
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected G30 error for: {bad}");
+    }
+}
