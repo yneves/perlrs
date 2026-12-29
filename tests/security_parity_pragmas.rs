@@ -4639,6 +4639,16 @@ fn final_closure_v17_r5_g17_to_g20_lexer_fc_kvslice_state() {
             "use feature \"fc\"; sub fc () { undef } sub i { 10 } my $a = fc //i * 2; my $b = fc //i / 2; print \"$a|$b\\n\";".to_owned(),
             "2|0.5\n",
         ),
+        (
+            "g18_act_list_print_and_arr_star2_slash2",
+            "use feature \"fc\"; sub fc () { undef } sub i { 10 } my @a = (fc //i * 2, 99); print fc //i * 2, \"|\", fc //i / 2, \"|\", join(\",\", @a), \"\\n\";".to_owned(),
+            "2|0.5|2,99\n",
+        ),
+        (
+            "g18_ovr_list_multi_return_star2",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ (\"X\", \"Y\") }} my @a = (fc //i * 2); print join(\"|\", @a), \"\\n\";"),
+            "X|Y\n",
+        ),
         // G19: undef kv-slice length & defined kv-slice arrow deref & overridden fc %
         (
             "g19_undef_kv_hash_and_arr",

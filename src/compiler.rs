@@ -35027,9 +35027,8 @@ impl<'a> Compiler<'a> {
                         ));
                         self.cur().sub.emit(Op::LoadUndef { dst }, line);
                     } else if ctx == Context::List {
-                        self.compile_expr(&args[1], Context::Scalar, dst)?;
                         self.cur().sub.emit(Op::ClearList, line);
-                        self.cur().sub.emit(Op::PushList { src: dst }, line);
+                        self.compile_list_expr(&args[1])?;
                     } else {
                         self.compile_expr(&args[1], ctx, dst)?;
                     }
@@ -35093,9 +35092,8 @@ impl<'a> Compiler<'a> {
                         self.cur().sub.emit(Op::LoadUndef { dst }, line);
                     } else if mode == "both_raw" {
                         if ctx == Context::List {
-                            self.compile_expr(&args[2], Context::Scalar, dst)?;
                             self.cur().sub.emit(Op::ClearList, line);
-                            self.cur().sub.emit(Op::PushList { src: dst }, line);
+                            self.compile_list_expr(&args[2])?;
                         } else {
                             self.compile_expr(&args[2], ctx, dst)?;
                         }
