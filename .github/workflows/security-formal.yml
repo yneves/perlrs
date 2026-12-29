@@ -30,6 +30,7 @@ jobs:
         run: |
           cargo test --test security
           cargo test --test security_parity
+          cargo test --test security_parity_pragmas
           cargo test --test unit_core
           cargo test --test memory_leaks
       - name: Verify default release build has zero JIT/RWX code
