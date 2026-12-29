@@ -1,0 +1,19 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-final-v14-r2-split-parity-tests",
+  "clearanceId": "clr-f1e6b8b78043",
+  "commitSha": "4c97718f5e7632b123ce93a00bc9180481d513bd",
+  "treeSha": "6f34ddf392c1d7b2ac5b2c1eb0b6856f753333f1",
+  "zones": [
+    "tests/security_parity.rs",
+    "tests/security_parity_pragmas.rs",
+    "fbw/repo.map.fbw",
+    ".github/workflows/security-formal.yml"
+  ],
+  "mapHash": "4912a1598689dff54cef0a14846e4e051a5443bf66fbfec40a3b0dae6e94587f",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-29T05:37:24.239Z"
+}
