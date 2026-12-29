@@ -1,34 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T20:53:24.310Z",
-  "seq": 1469,
-  "clearances": [
-    {
-      "id": "clr-43861a158ccc",
-      "flightId": "land-v18-r2-g1-to-g5",
-      "flightName": "land-v18-r2-g1-to-g5",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T20:53:24.310Z",
-      "initialAcquiredAtMs": 1798577604310,
-      "renewCount": 0,
-      "ownerPid": 15261,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T20:58:24.310Z",
-      "expiresAtMs": 1798577904310,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T20:53:32.548Z",
+  "seq": 1470,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2492,6 +2467,21 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v18-r1-sentinel-sweep landed e7e6843c touching zones [src/compiler.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-5a2dfc39ea",
+      "ts": "2026-12-29T20:53:32.548Z",
+      "kind": "LANDED",
+      "flightId": "land-v18-r2-g1-to-g5",
+      "headSha": "fb90a725152d13c3298ff66e5745db57287ec0ad",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v18-r2-g1-to-g5 landed fb90a725 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
