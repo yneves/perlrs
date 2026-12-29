@@ -12258,6 +12258,8 @@ impl<'a> Compiler<'a> {
             self.cur().sub.emit(Op::ClearList, line);
             self.cur().sub.emit(Op::ArrayToList { arr: s }, line);
             self.cur().sub.emit(Op::ClearReg { reg: s }, line);
+        } else if list_known_empty && self.expr_may_clobber_list(lhs) {
+            self.cur().sub.emit(Op::ClearList, line);
         }
         let skip = match op {
             BinOp::And | BinOp::LowAnd => self.cur().sub.emit(Op::JumpIfFalse { cond: lr, target: 0 }, line),
@@ -12886,6 +12888,82 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Decl { kind, target, typed_pkg } => {
                 if *kind == DeclKind::State {
+                    if typed_pkg.as_deref() == Some("\x00state_no_declrefs") {
+                        if !self.cur().saw_use_feature_state {
+                            return Err(format!(
+                                "The experimental declared_refs feature is not enabled at {} line {}.\n",
+                                self.current_file, line
+                            ));
+                        }
+                        let cur_pkg = self.cur().package;
+                        let state_sym = self.interner.intern("state");
+                        let cur_slot = self.active_hint_slot;
+                        let sid = self.cur().sub.id;
+                        let state_proto = self.sub_protos.get(&(cur_pkg, state_sym)).cloned();
+                        let state_is_zero = state_proto.as_deref() == Some("");
+                        let prev_strict_len = self.deferred_strict_errors.len();
+                        let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                        self.pragma_nostate_call_pcs
+                            .push((sid, j_has_state as u32, cur_pkg, ctx));
+                        let call_args: Vec<Expr> = match &target.kind {
+                            ExprKind::List(items) => items.clone(),
+                            _ => vec![target.as_ref().clone()],
+                        };
+                        if state_is_zero && !call_args.is_empty() {
+                            self.deferred_feature_checks.push((
+                                cur_slot,
+                                "feature_state".to_owned(),
+                                None,
+                                format!(
+                                    "Too many arguments for {}::state at {} line {}\n",
+                                    self.interner.resolve(cur_pkg),
+                                    self.current_file,
+                                    line
+                                ),
+                            ));
+                            self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                        } else {
+                            if let Some(ref proto) = state_proto {
+                                let fq = format!("{}::state", self.interner.resolve(cur_pkg));
+                                if let Err(e) = self.compile_user_sub_args_with_proto(
+                                    &call_args,
+                                    proto,
+                                    &fq,
+                                    line,
+                                ) {
+                                    self.deferred_feature_checks.push((
+                                        cur_slot,
+                                        "feature_state".to_owned(),
+                                        None,
+                                        e,
+                                    ));
+                                    self.cur().sub.emit(Op::ClearList, line);
+                                }
+                            } else {
+                                self.compile_list_args(&call_args, line)?;
+                            }
+                            self.emit_call_named_or_closure_lexsub(
+                                cur_pkg, state_sym, false, ctx, dst, line,
+                            );
+                        }
+                        self.drain_nostate_strict_vars(prev_strict_len);
+                        let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                        let decl_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_has_state, decl_pc);
+                        self.deferred_feature_checks.push((
+                            cur_slot,
+                            "!feature_state".to_owned(),
+                            None,
+                            format!(
+                                "The experimental declared_refs feature is not enabled at {} line {}.\n",
+                                self.current_file, line
+                            ),
+                        ));
+                        self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                        let end_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_done, end_pc);
+                        return Ok(());
+                    }
                     if let ExprKind::List(items) = &target.kind {
                         if typed_pkg.as_deref() == Some("\x00bare_state_args")
                             || (items.is_empty() && typed_pkg.as_deref() == Some("\x00bare_state"))
@@ -13309,16 +13387,22 @@ impl<'a> Compiler<'a> {
                                     .get(&(cur_pkg, state_sym))
                                     .map(String::as_str)
                                     == Some("");
-                                self.deferred_feature_checks.push((
-                                    cur_slot,
-                                    "feature_state".to_owned(),
-                                    if state_proto_zero {
-                                        None
-                                    } else {
-                                        Some((cur_pkg, state_sym))
-                                    },
-                                    msg,
-                                ));
+                                let state_predeclared = self
+                                    .named_subs
+                                    .iter()
+                                    .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
+                                if state_proto_zero || !state_predeclared {
+                                    self.deferred_feature_checks.push((
+                                        cur_slot,
+                                        "feature_state".to_owned(),
+                                        if state_proto_zero {
+                                            None
+                                        } else {
+                                            Some((cur_pkg, state_sym))
+                                        },
+                                        msg,
+                                    ));
+                                }
                                 self.compile_list_args(std::slice::from_ref(target.as_ref()), line)?;
                                 self.emit_call_named_or_closure_lexsub(
                                     cur_pkg, state_sym, false, ctx, dst, line,
@@ -44895,6 +44979,13 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
                 Some((None, items[0].clone()))
             }
             ExprKind::Decl { kind: DeclKind::State, target, typed_pkg }
+                if !top
+                    && typed_pkg.as_deref() == Some("\x00state_no_declrefs")
+                    && !matches!(target.kind, ExprKind::List(_)) =>
+            {
+                Some((None, (**target).clone()))
+            }
+            ExprKind::Decl { kind: DeclKind::State, target, typed_pkg }
                 if !matches!(target.kind, ExprKind::List(_))
                     && !matches!(
                         &target.kind,
@@ -44904,6 +44995,7 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
                     && typed_pkg.as_deref() != Some("\x00bare_state")
                     && typed_pkg.as_deref() != Some("\x00bare_state_args")
                     && typed_pkg.as_deref() != Some("\x00indirect_block")
+                    && typed_pkg.as_deref() != Some("\x00state_no_declrefs")
                     && (typed_pkg.is_some() || !top) =>
             {
                 Some((typed_pkg.as_deref(), (**target).clone()))

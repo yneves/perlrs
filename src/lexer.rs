@@ -191,12 +191,17 @@ pub struct Lexer {
     last_multiline_str: Option<(char, u32, u32, String)>,
     const_subs: Vec<String>,
     in_use_constant_hash: usize,
+    use_constant_hash_expect_key: bool,
+    use_constant_hash_inner_depth: usize,
     declared_subs_lex: Vec<String>,
     saw_feature_fc: bool,
     feature_fc_scope_stack: Vec<bool>,
     in_use_feature: bool,
     in_no_feature: bool,
     no_feature_had_arg: bool,
+    track_spans: bool,
+    cur_tok_start: usize,
+    token_spans: Vec<(usize, usize)>,
     pending_bareword_diags: Vec<String>,
     in_attr_list: bool,
     expect_attr_param_body: bool,
@@ -264,12 +269,17 @@ impl Lexer {
             last_multiline_str: None,
             const_subs: Vec::new(),
             in_use_constant_hash: 0,
+            use_constant_hash_expect_key: true,
+            use_constant_hash_inner_depth: 0,
             declared_subs_lex: Vec::new(),
             saw_feature_fc: false,
             feature_fc_scope_stack: Vec::new(),
             in_use_feature: false,
             in_no_feature: false,
             no_feature_had_arg: false,
+            track_spans: false,
+            cur_tok_start: 0,
+            token_spans: Vec::new(),
             pending_bareword_diags: Vec::new(),
             in_attr_list: false,
             expect_attr_param_body: false,
@@ -334,16 +344,60 @@ impl Lexer {
             .any(|scope| scope.iter().any(|n| n == w))
     }
 
+    pub fn enable_spans(&mut self) {
+        self.track_spans = true;
+    }
+
+    pub fn seed_known_subs(
+        &mut self,
+        declared: &std::collections::HashSet<String>,
+        protos: &std::collections::HashMap<String, String>,
+        current_pkg: &str,
+    ) {
+        for sub in declared {
+            let short = if let Some(s) = sub.strip_prefix("main::") {
+                if current_pkg == "main" {
+                    s
+                } else {
+                    sub.as_str()
+                }
+            } else if current_pkg != "main" {
+                let prefix = format!("{}::", current_pkg);
+                sub.strip_prefix(&prefix).unwrap_or(sub.as_str())
+            } else {
+                sub.as_str()
+            };
+            if !self.declared_subs_lex.iter().any(|s| s == short) {
+                self.declared_subs_lex.push(short.to_owned());
+            }
+            if protos.get(sub).map(String::as_str) == Some("")
+                && !self.const_subs.iter().any(|s| s == short)
+            {
+                self.const_subs.push(short.to_owned());
+            }
+        }
+    }
+
     pub fn tokenize_all(self) -> Result<(Vec<Token>, Option<String>), String> {
         let (toks, data, _) = self.tokenize_all_with_warnings()?;
         Ok((toks, data))
     }
 
     pub fn tokenize_all_with_warnings(
-        mut self,
+        self,
     ) -> Result<(Vec<Token>, Option<String>, Vec<(u32, String)>), String> {
+        let (toks, data, warnings, _) = self.tokenize_all_with_warnings_and_spans()?;
+        Ok((toks, data, warnings))
+    }
+
+    pub fn tokenize_all_with_warnings_and_spans(
+        mut self,
+    ) -> Result<(Vec<Token>, Option<String>, Vec<(u32, String)>, Vec<(usize, usize)>), String> {
         loop {
             let tok = self.next_token()?;
+            if self.track_spans {
+                self.token_spans.push((self.cur_tok_start, self.pos));
+            }
             let is_eof = tok.kind == TokenKind::Eof;
             if is_eof && !self.pending_heredocs.is_empty() {
                 self.collect_heredocs()?;
@@ -414,6 +468,16 @@ impl Lexer {
                         _ => {}
                     }
                 }
+                fn extract_const_key(kind: &TokenKind) -> Option<&str> {
+                    match kind {
+                        TokenKind::Ident(s) | TokenKind::Str(s) => Some(s.as_str()),
+                        TokenKind::InterpStr(parts) if parts.len() == 1 => match &parts[0] {
+                            RawInterpPart::Lit(s) => Some(s.as_str()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
                 if self.in_use_constant_hash > 0 {
                     match &tok.kind {
                         TokenKind::LBrace => {
@@ -421,14 +485,38 @@ impl Lexer {
                         }
                         TokenKind::RBrace => {
                             self.in_use_constant_hash -= 1;
+                            if self.in_use_constant_hash == 0 {
+                                self.use_constant_hash_expect_key = true;
+                                self.use_constant_hash_inner_depth = 0;
+                            }
                         }
-                        TokenKind::FatArrow if self.in_use_constant_hash == 1 && n >= 1 => {
-                            if let TokenKind::Ident(cname) | TokenKind::Str(cname) =
-                                &self.tokens[n - 1].kind
-                            {
-                                if !self.const_subs.iter().any(|s| s == cname) {
-                                    self.const_subs.push(cname.clone());
+                        TokenKind::LParen | TokenKind::LBracket
+                            if self.in_use_constant_hash == 1 =>
+                        {
+                            self.use_constant_hash_inner_depth += 1;
+                        }
+                        TokenKind::RParen | TokenKind::RBracket
+                            if self.in_use_constant_hash == 1
+                                && self.use_constant_hash_inner_depth > 0 =>
+                        {
+                            self.use_constant_hash_inner_depth -= 1;
+                        }
+                        TokenKind::FatArrow | TokenKind::Comma
+                            if self.in_use_constant_hash == 1
+                                && self.use_constant_hash_inner_depth == 0 =>
+                        {
+                            if self.use_constant_hash_expect_key {
+                                if n >= 1 {
+                                    if let Some(cname) = extract_const_key(&self.tokens[n - 1].kind)
+                                    {
+                                        if !self.const_subs.iter().any(|s| s == cname) {
+                                            self.const_subs.push(cname.to_owned());
+                                        }
+                                    }
                                 }
+                                self.use_constant_hash_expect_key = false;
+                            } else {
+                                self.use_constant_hash_expect_key = true;
                             }
                         }
                         _ => {}
@@ -437,24 +525,41 @@ impl Lexer {
                     && matches!(&self.tokens[n - 2].kind, TokenKind::Ident(w) if w == "use")
                     && matches!(&self.tokens[n - 1].kind, TokenKind::Ident(w) if w == "constant")
                 {
-                    match &tok.kind {
-                        TokenKind::Ident(cname) | TokenKind::Str(cname) => {
-                            if !self.const_subs.iter().any(|s| s == cname) {
-                                self.const_subs.push(cname.clone());
-                            }
+                    if let Some(cname) = extract_const_key(&tok.kind) {
+                        if !self.const_subs.iter().any(|s| s == cname) {
+                            self.const_subs.push(cname.to_owned());
                         }
-                        TokenKind::LBrace => {
-                            self.in_use_constant_hash = 1;
-                        }
-                        _ => {}
+                    } else if matches!(tok.kind, TokenKind::LBrace) {
+                        self.in_use_constant_hash = 1;
+                        self.use_constant_hash_expect_key = true;
+                        self.use_constant_hash_inner_depth = 0;
                     }
                 } else if n >= 3
                     && matches!(&self.tokens[n - 3].kind, TokenKind::Ident(w) if w == "use")
                     && matches!(&self.tokens[n - 2].kind, TokenKind::Ident(w) if w == "constant")
+                    && matches!(self.tokens[n - 1].kind, TokenKind::Plus | TokenKind::LParen)
+                {
+                    if matches!(tok.kind, TokenKind::LBrace) {
+                        self.in_use_constant_hash = 1;
+                        self.use_constant_hash_expect_key = true;
+                        self.use_constant_hash_inner_depth = 0;
+                    } else if matches!(self.tokens[n - 1].kind, TokenKind::LParen) {
+                        if let Some(cname) = extract_const_key(&tok.kind) {
+                            if !self.const_subs.iter().any(|s| s == cname) {
+                                self.const_subs.push(cname.to_owned());
+                            }
+                        }
+                    }
+                } else if n >= 4
+                    && matches!(&self.tokens[n - 4].kind, TokenKind::Ident(w) if w == "use")
+                    && matches!(&self.tokens[n - 3].kind, TokenKind::Ident(w) if w == "constant")
+                    && matches!(self.tokens[n - 2].kind, TokenKind::LParen)
                     && matches!(self.tokens[n - 1].kind, TokenKind::Plus)
                     && matches!(tok.kind, TokenKind::LBrace)
                 {
                     self.in_use_constant_hash = 1;
+                    self.use_constant_hash_expect_key = true;
+                    self.use_constant_hash_inner_depth = 0;
                 }
                 if n >= 1
                     && matches!(&self.tokens[n - 1].kind, TokenKind::Ident(w) if w == "use")
@@ -528,7 +633,7 @@ impl Lexer {
         if !self.collected_heredocs.is_empty() {
             self.patch_collected_heredocs_cold();
         }
-        Ok((self.tokens, self.data_section, self.warnings))
+        Ok((self.tokens, self.data_section, self.warnings, self.token_spans))
     }
 
     #[cold]
@@ -1107,6 +1212,7 @@ impl Lexer {
         }
         let pos_before_ws = self.pos;
         self.skip_ws_and_comments()?;
+        self.cur_tok_start = self.pos;
         let had_ws = self.pos > pos_before_ws;
         let was_indirect_var = self.prev_was_indirect_var;
         self.prev_was_indirect_var = false;
@@ -1233,6 +1339,20 @@ impl Lexer {
                             if len >= 5 && matches!(self.tokens[len - 5].kind, TokenKind::Star) =>
                         {
                             Some(g.as_str())
+                        }
+                        TokenKind::RBrace
+                            if len >= 7
+                                && matches!(self.tokens[len - 6].kind, TokenKind::LBrace)
+                                && matches!(self.tokens[len - 7].kind, TokenKind::Star) =>
+                        {
+                            match &self.tokens[len - 5].kind {
+                                TokenKind::Ident(g) | TokenKind::Str(g) => Some(g.as_str()),
+                                TokenKind::InterpStr(parts) if parts.len() == 1 => match &parts[0] {
+                                    RawInterpPart::Lit(g) => Some(g.as_str()),
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
                         }
                         _ => None,
                     };
@@ -1634,7 +1754,49 @@ impl Lexer {
                                 && self.peek() != Some('(')
                                 && !(self.peek() == Some('=') && self.peek_at(1) == Some('>'))
                             {
-                                self.expect_term = false;
+                                // When `//flags` names a declared non-const sub (e.g. `sub i`)
+                                // and a `/pat/` with a closing `/` on the same line immediately
+                                // follows, lex `/pat/` losslessly as `TokenKind::Regex`; the parser
+                                // still recovers active-mode division (`fc //i /a/ 2`) from the
+                                // raw source span.
+                                let sub_takes_regex = self.declared_subs_lex.iter().any(|s| s == &fl)
+                                    && !self.const_subs.iter().any(|s| s == &fl)
+                                    && {
+                                        let mut j = self.pos;
+                                        while j < self.chars.len()
+                                            && matches!(self.chars[j], ' ' | '\t')
+                                        {
+                                            j += 1;
+                                        }
+                                        if self.chars.get(j) == Some(&'/')
+                                            && self.chars.get(j + 1) != Some(&'/')
+                                        {
+                                            let mut k = j + 1;
+                                            let mut in_cls = false;
+                                            let mut found = false;
+                                            while k < self.chars.len()
+                                                && !matches!(self.chars[k], '\n' | '\r')
+                                            {
+                                                if self.chars[k] == '\\' {
+                                                    k += 2;
+                                                    continue;
+                                                }
+                                                if self.chars[k] == '[' && !in_cls {
+                                                    in_cls = true;
+                                                } else if self.chars[k] == ']' && in_cls {
+                                                    in_cls = false;
+                                                } else if self.chars[k] == '/' && !in_cls {
+                                                    found = true;
+                                                    break;
+                                                }
+                                                k += 1;
+                                            }
+                                            found
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                self.expect_term = sub_takes_regex;
                                 TokenKind::Regex(Box::new(RegexTok {
                                     pattern: String::new(),
                                     interpolate: true,
@@ -3557,6 +3719,7 @@ impl Lexer {
                             {
                                 t += 1;
                             }
+                            let flags_end = t;
                             while t < chars.len() && matches!(chars[t], ' ' | '\t') {
                                 t += 1;
                             }
@@ -3568,7 +3731,13 @@ impl Lexer {
                                     | '*' | '/' | '%' | '^' | '&' | '|' | '?' | ':' | '='
                                     | '<' | '>' | '.' | '!' => true,
                                     '-' => {
-                                        let looks_like_div_neg_rhs = t > m + 1
+                                        let looks_like_div_neg_rhs = !prev_is_ws
+                                            && m > k
+                                            && flags_end == m + 1
+                                            && matches!(
+                                                chars[k],
+                                                '+' | '-' | '*' | '%' | ',' | '&' | '|' | '?' | ':'
+                                            )
                                             && chars.get(t + 1).is_some_and(|c| {
                                                 c.is_ascii_digit()
                                                     || c.is_ascii_alphabetic()

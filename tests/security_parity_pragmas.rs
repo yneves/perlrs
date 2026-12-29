@@ -4808,3 +4808,269 @@ fn final_closure_v17_r5_g17_to_g20_lexer_fc_kvslice_state() {
         );
     }
 }
+
+#[test]
+fn final_closure_v18_r1_g21_to_g23_lexer_dual_fc_state_declrefs() {
+    const OVR: &str = "BEGIN { $INC{\"feature.pm\"} = 1; *feature::import = sub {}; } ";
+
+    for (label, code, expected) in [
+        // G21(1): lexer m_closes_regex whitespace/flags before '-' & active dual parse
+        (
+            "g21_1_ovr_sp_neg1",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ 12 }} local $_ = \"i \"; print fc / 2 + /i / -1, \"\\n\";"),
+            "6\n",
+        ),
+        (
+            "g21_1_ovr_sp_negvar",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ 12 }} my $y = 1; local $_ = \"i \"; print fc / 2 + /i / -$y, \"\\n\";"),
+            "6\n",
+        ),
+        (
+            "g21_1_ovr_sp_negpar",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ 12 }} local $_ = \"i \"; print fc / 2 + /i / -(1), \"\\n\";"),
+            "6\n",
+        ),
+        (
+            "g21_1_ovr_flg_sp_neg1",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ 12 }} local $_ = \"i \"; print fc / 2 + /i /i -1, \"\\n\";"),
+            "6\n",
+        ),
+        (
+            "g21_1_ovr_flg_neg1",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ 12 }} local $_ = \"i \"; print fc / 2 + /i /i-1, \"\\n\";"),
+            "6\n",
+        ),
+        (
+            "g21_1_act_tight_neg1",
+            "use feature \"fc\"; sub fc () { 12 } local $_ = \"i \"; print fc / 2 + /i /-1, \"\\n\";".to_owned(),
+            "0\n",
+        ),
+        (
+            "g21_1_act_sp_neg1",
+            "use feature \"fc\"; sub fc () { 12 } local $_ = \"i \"; print fc / 2 + /i / -1, \"\\n\";".to_owned(),
+            "0\n",
+        ),
+        (
+            "g21_1_act_match_neg1",
+            "use feature \"fc\"; sub fc () { 12 } local $_ = \" 2  \"; print fc / 2 + /i /-1, \"\\n\";".to_owned(),
+            "-1\n",
+        ),
+        (
+            "g21_1_act_rx_div_neg",
+            "use feature \"fc\"; sub fc () { 12 } local $_ = \"aaa\"; print fc /a+/i + 1 / -2, \"\\n\";".to_owned(),
+            "0.5\n",
+        ),
+        // G21(2): constant-sub tracking (comma hashref, paren hashref, symref glob)
+        (
+            "g21_2_const_comma_hash",
+            format!("{OVR}use constant {{ \"fc\", 12 }}; use feature \"fc\"; my $r = fc / 2; print \"$r\\n\";"),
+            "6\n",
+        ),
+        (
+            "g21_2_const_paren_hash",
+            format!("{OVR}use constant ({{ fc => 12 }}); use feature \"fc\"; my $r = fc / 2; print \"$r\\n\";"),
+            "6\n",
+        ),
+        (
+            "g21_2_const_symref_glob",
+            format!("{OVR}BEGIN {{ no strict \"refs\"; *{{\"fc\"}} = sub () {{ 12 }}; }} use feature \"fc\"; my $r = fc / 2; print \"$r\\n\";"),
+            "6\n",
+        ),
+        // G22(1): fc //i unary precedence
+        (
+            "g22_1_unary_sub_eq",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i ($) {{ \"<$_[0]>\" }} print fc //i - 2 == 0, \"\\n\";"),
+            "1\n",
+        ),
+        (
+            "g22_1_unary_add_eq",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i ($) {{ \"<$_[0]>\" }} print fc //i + 2 == 0, \"\\n\";"),
+            "1\n",
+        ),
+        (
+            "g22_1_unary_mul_streq",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i ($) {{ \"<$_[0]>\" }} print fc //i * 2 eq \"<*main::2>\", \"\\n\";"),
+            "1\n",
+        ),
+        (
+            "g22_1_unary_add_and",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i ($) {{ \"<$_[0]>\" }} print fc //i + 2 && \"YES\", \"\\n\";"),
+            "YES\n",
+        ),
+        (
+            "g22_1_unary_sub_lt",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i ($) {{ 10 }} print fc //i - 2 < 20, \"\\n\";"),
+            "1\n",
+        ),
+        (
+            "g22_1_unary_lit_eq",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i ($) {{ 5 }} print fc //i 5 == 5, \"\\n\";"),
+            "1\n",
+        ),
+        // G22(2): lossless fc //i /pat/ & active /a/ 2
+        (
+            "g22_2_rx_capture",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ \"<$_[0]|$1>\" }} local $_ = \"foo\"; print fc //i /(foo)/;"),
+            "<foo|foo>",
+        ),
+        (
+            "g22_2_rx_charclass",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ \"<$_[0]>\" }} local $_ = \"m\"; print fc //i /[a-z]/;"),
+            "<1>",
+        ),
+        (
+            "g22_2_rx_space",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ \"<$_[0]>\" }} local $_ = \"a b\"; print fc //i /a b/;"),
+            "<1>",
+        ),
+        (
+            "g22_2_rx_backslash",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ \"<$_[0]>\" }} local $_ = \"123\"; print fc //i /\\d+/;"),
+            "<1>",
+        ),
+        (
+            "g22_2_rx_unary_flags_w5",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i ($) {{ \"S:$_[0]\" }} local $_ = \"a\"; my $r = (fc //i /a/i); print \"$r\\n\";"),
+            "S:1\n",
+        ),
+        (
+            "g22_2_act_a_div2",
+            "use feature \"fc\"; sub fc () { undef } sub i { 10 } sub a () { 2 } local $_ = \"x\"; print fc //i /a/ 2;".to_owned(),
+            "0.25",
+        ),
+        // G22(3): fc //i * ... and fc //i % ...
+        (
+            "g22_3_act_star_const",
+            "use feature \"fc\"; sub fc () { undef } sub i { 10 } sub X () { 3 } local $_ = \"x\"; print fc //i * X;".to_owned(),
+            "3",
+        ),
+        (
+            "g22_3_act_star_call",
+            "use feature \"fc\"; sub fc () { undef } sub i { 10 } sub f { $_[0] + 1 } local $_ = \"x\"; print fc //i * f(2);".to_owned(),
+            "3",
+        ),
+        (
+            "g22_3_ovr_star_float",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ \"N=\" . scalar(@_) . \":$_[0]\" }} print fc //i * 2.5;"),
+            "N=1:*main::25",
+        ),
+        (
+            "g22_3_act_star_paren",
+            "use feature \"fc\"; sub fc () { undef } sub i { 10 } local $_ = \"x\"; print fc //i * (2 + 3);".to_owned(),
+            "5",
+        ),
+        (
+            "g22_3_ovr_pct_kv",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ join(\"|\", @_) }} my %h = (k => \"v\"); print fc //i % $h{{k}};"),
+            "k|",
+        ),
+        (
+            "g22_3_act_pct_arrow",
+            "use feature \"fc\"; sub fc () { undef } sub i { 10 } my $h = { k => 5 }; local $_ = \"x\"; print fc //i % $h->{k};".to_owned(),
+            "1",
+        ),
+        // G23(1): list-context short-circuit deduplication
+        (
+            "g23_1_sc_undef_arr",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ defined($_[0]) ? \"<$_[0]>\" : \"U\" }} my @a = (state undef // \"FALL\"); print join(\"|\", @a), \"\\n\";"),
+            "U\n",
+        ),
+        (
+            "g23_1_sc_var_arr",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ defined($_[0]) ? \"<$_[0]>\" : \"U\" }} my $x = undef; my @a = (state $x // \"FALL\"); print join(\"|\", @a), \"\\n\";"),
+            "U\n",
+        ),
+        (
+            "g23_1_sc_print",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ defined($_[0]) ? \"<$_[0]>\" : \"U\" }} print state undef // \"FALL\", \"\\n\";"),
+            "U\n",
+        ),
+        // G23(2): post-use sub state ++$x / --$x
+        (
+            "g23_2_preinc_after",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<$_[0]>\" }} my $x = 5; my $r = state ++$x; print \"$r|$x\\n\";"),
+            "<6>|6\n",
+        ),
+        (
+            "g23_2_predec_after",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<$_[0]>\" }} my $x = 5; my $r = state --$x; print \"$r|$x\\n\";"),
+            "<4>|4\n",
+        ),
+        // G23(3): declared_refs deferral under overridden state
+        (
+            "g23_3_ref_scalar_array_hash_lit",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ ref($_[0]) eq \"SCALAR\" ? \"<${{$_[0]}}>\" : ref($_[0]) eq \"ARRAY\" ? \"<$_[0]->[0]>\" : \"<$_[0]->{{k}}>\" }} my $x = 42; my @a = (7); my %h = (k => 9); print state \\$x, state \\@a, state \\%h, state \\42, state(\\$x), \"\\n\";"),
+            "<42><7><9><42><42>\n",
+        ),
+        // G23(4): __LINE__, __PACKAGE__, __FILE__, and not
+        (
+            "g23_4_special_toks_and_not",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<$_[0]>\" }} print state __LINE__, \"|\", state __PACKAGE__, \"|\", state __FILE__, \"|\", (state not 0), \"\\n\";"),
+            "<1>|<main>|<-e>|<1>\n",
+        ),
+        (
+            "g23_4_not_comma",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<$_[0]>\" }} print state not 0, \"\\n\";"),
+            "<>",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "{label} failed: stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "{label} mismatch");
+    }
+
+    for (label, bad) in [
+        (
+            "g21_1_act_flg_divzero",
+            "use feature \"fc\"; sub fc () { 12 } local $_ = \"i \"; print fc / 2 + /i /i -1;".to_owned(),
+        ),
+        (
+            "g22_2_ovr_a_div2_err",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ 10 }} sub a () {{ 2 }} local $_ = \"a\"; print fc //i /a/ 2;"),
+        ),
+        (
+            "g22_3_ovr_star_paren_err",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ \"N=\" . scalar(@_) }} print fc //i * (2 + 3);"),
+        ),
+        (
+            "g22_3_ovr_star_call_err",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ 10 }} sub f {{ $_[0] + 1 }} print fc //i * f(2);"),
+        ),
+        (
+            "g22_3_ovr_pct_arrow_err",
+            format!("{OVR}use feature \"fc\"; sub fc () {{ undef }} sub i {{ join(\"|\", @_) }} my $h = {{ k => \"v\" }}; print fc //i % $h->{{k}};"),
+        ),
+        (
+            "g23_2_act_preinc_err",
+            "use feature \"state\"; sub state ($) { \"<$_[0]>\" } my $x = 5; my $r = state ++$x;".to_owned(),
+        ),
+        (
+            "g23_2_ovr_nosub_preinc_err",
+            format!("{OVR}use feature \"state\"; my $x = 5; my $r = state ++$x;"),
+        ),
+        (
+            "g23_3_act_ref_scalar_err",
+            "use feature \"state\"; sub state ($) { 1 } my $x = 42; print state \\$x;".to_owned(),
+        ),
+        (
+            "g23_3_act_ref_lit_err",
+            "use feature \"state\"; sub state ($) { 1 } print state \\42;".to_owned(),
+        ),
+        (
+            "g23_4_act_line_err",
+            "use feature \"state\"; sub state ($) { 1 } print state __LINE__;".to_owned(),
+        ),
+        (
+            "g23_4_act_not_err",
+            "use feature \"state\"; sub state ($) { 1 } print state not 0;".to_owned(),
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert!(
+            !r.stderr.contains("fc_proto0_dual") && !r.stderr.contains("state_no_declrefs"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}
