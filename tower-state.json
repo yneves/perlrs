@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T19:02:09.271Z",
-  "seq": 1429,
-  "clearances": [
-    {
-      "id": "clr-22ab50cd2a8f",
-      "flightId": "land-final-v17-r5-dual-dst",
-      "flightName": "land-final-v17-r5-dual-dst",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T19:02:09.271Z",
-      "initialAcquiredAtMs": 1798570929271,
-      "renewCount": 0,
-      "ownerPid": 45473,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T19:07:09.271Z",
-      "expiresAtMs": 1798571229271,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T19:02:16.859Z",
+  "seq": 1430,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2438,6 +2416,18 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-final-v17-r5-state-list-ctx landed e4aa9fc7 touching zones [src/compiler.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-8a15076cca",
+      "ts": "2026-12-29T19:02:16.859Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v17-r5-dual-dst",
+      "headSha": "25c21e7a7e735c651cf7d3ff062724df54aa3f49",
+      "zones": [
+        "src/compiler.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-final-v17-r5-dual-dst landed 25c21e7a touching zones [src/compiler.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
