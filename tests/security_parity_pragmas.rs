@@ -3066,13 +3066,16 @@ my @a2 = ($r2 = fc Obj, 20);
 my @a3 = ($r3 = fc Obj + 1, 20);
 my $lhs = fc Obj + $x = 5;
 my $cat = fc Obj . "X";
-print join(";", $j, join("|", @out), "$r1:" . join("|", @a1), "$r2:" . join("|", @a2), "$r3:" . join("|", @a3), "$lhs:$x", $cat), "\n";
+my $lt_t = fc Obj lt "Z" ? "Y" : "N";
+my $objcc_j = join("|", fc Obj:: (1, 2), 20);
+my $r4; my @a4 = ($r4 = fc Obj:: (1, 2), 20);
+print join(";", $j, join("|", @out), "$r1:" . join("|", @a1), "$r2:" . join("|", @a2), "$r3:" . join("|", @a3), "$lhs:$x", $cat, $lt_t, $objcc_j, "$r4:" . join("|", @a4)), "\n";
 "##;
     let r = execute_captured_with_config(RunConfig::default().with_eval(g28), b"", Some(4096));
     assert_eq!(r.exit_code, 0, "g28 stderr={}", r.stderr);
     assert_eq!(
         r.stdout.trim(),
-        "MAIN:SUBOBJ:1,2,20;X|MAIN:SUBOBJ:1,2,20;MAIN:SUBOBJ:1,2,20:MAIN:SUBOBJ:1,2,20;MAIN:SUBOBJ:,20:MAIN:SUBOBJ:,20;MAIN:SUBOBJ:1,20:MAIN:SUBOBJ:1,20;MAIN:SUBOBJ:5:5;MAIN:SUBOBJ:X"
+        "MAIN:SUBOBJ:1,2,20;X|MAIN:SUBOBJ:1,2,20;MAIN:SUBOBJ:1,2,20:MAIN:SUBOBJ:1,2,20;MAIN:SUBOBJ:,20:MAIN:SUBOBJ:,20;MAIN:SUBOBJ:1,20:MAIN:SUBOBJ:1,20;MAIN:SUBOBJ:5:5;MAIN:SUBOBJ:X;MAIN:Y;OBJ:Obj,1,2,20;OBJ:Obj,1,2,20:OBJ:Obj,1,2,20"
     );
 
     let g28_p2 = r#"
@@ -3131,11 +3134,12 @@ use strict;
 sub fc () { 10 }
 BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
 use feature "fc";
-print join("|", (fc + 1), (fc - 3), (fc % 3), (fc / 2), (fc * 2)), "\n";
+my $h = { a => 1 };
+print join("|", (fc + 1), (fc - 3), (fc % 3), (fc / 2), (fc * 2), (fc %$h), (fc %{$h})), "\n";
 "#;
     let r = execute_captured_with_config(RunConfig::default().with_eval(g30_ovr), b"", Some(4096));
     assert_eq!(r.exit_code, 0, "g30_ovr stderr={}", r.stderr);
-    assert_eq!(r.stdout.trim(), "11|7|1|5|20");
+    assert_eq!(r.stdout.trim(), "11|7|1|5|20|10|10");
 
     let g30_act = r#"
 use strict;
@@ -3143,11 +3147,12 @@ sub fc () { 10 }
 use feature "fc";
 $_ = "";
 my %h = (a => 1);
-print join("|", (fc + 1), (fc - 3), (fc % 3), (fc %h)), "\n";
+my $hr = { a => 1 };
+print join("|", (fc + 1), (fc - 3), (fc % 3), (fc %h), (fc %$hr), (fc %{$hr})), "\n";
 "#;
     let r = execute_captured_with_config(RunConfig::default().with_eval(g30_act), b"", Some(4096));
     assert_eq!(r.exit_code, 0, "g30_act stderr={}", r.stderr);
-    assert_eq!(r.stdout.trim(), "1|-3|0|1");
+    assert_eq!(r.stdout.trim(), "1|-3|0|1|1|1");
 
     let g30_act_div = r#"
 use strict;

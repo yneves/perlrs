@@ -8359,12 +8359,31 @@ impl<'a> Parser<'a> {
                             line,
                         });
                     }
-                    if matches!(self.peek().kind, TokenKind::Percent)
-                        && !matches!(
+                    if matches!(self.peek().kind, TokenKind::Percent) {
+                        if matches!(
                             self.peek_at(1).kind,
                             TokenKind::LBrace | TokenKind::VarScalar(_) | TokenKind::Dollar
-                        )
-                    {
+                        ) {
+                            self.bump();
+                            let operand = self.parse_deref_operand()?;
+                            return Ok(Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword("\x00fc_proto0_binop".to_owned()),
+                                        line,
+                                    }),
+                                    args: vec![
+                                        Expr {
+                                            kind: ExprKind::Str("%deref".to_owned()),
+                                            line,
+                                        },
+                                        operand,
+                                    ],
+                                    filehandle: None,
+                                },
+                                line,
+                            });
+                        }
                         return Ok(Expr {
                             kind: ExprKind::Call {
                                 callee: Box::new(Expr {
@@ -8566,13 +8585,24 @@ impl<'a> Parser<'a> {
                         let cls = bname[..bname.len() - 2].to_owned();
                         if self.at(&TokenKind::LParen) {
                             self.bump();
-                            let extra_args = if self.eat(&TokenKind::RParen) {
+                            let mut extra_args = if self.eat(&TokenKind::RParen) {
                                 Vec::new()
                             } else {
                                 let inner = self.parse_expr(0)?;
                                 self.expect_token(&TokenKind::RParen, "')'")?;
                                 flatten_comma(inner)
                             };
+                            if self.eat(&TokenKind::Comma)
+                                && !matches!(
+                                    self.peek().kind,
+                                    TokenKind::RParen
+                                        | TokenKind::Semi
+                                        | TokenKind::RBrace
+                                        | TokenKind::Eof
+                                )
+                            {
+                                extra_args.extend(flatten_comma(self.parse_expr(11)?));
+                            }
                             return Ok(Expr {
                                 kind: ExprKind::Call {
                                     callee: Box::new(Expr {
