@@ -5190,7 +5190,7 @@ fn final_closure_v18_r2_g1_to_g5_list_sc_declrefs_fc_lexer() {
         (
             "g2_ovr_typed_state_foo_ref",
             format!(r#"{OVR}use feature "state"; package Foo {{ sub state {{ "F:" . ${{$_[1]}} }} }} my $x = 42; print state Foo \$x, "\n";"#),
-            "F:42\n",
+            "F:42",
         ),
         (
             "g2_ovr_declared_refs_state_ref",
@@ -5400,6 +5400,218 @@ fn final_closure_v18_r2_g1_to_g5_list_sc_declrefs_fc_lexer() {
                 && !r.stderr.contains("state_no_declrefs")
                 && !r.stderr.contains("state_bad_var")
                 && !r.stderr.contains("state_declref"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}
+
+#[test]
+fn final_closure_v18_r3_g6_to_g10_declrefs_shadow_fc_lexer() {
+    const OVR: &str = r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } "#;
+    for (label, code, expected) in [
+        // G6: overridden `state \$x` / `state (\$x, \$y)` / `\state \$x` must not shadow outer `my $x`
+        (
+            "g6_ovr_declrefs_no_shadow_scalar",
+            format!(r#"{OVR}use feature "state", "declared_refs"; sub state ($) {{ ${{$_[0]}} }} my $x = 9; my $r = state \$x; print "$r:$x";"#),
+            "9:9",
+        ),
+        (
+            "g6_ovr_declrefs_no_shadow_list",
+            format!(r#"{OVR}use feature "state", "declared_refs"; sub state {{ join(",", map {{ $$_ }} @_) }} my ($x, $y) = (3, 4); my $r = state (\$x, \$y); print "$r:$x:$y";"#),
+            "3,4:3:4",
+        ),
+        (
+            "g6_ovr_declrefs_no_shadow_ref_of_state",
+            format!(r#"{OVR}use feature "state", "declared_refs"; sub state ($) {{ "S:${{$_[0]}}" }} my $x = 9; my $r = \state \$x; print "$$r:$x";"#),
+            "S:9:9",
+        ),
+        (
+            "g6_ovr_declrefs_no_shadow_list_ref_of_state",
+            format!(r#"{OVR}use feature "state", "declared_refs"; sub state ($) {{ "S:${{$_[0]}}" }} my $x = 9; my @l = (\state \$x, $x); print "${{$l[0]}}:$l[1]";"#),
+            "S:9:9",
+        ),
+        (
+            "g6_ovr_declrefs_no_shadow_map_sc",
+            format!(r#"{OVR}use feature "state", "declared_refs"; sub state ($) {{ ${{$_[0]}} }} my @a = map {{ my $x = $_; state \$x && ("Y", $x) }} (0, 1); print join("|", @a);"#),
+            "0|Y|1",
+        ),
+        // G7: top-level typed `state Foo \$x, <more>` consumes trailing comma args into `Foo->state(...)`
+        (
+            "g7_ovr_typed_state_foo_ref_extra_arg",
+            format!(r#"{OVR}use feature "state"; package Foo {{ sub state {{ join(":", $_[0], ${{$_[1]}}, @_[2..$#_]) }} }} my $x = 42; print state Foo \$x, "EXTRA";"#),
+            "Foo:42:EXTRA",
+        ),
+        (
+            "g7_ovr_typed_state_foo_ref_list_count",
+            format!(r#"{OVR}use feature "state"; package Foo {{ sub state {{ scalar(@_) }} }} my $x = 42; my @a = (state Foo \$x, "A"); print join("|", @a);"#),
+            "3",
+        ),
+        (
+            "g7_act_typed_state_foo_ref_comma_keeps_rest",
+            r#"use feature "state"; package Foo {} my $x = 42; my @a = (state Foo \$x, "A"); print ref($a[0]), "|", $a[1];"#.to_owned(),
+            "SCALAR|A",
+        ),
+        // G8: list-proto `sub state` with active refaliasing, BEGIN-defined state, active list refaliasing
+        (
+            "g8_ovr_list_proto_state_assign_with_active_refalias",
+            format!(r#"use feature "refaliasing"; no warnings "experimental"; {OVR}use feature "state", "declared_refs"; sub state {{ "S:${{$_[0]}}" }} my $x = 1; my $y = 2; my $r = (state \$x = \$y); print "$r:$x";"#),
+            "S:2:2",
+        ),
+        (
+            "g8_ovr_begin_defined_state_ref",
+            format!(r#"{OVR}use feature "state"; BEGIN {{ *state = sub {{ "B:${{$_[0]}}" }}; }} my $x = 5; my $r = state \$x; print $r;"#),
+            "B:5",
+        ),
+        (
+            "g8_act_state_list_declref_assign",
+            r#"use feature "state", "declared_refs", "refaliasing"; no warnings "experimental"; my ($a, $b) = (10, 20); state (\$x, \$y) = (\$a, \$b); print "$x|$y";"#.to_owned(),
+            "10|20",
+        ),
+        // G9: `fc //i %{...}` block-deref/empty/slice and `fc //i *<num>` hex repeat
+        (
+            "g9_act_fc_empty_hashref",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; my $v = fc //i %{}; print ($v == 1 ? "ONE" : "OTHER:$v");"#.to_owned(),
+            "ONE",
+        ),
+        (
+            "g9_ovr_fc_block_hash_deref",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $h = {{ k => 7 }}; print join("|", fc //i %{{ my $t = $h; $t }});"#),
+            "I:k 7",
+        ),
+        (
+            "g9_ovr_fc_block_hash_kv_slice",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $h = {{ a => 1, b => 2 }}; print +(fc //i %{{$h}}{{"a"}}), "|", +(fc //i %{{ my $t = $h; $t }}{{"b"}});"#),
+            "I:a 1|I:b 2",
+        ),
+        (
+            "g9_ovr_fc_star_0x10_repeat_prec",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print +(fc //i *0x10), "|", +(fc //i *0x10 * 2), "|", +(fc //i *0x10 + 1);"#),
+            "I:*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0|I:0|I:1",
+        ),
+        (
+            "g9_act_fc_star_hex_oct_bin_underscore",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print +(fc //i *0x10), "|", +(fc //i *0X10), "|", +(fc //i *0b10), "|", +(fc //i *077), "|", +(fc //i *1_0), "|", +(fc //i *1_0.5);"#.to_owned(),
+            "16|16|2|63|10|10.5",
+        ),
+        // G10: `fc / 2 || /a/ -1`, `fc / 2 // /a/ -1`, and multiline versioned `use constant`
+        (
+            "g10_act_fc_slash_or_dor_and",
+            r#"use feature "fc"; sub fc () { 12 } local $_ = "a"; print +(fc / 2 || /a/ -1), "|", +(fc / 2 // /a/ -1), "|", +(fc / 2 && /a/ -1);"#.to_owned(),
+            "-1|-1|0",
+        ),
+        (
+            "g10_ovr_fc_slash_or_dor_and",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} local $_ = "a"; print +(fc / 2 || /a/ -1), "|", +(fc / 2 // /a/ -1), "|", +(fc / 2 && /a/ -1);"#),
+            "6|6|0",
+        ),
+        (
+            "g10_multiline_versioned_use_constant_kv",
+            "use constant 1.03\n  FOO => 42;\nprint FOO;".to_owned(),
+            "42",
+        ),
+        (
+            "g10_multiline_versioned_use_constant_hashref",
+            format!("{OVR}use constant 1.03\n  {{ fc => 12 }};\nuse feature \"fc\"; print fc / 2;"),
+            "6",
+        ),
+        (
+            "g10_versioned_use_constant_empty_and_semi",
+            "use constant 1.03 (); use constant 1.03; print \"OK\";".to_owned(),
+            "OK",
+        ),
+        (
+            "g10_multiline_versioned_use_constant_paren_kv_and_strict",
+            "use strict 1.00\n  qw(vars);\nuse constant 1.03\n  (\n    FOO => 7,\n  );\nmy $x = 5; print FOO, \"|\", $x;".to_owned(),
+            "7|5",
+        ),
+        (
+            "g9_act_fc_hashref_arrow_deref",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i %{"a" => 3}->{"a"};"#.to_owned(),
+            "1",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "failed {label}: stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "stdout mismatch for {label}");
+        assert!(
+            !r.stderr.contains("Declaring references is experimental"),
+            "unexpected experimental warning for {label}: {:?}",
+            r.stderr
+        );
+    }
+
+    for (label, bad) in [
+        (
+            "g8_act_state_ovr_declared_refs_err",
+            format!(r#"use feature "state"; {OVR}use feature "declared_refs"; my $x = 1; my $r = state \$x; print ref($r);"#),
+        ),
+        (
+            "g8_ovr_all_three_features_assign_err",
+            format!(r#"{OVR}use feature "state", "declared_refs", "refaliasing"; sub state {{ "S:${{$_[0]}}" }} my $x = 1; my $y = 2; print state \$x = \$y;"#),
+        ),
+        (
+            "g8_ovr_state_declrefs_no_refalias_assign_err",
+            format!(r#"{OVR}use feature "state", "declared_refs"; sub state {{ "S:${{$_[0]}}" }} my $x = 1; my $y = 2; print state \$x = \$y;"#),
+        ),
+        (
+            "g8_ovr_post_use_sub_state_ref_err",
+            format!(r#"{OVR}use feature "state"; my $x = 5; my $r = state \$x; print $r; sub state {{ "P:${{$_[0]}}" }}"#),
+        ),
+        (
+            "g8_ovr_unary_proto_state_assign_with_refalias_err",
+            format!(r#"use feature "refaliasing"; no warnings "experimental"; {OVR}use feature "state", "declared_refs"; sub state ($) {{ "S:${{$_[0]}}" }} my $x = 1; my $y = 2; print state \$x = \$y;"#),
+        ),
+        (
+            "g9_ovr_fc_empty_hash_deref_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i %{{}};"#),
+        ),
+        (
+            "g9_act_fc_block_hash_deref_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; my $h = { a => 1 }; print fc //i %{ my $t = $h; $t };"#.to_owned(),
+        ),
+        (
+            "g9_act_fc_hash_kv_slice_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; my $h = { a => 1 }; print fc //i %{$h}{"a"};"#.to_owned(),
+        ),
+        (
+            "g9_ovr_fc_star_1_0_5_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *1_0.5;"#),
+        ),
+        (
+            "g9_ovr_fc_star_1_0_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *1_0;"#),
+        ),
+        (
+            "g9_ovr_fc_star_0X10_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *0X10;"#),
+        ),
+        (
+            "g9_ovr_fc_star_0x1a_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *0x1a;"#),
+        ),
+        (
+            "g9_ovr_fc_star_0b10_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *0b10;"#),
+        ),
+        (
+            "g9_ovr_fc_star_077_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *077;"#),
+        ),
+        (
+            "g9_ovr_fc_block_hash_arrow_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $h = {{ a => 1 }}; print fc //i %{{$h}}->{{"a"}};"#),
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert!(
+            !r.stderr.contains('\0')
+                && !r.stderr.contains("fc_proto0_dual")
+                && !r.stderr.contains("state_no_declrefs")
+                && !r.stderr.contains("state_bad_var")
+                && !r.stderr.contains("state_declref")
+                && !r.stderr.contains("use_mod_ver"),
             "internal sentinel leaked in stderr for {label}: {:?}",
             r.stderr
         );

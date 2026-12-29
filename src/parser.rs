@@ -3182,15 +3182,68 @@ impl<'a> Parser<'a> {
                 kind: ExprKind::VStr(v),
                 line: vline,
             })
-        } else if version.is_none()
+        } else if !negated
+            && version.is_none()
+            && !module.is_empty()
             && matches!(
                 self.peek().kind,
                 TokenKind::Float(_) | TokenKind::Int(_) | TokenKind::VStr(_)
             )
-            && matches!(self.peek_at(1).kind, TokenKind::Plus)
-            && matches!(self.peek_at(2).kind, TokenKind::LBrace)
+            && !matches!(
+                self.peek_at(1).kind,
+                TokenKind::Semi
+                    | TokenKind::RBrace
+                    | TokenKind::Eof
+                    | TokenKind::Comma
+                    | TokenKind::FatArrow
+            )
+            && matches!(
+                self.peek_at(1).kind,
+                TokenKind::LBrace
+                    | TokenKind::LParen
+                    | TokenKind::Plus
+                    | TokenKind::Qw(_)
+                    | TokenKind::Ident(_)
+                    | TokenKind::Str(_)
+                    | TokenKind::InterpStr(_)
+                    | TokenKind::VarScalar(_)
+                    | TokenKind::VarArray(_)
+                    | TokenKind::VarHash(_)
+                    | TokenKind::Backslash
+            )
         {
-            Some(self.parse_primary()?)
+            let ver_expr = self.parse_primary()?;
+            let raw_import = if self.at(&TokenKind::LParen) {
+                let e = self.parse_expr(0)?;
+                match e.kind {
+                    ExprKind::List(_) => e,
+                    _ => Expr {
+                        line: e.line,
+                        kind: ExprKind::List(vec![e]),
+                    },
+                }
+            } else {
+                self.parse_expr(0)?
+            };
+            let import_expr = match raw_import.kind {
+                ExprKind::Unary { op: UnOp::Pos, operand }
+                    if matches!(operand.kind, ExprKind::HashRef(_)) =>
+                {
+                    *operand
+                }
+                _ => raw_import,
+            };
+            Some(Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Bareword("\x00use_mod_ver".to_owned()),
+                        line,
+                    }),
+                    args: vec![ver_expr, import_expr],
+                    filehandle: None,
+                },
+                line,
+            })
         } else if self.at(&TokenKind::LParen) {
             let e = self.parse_expr(0)?;
             Some(match e.kind {
@@ -3210,7 +3263,16 @@ impl<'a> Parser<'a> {
             self.eat(&TokenKind::Semi);
         }
         if !negated && module == "constant" {
-            if let Some(ref expr) = args {
+            if let Some(ref raw_expr) = args {
+                let expr = match &raw_expr.kind {
+                    ExprKind::Call { callee, args: cargs, .. }
+                        if matches!(&callee.kind, ExprKind::Bareword(b) if b == "\x00use_mod_ver")
+                            && cargs.len() == 2 =>
+                    {
+                        &cargs[1]
+                    }
+                    _ => raw_expr,
+                };
                 match &expr.kind {
                     ExprKind::Binary {
                         op: BinOp::Comma, ..
@@ -3236,6 +3298,25 @@ impl<'a> Parser<'a> {
                             if let ExprKind::Str(cname) | ExprKind::Bareword(cname) = &k.kind {
                                 self.register_declared_sub(cname, Some(""));
                             }
+                        }
+                    }
+                    ExprKind::List(list_items) if !list_items.is_empty() => {
+                        if list_items.len() == 1 {
+                            if let ExprKind::HashRef(items) = &list_items[0].kind {
+                                for k in items.iter().step_by(2) {
+                                    if let ExprKind::Str(cname) | ExprKind::Bareword(cname) = &k.kind {
+                                        self.register_declared_sub(cname, Some(""));
+                                    }
+                                }
+                            } else if let ExprKind::Str(cname) | ExprKind::Bareword(cname) =
+                                &list_items[0].kind
+                            {
+                                self.register_declared_sub(cname, Some(""));
+                            }
+                        } else if let ExprKind::Str(cname) | ExprKind::Bareword(cname) =
+                            &list_items[0].kind
+                        {
+                            self.register_declared_sub(cname, Some(""));
                         }
                     }
                     ExprKind::Float(_) | ExprKind::Int(_) | ExprKind::VStr(_) => {
@@ -5191,16 +5272,69 @@ impl<'a> Parser<'a> {
                 ovr_ops.push((BinOp::Div, 51, 52, atom0));
                 ovr_ops.extend(tail);
                 ovr_ops.extend(mid_tail);
-                let mut p_ovr = 0;
-                let ovr_expr = fold_pratt(make_ovr_fc(), &ovr_ops, &mut p_ovr, 0, line);
                 if let Some(raw_slice) = self.raw_slice_for_token_range(slash_tok_idx, end_tok_idx)
                 {
                     if let Some(act_expr) =
                         self.try_parse_active_fc_dual_slice(&raw_slice, line, None)
                     {
+                        let mut p_ovr = 0;
+                        let ovr_expr = fold_pratt(make_ovr_fc(), &ovr_ops, &mut p_ovr, 0, line);
                         return Ok(Some(make_dual("both_raw", ovr_expr, act_expr)));
                     }
                 }
+                // Handle lower-precedence binary operators (`&&`, `||`, `//`, `&`, `|`, `^`)
+                // whose RHS contains the closing `/` of the active-mode regex (e.g.
+                // `fc / 2 || /a/ -1`, `fc / 2 // /a/ -1`).
+                if matches!(
+                    self.peek().kind,
+                    TokenKind::AndAnd
+                        | TokenKind::OrOr
+                        | TokenKind::SlashSlash
+                        | TokenKind::Amp
+                        | TokenKind::BitOr
+                        | TokenKind::BitXor
+                ) {
+                    let saved_pos = self.pos;
+                    let mut low_ops: Vec<(BinOp, u8, u8, Expr)> = Vec::new();
+                    let mut parse_ok = true;
+                    while let Some((op, lbp, rbp)) = match self.peek().kind {
+                        TokenKind::Amp => Some((BinOp::BitAnd, 37, 38)),
+                        TokenKind::BitOr => Some((BinOp::BitOr, 35, 36)),
+                        TokenKind::BitXor => Some((BinOp::BitXor, 35, 36)),
+                        TokenKind::AndAnd => Some((BinOp::And, 33, 34)),
+                        TokenKind::OrOr => Some((BinOp::Or, 31, 32)),
+                        TokenKind::SlashSlash => Some((BinOp::DefOr, 31, 32)),
+                        _ => None,
+                    } {
+                        self.bump();
+                        match self.parse_expr(rbp) {
+                            Ok(rhs) => low_ops.push((op, lbp, rbp, rhs)),
+                            Err(_) => {
+                                parse_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if parse_ok && !low_ops.is_empty() {
+                        let ext_end = self.pos;
+                        if let Some(raw_slice) =
+                            self.raw_slice_for_token_range(slash_tok_idx, ext_end)
+                        {
+                            if let Some(act_expr) =
+                                self.try_parse_active_fc_dual_slice(&raw_slice, line, None)
+                            {
+                                ovr_ops.extend(low_ops);
+                                let mut p_ovr = 0;
+                                let ovr_expr =
+                                    fold_pratt(make_ovr_fc(), &ovr_ops, &mut p_ovr, 0, line);
+                                return Ok(Some(make_dual("both_raw", ovr_expr, act_expr)));
+                            }
+                        }
+                    }
+                    self.pos = saved_pos;
+                }
+                let mut p_ovr = 0;
+                let ovr_expr = fold_pratt(make_ovr_fc(), &ovr_ops, &mut p_ovr, 0, line);
                 Ok(Some(make_dual(
                     "act_err_slash",
                     ovr_expr,
@@ -5558,21 +5692,80 @@ impl<'a> Parser<'a> {
                             .lookup_sub_proto(&raw_flags)
                             .is_some_and(is_unary_proto_str);
                         let mut ovr_compile_err = false;
-                        let mut ovr_prepend_concat: Option<Expr> = None;
+                        let mut act_compile_err: Option<&'static str> = None;
+                        let mut ovr_prepend_op: Option<(BinOp, u8, u8, Expr)> = None;
                         let (ovr_arg0, act_rhs0) = match op_tok {
                             TokenKind::Star => {
                                 self.bump(); // consume '*'
                                 match self.peek().kind.clone() {
                                     TokenKind::Int(n) => {
+                                        let int_idx = self.pos;
                                         self.bump();
-                                        (
+                                        let raw_i = self
+                                            .raw_slice_for_token_range(int_idx, int_idx + 1)
+                                            .unwrap_or_else(|| n.to_string());
+                                        let ovr_expr_i = if let Some(rest) =
+                                            raw_i.strip_prefix("0x")
+                                        {
+                                            let rep_opt = if !rest.is_empty()
+                                                && rest.bytes().all(|b| b.is_ascii_digit())
+                                            {
+                                                if rest.starts_with('0') && rest.len() > 1 {
+                                                    u64::from_str_radix(&rest[1..], 8)
+                                                        .ok()
+                                                        .and_then(|v| i64::try_from(v).ok())
+                                                } else {
+                                                    rest.parse::<i64>().ok()
+                                                }
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(rep) = rep_opt {
+                                                ovr_prepend_op = Some((
+                                                    BinOp::Repeat,
+                                                    51,
+                                                    52,
+                                                    Expr {
+                                                        kind: ExprKind::Int(rep),
+                                                        line,
+                                                    },
+                                                ));
+                                                Expr {
+                                                    kind: ExprKind::Var {
+                                                        sigil: VarSigil::Glob,
+                                                        name: "main::0".to_owned(),
+                                                    },
+                                                    line,
+                                                }
+                                            } else {
+                                                ovr_compile_err = true;
+                                                Expr {
+                                                    kind: ExprKind::Undef,
+                                                    line,
+                                                }
+                                            }
+                                        } else if raw_i.starts_with("0X")
+                                            || raw_i.starts_with("0b")
+                                            || raw_i.starts_with("0B")
+                                            || raw_i.contains('_')
+                                            || (raw_i.starts_with('0') && raw_i.len() > 1)
+                                        {
+                                            ovr_compile_err = true;
+                                            Expr {
+                                                kind: ExprKind::Undef,
+                                                line,
+                                            }
+                                        } else {
                                             Expr {
                                                 kind: ExprKind::Var {
                                                     sigil: VarSigil::Glob,
                                                     name: format!("main::{}", n),
                                                 },
                                                 line,
-                                            },
+                                            }
+                                        };
+                                        (
+                                            ovr_expr_i,
                                             Expr {
                                                 kind: ExprKind::Int(n),
                                                 line,
@@ -5594,8 +5787,12 @@ impl<'a> Parser<'a> {
                                                 line,
                                             }
                                         } else if let Some((ip, fp)) = raw_f.split_once('.') {
+                                            let bad_ip = ip.contains('_')
+                                                || (ip.starts_with('0') && ip.len() > 1);
                                             let fp_clean = fp.replace('_', "");
-                                            let fp_expr_opt = if fp_clean.starts_with('0')
+                                            let fp_expr_opt = if bad_ip {
+                                                None
+                                            } else if fp_clean.starts_with('0')
                                                 && fp_clean.len() > 1
                                                 && !fp_clean.contains(['e', 'E'])
                                             {
@@ -5631,7 +5828,8 @@ impl<'a> Parser<'a> {
                                                 None
                                             };
                                             if let Some(fp_expr) = fp_expr_opt {
-                                                ovr_prepend_concat = Some(fp_expr);
+                                                ovr_prepend_op =
+                                                    Some((BinOp::Concat, 49, 50, fp_expr));
                                                 Expr {
                                                     kind: ExprKind::Var {
                                                         sigil: VarSigil::Glob,
@@ -5854,22 +6052,120 @@ impl<'a> Parser<'a> {
                                         (ovr_cand, act_atom)
                                     }
                                 } else if self.peek_at(1).kind == TokenKind::LBrace {
-                                    self.bump();
-                                    self.bump();
-                                    let inner = self.parse_expr(0)?;
-                                    self.expect_token(&TokenKind::RBrace, "'}'")?;
-                                    let ovr_a = Expr {
-                                        kind: ExprKind::Deref {
-                                            sigil: VarSigil::Hash,
-                                            operand: Box::new(inner.clone()),
-                                        },
-                                        line,
-                                    };
-                                    let act_a = Expr {
-                                        kind: ExprKind::HashRef(flatten_comma(inner)),
-                                        line,
-                                    };
-                                    (ovr_a, act_a)
+                                    self.bump(); // consume '%'
+                                    self.bump(); // consume '{'
+                                    if self.eat(&TokenKind::RBrace) {
+                                        ovr_compile_err = true;
+                                        (
+                                            Expr {
+                                                kind: ExprKind::Undef,
+                                                line,
+                                            },
+                                            Expr {
+                                                kind: ExprKind::HashRef(Vec::new()),
+                                                line,
+                                            },
+                                        )
+                                    } else {
+                                        let mut has_semi = matches!(
+                                            &self.peek().kind,
+                                            TokenKind::Ident(w)
+                                                if matches!(
+                                                    w.as_str(),
+                                                    "if" | "unless" | "while" | "until" | "for"
+                                                        | "foreach" | "sub"
+                                                )
+                                        );
+                                        let mut depth = 1usize;
+                                        let mut off = 0usize;
+                                        while depth > 0 {
+                                            match self.peek_at(off).kind {
+                                                TokenKind::LBrace => depth += 1,
+                                                TokenKind::RBrace => {
+                                                    depth -= 1;
+                                                    if depth == 0 {
+                                                        break;
+                                                    }
+                                                }
+                                                TokenKind::Semi if depth == 1 => {
+                                                    has_semi = true;
+                                                    break;
+                                                }
+                                                TokenKind::Eof => break,
+                                                _ => {}
+                                            }
+                                            off += 1;
+                                        }
+                                        let (mut ovr_a, mut act_a) = if has_semi {
+                                            let stmts = self.parse_stmts(true)?;
+                                            self.expect_token(&TokenKind::RBrace, "'}'")?;
+                                            act_compile_err = Some("act_err_kv_subscript");
+                                            (
+                                                Expr {
+                                                    kind: ExprKind::Deref {
+                                                        sigil: VarSigil::Hash,
+                                                        operand: Box::new(Expr {
+                                                            kind: ExprKind::DoBlock(stmts),
+                                                            line,
+                                                        }),
+                                                    },
+                                                    line,
+                                                },
+                                                Expr {
+                                                    kind: ExprKind::Undef,
+                                                    line,
+                                                },
+                                            )
+                                        } else {
+                                            let inner = self.parse_expr(0)?;
+                                            self.expect_token(&TokenKind::RBrace, "'}'")?;
+                                            (
+                                                Expr {
+                                                    kind: ExprKind::Deref {
+                                                        sigil: VarSigil::Hash,
+                                                        operand: Box::new(inner.clone()),
+                                                    },
+                                                    line,
+                                                },
+                                                Expr {
+                                                    kind: ExprKind::HashRef(flatten_comma(inner)),
+                                                    line,
+                                                },
+                                            )
+                                        };
+                                        if self.at(&TokenKind::Arrow) {
+                                            ovr_compile_err = true;
+                                            if act_compile_err.is_none() {
+                                                act_a = self.parse_expr_rest(act_a, 52)?;
+                                            }
+                                        } else if matches!(
+                                            self.peek().kind,
+                                            TokenKind::LBrace | TokenKind::LBracket
+                                        ) {
+                                            let is_hash = self.at(&TokenKind::LBrace);
+                                            self.bump();
+                                            let idx_expr = if is_hash {
+                                                let k = self.parse_hash_slice_key_expr()?;
+                                                self.expect_token(&TokenKind::RBrace, "'}'")?;
+                                                k
+                                            } else {
+                                                let k = self.parse_expr(0)?;
+                                                self.expect_token(&TokenKind::RBracket, "']'")?;
+                                                k
+                                            };
+                                            ovr_a = Expr {
+                                                kind: ExprKind::Slice {
+                                                    target: Box::new(ovr_a),
+                                                    indices: Box::new(idx_expr),
+                                                    is_hash,
+                                                    is_kv: true,
+                                                },
+                                                line,
+                                            };
+                                            act_compile_err = Some("act_err_kv_subscript");
+                                        }
+                                        (ovr_a, act_a)
+                                    }
                                 } else {
                                     self.bump();
                                     let rhs_atom = self.parse_expr(52)?;
@@ -5889,10 +6185,10 @@ impl<'a> Parser<'a> {
                         let mid_tail = collect_mid_tail(self)?;
                         let (ovr_first_arg, ovr_outer_mid) = if is_unary {
                             let mut ovr_tight = Vec::with_capacity(
-                                tight_tail.len() + usize::from(ovr_prepend_concat.is_some()),
+                                tight_tail.len() + usize::from(ovr_prepend_op.is_some()),
                             );
-                            if let Some(fp_expr) = ovr_prepend_concat {
-                                ovr_tight.push((BinOp::Concat, 49, 50, fp_expr));
+                            if let Some(op_item) = ovr_prepend_op {
+                                ovr_tight.push(op_item);
                             }
                             ovr_tight.extend(tight_tail.iter().cloned());
                             let mut p_ovr = 0;
@@ -5904,10 +6200,10 @@ impl<'a> Parser<'a> {
                             let mut ovr_all_tail = Vec::with_capacity(
                                 tight_tail.len()
                                     + mid_tail.len()
-                                    + usize::from(ovr_prepend_concat.is_some()),
+                                    + usize::from(ovr_prepend_op.is_some()),
                             );
-                            if let Some(fp_expr) = ovr_prepend_concat {
-                                ovr_all_tail.push((BinOp::Concat, 49, 50, fp_expr));
+                            if let Some(op_item) = ovr_prepend_op {
+                                ovr_all_tail.push(op_item);
                             }
                             ovr_all_tail.extend(tight_tail.iter().cloned());
                             ovr_all_tail.extend(mid_tail.iter().cloned());
@@ -5982,6 +6278,12 @@ impl<'a> Parser<'a> {
                                 line,
                             };
                         }
+                        if ovr_compile_err && act_compile_err.is_some() {
+                            return Err(format!(
+                                "syntax error at {} line {}, near \"%\"\n",
+                                self.current_file, line
+                            ));
+                        }
                         if ovr_compile_err {
                             return Ok(Some(make_dual(
                                 "ovr_err_raw",
@@ -5990,6 +6292,16 @@ impl<'a> Parser<'a> {
                                     line,
                                 },
                                 act_expr,
+                            )));
+                        }
+                        if let Some(act_err_mode) = act_compile_err {
+                            return Ok(Some(make_dual(
+                                act_err_mode,
+                                ovr_expr,
+                                Expr {
+                                    kind: ExprKind::Undef,
+                                    line,
+                                },
                             )));
                         }
                         return Ok(Some(make_dual("both_raw", ovr_expr, act_expr)));

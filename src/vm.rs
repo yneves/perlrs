@@ -5877,15 +5877,38 @@ impl Vm {
             }
             if pending_phase_abort.is_none() && !compiled.deferred_feature_checks.is_empty() {
                 for (slot, feat_key, sub_fallback, msg) in &compiled.deferred_feature_checks {
-                    if let Some(raw_key) = feat_key.strip_prefix("warn:") {
-                        let active = self
-                            .hint_snapshots
+                    let hint_active = |key: &str| -> bool {
+                        self.hint_snapshots
                             .get((hint_base + *slot) as usize)
                             .is_some_and(|(_, m)| {
-                                m.iter().any(|(k, v)| k == raw_key && v.is_truthy(&self.heap))
-                            });
-                        if active {
+                                m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap))
+                            })
+                    };
+                    let cond_matches = |expr: &str| -> bool {
+                        expr.split('&').all(|clause| {
+                            if let Some(k) = clause.strip_prefix('+') {
+                                hint_active(k)
+                            } else if let Some(k) = clause.strip_prefix('-') {
+                                !hint_active(k)
+                            } else {
+                                hint_active(clause)
+                            }
+                        })
+                    };
+                    if let Some(raw_key) = feat_key.strip_prefix("warn:") {
+                        if cond_matches(raw_key) {
                             self.emit_runtime_warning(msg.clone())?;
+                        }
+                        continue;
+                    }
+                    if let Some(cond_expr) = feat_key.strip_prefix("cond:") {
+                        if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
+                            if subs_defined_at_slot.contains(&(*slot, fpkg, fsym)) {
+                                continue;
+                            }
+                        }
+                        if cond_matches(cond_expr) {
+                            return Err(msg.clone());
                         }
                         continue;
                     }

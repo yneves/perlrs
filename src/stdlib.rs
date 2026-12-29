@@ -1854,6 +1854,11 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             let pkg = vm.interner.intern("strict");
             register_native_if_absent(vm, pkg, "import", strict_import, false);
             register_native_if_absent(vm, pkg, "unimport", strict_unimport, false);
+            let ver_sym = vm.interner.intern("VERSION");
+            if !vm.get_global_scalar(pkg, ver_sym).is_defined(&vm.heap) {
+                let ver_val = vm.heap.alloc_str("1.12".to_owned());
+                vm.set_global_scalar(pkg, ver_sym, ver_val);
+            }
         }
         "warnings" => {
             let pkg = SymId::WARNINGS;
@@ -1864,6 +1869,11 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native_if_absent(vm, pkg, "warn", warnings_warn, false);
             register_native_if_absent(vm, pkg, "warnif", warnings_warnif, false);
             populate_warnings_bits_hash(vm);
+            let ver_sym = vm.interner.intern("VERSION");
+            if !vm.get_global_scalar(pkg, ver_sym).is_defined(&vm.heap) {
+                let ver_val = vm.heap.alloc_str("1.51".to_owned());
+                vm.set_global_scalar(pkg, ver_sym, ver_val);
+            }
         }
         "vars" => {
             let pkg = vm.interner.intern("vars");
@@ -1878,6 +1888,11 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             let pkg = vm.interner.intern("feature");
             register_native_if_absent(vm, pkg, "import", feature_import, false);
             register_native_if_absent(vm, pkg, "unimport", feature_unimport, false);
+            let ver_sym = vm.interner.intern("VERSION");
+            if !vm.get_global_scalar(pkg, ver_sym).is_defined(&vm.heap) {
+                let ver_val = vm.heap.alloc_str("1.64".to_owned());
+                vm.set_global_scalar(pkg, ver_sym, ver_val);
+            }
         }
         "locale" => {
             let pkg = vm.interner.intern("locale");
@@ -7330,6 +7345,11 @@ fn ensure_core_pragma_registered(vm: &mut Vm, mod_name: &str) -> VmResult<()> {
             let pkg = vm.interner.intern("strict");
             register_native_if_absent(vm, pkg, "import", strict_import, false);
             register_native_if_absent(vm, pkg, "unimport", strict_unimport, false);
+            let ver_sym = vm.interner.intern("VERSION");
+            if !vm.get_global_scalar(pkg, ver_sym).is_defined(&vm.heap) {
+                let ver_val = vm.heap.alloc_str("1.12".to_owned());
+                vm.set_global_scalar(pkg, ver_sym, ver_val);
+            }
         }
         "warnings" => {
             let pkg = SymId::WARNINGS;
@@ -7340,6 +7360,11 @@ fn ensure_core_pragma_registered(vm: &mut Vm, mod_name: &str) -> VmResult<()> {
             register_native_if_absent(vm, pkg, "warn", warnings_warn, false);
             register_native_if_absent(vm, pkg, "warnif", warnings_warnif, false);
             populate_warnings_bits_hash(vm);
+            let ver_sym = vm.interner.intern("VERSION");
+            if !vm.get_global_scalar(pkg, ver_sym).is_defined(&vm.heap) {
+                let ver_val = vm.heap.alloc_str("1.51".to_owned());
+                vm.set_global_scalar(pkg, ver_sym, ver_val);
+            }
         }
         "utf8" => {
             let pkg = SymId::UTF8;
@@ -7363,6 +7388,11 @@ fn ensure_core_pragma_registered(vm: &mut Vm, mod_name: &str) -> VmResult<()> {
             let pkg = vm.interner.intern("feature");
             register_native_if_absent(vm, pkg, "import", feature_import, false);
             register_native_if_absent(vm, pkg, "unimport", feature_unimport, false);
+            let ver_sym = vm.interner.intern("VERSION");
+            if !vm.get_global_scalar(pkg, ver_sym).is_defined(&vm.heap) {
+                let ver_val = vm.heap.alloc_str("1.64".to_owned());
+                vm.set_global_scalar(pkg, ver_sym, ver_val);
+            }
         }
         _ => {}
     }
@@ -7731,6 +7761,10 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                         ) {
                             out.push(("feature_bitwise".to_owned(), None));
                         }
+                        if trimmed == "all" {
+                            out.push(("feature_declared_refs".to_owned(), None));
+                            out.push(("feature_refaliasing".to_owned(), None));
+                        }
                     }
                     out
                 }
@@ -7764,6 +7798,10 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                             | "5.40" | "all"
                     ) {
                         out.push(("feature_bitwise".to_owned(), Some("1")));
+                    }
+                    if trimmed == "all" {
+                        out.push(("feature_declared_refs".to_owned(), Some("1")));
+                        out.push(("feature_refaliasing".to_owned(), Some("1")));
                     }
                 }
                 out
