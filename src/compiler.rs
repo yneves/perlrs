@@ -3166,7 +3166,7 @@ impl<'a> Compiler<'a> {
                             if let ExprKind::HashRef(items) = &head.kind {
                                 reg_hash_items(self, items);
                             } else if let ExprKind::Qw(words) = &head.kind {
-                                if let Some(cname) = words.first() {
+                                if let Some(cname) = words.first().filter(|c| !is_core_non_feat_kw(c)) {
                                     self.known_bareword_subs
                                         .entry(pkg)
                                         .or_default()
@@ -3192,7 +3192,7 @@ impl<'a> Compiler<'a> {
                                 self.pragma_const_subs.insert((pkg, sym));
                             }
                         } else if let ExprKind::Qw(words) = &head.kind {
-                            if let Some(cname) = words.first() {
+                            if let Some(cname) = words.first().filter(|c| !is_core_non_feat_kw(c)) {
                                 self.known_bareword_subs
                                     .entry(pkg)
                                     .or_default()
@@ -3220,7 +3220,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     ExprKind::Qw(words) => {
-                        if let Some(cname) = words.first() {
+                        if let Some(cname) = words.first().filter(|c| !is_core_non_feat_kw(c)) {
                             self.known_bareword_subs
                                 .entry(pkg)
                                 .or_default()

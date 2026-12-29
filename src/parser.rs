@@ -120,16 +120,16 @@ impl Parser<'static> {
         source: &str,
         begin_require_resolver: Option<&dyn Fn(&str) -> Option<String>>,
     ) -> Result<Program, String> {
-        Parser::parse_source_core(source, &[], false, false, begin_require_resolver)
+        Parser::parse_source_core(source, &[], &[], false, false, begin_require_resolver)
             .map_err(|(e, _)| e)
     }
 
     pub fn parse_source_partial(source: &str) -> Result<Program, (String, Vec<Stmt>)> {
-        Parser::parse_source_core(source, &[], false, false, None)
+        Parser::parse_source_core(source, &[], &[], false, false, None)
     }
 
     pub fn parse_source_with_subs(source: &str, extra_subs: &[String]) -> Result<Program, String> {
-        Parser::parse_source_core(source, extra_subs, false, false, None).map_err(|(e, _)| e)
+        Parser::parse_source_core(source, extra_subs, &[], false, false, None).map_err(|(e, _)| e)
     }
 
     pub fn parse_source_with_subs_utf8(
@@ -137,7 +137,18 @@ impl Parser<'static> {
         extra_subs: &[String],
         utf8_mode: bool,
     ) -> Result<Program, String> {
-        Parser::parse_source_core(source, extra_subs, utf8_mode, true, None).map_err(|(e, _)| e)
+        Parser::parse_source_core(source, extra_subs, &[], utf8_mode, true, None)
+            .map_err(|(e, _)| e)
+    }
+
+    pub fn parse_source_with_subs_protos_utf8(
+        source: &str,
+        extra_subs: &[String],
+        extra_protos: &[(String, String)],
+        utf8_mode: bool,
+    ) -> Result<Program, String> {
+        Parser::parse_source_core(source, extra_subs, extra_protos, utf8_mode, true, None)
+            .map_err(|(e, _)| e)
     }
 
     #[inline(never)]
@@ -150,6 +161,7 @@ impl<'a> Parser<'a> {
     fn parse_source_core(
         source: &str,
         extra_subs: &[String],
+        extra_protos: &[(String, String)],
         utf8_mode: bool,
         in_eval: bool,
         begin_require_resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
@@ -167,8 +179,30 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        let mut sub_protos = HashMap::new();
+        for (name, proto) in extra_protos {
+            sub_protos.insert(name.clone(), proto.clone());
+            if !name.contains("::") {
+                sub_protos.insert(format!("main::{}", name), proto.clone());
+            } else if let Some(short) = name.strip_prefix("main::") {
+                sub_protos.insert(short.to_owned(), proto.clone());
+            } else if let Some(short) = name.strip_prefix("::") {
+                sub_protos.insert(short.to_owned(), proto.clone());
+                sub_protos.insert(format!("main::{}", short), proto.clone());
+            }
+        }
         let track_fc_spans = src_ref.contains("fc");
         let mut lexer = Lexer::new_with_utf8(src_ref, utf8_mode);
+        if !sub_protos.is_empty() {
+            let mut seed_decl: HashSet<String> = HashSet::new();
+            for s in extra_subs {
+                seed_decl.insert(s.clone());
+            }
+            for k in sub_protos.keys() {
+                seed_decl.insert(k.clone());
+            }
+            lexer.seed_known_subs(&seed_decl, &sub_protos, "main");
+        }
         if track_fc_spans {
             lexer.enable_spans();
         }
@@ -244,7 +278,6 @@ impl<'a> Parser<'a> {
                 declared_subs.insert(format!("main::{}", short));
             }
         }
-        let sub_protos = HashMap::new();
         let mut parser = Self {
             tokens,
             pos: 0,
@@ -6236,7 +6269,13 @@ impl<'a> Parser<'a> {
                                                     | TokenKind::VarScalar(_)
                                                     | TokenKind::VarArray(_)
                                                     | TokenKind::VarHash(_)
+                                                    | TokenKind::VarCode(_)
                                                     | TokenKind::VarGlob(_)
+                                                    | TokenKind::ArrayLastIdx(_)
+                                                    | TokenKind::Dollar
+                                                    | TokenKind::At
+                                                    | TokenKind::Diamond(_)
+                                                    | TokenKind::VStr(_)
                                                     | TokenKind::Int(_)
                                                     | TokenKind::Float(_)
                                                     | TokenKind::Bang
@@ -6683,6 +6722,13 @@ impl<'a> Parser<'a> {
                                             },
                                             line,
                                         },
+                                        ExprKind::HashRef(items) if items.len() == 1 => Expr {
+                                            kind: ExprKind::Deref {
+                                                sigil: VarSigil::Glob,
+                                                operand: Box::new(items[0].clone()),
+                                            },
+                                            line,
+                                        },
                                         _ => Expr {
                                             kind: ExprKind::Deref {
                                                 sigil: VarSigil::Glob,
@@ -6696,6 +6742,13 @@ impl<'a> Parser<'a> {
                                             kind: ExprKind::Var {
                                                 sigil: VarSigil::Hash,
                                                 name: id.clone(),
+                                            },
+                                            line,
+                                        },
+                                        ExprKind::HashRef(items) if items.len() == 1 => Expr {
+                                            kind: ExprKind::Deref {
+                                                sigil: VarSigil::Hash,
+                                                operand: Box::new(items[0].clone()),
                                             },
                                             line,
                                         },

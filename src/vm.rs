@@ -4664,8 +4664,36 @@ impl Vm {
         let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
         let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let caller_wmask = self.caller_warnings_mask(0);
+        let caller_feature_fc = self
+            .interner
+            .get("^H")
+            .and_then(|hs| self.stashes.get(&(SymId::MAIN, hs)).copied())
+            .and_then(|gid| match self.heap.get(gid) {
+                Some(HeapObj::Glob(g)) => g.hash,
+                _ => None,
+            })
+            .and_then(|hid| match self.heap.get(hid) {
+                Some(HeapObj::Hash(h)) => h.get("feature_fc").copied(),
+                _ => None,
+            })
+            .is_some_and(|v| v.is_truthy(&self.heap));
+        let mut eval_sub_protos: Vec<(String, String)> = Vec::new();
+        for &(spkg, sname, ref proto) in &existing_protos {
+            if spkg == pkg || spkg == SymId::MAIN {
+                let bare = self.interner.resolve(sname);
+                if bare == "fc" && caller_feature_fc {
+                    continue;
+                }
+                eval_sub_protos.push((bare.to_owned(), proto.clone()));
+            }
+        }
         let compiled = {
-            let prog = match Parser::parse_source_with_subs_utf8(code, &extra_subs, utf8_mode) {
+            let prog = match Parser::parse_source_with_subs_protos_utf8(
+                code,
+                &extra_subs,
+                &eval_sub_protos,
+                utf8_mode,
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     if code.contains("sub ") {
