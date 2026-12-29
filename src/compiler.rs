@@ -9565,7 +9565,8 @@ impl<'a> Compiler<'a> {
     #[cold]
     #[inline(never)]
     fn compile_list_expr_typed_state_ref_cold(&mut self, operand: &Expr, line: u32) -> Result<(), String> {
-        let (cls_opt, method_args, active_list_items, active_single_var, active_post_inc): (
+        let (cls_opt, deferred_err_msg, method_args, active_list_items, active_single_var, active_post_inc): (
+            Option<String>,
             Option<String>,
             Vec<Expr>,
             Option<&[Expr]>,
@@ -9573,21 +9574,23 @@ impl<'a> Compiler<'a> {
             Option<(UnOp, &Expr)>,
         ) = match &operand.kind {
             ExprKind::Decl { kind: DeclKind::State, target, typed_pkg } => {
-                let cls_opt = typed_pkg.as_deref().map(str::to_owned);
+                let cls_opt = state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned);
+                let def_err = state_deferred_err(typed_pkg.as_deref(), &self.current_file, line);
                 match &target.kind {
                     ExprKind::List(items) => {
-                        (cls_opt, items.clone(), Some(items.as_slice()), None, None)
+                        (cls_opt, def_err, items.clone(), Some(items.as_slice()), None, None)
                     }
                     ExprKind::Var { sigil, name } => {
-                        (cls_opt, vec![(**target).clone()], None, Some((*sigil, name.as_str())), None)
+                        (cls_opt, def_err, vec![(**target).clone()], None, Some((*sigil, name.as_str())), None)
                     }
-                    _ => (cls_opt, vec![(**target).clone()], None, None, None),
+                    _ => (cls_opt, def_err, vec![(**target).clone()], None, None, None),
                 }
             }
             ExprKind::Unary { op: op @ (UnOp::PostInc | UnOp::PostDec), operand: inner } => {
                 if let ExprKind::Decl { kind: DeclKind::State, target, typed_pkg } = &inner.kind {
                     if !matches!(target.kind, ExprKind::List(_)) {
-                        let cls_opt = typed_pkg.as_deref().map(str::to_owned);
+                        let cls_opt = state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned);
+                        let def_err = state_deferred_err(typed_pkg.as_deref(), &self.current_file, line);
                         let single_var = if let ExprKind::Var { sigil, name } = &target.kind {
                             Some((*sigil, name.as_str()))
                         } else {
@@ -9600,7 +9603,7 @@ impl<'a> Compiler<'a> {
                             },
                             line,
                         };
-                        (cls_opt, vec![arg_e], None, single_var, Some((*op, target.as_ref())))
+                        (cls_opt, def_err, vec![arg_e], None, single_var, Some((*op, target.as_ref())))
                     } else {
                         return self.compile_list_expr_ref_cold(operand, line);
                     }
@@ -9612,7 +9615,7 @@ impl<'a> Compiler<'a> {
                 let Some((cls_opt, arg_expr)) = extract_typed_state_pkg_outer(operand) else {
                     return self.compile_list_expr_ref_cold(operand, line);
                 };
-                (cls_opt.map(str::to_owned), vec![arg_expr], None, None, None)
+                (cls_opt.map(str::to_owned), None, vec![arg_expr], None, None, None)
             }
         };
         let prev_strict = self.deferred_strict_errors.len();
@@ -9756,7 +9759,14 @@ impl<'a> Compiler<'a> {
         }
         let prev_fc = self.deferred_feature_checks.len();
         let prev_state_len = self.cur().state_vars.len();
-        if let Some(items) = active_list_items {
+        if let Some(err_msg) = deferred_err_msg {
+            self.deferred_feature_checks.push((
+                cur_slot,
+                "!feature_state".to_owned(),
+                None,
+                err_msg,
+            ));
+        } else if let Some(items) = active_list_items {
             let dummy = self.cur().alloc_reg();
             self.compile_active_state_list_ref_cold(DeclKind::State, items, Context::List, dummy, line)?;
             self.cur().free_to(dummy);
@@ -9799,7 +9809,13 @@ impl<'a> Compiler<'a> {
             self.cur().sub.emit(Op::PushList { src: r }, line);
             self.cur().free_to(r);
         }
-        self.deferred_feature_checks.truncate(prev_fc);
+        if self.deferred_feature_checks.len() > prev_fc
+            && !self.deferred_feature_checks[prev_fc..]
+                .iter()
+                .any(|(_, k, _, _)| k == "!feature_state")
+        {
+            self.deferred_feature_checks.truncate(prev_fc);
+        }
         if !outer_bindings.is_empty() {
             let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars[prev_state_len..]
                 .iter()
@@ -12888,16 +12904,9 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Decl { kind, target, typed_pkg } => {
                 if *kind == DeclKind::State {
-                    if let Some(deferred_err_msg) = typed_pkg.as_deref().and_then(|tp| {
-                        if tp == "\x00state_no_declrefs" {
-                            Some(format!(
-                                "The experimental declared_refs feature is not enabled at {} line {}.\n",
-                                self.current_file, line
-                            ))
-                        } else {
-                            tp.strip_prefix("\x00state_bad_var:").map(str::to_owned)
-                        }
-                    }) {
+                    if let Some(deferred_err_msg) =
+                        state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                    {
                         if !self.cur().saw_use_feature_state {
                             return Err(deferred_err_msg);
                         }
@@ -17338,7 +17347,7 @@ impl<'a> Compiler<'a> {
                                 },
                                 line,
                             };
-                            if let Some(cls) = typed_pkg.as_deref() {
+                            if let Some(cls) = state_typed_pkg_cls(typed_pkg.as_deref()) {
                                 let meth_expr = Expr {
                                     kind: ExprKind::MethodCall {
                                         invocant: Box::new(Expr {
@@ -17404,31 +17413,43 @@ impl<'a> Compiler<'a> {
                             let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             let active_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_active, active_pc);
-                            let prev_fc = self.deferred_feature_checks.len();
-                            let prev_state_len = self.cur().state_vars.len();
-                            let dummy = self.cur().alloc_reg();
-                            self.compile_decl(DeclKind::State, decl_target, dummy, line)?;
-                            self.cur().free_to(dummy);
-                            self.deferred_feature_checks.truncate(prev_fc);
-                            if let (Some(ob), ExprKind::Var { sigil, name }) = (outer_binding, &decl_target.kind) {
-                                let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
-                                    [prev_state_len..]
-                                    .iter()
-                                    .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                                    .collect();
-                                for (nsig, nname, val_sym) in new_states {
-                                    if nsig == *sigil && nname == *name {
-                                        self.pragma_nostate_shadow_vars
-                                            .push((sid, cur_slot, val_sym, ob));
-                                        self.pragma_nostate_shadow_meta
-                                            .insert(val_sym, (cur_slot, nsig, nname, ob));
+                            if let Some(deferred_err_msg) =
+                                state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                            {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    deferred_err_msg,
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            } else {
+                                let prev_fc = self.deferred_feature_checks.len();
+                                let prev_state_len = self.cur().state_vars.len();
+                                let dummy = self.cur().alloc_reg();
+                                self.compile_decl(DeclKind::State, decl_target, dummy, line)?;
+                                self.cur().free_to(dummy);
+                                self.deferred_feature_checks.truncate(prev_fc);
+                                if let (Some(ob), ExprKind::Var { sigil, name }) = (outer_binding, &decl_target.kind) {
+                                    let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
+                                        [prev_state_len..]
+                                        .iter()
+                                        .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
+                                        .collect();
+                                    for (nsig, nname, val_sym) in new_states {
+                                        if nsig == *sigil && nname == *name {
+                                            self.pragma_nostate_shadow_vars
+                                                .push((sid, cur_slot, val_sym, ob));
+                                            self.pragma_nostate_shadow_meta
+                                                .insert(val_sym, (cur_slot, nsig, nname, ob));
+                                        }
                                     }
                                 }
-                            }
-                            self.compile_unary(op, decl_target, ctx, dst, line)?;
-                            if ctx == Context::List {
-                                self.cur().sub.emit(Op::ClearList, line);
-                                self.cur().sub.emit(Op::PushList { src: dst }, line);
+                                self.compile_unary(op, decl_target, ctx, dst, line)?;
+                                if ctx == Context::List {
+                                    self.cur().sub.emit(Op::ClearList, line);
+                                    self.cur().sub.emit(Op::PushList { src: dst }, line);
+                                }
                             }
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_done, end_pc);
@@ -17451,7 +17472,7 @@ impl<'a> Compiler<'a> {
                                 typed_pkg.as_deref(),
                                 Some("\x00bare_state" | "\x00bare_state_args")
                             );
-                            if let Some(cls) = typed_pkg.as_deref().filter(|_| !is_bare_state) {
+                            if let Some(cls) = state_typed_pkg_cls(typed_pkg.as_deref()) {
                                 let msg = format!(
                                     "Can't modify non-lvalue subroutine call of &{}::state at {} line {}.\n",
                                     cls, self.current_file, line
@@ -17541,7 +17562,17 @@ impl<'a> Compiler<'a> {
                                 let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                                 let active_pc = self.cur().sub.ops.len() as u32;
                                 self.cur().sub.patch_jump(j_active, active_pc);
-                                if *sig == VarSigil::Scalar {
+                                if let Some(deferred_err_msg) =
+                                    state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                                {
+                                    self.deferred_feature_checks.push((
+                                        cur_slot,
+                                        "!feature_state".to_owned(),
+                                        None,
+                                        deferred_err_msg,
+                                    ));
+                                    self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                } else if *sig == VarSigil::Scalar {
                                     let prev_fc = self.deferred_feature_checks.len();
                                     let prev_state_len = self.cur().state_vars.len();
                                     let dummy = self.cur().alloc_reg();
@@ -18074,7 +18105,7 @@ impl<'a> Compiler<'a> {
                                 line,
                             };
                             let mr = self.cur().alloc_reg();
-                            if let Some(cls) = typed_pkg.as_deref() {
+                            if let Some(cls) = state_typed_pkg_cls(typed_pkg.as_deref()) {
                                 let meth_expr = Expr {
                                     kind: ExprKind::MethodCall {
                                         invocant: Box::new(Expr {
@@ -18155,31 +18186,43 @@ impl<'a> Compiler<'a> {
                             let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             let active_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_active, active_pc);
-                            let prev_fc = self.deferred_feature_checks.len();
-                            let prev_state_len = self.cur().state_vars.len();
-                            let dummy = self.cur().alloc_reg();
-                            self.compile_decl(DeclKind::State, target, dummy, line)?;
-                            self.cur().free_to(dummy);
-                            self.deferred_feature_checks.truncate(prev_fc);
-                            if let (Some(ob), ExprKind::Var { sigil, name }) = (outer_binding, &target.kind) {
-                                let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
-                                    [prev_state_len..]
-                                    .iter()
-                                    .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                                    .collect();
-                                for (nsig, nname, val_sym) in new_states {
-                                    if nsig == *sigil && nname == *name {
-                                        self.pragma_nostate_shadow_vars
-                                            .push((sid, cur_slot, val_sym, ob));
-                                        self.pragma_nostate_shadow_meta
-                                            .insert(val_sym, (cur_slot, nsig, nname, ob));
+                            if let Some(deferred_err_msg) =
+                                state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                            {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    deferred_err_msg,
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            } else {
+                                let prev_fc = self.deferred_feature_checks.len();
+                                let prev_state_len = self.cur().state_vars.len();
+                                let dummy = self.cur().alloc_reg();
+                                self.compile_decl(DeclKind::State, target, dummy, line)?;
+                                self.cur().free_to(dummy);
+                                self.deferred_feature_checks.truncate(prev_fc);
+                                if let (Some(ob), ExprKind::Var { sigil, name }) = (outer_binding, &target.kind) {
+                                    let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
+                                        [prev_state_len..]
+                                        .iter()
+                                        .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
+                                        .collect();
+                                    for (nsig, nname, val_sym) in new_states {
+                                        if nsig == *sigil && nname == *name {
+                                            self.pragma_nostate_shadow_vars
+                                                .push((sid, cur_slot, val_sym, ob));
+                                            self.pragma_nostate_shadow_meta
+                                                .insert(val_sym, (cur_slot, nsig, nname, ob));
+                                        }
                                     }
                                 }
+                                let vr = self.cur().alloc_reg();
+                                self.compile_unary(*post_op, target, Context::Scalar, vr, line)?;
+                                self.cur().sub.emit(Op::MakeScalarRef { dst, src: vr }, line);
+                                self.cur().free_to(vr);
                             }
-                            let vr = self.cur().alloc_reg();
-                            self.compile_unary(*post_op, target, Context::Scalar, vr, line)?;
-                            self.cur().sub.emit(Op::MakeScalarRef { dst, src: vr }, line);
-                            self.cur().free_to(vr);
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_done, end_pc);
                         }
@@ -18187,7 +18230,7 @@ impl<'a> Compiler<'a> {
                     ExprKind::Decl { kind, target, typed_pkg } => {
                         let is_pragma_state_ref = *kind == DeclKind::State && self.cur().saw_use_feature_state;
                         let typed_state_cls = if is_pragma_state_ref {
-                            typed_pkg.as_deref().map(str::to_owned)
+                            state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned)
                         } else {
                             None
                         };
@@ -18313,6 +18356,27 @@ impl<'a> Compiler<'a> {
                             j_state_done = Some(self.cur().sub.emit(Op::Jump { target: 0 }, line));
                             let active_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_active, active_pc);
+                        }
+                        if *kind == DeclKind::State {
+                            if let Some(deferred_err_msg) =
+                                state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                            {
+                                if !is_pragma_state_ref {
+                                    return Err(deferred_err_msg);
+                                }
+                                self.deferred_feature_checks.push((
+                                    self.active_hint_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    deferred_err_msg,
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                if let Some(jsd) = j_state_done {
+                                    let end_pc = self.cur().sub.ops.len() as u32;
+                                    self.cur().sub.patch_jump(jsd, end_pc);
+                                }
+                                return Ok(());
+                            }
                         }
                         let prev_fc = self.deferred_feature_checks.len();
                         let prev_state_len = self.cur().state_vars.len();
@@ -22762,7 +22826,10 @@ impl<'a> Compiler<'a> {
                             ExprKind::Decl { kind: DeclKind::State, target, typed_pkg }
                                 if !matches!(target.kind, ExprKind::List(_)) =>
                             {
-                                Some((typed_pkg.as_deref().map(str::to_owned), (**target).clone()))
+                                Some((
+                                    state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned),
+                                    (**target).clone(),
+                                ))
                             }
                             ExprKind::Unary {
                                 op: post_op @ (UnOp::PostInc | UnOp::PostDec),
@@ -22773,7 +22840,8 @@ impl<'a> Compiler<'a> {
                                 {
                                     if !matches!(target.kind, ExprKind::List(_)) {
                                         Some((
-                                            typed_pkg.as_deref().map(str::to_owned),
+                                            state_typed_pkg_cls(typed_pkg.as_deref())
+                                                .map(str::to_owned),
                                             Expr {
                                                 kind: ExprKind::Unary {
                                                     op: *post_op,
@@ -23895,7 +23963,7 @@ impl<'a> Compiler<'a> {
                     .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
                 let prev_strict_len = self.deferred_strict_errors.len();
                 let outer_binding = self.resolve_state_outer_binding(*sig, name);
-                let typed_cls = typed_pkg.map(str::to_owned);
+                let typed_cls = state_typed_pkg_cls(typed_pkg).map(str::to_owned);
                 let sid = self.cur().sub.id;
                 let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                 self.pragma_nostate_call_pcs
@@ -24048,7 +24116,17 @@ impl<'a> Compiler<'a> {
                 let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                 let decl_pc = self.cur().sub.ops.len() as u32;
                 self.cur().sub.patch_jump(j_has_state, decl_pc);
-                if *sig == VarSigil::Scalar {
+                if let Some(deferred_err_msg) =
+                    state_deferred_err(typed_pkg, &self.current_file, line)
+                {
+                    self.deferred_feature_checks.push((
+                        cur_slot,
+                        "!feature_state".to_owned(),
+                        None,
+                        deferred_err_msg,
+                    ));
+                    self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                } else if *sig == VarSigil::Scalar {
                     let prev_checks = self.deferred_feature_checks.len();
                     let prev_state_len = self.cur().state_vars.len();
                     let tmp_r = self.cur().alloc_reg();
@@ -24105,7 +24183,7 @@ impl<'a> Compiler<'a> {
                 let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                 self.pragma_nostate_call_pcs
                     .push((sid, j_has_state as u32, cur_pkg, ctx));
-                if let Some(cls) = typed_pkg.filter(|_| !is_bare_state) {
+                if let Some(cls) = state_typed_pkg_cls(typed_pkg) {
                     let meth_expr = Expr {
                         kind: ExprKind::MethodCall {
                             invocant: Box::new(Expr {
@@ -24163,7 +24241,11 @@ impl<'a> Compiler<'a> {
                     cur_slot,
                     "!feature_state".to_owned(),
                     None,
-                    if is_bare_state {
+                    if let Some(deferred_err_msg) =
+                        state_deferred_err(typed_pkg, &self.current_file, line)
+                    {
+                        deferred_err_msg
+                    } else if is_bare_state {
                         format!(
                             "syntax error at {} line {}, near \"state\"\n",
                             self.current_file, line
@@ -26989,7 +27071,7 @@ impl<'a> Compiler<'a> {
                                 .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
                             let prev_strict_len = self.deferred_strict_errors.len();
                             let outer_binding = self.resolve_state_outer_binding(VarSigil::Scalar, name);
-                            let typed_cls = typed_pkg.as_deref().map(str::to_owned);
+                            let typed_cls = state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned);
                             let sid = self.cur().sub.id;
                             let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             self.pragma_nostate_call_pcs
@@ -27112,25 +27194,39 @@ impl<'a> Compiler<'a> {
                             let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             let decl_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_has_state, decl_pc);
-                            let prev_checks = self.deferred_feature_checks.len();
-                            let prev_state_len = self.cur().state_vars.len();
-                            let handled = self.compile_state_assign(target, rhs, ctx, dst, line)?;
-                            self.deferred_feature_checks.truncate(prev_checks);
-                            let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
-                                [prev_state_len..]
-                                .iter()
-                                .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                                .collect();
-                            if let Some(ob) = outer_binding {
-                                for (nsig, nname, val_sym) in new_states {
-                                    if nsig == VarSigil::Scalar && nname == *name {
-                                        self.pragma_nostate_shadow_vars
-                                            .push((sid, cur_slot, val_sym, ob));
-                                        self.pragma_nostate_shadow_meta
-                                            .insert(val_sym, (cur_slot, nsig, nname, ob));
+                            let handled = if let Some(deferred_err_msg) =
+                                state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                            {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    deferred_err_msg,
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                true
+                            } else {
+                                let prev_checks = self.deferred_feature_checks.len();
+                                let prev_state_len = self.cur().state_vars.len();
+                                let h = self.compile_state_assign(target, rhs, ctx, dst, line)?;
+                                self.deferred_feature_checks.truncate(prev_checks);
+                                let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
+                                    [prev_state_len..]
+                                    .iter()
+                                    .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
+                                    .collect();
+                                if let Some(ob) = outer_binding {
+                                    for (nsig, nname, val_sym) in new_states {
+                                        if nsig == VarSigil::Scalar && nname == *name {
+                                            self.pragma_nostate_shadow_vars
+                                                .push((sid, cur_slot, val_sym, ob));
+                                            self.pragma_nostate_shadow_meta
+                                                .insert(val_sym, (cur_slot, nsig, nname, ob));
+                                        }
                                     }
                                 }
-                            }
+                                h
+                            };
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_done, end_pc);
                             if let Some(jsd) = j_sub_done {
@@ -27153,7 +27249,7 @@ impl<'a> Compiler<'a> {
                                 .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
                             let prev_strict_len = self.deferred_strict_errors.len();
                             let outer_binding = self.resolve_state_outer_binding(*sig, name);
-                            let typed_cls = typed_pkg.as_deref().map(str::to_owned);
+                            let typed_cls = state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned);
                             let sid = self.cur().sub.id;
                             let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             self.pragma_nostate_call_pcs
@@ -27254,37 +27350,51 @@ impl<'a> Compiler<'a> {
                             let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             let decl_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_has_state, decl_pc);
-                            let prev_checks = self.deferred_feature_checks.len();
-                            let prev_state_len = self.cur().state_vars.len();
-                            let handled = self.compile_state_assign(target, rhs, ctx, dst, line)?;
-                            self.deferred_feature_checks.truncate(prev_checks);
-                            if typed_cls.is_none() && !state_predeclared {
-                                let msg = format!(
-                                    "syntax error at {} line {}, near \"state\"\n",
-                                    self.current_file, line
-                                );
+                            let handled = if let Some(deferred_err_msg) =
+                                state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                            {
                                 self.deferred_feature_checks.push((
                                     cur_slot,
-                                    "feature_state".to_owned(),
-                                    Some((cur_pkg, state_sym)),
-                                    msg,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    deferred_err_msg,
                                 ));
-                            }
-                            let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
-                                [prev_state_len..]
-                                .iter()
-                                .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                                .collect();
-                            if let Some(ob) = outer_binding {
-                                for (nsig, nname, val_sym) in new_states {
-                                    if nsig == *sig && nname == *name {
-                                        self.pragma_nostate_shadow_vars
-                                            .push((sid, cur_slot, val_sym, ob));
-                                        self.pragma_nostate_shadow_meta
-                                            .insert(val_sym, (cur_slot, nsig, nname, ob));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                true
+                            } else {
+                                let prev_checks = self.deferred_feature_checks.len();
+                                let prev_state_len = self.cur().state_vars.len();
+                                let h = self.compile_state_assign(target, rhs, ctx, dst, line)?;
+                                self.deferred_feature_checks.truncate(prev_checks);
+                                if typed_cls.is_none() && !state_predeclared {
+                                    let msg = format!(
+                                        "syntax error at {} line {}, near \"state\"\n",
+                                        self.current_file, line
+                                    );
+                                    self.deferred_feature_checks.push((
+                                        cur_slot,
+                                        "feature_state".to_owned(),
+                                        Some((cur_pkg, state_sym)),
+                                        msg,
+                                    ));
+                                }
+                                let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
+                                    [prev_state_len..]
+                                    .iter()
+                                    .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
+                                    .collect();
+                                if let Some(ob) = outer_binding {
+                                    for (nsig, nname, val_sym) in new_states {
+                                        if nsig == *sig && nname == *name {
+                                            self.pragma_nostate_shadow_vars
+                                                .push((sid, cur_slot, val_sym, ob));
+                                            self.pragma_nostate_shadow_meta
+                                                .insert(val_sym, (cur_slot, nsig, nname, ob));
+                                        }
                                     }
                                 }
-                            }
+                                h
+                            };
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_done, end_pc);
                             if handled {
@@ -27345,16 +27455,16 @@ impl<'a> Compiler<'a> {
                             let state_sym = self.interner.intern("state");
                             let cur_slot = self.active_hint_slot;
                             let prev_strict_len = self.deferred_strict_errors.len();
-                            let typed_cls = typed_pkg.as_deref().map(str::to_owned);
+                            let typed_cls = state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned);
                             let is_bare_state = matches!(
-                                typed_cls.as_deref(),
+                                typed_pkg.as_deref(),
                                 Some("\x00bare_state" | "\x00bare_state_args")
                             );
                             let sid = self.cur().sub.id;
                             let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             self.pragma_nostate_call_pcs
                                 .push((sid, j_has_state as u32, cur_pkg, ctx));
-                            if let Some(cls) = typed_cls.as_ref().filter(|_| !is_bare_state) {
+                            if let Some(cls) = typed_cls.as_ref() {
                                 let meth_expr = Expr {
                                     kind: ExprKind::MethodCall {
                                         invocant: Box::new(Expr {
@@ -27403,7 +27513,17 @@ impl<'a> Compiler<'a> {
                             let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             let decl_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_has_state, decl_pc);
-                            if !is_bare_state && items.is_empty() {
+                            if let Some(deferred_err_msg) =
+                                state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                            {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    deferred_err_msg,
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            } else if !is_bare_state && items.is_empty() {
                                 self.compile_assign(target, rhs, ctx, dst, line)?;
                             } else {
                                 self.deferred_feature_checks.push((
@@ -28127,8 +28247,9 @@ impl<'a> Compiler<'a> {
                             let sid = self.cur().sub.id;
                             let cur_slot = self.active_hint_slot;
                             let state_sym = self.interner.intern("state");
+                            let typed_cls = state_typed_pkg_cls(typed_pkg.as_deref());
                             let j_active = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                            if typed_pkg.is_some() {
+                            if typed_cls.is_some() {
                                 self.pragma_nostate_call_pcs
                                     .push((sid, j_active as u32, cur_pkg, ctx));
                             } else {
@@ -28145,7 +28266,7 @@ impl<'a> Compiler<'a> {
                                 line,
                             };
                             let mr = self.cur().alloc_reg();
-                            if let Some(cls) = typed_pkg.as_deref() {
+                            if let Some(cls) = typed_cls {
                                 let meth_expr = Expr {
                                     kind: ExprKind::MethodCall {
                                         invocant: Box::new(Expr {
@@ -28219,7 +28340,7 @@ impl<'a> Compiler<'a> {
                             let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             let active_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_active, active_pc);
-                            if typed_pkg.is_none() {
+                            if typed_cls.is_none() {
                                 self.deferred_feature_checks.push((
                                     cur_slot,
                                     "feature_state".to_owned(),
@@ -28230,7 +28351,17 @@ impl<'a> Compiler<'a> {
                                     ),
                                 ));
                             }
-                            if !self.cur().saw_use_feature_refaliasing {
+                            if let Some(deferred_err_msg) =
+                                state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                            {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    deferred_err_msg,
+                                ));
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                            } else if !self.cur().saw_use_feature_refaliasing {
                                 self.deferred_feature_checks.push((
                                     cur_slot,
                                     "!feature_state".to_owned(),
@@ -32887,7 +33018,8 @@ impl<'a> Compiler<'a> {
                     let j_active = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                     self.pragma_nostate_call_pcs
                         .push((sid, j_active as u32, cur_pkg, Context::Void));
-                    if is_bare_state || typed_pkg.is_none() {
+                    let typed_cls = state_typed_pkg_cls(typed_pkg.as_deref());
+                    if typed_cls.is_none() {
                         let call_args = if typed_pkg.as_deref() == Some("\x00bare_state") {
                             Vec::new()
                         } else if let ExprKind::List(items) = &inner.kind {
@@ -32973,7 +33105,7 @@ impl<'a> Compiler<'a> {
                             None,
                             format!(
                                 "Can't modify non-lvalue subroutine call of &{}::state in substitution at {} line {}.\n",
-                                typed_pkg.as_deref().unwrap_or(""),
+                                typed_cls.unwrap_or(""),
                                 self.current_file,
                                 line
                             ),
@@ -32996,7 +33128,16 @@ impl<'a> Compiler<'a> {
                         },
                         _ => None,
                     };
-                    if is_bare_state {
+                    if let Some(deferred_err_msg) =
+                        state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
+                    {
+                        self.deferred_feature_checks.push((
+                            cur_slot,
+                            "!feature_state".to_owned(),
+                            None,
+                            deferred_err_msg,
+                        ));
+                    } else if is_bare_state {
                         self.deferred_feature_checks.push((
                             cur_slot,
                             "!feature_state".to_owned(),
@@ -44912,6 +45053,23 @@ fn extract_fc_dyn_obj_outer(e: &Expr) -> Option<(&str, Expr, bool)> {
     }
 }
 
+fn state_typed_pkg_cls(typed_pkg: Option<&str>) -> Option<&str> {
+    typed_pkg.filter(|tp| !tp.starts_with('\x00'))
+}
+
+fn state_deferred_err(typed_pkg: Option<&str>, current_file: &str, line: u32) -> Option<String> {
+    typed_pkg.and_then(|tp| {
+        if tp == "\x00state_no_declrefs" {
+            Some(format!(
+                "The experimental declared_refs feature is not enabled at {} line {}.\n",
+                current_file, line
+            ))
+        } else {
+            tp.strip_prefix("\x00state_bad_var:").map(str::to_owned)
+        }
+    })
+}
+
 fn extract_state_for_assign_rhs(e: &Expr) -> Option<(Option<&str>, Expr)> {
     if let Some(res) = extract_typed_state_pkg_outer(e) {
         return Some(res);
@@ -44926,7 +45084,7 @@ fn extract_state_for_assign_rhs(e: &Expr) -> Option<(Option<&str>, Expr)> {
         } else if !matches!(target.kind, ExprKind::List(_) | ExprKind::DoBlock(_))
             && !matches!(&target.kind, ExprKind::Bareword(b) if b.starts_with("\x00pkg:"))
         {
-            return Some((typed_pkg.as_deref(), (**target).clone()));
+            return Some((state_typed_pkg_cls(typed_pkg.as_deref()), (**target).clone()));
         }
     }
     None
@@ -44941,7 +45099,10 @@ fn extract_state_ref_for_list(e: &Expr) -> Option<(Option<String>, Expr)> {
             ExprKind::Decl { kind: DeclKind::State, target, typed_pkg }
                 if !matches!(target.kind, ExprKind::List(_)) =>
             {
-                return Some((typed_pkg.as_deref().map(str::to_owned), (**target).clone()));
+                return Some((
+                    state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned),
+                    (**target).clone(),
+                ));
             }
             ExprKind::Unary {
                 op: post_op @ (UnOp::PostInc | UnOp::PostDec),
@@ -44950,7 +45111,7 @@ fn extract_state_ref_for_list(e: &Expr) -> Option<(Option<String>, Expr)> {
                 if let ExprKind::Decl { kind: DeclKind::State, target, typed_pkg } = &inner.kind {
                     if !matches!(target.kind, ExprKind::List(_)) {
                         return Some((
-                            typed_pkg.as_deref().map(str::to_owned),
+                            state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned),
                             Expr {
                                 kind: ExprKind::Unary {
                                     op: *post_op,
@@ -45012,7 +45173,7 @@ fn extract_typed_state_pkg_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
                 if let ExprKind::Decl { kind: DeclKind::State, target, typed_pkg } = &operand.kind {
                     if !matches!(target.kind, ExprKind::List(_)) {
                         return Some((
-                            typed_pkg.as_deref(),
+                            state_typed_pkg_cls(typed_pkg.as_deref()),
                             Expr {
                                 kind: ExprKind::Unary {
                                     op: *op,
@@ -45126,7 +45287,10 @@ fn extract_state_ref_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
             ExprKind::Unary { op: UnOp::Ref, operand } => {
                 if let ExprKind::Decl { kind: DeclKind::State, target, typed_pkg } = &operand.kind {
                     if !matches!(target.kind, ExprKind::List(_)) {
-                        return Some((typed_pkg.as_deref(), (**target).clone()));
+                        return Some((
+                            state_typed_pkg_cls(typed_pkg.as_deref()),
+                            (**target).clone(),
+                        ));
                     }
                 } else if let ExprKind::Unary {
                     op: post_op @ (UnOp::PostInc | UnOp::PostDec),
@@ -45138,7 +45302,7 @@ fn extract_state_ref_outer(e: &Expr) -> Option<(Option<&str>, Expr)> {
                     {
                         if !matches!(target.kind, ExprKind::List(_)) {
                             return Some((
-                                typed_pkg.as_deref(),
+                                state_typed_pkg_cls(typed_pkg.as_deref()),
                                 Expr {
                                     kind: ExprKind::Unary {
                                         op: *post_op,

@@ -5028,6 +5028,21 @@ fn final_closure_v18_r1_g21_to_g23_lexer_dual_fc_state_declrefs() {
             format!("{OVR}use feature \"state\"; sub state ($) {{ defined($_[0]) ? \"<$_[0]>\" : \"U\" }} my @a = map {{ state $_ // \"F\" }} (undef, 1, undef); print join(\"|\", @a);"),
             "U|<1>|U",
         ),
+        (
+            "g23_1_state_underscore_postinc",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<$_[0]>\" }} local $_ = 5; print state $_++, \"|\", $_;"),
+            "<5>|6",
+        ),
+        (
+            "g23_1_state_underscore_postinc_scalar",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<$_[0]>\" }} local $_ = 5; my $r = state $_++; print \"$r|$_\";"),
+            "<5>|6",
+        ),
+        (
+            "g23_1_ref_state_underscore",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<$_[0]>\" }} local $_ = 7; my $r = \\state $_; print $$r;"),
+            "<7>",
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
         assert_eq!(r.exit_code, 0, "{label} failed: stderr={}", r.stderr);
@@ -5082,6 +5097,30 @@ fn final_closure_v18_r1_g21_to_g23_lexer_dual_fc_state_declrefs() {
         (
             "g23_1_act_state_underscore_err",
             "use feature \"state\"; sub state ($) { 1 } my @a = map { state $_ } (1);".to_owned(),
+        ),
+        (
+            "g23_1_act_state_underscore_postinc_err",
+            "use feature \"state\"; sub state ($) { \"<$_[0]>\" } local $_ = 5; print state $_++;".to_owned(),
+        ),
+        (
+            "g23_1_ovr_state_underscore_assign_err",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<$_[0]>\" }} local $_ = 1; print state $_ = 9;"),
+        ),
+        (
+            "g23_1_act_state_underscore_assign_err",
+            "use feature \"state\"; sub state ($) { \"<$_[0]>\" } local $_ = 1; print state $_ = 9;".to_owned(),
+        ),
+        (
+            "g23_1_ovr_state_underscore_addassign_err",
+            format!("{OVR}use feature \"state\"; sub state ($) {{ \"<$_[0]>\" }} local $_ = 1; print state $_ += 5;"),
+        ),
+        (
+            "g23_1_act_state_underscore_addassign_err",
+            "use feature \"state\"; sub state ($) { \"<$_[0]>\" } local $_ = 1; print state $_ += 5;".to_owned(),
+        ),
+        (
+            "g23_1_act_ref_state_underscore_err",
+            "use feature \"state\"; sub state ($) { \"<$_[0]>\" } local $_ = 7; my $r = \\state $_; print $$r;".to_owned(),
         ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
