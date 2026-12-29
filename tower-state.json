@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T21:03:40.468Z",
-  "seq": 1477,
-  "clearances": [
-    {
-      "id": "clr-95772d9ac1ea",
-      "flightId": "land-v18-r2-adv4",
-      "flightName": "land-v18-r2-adv4",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/parser.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T21:03:40.468Z",
-      "initialAcquiredAtMs": 1798578220468,
-      "renewCount": 0,
-      "ownerPid": 21088,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T21:08:40.468Z",
-      "expiresAtMs": 1798578520468,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T21:03:47.605Z",
+  "seq": 1478,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2519,6 +2496,19 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v18-r2-declref-warn landed 54fede14 touching zones [src/compiler.rs, src/parser.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-fce07ad385",
+      "ts": "2026-12-29T21:03:47.605Z",
+      "kind": "LANDED",
+      "flightId": "land-v18-r2-adv4",
+      "headSha": "18c711987f6c8a182649a06d82996d3ad5f5e074",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v18-r2-adv4 landed 18c71198 touching zones [src/compiler.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
