@@ -5232,17 +5232,33 @@ impl<'a> Parser<'a> {
                 let rx_expr = self.parse_primary_regex(line)?;
                 if is_ss_flags {
                     if self.is_declared_sub(&raw_flags)
+                        && self.lookup_sub_proto(&raw_flags) == Some("")
+                        && self.starts_term()
+                    {
+                        return Err(format!(
+                            "Number found where operator expected at {} line {}, near \"{} \"\n",
+                            self.current_file, line, raw_flags
+                        ));
+                    }
+                    if self.is_declared_sub(&raw_flags)
                         && self.lookup_sub_proto(&raw_flags) != Some("")
                         && self.starts_term()
                     {
-                        let arg_expr = self.parse_expr(32)?;
+                        let is_unary = self
+                            .lookup_sub_proto(&raw_flags)
+                            .is_some_and(is_unary_proto_str);
+                        let args = if is_unary {
+                            vec![self.parse_expr(32)?]
+                        } else {
+                            flatten_comma(self.parse_expr(11)?)
+                        };
                         let ovr_call = Expr {
                             kind: ExprKind::Call {
                                 callee: Box::new(Expr {
                                     kind: ExprKind::Bareword(raw_flags),
                                     line,
                                 }),
-                                args: vec![arg_expr],
+                                args,
                                 filehandle: None,
                             },
                             line,
@@ -5264,6 +5280,15 @@ impl<'a> Parser<'a> {
                             },
                         )));
                     }
+                    let ovr_needs_arg = self
+                        .lookup_sub_proto(&raw_flags)
+                        .is_some_and(|p| {
+                            !p.is_empty()
+                                && !p.starts_with(';')
+                                && !p.starts_with('@')
+                                && !p.starts_with('%')
+                                && !p.starts_with('*')
+                        });
                     let ovr_atom_base = if self.is_declared_sub(&raw_flags) {
                         Expr {
                             kind: ExprKind::Call {
@@ -5322,6 +5347,16 @@ impl<'a> Parser<'a> {
                     };
                     let mut p_mid = 0;
                     let act_expr = fold_pratt(act_fc, &mid_tail, &mut p_mid, 0, line);
+                    if ovr_needs_arg {
+                        return Ok(Some(make_dual(
+                            "ovr_err_regex",
+                            Expr {
+                                kind: ExprKind::Undef,
+                                line,
+                            },
+                            act_expr,
+                        )));
+                    }
                     return Ok(Some(make_dual("both_raw", ovr_expr, act_expr)));
                 }
                 if raw_flags.is_empty()
@@ -8271,7 +8306,7 @@ impl<'a> Parser<'a> {
                 return Err(self.expr_depth_overflow_err());
             }
         }
-        if kind == DeclKind::State
+        let state_bare_zero = kind == DeclKind::State
             && ref_count == 0
             && typed_decl_cls.is_none()
             && self.lookup_sub_proto("state") == Some("")
@@ -8284,8 +8319,6 @@ impl<'a> Parser<'a> {
                     | TokenKind::At
                     | TokenKind::LParen
                     | TokenKind::LBrace
-                    | TokenKind::PlusPlus
-                    | TokenKind::MinusMinus
                     | TokenKind::Backslash
             )
             && !(matches!(self.peek().kind, TokenKind::Percent)
@@ -8302,8 +8335,38 @@ impl<'a> Parser<'a> {
                             | "foreach" | "when" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
                             | "cmp" | "x" | "isa"
                     )
-            )
-        {
+            );
+        let state_bare_optional_or_list = kind == DeclKind::State
+            && ref_count == 0
+            && typed_decl_cls.is_none()
+            && self.is_declared_sub("state")
+            && self
+                .lookup_sub_proto("state")
+                .is_none_or(|p| p.starts_with(';') || p == "@")
+            && (matches!(
+                self.peek().kind,
+                TokenKind::Comma
+                    | TokenKind::RParen
+                    | TokenKind::RBracket
+                    | TokenKind::RBrace
+                    | TokenKind::Semi
+                    | TokenKind::Eof
+                    | TokenKind::FatArrow
+                    | TokenKind::Colon
+                    | TokenKind::Eq
+                    | TokenKind::DotEq
+                    | TokenKind::MatchOp
+                    | TokenKind::NotMatch
+            ) || matches!(
+                &self.peek().kind,
+                TokenKind::Ident(w)
+                    if matches!(
+                        w.as_str(),
+                        "and" | "or" | "xor" | "if" | "unless" | "while" | "until" | "for"
+                            | "foreach" | "when"
+                    )
+            ));
+        if state_bare_zero || state_bare_optional_or_list {
             return Ok(Expr {
                 kind: ExprKind::Decl {
                     kind: DeclKind::State,
@@ -8315,6 +8378,58 @@ impl<'a> Parser<'a> {
                 },
                 line,
             });
+        }
+        if kind == DeclKind::State
+            && ref_count == 0
+            && typed_decl_cls.is_none()
+            && self.is_declared_sub("state")
+            && self.lookup_sub_proto("state") != Some("")
+            && self.at(&TokenKind::Plus)
+        {
+            let pos_arg = self.parse_expr(45)?;
+            return Ok(Expr {
+                kind: ExprKind::Decl {
+                    kind: DeclKind::State,
+                    target: Box::new(Expr {
+                        kind: ExprKind::List(vec![pos_arg]),
+                        line,
+                    }),
+                    typed_pkg: Some("\x00bare_state_args".into()),
+                },
+                line,
+            });
+        }
+        if kind == DeclKind::State
+            && ref_count == 0
+            && typed_decl_cls.is_none()
+            && matches!(
+                &self.peek().kind,
+                TokenKind::Regex(rx) if rx.pattern.is_empty() && rx.flags.is_empty()
+            )
+            && self.peek_at(1).kind == TokenKind::Eq
+        {
+            if self.is_declared_sub("state")
+                && self
+                    .lookup_sub_proto("state")
+                    .is_some_and(is_unary_proto_str)
+            {
+                let rx_expr = self.parse_primary()?;
+                return Ok(Expr {
+                    kind: ExprKind::Decl {
+                        kind: DeclKind::State,
+                        target: Box::new(Expr {
+                            kind: ExprKind::List(vec![rx_expr]),
+                            line,
+                        }),
+                        typed_pkg: Some("\x00bare_state_args".into()),
+                    },
+                    line,
+                });
+            }
+            return Err(format!(
+                "syntax error at {} line {}, near \"state //\"\n",
+                self.current_file, line
+            ));
         }
         // Preserve single-element parenthesized lists like `my ($a) = @_;` so RHS compiles in List context!
         let target = if self.at(&TokenKind::LParen) {
@@ -9697,6 +9812,9 @@ impl<'a> Parser<'a> {
                 }
                 if is_unparen_unary_op(&word)
                     && !(word == "fc" && !self.feature_fc)
+                    && !(word == "fc"
+                        && self.lookup_sub_proto("fc") == Some("")
+                        && matches!(self.peek().kind, TokenKind::PlusPlus | TokenKind::MinusMinus))
                     && self.starts_term()
                 {
                     if word == "fc" && self.at(&TokenKind::LBrace) {
@@ -10053,6 +10171,20 @@ impl<'a> Parser<'a> {
                         &self.current_file,
                         line,
                         self.at(&TokenKind::Eof),
+                    ));
+                }
+                if word == "fc"
+                    && self.lookup_sub_proto("fc") != Some("")
+                    && matches!(self.peek().kind, TokenKind::PlusEq | TokenKind::MinusEq)
+                {
+                    let op_s = if matches!(self.peek().kind, TokenKind::PlusEq) {
+                        "+="
+                    } else {
+                        "-="
+                    };
+                    return Err(format!(
+                        "syntax error at {} line {}, near \"{}\"\n",
+                        self.current_file, line, op_s
                     ));
                 }
                 if !lex_indirect_on_pkg
@@ -14617,6 +14749,33 @@ impl<'a> Parser<'a> {
                     );
                 }
                 _ => {}
+            }
+        }
+        if matches!(
+            self.peek().kind,
+            TokenKind::Int(_) | TokenKind::Float(_) | TokenKind::Backslash
+        ) {
+            fn ends_with_match(e: &Expr) -> bool {
+                match &e.kind {
+                    ExprKind::Match { .. } => true,
+                    ExprKind::Binary { rhs, .. } => ends_with_match(rhs),
+                    ExprKind::Unary { operand, .. } => ends_with_match(operand),
+                    ExprKind::Call { args, .. } => args.last().is_some_and(ends_with_match),
+                    ExprKind::Ternary { else_expr, .. } => ends_with_match(else_expr),
+                    _ => false,
+                }
+            }
+            if expr_opt.is_some_and(ends_with_match) {
+                let num_s = match &self.peek().kind {
+                    TokenKind::Int(n) => n.to_string(),
+                    TokenKind::Float(f) => f.to_string(),
+                    TokenKind::Backslash => "\\".to_owned(),
+                    _ => String::new(),
+                };
+                return Some(format!(
+                    "Number found where operator expected at {} line {}, near \"/ {}\"\n\t(Missing operator before {}?)\nsyntax error at {} line {}, near \"/ {}\"{}",
+                    file, tok_line, num_s, num_s, file, tok_line, num_s, suffix
+                ));
             }
         }
         None
