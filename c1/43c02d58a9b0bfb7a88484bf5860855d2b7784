@@ -1,0 +1,19 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-v18-r5-extra-stress-fix",
+  "clearanceId": "clr-365f464aff65",
+  "commitSha": "c143c02d58a9b0bfb7a88484bf5860855d2b7784",
+  "treeSha": "3323197f303a440627b25afaa60d73c7a59168a2",
+  "zones": [
+    "src/parser.rs",
+    "src/compiler.rs",
+    "src/vm.rs",
+    "tests/security_parity_pragmas.rs"
+  ],
+  "mapHash": "4912a1598689dff54cef0a14846e4e051a5443bf66fbfec40a3b0dae6e94587f",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-29T23:41:41.978Z"
+}
