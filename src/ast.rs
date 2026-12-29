@@ -64,9 +64,11 @@ pub enum BinOp {
     Shl,
     Shr,
     // Logical
-    And,    // && / and
-    Or,     // || / or
+    And,    // &&
+    Or,     // ||
     DefOr,  // //
+    LowAnd, // and
+    LowOr,  // or
     LogXor, // xor
     // Regex match binding & smartmatch
     Match,      // =~

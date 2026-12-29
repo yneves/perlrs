@@ -1595,16 +1595,18 @@ impl IoObj {
                 && p.ends_with(')')
                 && !p[9..p.len() - 1].contains(')')
             {
-                let raw_enc = p[9..p.len() - 1].trim();
+                let raw_enc = &p[9..p.len() - 1];
                 if !is_known_perlio_encoding(raw_enc) {
                     return Err((22, format!("Cannot find encoding \"{}\"", raw_enc)));
                 }
-                let canon = if raw_enc.eq_ignore_ascii_case("latin1")
-                    || raw_enc.eq_ignore_ascii_case("latin-1")
+                let canon_trimmed =
+                    raw_enc.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+                let canon = if canon_trimmed.eq_ignore_ascii_case("latin1")
+                    || canon_trimmed.eq_ignore_ascii_case("latin-1")
                 {
                     "iso-8859-1".to_owned()
                 } else {
-                    raw_enc.to_owned()
+                    canon_trimmed.to_owned()
                 };
                 new_layers.push((
                     "encoding".to_owned(),

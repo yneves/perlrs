@@ -1710,3 +1710,170 @@ print "G12_V14_R5_OK\n";
     assert_eq!(r.exit_code, 0, "g12 stderr={}", r.stderr);
     assert_eq!(r.stdout.trim(), "G12_V14_R5_OK");
 }
+
+#[test]
+fn final_closure_v15_r1_g13_g14_g15_fc_ternary_lowprec_strict_state_hash_encoding_ws_parity() {
+    // G13 (P1): declared-package indirect `fc` XTERM ternary / TernaryChain (scalar, list, void)
+    // and low-precedence `and`/`or`/`xor` vs high-precedence `&&`/`||`.
+    let g13_override = r#"
+package Obj;
+our @VOID_LOG;
+sub fc {
+    my $res = "OF:" . join(",", @_[1..$#_]);
+    push @VOID_LOG, $res;
+    $res;
+}
+package EmptyObj;
+sub fc { "" }
+package main;
+BEGIN {
+    $INC{"feature.pm"} = 1;
+    *feature::import = sub {};
+}
+use feature "fc";
+my $s1 = (fc Obj + 1 ? "Y" : "N");
+my $s2 = (fc Obj + 1 == 2 ? "Y" : "N");
+my $s3 = (fc Obj - 1 + 1 ? "A" : 1 ? "B" : "C");
+my $s4 = (fc Obj - 1 + 1 ? "A" : 0 ? "B" : 1 ? "C" : "D");
+my @l1 = (fc Obj + 1 ? "Y" : "N");
+my @l2 = ("a", fc Obj + 1 ? "Y" : "N");
+my @l3 = ("a", fc Obj - 1 + 1 ? "A" : 0 ? "B" : 1 ? "C" : "D");
+my @l4 = (fc Obj + 1 ? "Y" : "N", "z");
+my @l5 = (fc Obj - 1 + 1 ? "A" : 0 ? "B" : 1 ? "C" : "D", "z");
+@Obj::VOID_LOG = ();
+fc Obj + 1 ? "Y" : "N";
+fc Obj - 1 + 1 ? "A" : 0 ? "B" : 1 ? "C" : "D";
+my $vlog = join(",", @Obj::VOID_LOG);
+my $a1 = (fc Obj + 1 and "z");
+my $o1 = (fc EmptyObj + 1 or "z");
+my $x1 = (fc Obj + 1 xor 0);
+my $hi1 = (fc Obj + 1 && 9);
+my $hi2 = (fc Obj - 1 + 1 || 9);
+print join("|",
+    $s1, $s2, $s3, $s4,
+    join(",", @l1), join(",", @l2), join(",", @l3), join(",", @l4), join(",", @l5),
+    $vlog,
+    $a1, $o1, $x1, $hi1, $hi2,
+), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g13_override), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g13_override stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "OF:Y|OF:N|OF:B|OF:C|OF:Y|a,OF:Y|a,OF:C|OF:Y,z|OF:C,z|OF:Y,OF:C|z|z|1|OF:9|OF:9"
+    );
+
+    let g13_active = r#"
+package Obj;
+sub fc { "OF:" . join(",", @_[1..$#_]) }
+package main;
+use feature "fc";
+my $s1 = (fc Obj + 1 ? "Y" : "N");
+my $s2 = (fc Obj + 1 == 2 ? "Y" : "N");
+my $s3 = (fc Obj - 1 + 1 ? "A" : 0 ? "B" : 1 ? "C" : "D");
+my @l1 = ("a", fc Obj + 1 ? "Y" : "N");
+my @l2 = ("a", fc Obj - 1 + 1 ? "A" : 0 ? "B" : 1 ? "C" : "D");
+my $a1 = (fc Obj + 1 and "z");
+my $o1 = (fc Obj + 1 or "z");
+print join("|", $s1, $s2, $s3, join(",", @l1), join(",", @l2), $a1, $o1), "\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g13_active), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g13_active stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "Y|N|C|a,Y|a,C|z|1");
+
+    // G14 (P1): `use strict; use feature "state"; state Obj % foo` must succeed in active mode
+    // while overridden `feature::import` + `use strict` still rejects undeclared `%foo`.
+    let g14_strict_active = r#"
+use strict;
+use feature "state";
+package Obj;
+sub state { "OT:" . join(",", @_[1..$#_]) }
+package main;
+state Obj % plain;
+state Obj % foo = (a => 1);
+sub f { state Obj % c = (n => 1); $c{n}++ }
+my @r = (state Obj % lst = (k => 7), "z");
+my $b = (state Obj % bar) ? "Y" : "N";
+print join("|", $foo{a}, f(), f(), join(",", @r), $lst{k}, $b), "\n";
+"#;
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(g14_strict_active),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g14_strict_active stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "1|1|2|z|7|N");
+
+    let g14_strict_override_undecl = r#"
+use strict;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+package Obj;
+sub state { "OT:" . join(",", @_[1..$#_]) }
+package main;
+use feature "state";
+state Obj % foo;
+"#;
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(g14_strict_override_undecl),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 255, "g14_strict_override_undecl must fail under strict");
+    assert!(
+        r.stderr.contains("Global symbol \"%foo\""),
+        "g14_strict_override_undecl stderr={}",
+        r.stderr
+    );
+
+    let g14_strict_override_our = r#"
+use strict;
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+package Obj;
+sub state { "OT:" . join(",", @_[1..$#_]) }
+package main;
+use feature "state";
+our %foo = (k => 9);
+my @r = (state Obj % foo, "z");
+print join("|", @r), "\n";
+"#;
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(g14_strict_override_our),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g14_strict_override_our stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "OT:k,9,z");
+
+    // G15 (P1): `:encoding(...)` trims only ASCII whitespace (never non-ASCII Unicode whitespace).
+    let g15 = r#"
+my @bad = (
+    "utf-8\xa0", "utf-8\x{00a0}", "utf-8\x{2000}", "utf-8\x{3000}",
+    "\xa0ascii", "\x{00a0}ascii", "\x{2000}ascii", "\x{3000}ascii",
+    "ascii\x{00a0}", "ascii\x{2000}", "utf-8\x{0085}", "utf-8\x{feff}",
+);
+for my $e (@bad) {
+    my ($b1, $b2) = ("", "");
+    my $ok_o = open(my $fh1, ">:encoding($e)", \$b1) ? 1 : 0;
+    die "G15_OPEN_BAD_ACCEPTED\n" if $ok_o;
+    open(my $fh2, ">", \$b2) or die;
+    my $ok_b = binmode($fh2, ":encoding($e)") ? 1 : 0;
+    die "G15_BINMODE_BAD_ACCEPTED\n" if $ok_b;
+}
+my @good = (
+    "utf-8 ", " utf-8", "utf-8\t", "\tutf-8", "utf-8\x0b", "utf-8\x0c",
+    " ascii ", "\x{00a0}utf-8", "\x{2000}utf-8",
+);
+for my $e (@good) {
+    my ($b1, $b2) = ("", "");
+    my $ok_o = open(my $fh1, ">:encoding($e)", \$b1) ? 1 : 0;
+    die "G15_OPEN_GOOD_REJECTED\n" unless $ok_o;
+    open(my $fh2, ">", \$b2) or die;
+    my $ok_b = binmode($fh2, ":encoding($e)") ? 1 : 0;
+    die "G15_BINMODE_GOOD_REJECTED\n" unless $ok_b;
+}
+print "G15_V15_R1_OK\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g15), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g15 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "G15_V15_R1_OK");
+}

@@ -4544,9 +4544,9 @@ impl<'a> Parser<'a> {
         let tok = &self.peek().kind;
         Some(match tok {
             // Loose logical words (lowest)
-            TokenKind::Ident(w) if w == "or" && !matches!(self.peek_at(1).kind, TokenKind::FatArrow) => (BinOp::Or, 3, 4),
+            TokenKind::Ident(w) if w == "or" && !matches!(self.peek_at(1).kind, TokenKind::FatArrow) => (BinOp::LowOr, 3, 4),
             TokenKind::Ident(w) if w == "xor" && !matches!(self.peek_at(1).kind, TokenKind::FatArrow) => (BinOp::LogXor, 5, 6),
-            TokenKind::Ident(w) if w == "and" && !matches!(self.peek_at(1).kind, TokenKind::FatArrow) => (BinOp::And, 7, 8),
+            TokenKind::Ident(w) if w == "and" && !matches!(self.peek_at(1).kind, TokenKind::FatArrow) => (BinOp::LowAnd, 7, 8),
             // Comma (list separator)
             TokenKind::Comma => (BinOp::Comma, 15, 16),
             // Assignment (right-assoc)

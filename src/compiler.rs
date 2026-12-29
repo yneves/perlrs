@@ -9266,7 +9266,11 @@ impl<'a> Compiler<'a> {
             {
                 self.compile_list_decl(*kind, target, line)?;
             }
-            ExprKind::Binary { op: op @ (BinOp::And | BinOp::Or | BinOp::DefOr), lhs, rhs } => {
+            ExprKind::Binary {
+                op: op @ (BinOp::And | BinOp::LowAnd | BinOp::Or | BinOp::LowOr | BinOp::DefOr),
+                lhs,
+                rhs,
+            } => {
                 self.compile_list_short_circuit(*op, lhs, rhs, line)?;
             }
             ExprKind::DoFile(path) => {
@@ -9285,6 +9289,7 @@ impl<'a> Compiler<'a> {
             | ExprKind::Deref { sigil: VarSigil::Code, .. }
             | ExprKind::Binary { op: BinOp::Assign, .. }
             | ExprKind::Ternary { .. }
+            | ExprKind::TernaryChain { .. }
             | ExprKind::Call { .. }
             | ExprKind::MethodCall { .. }
             | ExprKind::Map { .. }
@@ -9307,7 +9312,16 @@ impl<'a> Compiler<'a> {
                     | ExprKind::Subst { .. }
                     | ExprKind::Translit { .. } => true,
                     ExprKind::Ternary { then_expr, else_expr, .. } => {
-                        !expr_is_list_capable(then_expr) && !expr_is_list_capable(else_expr)
+                        !(self.cur().saw_use_feature_fc
+                            && extract_fc_pkg_xterm_outer(expr).is_some())
+                            && !expr_is_list_capable(then_expr)
+                            && !expr_is_list_capable(else_expr)
+                    }
+                    ExprKind::TernaryChain { branches, else_expr } => {
+                        !(self.cur().saw_use_feature_fc
+                            && extract_fc_pkg_xterm_outer(expr).is_some())
+                            && !branches.iter().any(|(_, t, _)| expr_is_list_capable(t))
+                            && !expr_is_list_capable(else_expr)
                     }
                     ExprKind::Binary { op: BinOp::Assign, lhs, .. } => {
                         !is_list_like_lvalue(lhs)
@@ -9541,7 +9555,7 @@ impl<'a> Compiler<'a> {
                 self.cur().free_to(mark);
                 continue;
             }
-            if let ExprKind::Binary { op: BinOp::Or, lhs, rhs } = &it.kind {
+            if let ExprKind::Binary { op: BinOp::Or | BinOp::LowOr, lhs, rhs } = &it.kind {
                 if expr_has_mutable_substr(lhs) || expr_has_mutable_substr(rhs) {
                     let mark = self.cur().next_reg;
                     let cr = self.cur().alloc_reg();
@@ -10922,10 +10936,10 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_list_short_circuit_inner(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, line: u32) -> Result<(), String> {
-        if op == BinOp::And && is_const_false_cond(lhs) && expr_has_top_my_decl(rhs) {
+        if matches!(op, BinOp::And | BinOp::LowAnd) && is_const_false_cond(lhs) && expr_has_top_my_decl(rhs) {
             return Err(self.err_at("This use of my() in false conditional is no longer allowed", line));
         }
-        if op == BinOp::Or && is_const_true_cond(lhs) && expr_has_top_my_decl(rhs) {
+        if matches!(op, BinOp::Or | BinOp::LowOr) && is_const_true_cond(lhs) && expr_has_top_my_decl(rhs) {
             return Err(self.err_at("This use of my() in false conditional is no longer allowed", line));
         }
         let list_known_empty = matches!(self.cur().sub.ops.last(), Some(Op::ClearList));
@@ -10944,8 +10958,8 @@ impl<'a> Compiler<'a> {
             self.cur().sub.emit(Op::ClearReg { reg: s }, line);
         }
         let skip = match op {
-            BinOp::And => self.cur().sub.emit(Op::JumpIfFalse { cond: lr, target: 0 }, line),
-            BinOp::Or => self.cur().sub.emit(Op::JumpIfTrue { cond: lr, target: 0 }, line),
+            BinOp::And | BinOp::LowAnd => self.cur().sub.emit(Op::JumpIfFalse { cond: lr, target: 0 }, line),
+            BinOp::Or | BinOp::LowOr => self.cur().sub.emit(Op::JumpIfTrue { cond: lr, target: 0 }, line),
             _ => self.cur().sub.emit(Op::JumpIfDefined { cond: lr, target: 0 }, line),
         };
         self.compile_list_expr(rhs)?;
@@ -11688,6 +11702,17 @@ impl<'a> Compiler<'a> {
                                 self.compile_list_decl(*kind, target, line)?;
                             } else {
                                 self.compile_decl(*kind, target, dst, line)?;
+                                if ctx == Context::Scalar
+                                    && matches!(sigil, VarSigil::Array | VarSigil::Hash)
+                                {
+                                    self.emit_container_result(
+                                        dst,
+                                        *sigil == VarSigil::Hash,
+                                        ctx,
+                                        dst,
+                                        line,
+                                    );
+                                }
                             }
                             self.deferred_feature_checks.truncate(prev_checks);
                             if *sigil != VarSigil::Scalar && !state_predeclared {
@@ -11921,6 +11946,13 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 self.compile_decl(*kind, target, dst, line)?;
+                if ctx == Context::Scalar {
+                    if let ExprKind::Var { sigil: sigil @ (VarSigil::Array | VarSigil::Hash), .. } =
+                        &target.kind
+                    {
+                        self.emit_container_result(dst, *sigil == VarSigil::Hash, ctx, dst, line);
+                    }
+                }
             }
             ExprKind::List(items) => {
                 if self.try_compile_pragma_list_sub_items(items, ctx, dst, line)? {
@@ -12513,6 +12545,68 @@ impl<'a> Compiler<'a> {
 
     #[inline(never)]
     fn compile_expr_ternary_cold(
+        &mut self,
+        cond: &Expr,
+        then_expr: &Expr,
+        else_expr: &Expr,
+        ctx: Context,
+        dst: Reg,
+        line: u32,
+    ) -> Result<(), String> {
+        let list_capable = ctx == Context::List
+            && (expr_is_list_capable(then_expr) || expr_is_list_capable(else_expr));
+        if self.cur().saw_use_feature_fc {
+            let synthetic = Expr {
+                kind: ExprKind::Ternary {
+                    cond: Box::new(cond.clone()),
+                    then_expr: Box::new(then_expr.clone()),
+                    else_expr: Box::new(else_expr.clone()),
+                },
+                line,
+            };
+            if let Some((cls, arg_expr)) = extract_fc_pkg_xterm_outer(&synthetic) {
+                let cls_owned = cls.to_owned();
+                let fc_sym = self.interner.intern("fc");
+                let cur_slot = self.active_hint_slot;
+                let sid = self.cur().sub.id;
+                let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_bare_feat_pcs.push((
+                    sid,
+                    j_has_feat as u32,
+                    cur_slot,
+                    SymId(u32::MAX),
+                    fc_sym,
+                ));
+                let meth_expr = Expr {
+                    kind: ExprKind::MethodCall {
+                        invocant: Box::new(Expr {
+                            kind: ExprKind::Str(cls_owned),
+                            line,
+                        }),
+                        method: MethodName::Static("fc".to_owned()),
+                        args: vec![arg_expr],
+                        super_call: false,
+                    },
+                    line,
+                };
+                self.compile_expr(&meth_expr, ctx, dst)?;
+                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let active_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_has_feat, active_pc);
+                self.compile_expr_ternary_cold_inner(cond, then_expr, else_expr, ctx, dst, line)?;
+                if ctx == Context::List && !list_capable {
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(Op::PushList { src: dst }, line);
+                }
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_done, end_pc);
+                return Ok(());
+            }
+        }
+        self.compile_expr_ternary_cold_inner(cond, then_expr, else_expr, ctx, dst, line)
+    }
+
+    fn compile_expr_ternary_cold_inner(
         &mut self,
         cond: &Expr,
         then_expr: &Expr,
@@ -15220,7 +15314,7 @@ impl<'a> Compiler<'a> {
                         };
                         self.compile_expr(&inner_ref, Context::Scalar, dst)?;
                     }
-                    ExprKind::Binary { op: bop @ (BinOp::Or | BinOp::And | BinOp::DefOr), lhs, rhs }
+                    ExprKind::Binary { op: bop @ (BinOp::Or | BinOp::LowOr | BinOp::And | BinOp::LowAnd | BinOp::DefOr), lhs, rhs }
                         if expr_contains_lvalue_call_candidate(lhs) || expr_contains_lvalue_call_candidate(rhs) =>
                     {
                         let lr = self.cur().alloc_reg();
@@ -15232,8 +15326,8 @@ impl<'a> Compiler<'a> {
                         let lv = self.cur().alloc_reg();
                         self.cur().sub.emit(Op::Deref { dst: lv, src: lr, sigil: GlobalSigil::Scalar }, line);
                         let j_take_rhs = match bop {
-                            BinOp::Or => self.cur().sub.emit(Op::JumpIfFalse { cond: lv, target: 0 }, line),
-                            BinOp::And => self.cur().sub.emit(Op::JumpIfTrue { cond: lv, target: 0 }, line),
+                            BinOp::Or | BinOp::LowOr => self.cur().sub.emit(Op::JumpIfFalse { cond: lv, target: 0 }, line),
+                            BinOp::And | BinOp::LowAnd => self.cur().sub.emit(Op::JumpIfTrue { cond: lv, target: 0 }, line),
                             BinOp::DefOr => self.cur().sub.emit(Op::JumpIfDefined { cond: lv, target: 0 }, line),
                             _ => unreachable!(),
                         };
@@ -16333,6 +16427,67 @@ impl<'a> Compiler<'a> {
     #[cold]
     #[inline(never)]
     fn compile_expr_ternary_chain(
+        &mut self,
+        branches: &[(Expr, Expr, u32)],
+        else_expr: &Expr,
+        ctx: Context,
+        dst: Reg,
+    ) -> Result<(), String> {
+        let list_capable = ctx == Context::List
+            && (branches.iter().any(|(_, t, _)| expr_is_list_capable(t))
+                || expr_is_list_capable(else_expr));
+        let line = branches.first().map(|b| b.2).unwrap_or(else_expr.line);
+        if self.cur().saw_use_feature_fc {
+            let synthetic = Expr {
+                kind: ExprKind::TernaryChain {
+                    branches: branches.to_vec(),
+                    else_expr: Box::new(else_expr.clone()),
+                },
+                line,
+            };
+            if let Some((cls, arg_expr)) = extract_fc_pkg_xterm_outer(&synthetic) {
+                let cls_owned = cls.to_owned();
+                let fc_sym = self.interner.intern("fc");
+                let cur_slot = self.active_hint_slot;
+                let sid = self.cur().sub.id;
+                let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_bare_feat_pcs.push((
+                    sid,
+                    j_has_feat as u32,
+                    cur_slot,
+                    SymId(u32::MAX),
+                    fc_sym,
+                ));
+                let meth_expr = Expr {
+                    kind: ExprKind::MethodCall {
+                        invocant: Box::new(Expr {
+                            kind: ExprKind::Str(cls_owned),
+                            line,
+                        }),
+                        method: MethodName::Static("fc".to_owned()),
+                        args: vec![arg_expr],
+                        super_call: false,
+                    },
+                    line,
+                };
+                self.compile_expr(&meth_expr, ctx, dst)?;
+                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let active_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_has_feat, active_pc);
+                self.compile_expr_ternary_chain_inner(branches, else_expr, ctx, dst)?;
+                if ctx == Context::List && !list_capable {
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(Op::PushList { src: dst }, line);
+                }
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_done, end_pc);
+                return Ok(());
+            }
+        }
+        self.compile_expr_ternary_chain_inner(branches, else_expr, ctx, dst)
+    }
+
+    fn compile_expr_ternary_chain_inner(
         &mut self,
         branches: &[(Expr, Expr, u32)],
         else_expr: &Expr,
@@ -18310,16 +18465,17 @@ impl<'a> Compiler<'a> {
                 }
                 return self.compile_binary_flipflop(op == BinOp::Range3, lhs, rhs, dst, line);
             }
-            BinOp::And | BinOp::Or | BinOp::DefOr => {
-                if (op == BinOp::And && is_const_false_cond(lhs) || op == BinOp::Or && is_const_true_cond(lhs))
+            BinOp::And | BinOp::LowAnd | BinOp::Or | BinOp::LowOr | BinOp::DefOr => {
+                if (matches!(op, BinOp::And | BinOp::LowAnd) && is_const_false_cond(lhs)
+                    || matches!(op, BinOp::Or | BinOp::LowOr) && is_const_true_cond(lhs))
                     && expr_has_top_my_decl(rhs)
                 {
                     return Err(self.err_at("This use of my() in false conditional is no longer allowed", line));
                 }
                 self.compile_expr(lhs, Context::Scalar, dst)?;
                 let skip_op = match op {
-                    BinOp::And => Op::JumpIfFalse { cond: dst, target: 0 },
-                    BinOp::Or => Op::JumpIfTrue { cond: dst, target: 0 },
+                    BinOp::And | BinOp::LowAnd => Op::JumpIfFalse { cond: dst, target: 0 },
+                    BinOp::Or | BinOp::LowOr => Op::JumpIfTrue { cond: dst, target: 0 },
                     _ => Op::JumpIfDefined { cond: dst, target: 0 },
                 };
                 let skip = self.cur().sub.emit(skip_op, line);
@@ -19617,7 +19773,7 @@ impl<'a> Compiler<'a> {
             if let Some((base_expr, signed)) = rmw_info {
                 if let Ok(delta) = i8::try_from(signed) {
                     let unwrapped = match &base_expr.kind {
-                        ExprKind::Binary { op: BinOp::Or | BinOp::DefOr, lhs: inner, rhs: dflt }
+                        ExprKind::Binary { op: BinOp::Or | BinOp::LowOr | BinOp::DefOr, lhs: inner, rhs: dflt }
                             if matches!(dflt.kind, ExprKind::Int(0)) =>
                         {
                             inner.as_ref()
@@ -22513,17 +22669,17 @@ impl<'a> Compiler<'a> {
                 self.cur().sub.emit(Op::DrainDestroys, line);
             }
             self.cur().sub.emit(Op::Return { src: dst, has_val: true, from_list: true }, line);
-        } else if let ExprKind::Binary { op: op @ (BinOp::Or | BinOp::And | BinOp::DefOr), lhs, rhs } = &v.kind {
+        } else if let ExprKind::Binary { op: op @ (BinOp::Or | BinOp::LowOr | BinOp::And | BinOp::LowAnd | BinOp::DefOr), lhs, rhs } = &v.kind {
             let cond_r = self.cur().alloc_reg();
             self.compile_expr(lhs, Context::Scalar, cond_r)?;
             let j_rhs = match op {
-                BinOp::Or => self.cur().sub.emit(Op::JumpIfFalse { cond: cond_r, target: 0 }, line),
-                BinOp::And => self.cur().sub.emit(Op::JumpIfTrue { cond: cond_r, target: 0 }, line),
+                BinOp::Or | BinOp::LowOr => self.cur().sub.emit(Op::JumpIfFalse { cond: cond_r, target: 0 }, line),
+                BinOp::And | BinOp::LowAnd => self.cur().sub.emit(Op::JumpIfTrue { cond: cond_r, target: 0 }, line),
                 BinOp::DefOr => self.cur().sub.emit(Op::JumpIfDefined { cond: cond_r, target: 0 }, line),
                 _ => unreachable!(),
             };
             // Note: for And, JumpIfTrue goes to rhs; for DefOr, JumpIfDefined goes to lhs!
-            if matches!(op, BinOp::Or) {
+            if matches!(op, BinOp::Or | BinOp::LowOr) {
                 // LHS was truthy -> return LHS as lvalue
                 if let ExprKind::Var { sigil: VarSigil::Array, name } = &lhs.kind {
                     let is_lex = matches!(self.resolve_var_target(VarSigil::Array, name), VarResolution::Local(..));
@@ -22557,8 +22713,8 @@ impl<'a> Compiler<'a> {
                 self.cur().sub.emit(Op::Return { src: dst, has_val: true, from_list: false }, line);
             } else {
                 // And (j_rhs jumps on true to rhs; fallthrough is falsy lhs) or DefOr (j_rhs jumps on defined to lhs)
-                let chosen_first = if matches!(op, BinOp::And) { lhs } else { rhs };
-                let chosen_second = if matches!(op, BinOp::And) { rhs } else { lhs };
+                let chosen_first = if matches!(op, BinOp::And | BinOp::LowAnd) { lhs } else { rhs };
+                let chosen_second = if matches!(op, BinOp::And | BinOp::LowAnd) { rhs } else { lhs };
                 let ref1 = Expr {
                     kind: ExprKind::Unary { op: UnOp::Ref, operand: chosen_first.clone() },
                     line,
@@ -26917,7 +27073,9 @@ impl<'a> Compiler<'a> {
                 let j_active = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                 self.pragma_nostate_call_pcs
                     .push((sid, j_active as u32, cur_pkg, ctx));
+                let prev_strict_len = self.deferred_strict_errors.len();
                 compile_indirect(self)?;
+                self.drain_nostate_strict_vars(prev_strict_len);
                 let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                 let active_pc = self.cur().sub.ops.len() as u32;
                 self.cur().sub.patch_jump(j_active, active_pc);
@@ -28769,7 +28927,7 @@ impl<'a> Compiler<'a> {
                             | ExprKind::Undef
                             | ExprKind::Var { sigil: VarSigil::Scalar, .. }
                             | ExprKind::Binary { op: BinOp::Concat, .. } => true,
-                            ExprKind::Binary { op: BinOp::Or | BinOp::And | BinOp::DefOr, rhs, .. } => {
+                            ExprKind::Binary { op: BinOp::Or | BinOp::LowOr | BinOp::And | BinOp::LowAnd | BinOp::DefOr, rhs, .. } => {
                                 !expr_is_list_capable(rhs)
                             }
                             ExprKind::Decl { target, .. } => !expr_is_list_capable(target),
@@ -34302,7 +34460,7 @@ fn expr_contains_lvalue_call_candidate(e: &Expr) -> bool {
         ExprKind::Call { callee, filehandle: None, .. } => {
             matches!(callee.kind, ExprKind::Deref { sigil: VarSigil::Code, .. })
         }
-        ExprKind::Binary { op: BinOp::Or | BinOp::And | BinOp::DefOr, lhs, rhs } => {
+        ExprKind::Binary { op: BinOp::Or | BinOp::LowOr | BinOp::And | BinOp::LowAnd | BinOp::DefOr, lhs, rhs } => {
             expr_contains_lvalue_call_candidate(lhs) || expr_contains_lvalue_call_candidate(rhs)
         }
         _ => false,
@@ -34939,7 +35097,10 @@ fn build_decl_pkg_xterm_arg(op: BinOp, rhs: &Expr, line: u32) -> Expr {
 
 fn extract_decl_pkg_xterm_op(e: &Expr) -> DeclPkgXtermOp<'_> {
     match &e.kind {
-        ExprKind::Binary { op, lhs, rhs } if !is_assign_binop(*op) && *op != BinOp::Comma => {
+        ExprKind::Binary { op, lhs, rhs }
+            if !is_assign_binop(*op)
+                && !matches!(op, BinOp::Comma | BinOp::LowAnd | BinOp::LowOr | BinOp::LogXor) =>
+        {
             if let ExprKind::Bareword(b) = &lhs.kind {
                 if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod) {
                     return DeclPkgXtermOp::Arg(
@@ -35025,12 +35186,37 @@ fn extract_decl_pkg_xterm_op(e: &Expr) -> DeclPkgXtermOp<'_> {
             ),
             other => other,
         },
+        ExprKind::TernaryChain { branches, else_expr } => {
+            if let Some(((cond, then_expr, bline), rest)) = branches.split_first() {
+                match extract_decl_pkg_xterm_op(cond) {
+                    DeclPkgXtermOp::Arg(b, inner_arg) => {
+                        let mut new_branches = Vec::with_capacity(branches.len());
+                        new_branches.push((inner_arg, then_expr.clone(), *bline));
+                        new_branches.extend_from_slice(rest);
+                        DeclPkgXtermOp::Arg(
+                            b,
+                            Expr {
+                                kind: ExprKind::TernaryChain {
+                                    branches: new_branches,
+                                    else_expr: else_expr.clone(),
+                                },
+                                line: e.line,
+                            },
+                        )
+                    }
+                    other => other,
+                }
+            } else {
+                DeclPkgXtermOp::None
+            }
+        }
         _ => DeclPkgXtermOp::None,
     }
 }
 
 /// Extracts declared-package XTERM `fc Obj <+|-|*|%> ...` even when wrapped inside lower-precedence
-/// binary/match/ternary expressions (`fc Obj + 1 == 2`, `fc Obj + 1 && 9`, `fc Obj + 1 || 9`).
+/// high-prec binary/match/ternary expressions (`fc Obj + 1 == 2`, `fc Obj + 1 && 9`, `fc Obj + 1 || 9`,
+/// `fc Obj + 1 ? "Y" : "N"`), stopping before low-precedence `and`/`or`/`xor` and comma.
 fn extract_fc_pkg_xterm_outer(e: &Expr) -> Option<(&str, Expr)> {
     match &e.kind {
         ExprKind::Call { callee, args, .. }
@@ -35042,7 +35228,10 @@ fn extract_fc_pkg_xterm_outer(e: &Expr) -> Option<(&str, Expr)> {
                 _ => None,
             }
         }
-        ExprKind::Binary { op, lhs, rhs } if !is_assign_binop(*op) && *op != BinOp::Comma => {
+        ExprKind::Binary { op, lhs, rhs }
+            if !is_assign_binop(*op)
+                && !matches!(op, BinOp::Comma | BinOp::LowAnd | BinOp::LowOr | BinOp::LogXor) =>
+        {
             let (cls, inner) = extract_fc_pkg_xterm_outer(lhs)?;
             Some((
                 cls,
@@ -35070,6 +35259,34 @@ fn extract_fc_pkg_xterm_outer(e: &Expr) -> Option<(&str, Expr)> {
                 },
             ))
         }
+        ExprKind::Subst { target: Some(t), subst, negated } => {
+            let (cls, inner) = extract_fc_pkg_xterm_outer(t)?;
+            Some((
+                cls,
+                Expr {
+                    kind: ExprKind::Subst {
+                        target: Some(Box::new(inner)),
+                        subst: subst.clone(),
+                        negated: *negated,
+                    },
+                    line: e.line,
+                },
+            ))
+        }
+        ExprKind::Translit { target: Some(t), translit, negated } => {
+            let (cls, inner) = extract_fc_pkg_xterm_outer(t)?;
+            Some((
+                cls,
+                Expr {
+                    kind: ExprKind::Translit {
+                        target: Some(Box::new(inner)),
+                        translit: translit.clone(),
+                        negated: *negated,
+                    },
+                    line: e.line,
+                },
+            ))
+        }
         ExprKind::Ternary { cond, then_expr, else_expr } => {
             let (cls, inner) = extract_fc_pkg_xterm_outer(cond)?;
             Some((
@@ -35078,6 +35295,23 @@ fn extract_fc_pkg_xterm_outer(e: &Expr) -> Option<(&str, Expr)> {
                     kind: ExprKind::Ternary {
                         cond: Box::new(inner),
                         then_expr: then_expr.clone(),
+                        else_expr: else_expr.clone(),
+                    },
+                    line: e.line,
+                },
+            ))
+        }
+        ExprKind::TernaryChain { branches, else_expr } => {
+            let ((cond, then_expr, bline), rest) = branches.split_first()?;
+            let (cls, inner) = extract_fc_pkg_xterm_outer(cond)?;
+            let mut new_branches = Vec::with_capacity(branches.len());
+            new_branches.push((inner, then_expr.clone(), *bline));
+            new_branches.extend_from_slice(rest);
+            Some((
+                cls,
+                Expr {
+                    kind: ExprKind::TernaryChain {
+                        branches: new_branches,
                         else_expr: else_expr.clone(),
                     },
                     line: e.line,
@@ -35191,6 +35425,20 @@ fn rewrite_indirect_left_leaf(e: &Expr, method_name: &str, is_decl_pkg: bool) ->
                     line: node.line,
                 })
             }
+            ExprKind::TernaryChain { branches, else_expr } => {
+                let ((cond, then_expr, bline), rest) = branches.split_first()?;
+                let new_c = rewrite_leaf(cond, method_name)?;
+                let mut new_branches = Vec::with_capacity(branches.len());
+                new_branches.push((new_c, then_expr.clone(), *bline));
+                new_branches.extend_from_slice(rest);
+                Some(Expr {
+                    kind: ExprKind::TernaryChain {
+                        branches: new_branches,
+                        else_expr: else_expr.clone(),
+                    },
+                    line: node.line,
+                })
+            }
             _ => None,
         }
     }
@@ -35201,6 +35449,7 @@ fn rewrite_indirect_left_leaf(e: &Expr, method_name: &str, is_decl_pkg: bool) ->
             | ExprKind::Subst { target: Some(_), .. }
             | ExprKind::Translit { target: Some(_), .. }
             | ExprKind::Ternary { .. }
+            | ExprKind::TernaryChain { .. }
     ) {
         rewrite_leaf(e, method_name)
     } else {
@@ -35239,7 +35488,7 @@ fn expr_is_list_capable(e: &Expr) -> bool {
                 | ExprKind::List(_)
                 | ExprKind::Decl { .. }
         ),
-        ExprKind::Binary { op: BinOp::Or | BinOp::And | BinOp::DefOr, rhs, .. } => {
+        ExprKind::Binary { op: BinOp::Or | BinOp::LowOr | BinOp::And | BinOp::LowAnd | BinOp::DefOr, rhs, .. } => {
             expr_is_list_capable(rhs)
         }
         ExprKind::Unary { op: UnOp::Pos, operand } => expr_is_list_capable(operand),
@@ -35251,6 +35500,10 @@ fn expr_is_list_capable(e: &Expr) -> bool {
         ExprKind::Decl { target, .. } => expr_is_list_capable(target),
         ExprKind::Ternary { then_expr, else_expr, .. } => {
             expr_is_list_capable(then_expr) || expr_is_list_capable(else_expr)
+        }
+        ExprKind::TernaryChain { branches, else_expr } => {
+            branches.iter().any(|(_, t, _)| expr_is_list_capable(t))
+                || expr_is_list_capable(else_expr)
         }
         _ => false,
     }
@@ -35286,7 +35539,7 @@ fn when_is_boolean(expr: &Expr) -> bool {
             | BinOp::Range
             | BinOp::Range3
             | BinOp::LogXor => true,
-            BinOp::And | BinOp::Or | BinOp::DefOr => when_is_boolean(rhs),
+            BinOp::And | BinOp::LowAnd | BinOp::Or | BinOp::LowOr | BinOp::DefOr => when_is_boolean(rhs),
             _ => false,
         },
         ExprKind::List(xs) if xs.len() == 1 => when_is_boolean(&xs[0]),
@@ -35337,7 +35590,7 @@ fn expr_has_my_decl(e: &Expr) -> bool {
 #[inline(never)]
 fn expr_has_mutable_substr(e: &Expr) -> bool {
     match &unwrap_scalar_expr(e).kind {
-        ExprKind::Binary { op: BinOp::Comma | BinOp::Or, lhs, rhs } => {
+        ExprKind::Binary { op: BinOp::Comma | BinOp::Or | BinOp::LowOr, lhs, rhs } => {
             expr_has_mutable_substr(lhs) || expr_has_mutable_substr(rhs)
         }
         ExprKind::Binary { op: BinOp::Repeat, lhs, .. } if is_list_repeat_lhs(lhs) => {
@@ -35423,7 +35676,7 @@ fn expr_has_do_block(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::DoBlock(_) => true,
         ExprKind::List(items) => items.iter().any(expr_has_do_block),
-        ExprKind::Binary { op: BinOp::Comma | BinOp::Repeat | BinOp::Or | BinOp::And | BinOp::DefOr, lhs, rhs } => {
+        ExprKind::Binary { op: BinOp::Comma | BinOp::Repeat | BinOp::Or | BinOp::LowOr | BinOp::And | BinOp::LowAnd | BinOp::DefOr, lhs, rhs } => {
             expr_has_do_block(lhs) || expr_has_do_block(rhs)
         }
         ExprKind::Ternary { then_expr, else_expr, .. } => {

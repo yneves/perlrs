@@ -9989,7 +9989,7 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
                             }
                             return Err(e);
                         }
-                        let raw_enc = rest[..close_idx].trim();
+                        let raw_enc = &rest[..close_idx];
                         if !crate::gc::is_known_perlio_encoding(raw_enc) {
                             return Err(vm.err_at(&format!(
                                 "Cannot find encoding \"{}\"",
