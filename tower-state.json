@@ -1,35 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T09:56:57.132Z",
-  "seq": 1208,
-  "clearances": [
-    {
-      "id": "clr-e94c329c86e4",
-      "flightId": "land-final-v15-r4-g7-g8-g9-g10",
-      "flightName": "land-final-v15-r4-g7-g8-g9-g10",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/ast.rs",
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T09:56:57.132Z",
-      "initialAcquiredAtMs": 1798538217132,
-      "renewCount": 0,
-      "ownerPid": 38588,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T10:01:57.132Z",
-      "expiresAtMs": 1798538517132,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T09:57:08.363Z",
+  "seq": 1209,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2172,6 +2146,22 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-final-v15-r3-ref-list-parity landed 9128ad13 touching zones [src/compiler.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-7b813c25c5",
+      "ts": "2026-12-29T09:57:08.363Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v15-r4-g7-g8-g9-g10",
+      "headSha": "ffce2c82d43647162204c550c54e04842f6f0495",
+      "zones": [
+        "src/ast.rs",
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-final-v15-r4-g7-g8-g9-g10 landed ffce2c82 touching zones [src/ast.rs, src/compiler.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
