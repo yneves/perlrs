@@ -12350,3 +12350,139 @@ print "G10_G11_V13R3_OK\n";
     assert_eq!(res.exit_code, 0, "g10_g11 stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "G10_G11_V13R3_OK");
 }
+
+#[test]
+fn final_closure_v13_r4_g7_g12_to_g15_scope_subs_open_warnings_features_exporter() {
+    // G7: strict 'subs' across PopScope / multiple Snapshot(slot)s in same BEGIN interval
+    let g7 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+my @r;
+push @r, (eval q{ package G7S1; use strict; { use warnings; } my $x = foo; sub foo { 42 } 1 } ? 1 : 0);
+push @r, (eval q{ package G7S2; use strict; { no strict "refs"; } my $x = foo; sub foo { 42 } 1 } ? 1 : 0);
+push @r, (eval q{ package G7S3; use strict; { use strict; } my $x = foo; sub foo { 42 } 1 } ? 1 : 0);
+push @r, (eval q{ package G7S4; BEGIN { require strict; strict->import("subs"); } { BEGIN {} } my $x = foo; sub foo { 42 } 1 } ? 1 : 0);
+push @r, (eval q{ package G7S5; use strict; { use integer; } { my $x = foo; } sub foo { 42 } 1 } ? 1 : 0);
+push @r, (eval q{ package G7S6; use strict; { BEGIN { *foo = sub { 42 }; } } my $x = foo; $x } // -1);
+ok_eq("g7_popscope_strict_subs", join(":", @r), "0:0:0:0:0:42");
+die "FAILURES=$fail\n" if $fail;
+print "G7_R4_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g7), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g7 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G7_R4_OK");
+
+    // G12: :encoding leading/trailing '-'/'_' rejection & open.pm empty/empty-encoding/bare-non-colon parity
+    let g12 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+my @r;
+push @r, (do { no warnings; open(my $fh, '<:encoding(-utf8)', '/dev/null') ? 1 : 0 });
+push @r, (do { no warnings; open(my $fh, '<:encoding(utf8-)', '/dev/null') ? 1 : 0 });
+push @r, (do { no warnings; open(my $fh, '<:encoding(_utf8)', '/dev/null') ? 1 : 0 });
+push @r, (do { no warnings; open(my $fh, '<:encoding(utf8_)', '/dev/null') ? 1 : 0 });
+push @r, (eval q{ use open; 1 } ? 1 : 0);
+push @r, (eval q{ use open ':encoding()'; 1 } ? 1 : 0);
+push @r, (eval q{ use open ':std', ':encoding()'; 1 } ? 1 : 0);
+push @r, (eval q{ use open 'utf8'; 1 } ? 1 : 0);
+push @r, (eval q{ use open 'locale'; 1 } ? 1 : 0);
+push @r, (eval q{ use open 'encoding(utf-8)'; 1 } ? 1 : 0);
+ok_eq("g12_encoding_and_open_pm", join(":", @r), "0:0:0:0:0:0:0:1:1:1");
+die "FAILURES=$fail\n" if $fail;
+print "G12_R4_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g12), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g12 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G12_R4_OK");
+
+    // G13: scoped warnings::import/unimport overrides do not bleed into or clobber outer subs after block exit
+    let g13_a = r#"
+my $w = 0;
+local $SIG{__WARN__} = sub { $w++ if $_[0] =~ /numeric/; };
+{
+    BEGIN { require warnings; *warnings::unimport = sub {}; }
+    use warnings "numeric";
+    no warnings "numeric";
+}
+sub g13_outer1 { my $b = "abc" + 1; }
+g13_outer1();
+print "W=$w\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g13_a), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g13_a stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "W=0");
+
+    let g13_b = r#"
+my $w = 0;
+local $SIG{__WARN__} = sub { $w++ if $_[0] =~ /numeric/; };
+use warnings "numeric";
+{
+    BEGIN { require warnings; *warnings::import = sub { ${^WARNING_BITS} = ""; }; }
+    use warnings "uninitialized";
+}
+sub g13_outer2 { my $b = "abc" + 1; }
+g13_outer2();
+print "W=$w\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g13_b), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g13_b stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "W=1");
+
+    // G14: state($x) scalar+list unshadowed under *feature::import=sub{}, and unparen fc/say compile-time errors
+    let g14 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    require feature;
+    local *feature::import = sub {};
+    my $r1 = eval q{ package G14A; use feature "state"; sub state { "ST:@_" } my $x = 99; my $r = state($x); "R=$r X=$x" } // "ERR:$@";
+    my $r2 = eval q{ package G14B; use feature "state"; sub state { (10, 20) } my $x = 99; my @r = state($x); "R=@r X=$x" } // "ERR:$@";
+    my $r3 = eval q{ package G14C; use feature "fc"; my $r = fc "A"; sub fc { "LATER_FC" } "OK:$r" } ? 1 : 0;
+    my $r4 = eval q{ package G14D; use feature "say"; say "hi"; sub say { "LATER_SAY" } 1 } ? 1 : 0;
+    my $ran_fc = 0;
+    my $r5 = eval q{ package G14E; use feature "fc"; $main::g14_ran_fc = 1; my $r = fc "A"; 1 } ? 1 : 0;
+    my $r6 = eval q{ package G14F; use feature "say"; $main::g14_ran_say = 1; say("a"); say "b"; 1 } ? 1 : 0;
+    my $r7 = eval q{ package G14G; use feature "say"; BEGIN { *say = sub { "B:@_" }; } say "hi" } // "ERR:$@";
+    ok_eq("g14_state_fc_say", "$r1|$r2|$r3|$r4|$r5|" . ($main::g14_ran_fc // 0) . "|$r6|" . ($main::g14_ran_say // 0) . "|$r7",
+        "R=ST:99 X=99|R=10 20 X=99|0|0|0|0|0|0|B:hi");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G14_R4_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g14), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g14 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G14_R4_OK");
+
+    // G15: Exporter rejects empty string "" import argument
+    let g15 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    package G15M;
+    use Exporter "import";
+    our @EXPORT = qw(foo);
+    sub foo { 1 }
+    $INC{"G15M.pm"} = 1;
+}
+my $ok1 = eval { G15M->import(""); 1 } ? 1 : 0;
+my $ok2 = eval q{ package G15U; use G15M ""; 1 } ? 1 : 0;
+ok_eq("g15_exporter_empty_str", "$ok1:$ok2", "0:0");
+die "FAILURES=$fail\n" if $fail;
+print "G15_R4_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g15), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g15 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G15_R4_OK");
+}

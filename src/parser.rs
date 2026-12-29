@@ -86,7 +86,6 @@ pub struct Parser<'a> {
     defined_formats: HashSet<String>,
     declared_packages: Rc<HashSet<String>>,
     typed_my_classes: Vec<(String, String, u32, usize)>,
-    paren_say_lines: HashSet<u32>,
     typed_var_types: HashMap<String, (String, usize)>,
     begin_count: usize,
     pending_begin_stmts: Vec<Stmt>,
@@ -266,7 +265,6 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::new(HashSet::new()),
             typed_my_classes: Vec::new(),
-            paren_say_lines: HashSet::new(),
             typed_var_types: HashMap::new(),
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
@@ -415,7 +413,6 @@ impl<'a> Parser<'a> {
             has_format,
             has_tie_or_overload,
             needs_phase_lexical_scan,
-            paren_say_lines: parser.paren_say_lines,
         })
     }
 
@@ -463,7 +460,6 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::new(HashSet::new()),
             typed_my_classes: Vec::new(),
-            paren_say_lines: HashSet::new(),
             typed_var_types: HashMap::new(),
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
@@ -7831,9 +7827,6 @@ impl<'a> Parser<'a> {
                 let args = if has_paren {
                     self.bump();
                     if self.eat(&TokenKind::RParen) {
-                        if word == "say" {
-                            self.paren_say_lines.insert(line);
-                        }
                         Vec::new()
                     } else {
                         // Check `print($fh @args)` or `print(STDERR "hi")`
@@ -7851,9 +7844,6 @@ impl<'a> Parser<'a> {
                             flatten_comma(self.parse_expr(0)?)
                         };
                         self.expect_token(&TokenKind::RParen, "')'")?;
-                        if word == "say" && filehandle.is_none() {
-                            self.paren_say_lines.insert(line);
-                        }
                         args
                     }
                 } else if self.starts_list_arg() {
@@ -7873,10 +7863,19 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
+                let callee_word = if word == "say"
+                    && !has_paren
+                    && (!args.is_empty() || filehandle.is_some())
+                    && !self.is_declared_sub("say")
+                {
+                    "\x00unparen_say".to_owned()
+                } else {
+                    word
+                };
                 Ok(Expr {
                     kind: ExprKind::Call {
                         callee: Box::new(Expr {
-                            kind: ExprKind::Bareword(word),
+                            kind: ExprKind::Bareword(callee_word),
                             line,
                         }),
                         args,
@@ -8025,10 +8024,15 @@ impl<'a> Parser<'a> {
                     if !self.sub_protos.is_empty() && self.lookup_sub_proto(&word).is_some() {
                         self.apply_known_proto_arg_checks(&word, &mut args, line)?;
                     }
+                    let callee_name = if word == "fc" && !self.is_declared_sub("fc") {
+                        "\x00unparen_fc".to_owned()
+                    } else {
+                        word
+                    };
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
-                                kind: ExprKind::Bareword(word),
+                                kind: ExprKind::Bareword(callee_name),
                                 line,
                             }),
                             args,
@@ -8106,10 +8110,15 @@ impl<'a> Parser<'a> {
                             return Err(err);
                         }
                     }
+                    let callee_name = if word == "fc" && !self.is_declared_sub("fc") {
+                        "\x00unparen_fc".to_owned()
+                    } else {
+                        word
+                    };
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
-                                kind: ExprKind::Bareword(word),
+                                kind: ExprKind::Bareword(callee_name),
                                 line,
                             }),
                             args,
@@ -10374,7 +10383,6 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::clone(&self.declared_packages),
             typed_my_classes: Vec::new(),
-            paren_say_lines: HashSet::new(),
             typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),
@@ -10474,7 +10482,6 @@ impl<'a> Parser<'a> {
             defined_formats: HashSet::new(),
             declared_packages: Rc::clone(&self.declared_packages),
             typed_my_classes: Vec::new(),
-            paren_say_lines: HashSet::new(),
             typed_var_types: HashMap::new(),
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),

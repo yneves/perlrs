@@ -649,6 +649,10 @@ pub fn split_perlio_layers(spec: &str) -> Vec<&str> {
 pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
     let trimmed = raw_enc.trim();
     if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+        || trimmed.starts_with('_')
+        || trimmed.ends_with('_')
         || trimmed.contains("--")
         || trimmed.contains("-_")
         || trimmed.contains("_-")

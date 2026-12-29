@@ -669,6 +669,13 @@ struct GlobalMentionInfo {
     warn_once: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum StateOuterBinding {
+    Local(Reg, bool),
+    Upvalue(u16),
+    Global(SymId, SymId),
+}
+
 pub struct CompiledProgram {
     pub main_id: u32,
     pub subs: Vec<CompiledSub>,
@@ -698,6 +705,7 @@ pub struct CompiledProgram {
     pub pragma_fc_call_pcs: Vec<(u32, u32, SymId)>,
     pub pragma_say_call_pcs: Vec<(u32, u32, SymId)>,
     pub pragma_nostate_call_pcs: Vec<(u32, u32, SymId, Context)>,
+    pub pragma_nostate_shadow_vars: Vec<(u32, u32, SymId, StateOuterBinding)>,
     pub begin_pre_warn_masks: Vec<u32>,
 }
 
@@ -771,7 +779,7 @@ pub struct Compiler<'a> {
     pragma_fc_call_pcs: Vec<(u32, u32, SymId)>,
     pragma_say_call_pcs: Vec<(u32, u32, SymId)>,
     pragma_nostate_call_pcs: Vec<(u32, u32, SymId, Context)>,
-    paren_say_lines: HashSet<u32>,
+    pragma_nostate_shadow_vars: Vec<(u32, u32, SymId, StateOuterBinding)>,
     begin_pre_warn_masks: Vec<u32>,
     compile_fatal_errors: Vec<String>,
     pub compile_warnings: Vec<String>,
@@ -865,7 +873,7 @@ impl<'a> Compiler<'a> {
             pragma_fc_call_pcs: Vec::new(),
             pragma_say_call_pcs: Vec::new(),
             pragma_nostate_call_pcs: Vec::new(),
-            paren_say_lines: HashSet::new(),
+            pragma_nostate_shadow_vars: Vec::new(),
             begin_pre_warn_masks: Vec::new(),
             compile_fatal_errors: Vec::new(),
             compile_warnings: Vec::new(),
@@ -1522,7 +1530,6 @@ impl<'a> Compiler<'a> {
         initial_pkg: SymId,
         initial_warnings: bool,
     ) -> Result<CompiledProgram, String> {
-        self.paren_say_lines = prog.paren_say_lines.clone();
         if !self.emit_debug_lines && ast_mentions_caret_p(&prog.stmts) {
             self.emit_debug_lines = true;
         }
@@ -1645,6 +1652,7 @@ impl<'a> Compiler<'a> {
             pragma_fc_call_pcs: self.pragma_fc_call_pcs,
             pragma_say_call_pcs: self.pragma_say_call_pcs,
             pragma_nostate_call_pcs: self.pragma_nostate_call_pcs,
+            pragma_nostate_shadow_vars: self.pragma_nostate_shadow_vars,
             begin_pre_warn_masks: self.begin_pre_warn_masks,
         })
     }
@@ -1724,7 +1732,6 @@ impl<'a> Compiler<'a> {
         if eval_env.len() > u16::MAX as usize {
             return Err("Too many lexical variables captured by eval (> 65535)".to_owned());
         }
-        self.paren_say_lines = prog.paren_say_lines.clone();
         if !self.emit_debug_lines && ast_mentions_caret_p(&prog.stmts) {
             self.emit_debug_lines = true;
         }
@@ -1869,6 +1876,7 @@ impl<'a> Compiler<'a> {
             pragma_fc_call_pcs: self.pragma_fc_call_pcs,
             pragma_say_call_pcs: self.pragma_say_call_pcs,
             pragma_nostate_call_pcs: self.pragma_nostate_call_pcs,
+            pragma_nostate_shadow_vars: self.pragma_nostate_shadow_vars,
             begin_pre_warn_masks: self.begin_pre_warn_masks,
         })
     }
@@ -9157,6 +9165,7 @@ impl<'a> Compiler<'a> {
                         target.kind,
                         ExprKind::List(ref items)
                             if items.is_empty()
+                                || self.cur().saw_use_feature_state
                                 || items.iter().any(|it| !matches!(
                                     it.kind,
                                     ExprKind::Var { .. }
@@ -9180,6 +9189,7 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::ArrayRef(_)
             | ExprKind::HashRef(_)
+            | ExprKind::Decl { kind: DeclKind::State, .. }
             | ExprKind::Bareword(_)
             | ExprKind::Var { sigil: VarSigil::Code, .. }
             | ExprKind::Deref { sigil: VarSigil::Code, .. }
@@ -11384,6 +11394,23 @@ impl<'a> Compiler<'a> {
                         if self.cur().saw_use_feature_state {
                             let cur_pkg = self.cur().package;
                             let state_sym = self.interner.intern("state");
+                            let mut outer_bindings: Vec<(VarSigil, String, StateOuterBinding)> = Vec::new();
+                            for it in items {
+                                if let ExprKind::Var { sigil, name } = &it.kind {
+                                    match self.resolve_var_target(*sigil, name) {
+                                        VarResolution::Local(reg, is_cell) => {
+                                            outer_bindings.push((*sigil, name.clone(), StateOuterBinding::Local(reg, is_cell)));
+                                        }
+                                        VarResolution::Upvalue(idx) => {
+                                            outer_bindings.push((*sigil, name.clone(), StateOuterBinding::Upvalue(idx)));
+                                        }
+                                        VarResolution::Global(gpkg, gsym) => {
+                                            outer_bindings.push((*sigil, name.clone(), StateOuterBinding::Global(gpkg, gsym)));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             let sid = self.cur().sub.id;
                             self.pragma_nostate_call_pcs.push((sid, j_has_state as u32, cur_pkg, ctx));
@@ -11395,8 +11422,27 @@ impl<'a> Compiler<'a> {
                             let decl_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_has_state, decl_pc);
                             let prev_checks = self.deferred_feature_checks.len();
-                            self.compile_decl(*kind, target, dst, line)?;
+                            let prev_state_len = self.cur().state_vars.len();
+                            if ctx == Context::List {
+                                self.compile_list_decl(*kind, target, line)?;
+                            } else {
+                                self.compile_decl(*kind, target, dst, line)?;
+                            }
                             self.deferred_feature_checks.truncate(prev_checks);
+                            let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
+                                [prev_state_len..]
+                                .iter()
+                                .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
+                                .collect();
+                            let cur_slot = self.active_hint_slot;
+                            for (nsig, nname, val_sym) in new_states {
+                                if let Some((_, _, ob)) = outer_bindings
+                                    .iter()
+                                    .find(|(osig, oname, _)| *osig == nsig && oname == &nname)
+                                {
+                                    self.pragma_nostate_shadow_vars.push((sid, cur_slot, val_sym, *ob));
+                                }
+                            }
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_done, end_pc);
                             return Ok(());
@@ -25147,10 +25193,10 @@ impl<'a> Compiler<'a> {
                             );
                             return Ok(());
                         }
-                        "say" if !args.is_empty() => {
+                        "say" | "\x00unparen_say" if !args.is_empty() => {
                             let cur_pkg = self.cur().package;
                             let say_sym = self.interner.intern("say");
-                            if self.cur().saw_use_feature_say && !self.paren_say_lines.contains(&line) {
+                            if self.cur().saw_use_feature_say && name == "\x00unparen_say" {
                                 let msg = format!(
                                     "String found where operator expected at {} line {}, near \"say\"\n",
                                     self.current_file, line
@@ -25387,7 +25433,19 @@ impl<'a> Compiler<'a> {
         line: u32,
     ) -> Result<(), String> {
         let lv_call = std::mem::take(&mut self.next_call_is_lvalue);
-        if let ExprKind::Bareword(name) = &callee.kind {
+        if let ExprKind::Bareword(raw_name) = &callee.kind {
+            let unparen_owned: String;
+            let (name, is_unparen_feat): (&String, bool) = match raw_name.as_str() {
+                "\x00unparen_say" => {
+                    unparen_owned = "say".to_owned();
+                    (&unparen_owned, true)
+                }
+                "\x00unparen_fc" => {
+                    unparen_owned = "fc".to_owned();
+                    (&unparen_owned, true)
+                }
+                _ => (raw_name, false),
+            };
             if filehandle.is_none()
                 && args.len() == 1
                 && (name == "share" || name == "threads::shared::share")
@@ -26917,9 +26975,7 @@ impl<'a> Compiler<'a> {
                 let cur_pkg = self.cur().package;
                 if bid == BuiltinId::Say && name == "say" {
                     let say_sym = self.interner.intern("say");
-                    if self.cur().saw_use_feature_say
-                        && (fh_reg != u16::MAX || !self.paren_say_lines.contains(&line))
-                    {
+                    if self.cur().saw_use_feature_say && (fh_reg != u16::MAX || is_unparen_feat) {
                         let msg = format!(
                             "String found where operator expected at {} line {}, near \"say\"\n",
                             self.current_file, line
@@ -26942,6 +26998,19 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 if bid == BuiltinId::Fc && name == "fc" && fh_reg == u16::MAX {
+                    if self.cur().saw_use_feature_fc && is_unparen_feat {
+                        let fc_sym = self.interner.intern("fc");
+                        let msg = format!(
+                            "String found where operator expected at {} line {}, near \"fc\"\n",
+                            self.current_file, line
+                        );
+                        self.deferred_feature_checks.push((
+                            self.active_hint_slot,
+                            "feature_fc".to_owned(),
+                            Some((cur_pkg, fc_sym)),
+                            msg,
+                        ));
+                    }
                     let call_pc = self.cur().sub.ops.len() as u32;
                     let sid = self.cur().sub.id;
                     self.pragma_fc_call_pcs.push((sid, call_pc, cur_pkg));
@@ -36929,7 +36998,6 @@ mod re_code_tests {
             has_format: false,
             has_tie_or_overload: false,
             needs_phase_lexical_scan: false,
-            paren_say_lines: std::collections::HashSet::new(),
         }
     }
 

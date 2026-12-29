@@ -5284,17 +5284,26 @@ impl Vm {
         } else {
             HashSet::new()
         };
-        let needed_sub_checks: Vec<(u32, SymId, SymId)> = compiled
+        let mut needed_sub_checks: Vec<(u32, SymId, SymId)> = compiled
             .deferred_strict_errors
             .iter()
             .filter_map(|(s, _, vc, _)| {
                 vc.and_then(|(p, sig, sym)| if sig == b'&' { Some((*s, p, sym)) } else { None })
             })
             .collect();
+        for (s, _, fb, _) in &compiled.deferred_feature_checks {
+            if let Some(&(fpkg, fsym)) = fb.as_ref() {
+                needed_sub_checks.push((*s, fpkg, fsym));
+            }
+        }
         let mut subs_defined_at_slot: HashSet<(u32, SymId, SymId)> = HashSet::default();
+        let mut pre_bidx0_subs: HashSet<(SymId, SymId)> = HashSet::default();
         for &(slot_s, spkg, ssym) in &needed_sub_checks {
-            if slot_s == 0 && self.find_sub_in_pkg(spkg, ssym).is_some() {
-                subs_defined_at_slot.insert((0, spkg, ssym));
+            if self.find_sub_in_pkg(spkg, ssym).is_some() {
+                pre_bidx0_subs.insert((spkg, ssym));
+                if slot_s == 0 {
+                    subs_defined_at_slot.insert((0, spkg, ssym));
+                }
             }
         }
         let named_subs = compiled.named_subs;
@@ -5358,7 +5367,12 @@ impl Vm {
             let mut warn_noop_restore_masks: HashMap<u32, u32> = HashMap::default();
             let mut bitwise_noop_slots: HashSet<u32> = HashSet::default();
             let mut last_snapshot_slot: Option<u32> = None;
-            let mut pending_pre_named_subs: Option<HashSet<(SymId, SymId)>> = None;
+            let mut pending_pre_named_subs: Option<HashSet<(SymId, SymId)>> =
+                if needed_sub_checks.is_empty() {
+                    None
+                } else {
+                    Some(pre_bidx0_subs)
+                };
             let needed_vars_slots: HashSet<u32> = compiled
                 .deferred_strict_errors
                 .iter()
@@ -5371,7 +5385,8 @@ impl Vm {
                 vars_imported_at_slot.insert(0, self.vars_imported.clone());
             }
             let feature_sym_hint = self.interner.intern("feature");
-            for ev in compiled.hint_events {
+            let hint_events = compiled.hint_events;
+            for (ev_idx, ev) in hint_events.iter().cloned().enumerate() {
                 match ev {
                     crate::bytecode::CompileHintEvent::PushScope => {
                         if self.has_live_h_glob() {
@@ -5433,10 +5448,10 @@ impl Vm {
                         if needed_vars_slots.contains(&slot) {
                             vars_imported_at_slot.insert(slot, self.vars_imported.clone());
                         }
-                        let pre_named_opt = pending_pre_named_subs.take();
+                        let pre_named_opt = pending_pre_named_subs.as_ref();
                         for &(slot_s, spkg, ssym) in &needed_sub_checks {
                             if slot_s == slot {
-                                let is_def = if let Some(ref pre_set) = pre_named_opt {
+                                let is_def = if let Some(pre_set) = pre_named_opt {
                                     pre_set.contains(&(spkg, ssym))
                                 } else {
                                     self.find_sub_in_pkg(spkg, ssym).is_some()
@@ -5448,7 +5463,31 @@ impl Vm {
                         }
                         if wb_override_active_stack.last().copied().unwrap_or(false) {
                             let live_mask = self.decode_live_warning_bits_mask();
-                            warn_noop_restore_masks.insert(hint_base + slot, live_mask);
+                            let target_slot = hint_base + slot;
+                            warn_noop_restore_masks.insert(target_slot, live_mask);
+                            for &(_, _, fid, _, _) in &named_subs {
+                                if fid != u32::MAX {
+                                    if let Some(sub) = self.subs.get_mut((fid + offset) as usize) {
+                                        if sub.hint_ranges.first().map(|&(_, s)| s) == Some(target_slot) {
+                                            let is_proto_stub = sub.ops.len() == 1
+                                                && matches!(
+                                                    sub.ops[0],
+                                                    Op::Return { src: 0, has_val: false, from_list: false }
+                                                )
+                                                && sub.warnings_mask
+                                                    == (crate::bytecode::warn_flags::PROTOTYPE_OFF
+                                                        | crate::bytecode::warn_flags::REDEFINE_OFF);
+                                            if !is_proto_stub {
+                                                sub.warnings_mask =
+                                                    (sub.warnings_mask & HINT_WARN_BITS_LOOP) | live_mask;
+                                                sub.uses_warnings = (live_mask
+                                                    & !crate::bytecode::warn_flags::SPECIAL_BITS)
+                                                    != 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if noop_bitwise_stack.last().copied().unwrap_or(false) {
                             bitwise_noop_slots.insert(hint_base + slot);
@@ -5678,7 +5717,11 @@ impl Vm {
                                 self.release_hint_snapshot(snap_now);
                             }
                             if wb_cleared {
-                                self.clear_compile_warnings_after_begin(offset, begin_fid, begin_line);
+                                if scope_stack.is_empty() {
+                                    self.clear_compile_warnings_after_begin(offset, begin_fid, begin_line);
+                                } else if let Some(top) = wb_override_active_stack.last_mut() {
+                                    *top = true;
+                                }
                             }
                             self.current_begin_pc = prev_bpc;
                             if let Err(e) = bres {
@@ -5713,8 +5756,23 @@ impl Vm {
                             }
                             pending_pre_named_subs = Some(pre_set);
                         }
-                        let wb_ov_now = wb_override_active_stack.last().copied().unwrap_or(false);
-                        let live_mask_now = if wb_ov_now {
+                        let immediate_post_slot = hint_events[ev_idx + 1..]
+                            .iter()
+                            .take_while(|e| {
+                                !matches!(
+                                    e,
+                                    crate::bytecode::CompileHintEvent::PushScope
+                                        | crate::bytecode::CompileHintEvent::PopScope
+                                        | crate::bytecode::CompileHintEvent::RunBegin(_)
+                                )
+                            })
+                            .find_map(|e| match e {
+                                crate::bytecode::CompileHintEvent::Snapshot(ns) => Some(hint_base + *ns),
+                                _ => None,
+                            });
+                        let live_mask_now = if wb_override_active_stack.last().copied().unwrap_or(false)
+                            && immediate_post_slot.is_some()
+                        {
                             Some(self.decode_live_warning_bits_mask())
                         } else {
                             None
@@ -5728,20 +5786,22 @@ impl Vm {
                                 } else {
                                     if let Some(restore_mask_now) = live_mask_now {
                                         if let Some(sub) = self.subs.get_mut((fid + offset) as usize) {
-                                            let is_proto_stub = sub.ops.len() == 1
-                                                && matches!(
-                                                    sub.ops[0],
-                                                    Op::Return { src: 0, has_val: false, from_list: false }
-                                                )
-                                                && sub.warnings_mask
-                                                    == (crate::bytecode::warn_flags::PROTOTYPE_OFF
-                                                        | crate::bytecode::warn_flags::REDEFINE_OFF);
-                                            if !is_proto_stub {
-                                                sub.warnings_mask =
-                                                    (sub.warnings_mask & HINT_WARN_BITS_LOOP) | restore_mask_now;
-                                                sub.uses_warnings = (restore_mask_now
-                                                    & !crate::bytecode::warn_flags::SPECIAL_BITS)
-                                                    != 0;
+                                            if sub.hint_ranges.first().map(|&(_, s)| s) == immediate_post_slot {
+                                                let is_proto_stub = sub.ops.len() == 1
+                                                    && matches!(
+                                                        sub.ops[0],
+                                                        Op::Return { src: 0, has_val: false, from_list: false }
+                                                    )
+                                                    && sub.warnings_mask
+                                                        == (crate::bytecode::warn_flags::PROTOTYPE_OFF
+                                                            | crate::bytecode::warn_flags::REDEFINE_OFF);
+                                                if !is_proto_stub {
+                                                    sub.warnings_mask =
+                                                        (sub.warnings_mask & HINT_WARN_BITS_LOOP) | restore_mask_now;
+                                                    sub.uses_warnings = (restore_mask_now
+                                                        & !crate::bytecode::warn_flags::SPECIAL_BITS)
+                                                        != 0;
+                                                }
                                             }
                                         }
                                     }
@@ -5807,7 +5867,7 @@ impl Vm {
             if pending_phase_abort.is_none() && !compiled.deferred_feature_checks.is_empty() {
                 for (slot, feat_key, sub_fallback, msg) in &compiled.deferred_feature_checks {
                     if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
-                        if self.find_sub_in_pkg(fpkg, fsym).is_some() {
+                        if subs_defined_at_slot.contains(&(*slot, fpkg, fsym)) {
                             continue;
                         }
                     }
@@ -5902,6 +5962,89 @@ impl Vm {
                 .iter()
                 .map(|&(sid, pc, p, c)| ((sid + offset, pc), (p, c)))
                 .collect();
+            for &(sid, slot, val_sym, outer_binding) in &compiled.pragma_nostate_shadow_vars {
+                let has_state = self
+                    .hint_snapshots
+                    .get((hint_base + slot) as usize)
+                    .is_some_and(|(_, m)| {
+                        m.iter().any(|(k, v)| k == "feature_state" && v.is_truthy(&self.heap))
+                    });
+                if !has_state {
+                    if let Some(sub) = self.subs.get_mut((sid + offset) as usize) {
+                        for op in &mut sub.ops {
+                            match op {
+                                Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name }
+                                    if *pkg == SymId::MAIN && *name == val_sym =>
+                                {
+                                    *op = match outer_binding {
+                                        crate::compiler::StateOuterBinding::Local(reg, false) => {
+                                            Op::Move { dst: *dst, src: reg }
+                                        }
+                                        crate::compiler::StateOuterBinding::Local(reg, true) => {
+                                            Op::LoadCell { dst: *dst, cell: reg }
+                                        }
+                                        crate::compiler::StateOuterBinding::Upvalue(idx) => {
+                                            Op::LoadUpval { dst: *dst, idx }
+                                        }
+                                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
+                                            Op::LoadGlobal {
+                                                dst: *dst,
+                                                sigil: GlobalSigil::Scalar,
+                                                pkg: opkg,
+                                                name: osym,
+                                            }
+                                        }
+                                    };
+                                }
+                                Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg, name, src }
+                                    if *pkg == SymId::MAIN && *name == val_sym =>
+                                {
+                                    *op = match outer_binding {
+                                        crate::compiler::StateOuterBinding::Local(reg, false) => {
+                                            Op::Move { dst: reg, src: *src }
+                                        }
+                                        crate::compiler::StateOuterBinding::Local(reg, true) => {
+                                            Op::StoreCell { cell: reg, src: *src }
+                                        }
+                                        crate::compiler::StateOuterBinding::Upvalue(idx) => {
+                                            Op::StoreUpval { idx, src: *src }
+                                        }
+                                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
+                                            Op::StoreGlobal {
+                                                sigil: GlobalSigil::Scalar,
+                                                pkg: opkg,
+                                                name: osym,
+                                                src: *src,
+                                            }
+                                        }
+                                    };
+                                }
+                                Op::GetGlobalContainer { dst, sigil, pkg, name }
+                                    if *pkg == SymId::MAIN && *name == val_sym =>
+                                {
+                                    *op = match outer_binding {
+                                        crate::compiler::StateOuterBinding::Local(reg, _) => {
+                                            Op::Move { dst: *dst, src: reg }
+                                        }
+                                        crate::compiler::StateOuterBinding::Upvalue(idx) => {
+                                            Op::GetUpvalContainer { dst: *dst, idx }
+                                        }
+                                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
+                                            Op::GetGlobalContainer {
+                                                dst: *dst,
+                                                sigil: *sigil,
+                                                pkg: opkg,
+                                                name: osym,
+                                            }
+                                        }
+                                    };
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
             let fc_sym_hint = self.interner.intern("fc");
             let say_sym_hint = self.interner.intern("say");
             let state_sym_hint = self.interner.intern("state");
@@ -11180,7 +11323,6 @@ impl Vm {
                 has_format: false,
                 has_tie_or_overload: false,
                 needs_phase_lexical_scan: true,
-                paren_say_lines: std::collections::HashSet::new(),
             };
             let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
             let mut bcomp = Compiler::new(&mut self.interner, file_name);
@@ -42816,7 +42958,6 @@ impl Vm {
             has_format: false,
             has_tie_or_overload: false,
             needs_phase_lexical_scan: false,
-            paren_say_lines: std::collections::HashSet::new(),
         };
         let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
         let mut compiler = Compiler::new(&mut self.interner, eval_name);
@@ -51109,6 +51250,7 @@ mod re_eval_lane4_tests {
             pragma_fc_call_pcs: Vec::new(),
             pragma_say_call_pcs: Vec::new(),
             pragma_nostate_call_pcs: Vec::new(),
+            pragma_nostate_shadow_vars: Vec::new(),
             begin_pre_warn_masks: Vec::new(),
         };
         let (off, _) = vm

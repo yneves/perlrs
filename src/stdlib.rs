@@ -1023,6 +1023,15 @@ fn export_single_symbol(
     allowed: Option<&HashSet<String>>,
 ) -> VmResult<()> {
     if raw_name.is_empty() {
+        if let Some(ok_set) = allowed {
+            if !ok_set.contains(raw_name) {
+                let from_s = vm.interner.resolve(from_pkg).to_owned();
+                return Err(vm.err_at(&format!(
+                    "\"{}\" is not exported by the {} module",
+                    raw_name, from_s
+                )));
+            }
+        }
         return Ok(());
     }
     let first = raw_name.as_bytes()[0];
@@ -9885,6 +9894,9 @@ fn perlio_layer_nowarnings(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> Vm
 #[cold]
 #[inline(never)]
 fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if args.len() <= 1 {
+        return Err(vm.err_at("open: needs explicit list of PerlIO layers"));
+    }
     let mut i = 1usize;
     let mut set_std = false;
     let mut in_layer: Option<String> = None;
@@ -9909,22 +9921,27 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
             } else {
                 i += 1;
             }
-        } else if key == ":utf8"
-            || key == ":locale"
-            || (key.starts_with(":encoding(")
-                && key.ends_with(')')
-                && !key[10..key.len() - 1].contains(')'))
-        {
-            vm.set_live_hint_str_checked("open<", Some(&key))?;
-            vm.set_live_hint_str_checked("open>", Some(&key))?;
-            in_layer = Some(key.clone());
-            out_layer = Some(key);
-            i += 1;
         } else {
-            return Err(vm.err_at(&format!(
-                "Unknown PerlIO layer class '{}' (need IN, OUT or IO)",
-                key
-            )));
+            let bare = key.strip_prefix(':').unwrap_or(&key);
+            let is_implicit_io = bare == "utf8"
+                || bare == "locale"
+                || (bare.starts_with("encoding(")
+                    && bare.ends_with(')')
+                    && bare.len() > 10
+                    && !bare[9..bare.len() - 1].contains(')'));
+            if is_implicit_io {
+                let layer = format!(":{}", bare);
+                vm.set_live_hint_str_checked("open<", Some(&layer))?;
+                vm.set_live_hint_str_checked("open>", Some(&layer))?;
+                in_layer = Some(layer.clone());
+                out_layer = Some(layer);
+                i += 1;
+            } else {
+                return Err(vm.err_at(&format!(
+                    "Unknown PerlIO layer class '{}' (need IN, OUT or IO)",
+                    key
+                )));
+            }
         }
     }
     if set_std {
