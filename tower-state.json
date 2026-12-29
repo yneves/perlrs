@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T23:39:34.783Z",
-  "seq": 1521,
-  "clearances": [
-    {
-      "id": "clr-482fef94670d",
-      "flightId": "v18-r5-extra-stress-fix",
-      "flightName": "v18-r5-extra-stress-fix",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T23:39:34.783Z",
-      "initialAcquiredAtMs": 1798587574783,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T23:44:34.783Z",
-      "expiresAtMs": 1798587874783,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T23:40:38.728Z",
+  "seq": 1522,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
