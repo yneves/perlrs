@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T06:44:14.148Z",
-  "seq": 1145,
-  "clearances": [],
+  "updatedAt": "2026-12-29T06:44:49.678Z",
+  "seq": 1146,
+  "clearances": [
+    {
+      "id": "clr-a73df43edffc",
+      "flightId": "v14-r4-fc-lowprec",
+      "flightName": "v14-r4-fc-lowprec",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-29T06:44:49.678Z",
+      "initialAcquiredAtMs": 1798526689678,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-29T06:49:49.678Z",
+      "expiresAtMs": 1798526989678,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
