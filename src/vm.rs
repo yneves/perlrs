@@ -5895,6 +5895,8 @@ impl Vm {
                     }
                     if let Some(rest) = feat_key.strip_prefix("strict_vars:") {
                         if let Some((sig_s, raw_key)) = rest.split_once(':') {
+                            let want_active = raw_key.starts_with('!');
+                            let key = raw_key.strip_prefix('!').unwrap_or(raw_key);
                             let (h_bits, active) = self
                                 .hint_snapshots
                                 .get((hint_base + *slot) as usize)
@@ -5902,10 +5904,10 @@ impl Vm {
                                     (
                                         *b,
                                         m.iter()
-                                            .any(|(k, v)| k == raw_key && v.is_truthy(&self.heap)),
+                                            .any(|(k, v)| k == key && v.is_truthy(&self.heap)),
                                     )
                                 });
-                            if !active && (h_bits & 0x0400) != 0 {
+                            if active == want_active && (h_bits & 0x0400) != 0 {
                                 let imported = if let (Some(&(vpkg, vsym)), Some(&sig_byte)) =
                                     (sub_fallback.as_ref(), sig_s.as_bytes().first())
                                 {
@@ -43335,7 +43337,11 @@ impl Vm {
         let range_tainted = self.taint_mode != 0 && (ov_tainted || self.is_tainted(a) || self.is_tainted(b));
         let a_num = str_is_num(a);
         let b_num = str_is_num(b);
-        let use_numeric = (a_num && b_num) || (a.is_undef() && b_num) || (a_num && b.is_undef());
+        let use_numeric = (a_num && b_num)
+            || (a.is_undef() && b_num)
+            || (a_num && b.is_undef())
+            || is_num_val(a)
+            || is_num_val(b);
         if use_numeric {
             let ia = self.value_to_range_i64(a, is_foreach)?;
             let ib = self.value_to_range_i64(b, is_foreach)?;

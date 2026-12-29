@@ -3043,8 +3043,8 @@ impl Lexer {
     }
 
     /// Look ahead past horizontal whitespace after `fc` (when `sub fc ()` is in `const_subs`)
-    /// to decide whether a following `/` is a regex literal (`/A/, "\n"`, `/ 2 /, "\n"`, `/A/ . "X"`)
-    /// vs a division operator (`/ 2`, `/ 2 / 5`, `/ 2, fc / 4`, `// "fallback"`).
+    /// to decide whether a following `/` is a regex literal (`/A/, "\n"`, `/ 2 /, "\n"`, `/A/ . "X"`,
+    /// multiline `/a\nb/x`) vs division or defined-or (`/ 2`, `/ 2 / 5`, `/ 2, $s =~ /a/`, `// +1`).
     fn fc_slash_looks_like_regex(&self) -> bool {
         let chars = &self.chars;
         let mut i = self.pos;
@@ -3054,12 +3054,27 @@ impl Lexer {
         if i >= chars.len() || chars[i] != '/' {
             return false;
         }
+        let slash_pos = i;
+        // `//` is always lexed as `TokenKind::SlashSlash` so `fc // +1` works both
+        // without `use feature "fc"` and under active/overridden `use feature "fc"`.
+        if chars.get(slash_pos + 1) == Some(&'/') {
+            return false;
+        }
         i += 1;
+        let scan_limit = (slash_pos + 4096).min(chars.len());
         let mut in_class = false;
-        let mut found_close = false;
-        while i < chars.len() {
+        let mut last_semi_pos: Option<usize> = None;
+        let mut close_pos: Option<usize> = None;
+        while i < scan_limit {
             match chars[i] {
-                '\n' | '\r' => return false,
+                '\n' | '\r' => {
+                    if !in_class && last_semi_pos.is_some() {
+                        return false;
+                    }
+                }
+                ';' if !in_class => {
+                    last_semi_pos = Some(i);
+                }
                 '\\' => {
                     i += 2;
                     continue;
@@ -3071,7 +3086,7 @@ impl Lexer {
                     in_class = false;
                 }
                 '/' if !in_class => {
-                    found_close = true;
+                    close_pos = Some(i);
                     i += 1;
                     break;
                 }
@@ -3079,9 +3094,69 @@ impl Lexer {
             }
             i += 1;
         }
-        if !found_close {
+        let Some(close_pos) = close_pos else {
+            return false;
+        };
+        // Reject when the candidate closing `/` is actually the opening `/` of a later
+        // regex on the same line (e.g. `fc / 2, $s =~ /a/` or `fc / 2; print /a/`).
+        let mut p = close_pos;
+        while p > slash_pos + 1 && matches!(chars[p - 1], ' ' | '\t' | '\n' | '\r') {
+            p -= 1;
+        }
+        if p >= slash_pos + 3
+            && chars[p - 1] == '~'
+            && matches!(chars[p - 2], '=' | '!')
+        {
             return false;
         }
+        if let Some(semi_pos) = last_semi_pos {
+            let mut s = semi_pos + 1;
+            while s < close_pos && matches!(chars[s], ' ' | '\t' | '\n' | '\r') {
+                s += 1;
+            }
+            if s == close_pos {
+                return false;
+            }
+            if chars[s].is_ascii_alphabetic() || chars[s] == '_' {
+                let mut kw = String::new();
+                while s < close_pos
+                    && (chars[s].is_ascii_alphanumeric() || chars[s] == '_')
+                {
+                    kw.push(chars[s]);
+                    s += 1;
+                }
+                if matches!(
+                    kw.as_str(),
+                    "print"
+                        | "say"
+                        | "return"
+                        | "my"
+                        | "our"
+                        | "local"
+                        | "state"
+                        | "if"
+                        | "unless"
+                        | "while"
+                        | "until"
+                        | "for"
+                        | "foreach"
+                        | "grep"
+                        | "map"
+                        | "split"
+                        | "fc"
+                        | "die"
+                        | "warn"
+                        | "eval"
+                        | "do"
+                ) {
+                    return false;
+                }
+            }
+            if p > semi_pos + 1 && matches!(chars[p - 1], '(' | ',' | '=' | ';') {
+                return false;
+            }
+        }
+        let flags_start = i;
         while i < chars.len()
             && matches!(
                 chars[i],
@@ -3100,6 +3175,28 @@ impl Lexer {
             )
         {
             i += 1;
+        }
+        let ate_flags = i > flags_start;
+        // Flags cannot be immediately followed by `/` or another identifier char
+        // (e.g. `fc / 2, $s =~ /a/` or `fc / 2, $s =~ /if/`).
+        if ate_flags
+            && i < chars.len()
+            && (chars[i] == '/' || chars[i].is_ascii_alphanumeric() || chars[i] == '_')
+        {
+            return false;
+        }
+        // Reject single-char regex body like `fc / 2, /./` where `/` immediately follows
+        // an operator-looking char after whitespace/comma/semicolon/open-paren.
+        if !ate_flags
+            && i < chars.len()
+            && chars[i] != '/'
+            && chars.get(i + 1) == Some(&'/')
+            && (close_pos > slash_pos + 1
+                && (matches!(chars[close_pos - 1], ' ' | '\t')
+                    || (p > slash_pos + 1
+                        && matches!(chars[p - 1], ',' | ';' | '(' | '{' | '=' | '~'))))
+        {
+            return false;
         }
         while i < chars.len() && matches!(chars[i], ' ' | '\t') {
             i += 1;

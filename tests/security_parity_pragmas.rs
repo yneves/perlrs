@@ -3336,3 +3336,202 @@ print join("|",
         assert_ne!(r.exit_code, 0, "expected G30 error for: {bad}");
     }
 }
+
+#[test]
+fn final_closure_v16_r5_g28_g30_g32_postfix_range_regex_kvslice_star_state_inc() {
+    // G28: Postfix arrow deref/call, range `..`/`...`, and `fc Obj:: ()` trailing bitwise/range ops.
+    let g28_dyn_cases = [
+        (r#"*Obj = sub { ["HI"] };"#, r#"print fc Obj (1, 2)->[0], "\n";"#, "MAIN:HI,\n"),
+        (r#"*Obj = sub { [10] };"#, r#"print fc Obj (1, 2)->[0] + 5, "\n";"#, "MAIN:15,\n"),
+        (r#"*Obj = sub { { k => "VAL" } };"#, r#"print fc Obj (1, 2)->{k}, "\n";"#, "MAIN:VAL,\n"),
+        (r#"*Obj = sub { sub { "CB" } };"#, r#"print fc Obj (1, 2)->(), "\n";"#, "MAIN:CB,\n"),
+        (r#"*Obj = sub { bless {}, "X" };"#, r#"print fc Obj (1, 2)->foo, "\n";"#, "MAIN:FOO,\n"),
+        (r#"*Obj = sub { ["A", "B"] };"#, r#"print fc Obj (1, 2)->@*, "\n";"#, "MAIN:A,B,\n"),
+        (r#"*Obj = sub { ["A", "B", "C"] };"#, r#"print fc Obj (1, 2)->@[0, 2], "\n";"#, "MAIN:A,C,\n"),
+        (
+            r#"*Obj = sub { 1 };"#,
+            r#"print join("|", (fc Obj .. 3), (fc Obj (1, 2) .. 3), (fc Obj ... 3), (fc Obj (1, 2) ... 3)), "\n";"#,
+            "MAIN:1,2,3|MAIN:1,2,3|MAIN:1,2,3|MAIN:1,2,3\n",
+        ),
+    ];
+    for (bind, body, expected) in g28_dyn_cases {
+        let code = format!(
+            "package X {{ sub foo {{ \"FOO\" }} }}\npackage Obj {{ sub fc {{ \"OBJ:\" . join(\",\", @_) }} }}\npackage main;\nsub fc {{ \"MAIN:\" . join(\",\", @_) }}\nBEGIN {{ $INC{{\"feature.pm\"}} = 1; *feature::import = sub {{}}; {bind} }}\nuse feature \"fc\";\n{body}\n"
+        );
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "g28_dyn ({body}) stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "g28_dyn ({body})");
+    }
+
+    let g28_act_cases = [
+        (r#"*Obj = sub { ["HI"] };"#, r#"print fc Obj (1, 2)->[0], "\n";"#, "hi\n"),
+        (r#"*Obj = sub { [10] };"#, r#"print fc Obj (1, 2)->[0] + 5 == 15, "\n";"#, "1\n"),
+        (r#"*Obj = sub { ["A", "B"] };"#, r#"print fc Obj (1, 2)->@*, "\n";"#, "2\n"),
+        (r#"*Obj = sub { ["A", "B", "C"] };"#, r#"print fc Obj (1, 2)->@[0, 2], "\n";"#, "c\n"),
+        (r#"*Obj = sub { 1 };"#, r#"print join(",", fc Obj ... 3), "\n";"#, "1,2,3\n"),
+    ];
+    for (bind, body, expected) in g28_act_cases {
+        let code = format!(
+            "package X {{ sub foo {{ \"FOO\" }} }}\npackage Obj {{ sub fc {{ \"OBJ:\" . join(\",\", @_) }} }}\npackage main;\nsub fc {{ \"MAIN:\" . join(\",\", @_) }}\nBEGIN {{ {bind} }}\nuse feature \"fc\";\n{body}\n"
+        );
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "g28_act ({body}) stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "g28_act ({body})");
+    }
+
+    let g28_pkg_colon = r##"
+package Obj { sub fc { "OBJ:" . join(",", @_) } }
+package main;
+sub fc { "MAIN:" . join(",", @_) }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+print join("|",
+    (fc Obj:: () | 8),
+    (fc Obj:: () & 3),
+    (fc Obj:: () ^ 3),
+    (fc Obj:: () .. 3),
+    (fc Obj:: () ... 3),
+    join(",", fc Obj:: ... 3),
+), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g28_pkg_colon), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g28_pkg_colon stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "OBJ:Obj,8|OBJ:Obj,0|OBJ:Obj,3|OBJ:Obj,0,1,2,3|OBJ:Obj,0,1,2,3|0,1,2,3"
+    );
+
+    // G30: Lexer `//` & later-regex without/with `use feature "fc"`, `=~` prec, `% $h{k}`/`% $a[0]`, `* 3`.
+    let g30_nofeat = r##"
+use strict;
+sub fc () { undef }
+print join("|", (fc // +1), (fc // -1), (fc // !0), (fc // "FALLBACK")), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g30_nofeat), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g30_nofeat stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "1|-1|1|FALLBACK");
+
+    let g30_nofeat_div = r##"
+use strict;
+sub fc () { 10 }
+my $s = "ai";
+$_ = "a";
+print fc / 2, $s =~ /a/, "|", fc / 2, $s =~ /i/, "|", fc / 2, $s =~ /./, "|";
+print fc / 2; print /a/, "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g30_nofeat_div), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g30_nofeat_div stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "51|51|51|51");
+
+    let g30_act = r##"
+use strict;
+sub fc () { 10 }
+use feature "fc";
+$_ = "ab";
+my $s = "ABC";
+my $h = { k => "ABC", a => "AA", b => "BB" };
+my $a = ["ABC"];
+print join("|",
+    (fc /a
+b/x),
+    (fc // +1),
+    (fc // -1),
+    (fc + $s =~ /A/),
+    (fc + $s =~ s/A/Z/r),
+    (fc - $s =~ s/A/B/r),
+    (fc - $s !~ /Z/),
+    (fc % $h{k}),
+    (fc % $h{k} . "X"),
+    (fc % $h{k} =~ /A/),
+    (fc % $a[0]),
+    (fc % $h{"a", "b"}),
+    (fc * 3),
+    (fc * 3 . "X"),
+    (fc * foo),
+), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g30_act), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g30_act stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout.trim(),
+        "1|2|0|1|zbc|-bbc|1|abc|abcx|1|abc|bb|*main::3|*main::3x|*main::foo"
+    );
+
+    let g30_ovr = r##"
+use strict;
+sub fc () { 10 }
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+use feature "fc";
+my $s1 = "ABC";
+my $s2 = "1";
+my $s3 = "2";
+my %h = (k => 3);
+my @a = (3);
+my $hr = { k => 3 };
+print join("|",
+    (fc + $s1 =~ /A/),
+    (fc + $s2 =~ s/1/9/r),
+    (fc + 1 + $s1 =~ /A/),
+    (fc / $s3 =~ /2/),
+    (fc % $s3 =~ /2/),
+    (fc * $s3 =~ /2/),
+    (fc % $h{k}),
+    (fc % $a[0]),
+    (fc % $hr->{k}),
+    (fc * 3),
+    (fc * 3 . "X"),
+), "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g30_ovr), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g30_ovr stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "11|19|12|10|0|10|1|1|1|30|30X");
+
+    for bad in [
+        r#"use strict; sub fc () { 10 } use feature "fc"; my $h = { k => "V" }; print fc % $h->{k}, "\n";"#,
+        r#"use strict; sub fc () { 10 } use feature "fc"; my $a = [3]; print fc % $a->[0], "\n";"#,
+        r#"use strict; sub fc () { 10 } use feature "fc"; my $s = "2"; print fc % $s =~ /2/, "\n";"#,
+        r#"use strict; sub fc () { 10 } use feature "fc"; my $s = "2"; print fc * $s =~ /2/, "\n";"#,
+        r#"use strict; sub fc () { undef } use feature "fc"; print fc // "FALLBACK", "\n";"#,
+        r#"use strict; sub fc () { undef } use feature "fc"; print fc // !0, "\n";"#,
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected G30 active error for: {bad}");
+    }
+
+    // G32: Untyped overridden `state ++$x` / `--$x` / `$x++` / `$x--` in comma-list contexts.
+    let g32 = r##"
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+sub state { "S:" . join(",", @_) }
+use feature "state";
+my $x1 = 1; my @a1 = (state ++$x1, 20);
+my $x2 = 5; my @a2 = (state --$x2, 20);
+my $x3 = 1; my @a3 = (state $x3++, 20);
+my $x4 = 5; my @a4 = (state $x4--, 20);
+print join(";",
+    scalar(@a1) . "|" . join("|", @a1) . "|$x1",
+    scalar(@a2) . "|" . join("|", @a2) . "|$x2",
+    scalar(@a3) . "|" . join("|", @a3) . "|$x3",
+    scalar(@a4) . "|" . join("|", @a4) . "|$x4",
+), "\n";
+my $p1 = 1; print state ++$p1, "|", $p1, "\n";
+my $p2 = 5; print state --$p2, "|", $p2, "\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g32), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g32 stderr={}", r.stderr);
+    assert_eq!(
+        r.stdout,
+        "1|S:2,20|2;1|S:4,20|4;1|S:1,20|2;1|S:5,20|4\nS:2,|,2,\nS:4,|,4,\n"
+    );
+
+    let g32_proto1 = r##"
+BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; }
+sub state ($) { "S:" . join(",", @_) }
+use feature "state";
+my $x1 = 1; my @a1 = (state ++$x1, 20);
+my $x2 = 1; my @a2 = (state $x2++, 20);
+print scalar(@a1), "|", join("|", @a1), "|$x1;", scalar(@a2), "|", join("|", @a2), "|$x2\n";
+"##;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g32_proto1), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g32_proto1 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "2|S:2|20|2;2|S:1|20|2");
+}
