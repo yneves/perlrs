@@ -5924,6 +5924,13 @@ fn final_closure_v18_r5_g16_to_g19_fc_stmt_const_star_lval() {
             ),
             "42",
         ),
+        (
+            "g16_state_init_sync_and_g17_not_x_print_plusqw_and_g19_list_lval",
+            format!(
+                r#"use feature "state", "declared_refs", "refaliasing"; {OVR}use feature "fc"; sub fc () {{ 12 }} local $_ = "a"; state $sa = fc / 2 and /a/ + 99; use constant not => 1; use constant x, 2; use constant print => 3; use constant +qw(BAZ 7), 8; my $slot = 0; sub state ($) :lvalue {{ $slot }} my ($x, $y, $a, $b) = (1, 2, 10, 20); state (\$x, \$y) = (\$a, \$b); print join("|", $sa, main::not(), x, main::print(), BAZ, $x);"#
+            ),
+            "6|1|2|3|7|8|10",
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
         assert_eq!(r.exit_code, 0, "failed {label}: stderr={}", r.stderr);
@@ -5978,6 +5985,14 @@ fn final_closure_v18_r5_g16_to_g19_fc_stmt_const_star_lval() {
         (
             "g18_act_star0x_0X10_err",
             r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *0x0X10;"#.to_owned(),
+        ),
+        (
+            "g18_ovr_star0x_0_X10_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *0x0_X10;"#),
+        ),
+        (
+            "g18_act_star0x_0_X10_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *0x0_X10;"#.to_owned(),
         ),
         (
             "g18_ovr_pct_brace_nested_err",

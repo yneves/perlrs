@@ -3361,6 +3361,33 @@ impl<'a> Parser<'a> {
                         _ => None,
                     }
                 }
+                let is_core_non_feat_kw = |w: &str| -> bool {
+                    matches!(
+                        w,
+                        "print" | "printf" | "open" | "close" | "die" | "warn" | "eval" | "do"
+                            | "sort" | "map" | "grep" | "split" | "join" | "push" | "pop"
+                            | "shift" | "unshift" | "splice" | "substr" | "index" | "rindex"
+                            | "length" | "ref" | "defined" | "undef" | "exists" | "delete"
+                            | "keys" | "values" | "each" | "scalar" | "reverse" | "chomp"
+                            | "chop" | "lc" | "uc" | "lcfirst" | "ucfirst" | "ord" | "chr"
+                            | "hex" | "oct" | "abs" | "int" | "sqrt" | "sin" | "cos" | "exp"
+                            | "log" | "rand" | "srand" | "time" | "sleep" | "exit" | "system"
+                            | "exec" | "read" | "write" | "seek" | "tell" | "eof" | "stat"
+                            | "lstat" | "chmod" | "chown" | "unlink" | "rename" | "mkdir"
+                            | "rmdir" | "chdir" | "glob" | "pack" | "unpack" | "vec" | "caller"
+                            | "wantarray" | "prototype" | "bless" | "tie" | "untie" | "tied"
+                            | "binmode" | "select" | "sprintf" | "quotemeta" | "pos" | "return"
+                            | "if" | "unless" | "elsif" | "else" | "while" | "until" | "for"
+                            | "foreach" | "my" | "our" | "local" | "sub" | "use" | "no"
+                            | "package" | "and" | "or" | "xor" | "not" | "eq" | "ne" | "lt"
+                            | "gt" | "le" | "ge" | "cmp"
+                    )
+                };
+                let reg_const_name = |parser: &mut Self, cname: &str| {
+                    if !is_core_non_feat_kw(cname) {
+                        parser.register_declared_sub(cname, Some(""));
+                    }
+                };
                 let reg_hash_items = |parser: &mut Self, items: &[Expr]| {
                     let mut expect_key = true;
                     for item in items {
@@ -3368,7 +3395,7 @@ impl<'a> Parser<'a> {
                             ExprKind::Qw(words) => {
                                 for w in words {
                                     if expect_key {
-                                        parser.register_declared_sub(w, Some(""));
+                                        reg_const_name(parser, w);
                                     }
                                     expect_key = !expect_key;
                                 }
@@ -3376,7 +3403,7 @@ impl<'a> Parser<'a> {
                             _ => {
                                 if expect_key {
                                     if let Some(cname) = extract_cname(item) {
-                                        parser.register_declared_sub(cname, Some(""));
+                                        reg_const_name(parser, cname);
                                     }
                                 }
                                 expect_key = !expect_key;
@@ -3401,13 +3428,20 @@ impl<'a> Parser<'a> {
                         {
                             cur = lhs;
                         }
-                        if let Some(cname) = extract_cname(cur) {
-                            self.register_declared_sub(cname, Some(""));
+                        while let ExprKind::Unary { op: UnOp::Pos, operand } = &cur.kind {
+                            cur = operand;
+                        }
+                        if let ExprKind::Qw(words) = &cur.kind {
+                            if let Some(cname) = words.first() {
+                                reg_const_name(self, cname);
+                            }
+                        } else if let Some(cname) = extract_cname(cur) {
+                            reg_const_name(self, cname);
                         }
                     }
                     ExprKind::Qw(words) => {
                         if let Some(cname) = words.first() {
-                            self.register_declared_sub(cname, Some(""));
+                            reg_const_name(self, cname);
                         }
                     }
                     ExprKind::HashRef(items) => {
@@ -3423,17 +3457,17 @@ impl<'a> Parser<'a> {
                                 reg_hash_items(self, items);
                             } else if let ExprKind::Qw(words) = &head.kind {
                                 if let Some(cname) = words.first() {
-                                    self.register_declared_sub(cname, Some(""));
+                                    reg_const_name(self, cname);
                                 }
                             } else if let Some(cname) = extract_cname(head) {
-                                self.register_declared_sub(cname, Some(""));
+                                reg_const_name(self, cname);
                             }
                         } else if let ExprKind::Qw(words) = &head.kind {
                             if let Some(cname) = words.first() {
-                                self.register_declared_sub(cname, Some(""));
+                                reg_const_name(self, cname);
                             }
                         } else if let Some(cname) = extract_cname(head) {
-                            self.register_declared_sub(cname, Some(""));
+                            reg_const_name(self, cname);
                         }
                     }
                     ExprKind::Float(_) | ExprKind::Int(_) | ExprKind::VStr(_) => {
@@ -6053,6 +6087,18 @@ impl<'a> Parser<'a> {
                                                         }
                                                     }
                                                 }
+                                            }
+                                            if self
+                                                .token_spans
+                                                .get(int_idx)
+                                                .zip(self.token_spans.get(self.pos))
+                                                .is_some_and(|(a, b)| a.1 == b.0)
+                                                && matches!(self.peek().kind, TokenKind::Ident(_))
+                                            {
+                                                return Err(format!(
+                                                    "syntax error at {} line {}, near \"{}\"\n",
+                                                    self.current_file, line, raw_i
+                                                ));
                                             }
                                             if let Some(rep) = rep_opt {
                                                 ovr_prepend_op = Some((
@@ -8731,7 +8777,11 @@ impl<'a> Parser<'a> {
             | TokenKind::PlusPlus
             | TokenKind::MinusMinus
             | TokenKind::FileTest(_) => self.parse_prefix_cold(line),
-            TokenKind::Ident(ref w) if w == "not" => self.parse_prefix_cold(line),
+            TokenKind::Ident(ref w)
+                if w == "not" && self.peek_at(1).kind != TokenKind::FatArrow =>
+            {
+                self.parse_prefix_cold(line)
+            }
             _ => self.parse_primary(),
         }
     }
@@ -11964,7 +12014,6 @@ impl<'a> Parser<'a> {
                     | "le"
                     | "ge"
                     | "cmp"
-                    | "x"
             ) {
                 return Err(format!(
                     "syntax error at {} line {}, near \"{word}\"\n",

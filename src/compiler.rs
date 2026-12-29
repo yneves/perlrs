@@ -3009,9 +3009,35 @@ impl<'a> Compiler<'a> {
                 }
             }
             if let Some(arg_expr) = args {
+                fn is_core_non_feat_kw(w: &str) -> bool {
+                    matches!(
+                        w,
+                        "print" | "printf" | "open" | "close" | "die" | "warn" | "eval" | "do"
+                            | "sort" | "map" | "grep" | "split" | "join" | "push" | "pop"
+                            | "shift" | "unshift" | "splice" | "substr" | "index" | "rindex"
+                            | "length" | "ref" | "defined" | "undef" | "exists" | "delete"
+                            | "keys" | "values" | "each" | "scalar" | "reverse" | "chomp"
+                            | "chop" | "lc" | "uc" | "lcfirst" | "ucfirst" | "ord" | "chr"
+                            | "hex" | "oct" | "abs" | "int" | "sqrt" | "sin" | "cos" | "exp"
+                            | "log" | "rand" | "srand" | "time" | "sleep" | "exit" | "system"
+                            | "exec" | "read" | "write" | "seek" | "tell" | "eof" | "stat"
+                            | "lstat" | "chmod" | "chown" | "unlink" | "rename" | "mkdir"
+                            | "rmdir" | "chdir" | "glob" | "pack" | "unpack" | "vec" | "caller"
+                            | "wantarray" | "prototype" | "bless" | "tie" | "untie" | "tied"
+                            | "binmode" | "select" | "sprintf" | "quotemeta" | "pos" | "return"
+                            | "if" | "unless" | "elsif" | "else" | "while" | "until" | "for"
+                            | "foreach" | "my" | "our" | "local" | "sub" | "use" | "no"
+                            | "package" | "and" | "or" | "xor" | "not" | "eq" | "ne" | "lt"
+                            | "gt" | "le" | "ge" | "cmp"
+                    )
+                }
                 fn extract_cname(e: &Expr) -> Option<&str> {
                     match &e.kind {
-                        ExprKind::Str(cname) | ExprKind::Bareword(cname) => Some(cname.as_str()),
+                        ExprKind::Str(cname) | ExprKind::Bareword(cname)
+                            if !is_core_non_feat_kw(cname) =>
+                        {
+                            Some(cname.as_str())
+                        }
                         ExprKind::Call { callee, args: cargs, .. }
                             if matches!(&callee.kind, ExprKind::Bareword(b) if b == "\x00const_feat_key")
                                 && cargs.len() == 1 =>
@@ -3054,7 +3080,7 @@ impl<'a> Compiler<'a> {
                         flat_keys.push((Some(k), None));
                     }
                     for (k_opt, v_opt) in flat_keys {
-                        if let Some(cname) = k_opt {
+                        if let Some(cname) = k_opt.filter(|c| !is_core_non_feat_kw(c)) {
                             this.known_bareword_subs.entry(pkg).or_default().insert(cname.clone());
                             let sym = this.interner.intern(&cname);
                             this.sub_protos.insert((pkg, sym), String::new());
@@ -3087,12 +3113,24 @@ impl<'a> Compiler<'a> {
                 }
                 match &unpos.kind {
                     ExprKind::Binary { op: BinOp::Comma, lhs, rhs } => {
-                        let single_pair = extract_cname(lhs).is_some();
                         let mut cur = unpos;
                         while let ExprKind::Binary { op: BinOp::Comma, lhs, .. } = &cur.kind {
                             cur = lhs;
                         }
-                        if let Some(cname) = extract_cname(cur) {
+                        while let ExprKind::Unary { op: UnOp::Pos, operand } = &cur.kind {
+                            cur = operand;
+                        }
+                        if let ExprKind::Qw(words) = &cur.kind {
+                            if let Some(cname) = words.first() {
+                                self.known_bareword_subs.entry(pkg).or_default().insert(cname.clone());
+                                let sym = self.interner.intern(cname);
+                                self.sub_protos.insert((pkg, sym), String::new());
+                                self.pragma_const_subs.insert((pkg, sym));
+                                self.scalar_const_subs.remove(&(pkg, sym));
+                                self.undef_const_subs.remove(&(pkg, sym));
+                            }
+                        } else if let Some(cname) = extract_cname(cur) {
+                            let single_pair = extract_cname(lhs).is_some();
                             let cname = cname.to_owned();
                             self.known_bareword_subs.entry(pkg).or_default().insert(cname.clone());
                             let sym = self.interner.intern(&cname);
@@ -28195,7 +28233,17 @@ impl<'a> Compiler<'a> {
                                         },
                                         line,
                                     };
-                                    self.compile_assign(&lv_call, rhs, ctx, dst, line)?;
+                                    if let Err(e) =
+                                        self.compile_assign(&lv_call, rhs, ctx, dst, line)
+                                    {
+                                        self.deferred_feature_checks.push((
+                                            cur_slot,
+                                            "feature_state".to_owned(),
+                                            None,
+                                            e,
+                                        ));
+                                        self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                    }
                                 } else {
                                     self.deferred_feature_checks.push((
                                         cur_slot,
@@ -28387,7 +28435,17 @@ impl<'a> Compiler<'a> {
                                         },
                                         line,
                                     };
-                                    self.compile_assign(&lv_call, rhs, ctx, dst, line)?;
+                                    if let Err(e) =
+                                        self.compile_assign(&lv_call, rhs, ctx, dst, line)
+                                    {
+                                        self.deferred_feature_checks.push((
+                                            cur_slot,
+                                            "feature_state".to_owned(),
+                                            None,
+                                            e,
+                                        ));
+                                        self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                    }
                                 } else {
                                     self.deferred_feature_checks.push((
                                         cur_slot,
@@ -36462,7 +36520,9 @@ impl<'a> Compiler<'a> {
                         fc_sym,
                     ));
                     let prev_locals_len = self.cur().locals.len();
+                    let prev_state_len = self.cur().state_vars.len();
                     let prev_strict_ovr = self.deferred_strict_errors.len();
+                    let prev_fc_ovr = self.deferred_feature_checks.len();
                     if mode == "ovr_err" {
                         let emsg = match &args[1].kind {
                             ExprKind::Str(s) => s.clone(),
@@ -36489,6 +36549,14 @@ impl<'a> Compiler<'a> {
                                 ));
                                 self.cur().sub.emit(Op::LoadUndef { dst }, line);
                             }
+                        }
+                    }
+                    let mut fc_o = prev_fc_ovr;
+                    while fc_o < self.deferred_feature_checks.len() {
+                        if self.deferred_feature_checks[fc_o].1 == "!feature_fc" {
+                            self.deferred_feature_checks.remove(fc_o);
+                        } else {
+                            fc_o += 1;
                         }
                     }
                     if self.deferred_strict_errors.len() > prev_strict_ovr {
@@ -36520,6 +36588,8 @@ impl<'a> Compiler<'a> {
                     let ovr_max_end = self.cur().locals.last().map_or(0, |l| l.max_end_after);
                     let added_ovr_locals: Vec<LocalVar> =
                         self.cur().locals.drain(prev_locals_len..).collect();
+                    let added_ovr_states: Vec<(VarSigil, String, SymId, SymId, u32, u32)> =
+                        self.cur().state_vars.drain(prev_state_len..).collect();
                     let has_guard = !added_ovr_locals.is_empty();
                     if has_guard {
                         let depth = self.cur().scope_depth;
@@ -36538,6 +36608,7 @@ impl<'a> Compiler<'a> {
                     let active_pc = self.cur().sub.ops.len() as u32;
                     self.cur().sub.patch_jump(j_has_feat, active_pc);
                     let prev_strict_act = self.deferred_strict_errors.len();
+                    let prev_fc_act = self.deferred_feature_checks.len();
                     if mode == "act_err" {
                         let emsg = match &args[2].kind {
                             ExprKind::Str(s) => s.clone(),
@@ -36566,12 +36637,27 @@ impl<'a> Compiler<'a> {
                             }
                         }
                     }
+                    let mut fc_a = prev_fc_act;
+                    while fc_a < self.deferred_feature_checks.len() {
+                        let k = &self.deferred_feature_checks[fc_a].1;
+                        if k == "feature_fc"
+                            || k == "!no_feature_with_sub:feature_fc"
+                            || k == "no_feature_with_sub:feature_fc"
+                            || (k.ends_with(":feature_fc") && !k.starts_with("strict_subs_active:"))
+                        {
+                            self.deferred_feature_checks.remove(fc_a);
+                        } else {
+                            fc_a += 1;
+                        }
+                    }
                     let act_start = prev_locals_len + usize::from(has_guard);
                     let added_act_locals: Vec<LocalVar> =
                         self.cur().locals.drain(act_start..).collect();
                     if has_guard {
                         self.cur().locals.pop();
                     }
+                    let added_act_states: Vec<(VarSigil, String, SymId, SymId, u32, u32)> =
+                        self.cur().state_vars.drain(prev_state_len..).collect();
                     for ovr_lv in &added_ovr_locals {
                         if let Some(act_lv) = added_act_locals
                             .iter()
@@ -36586,6 +36672,54 @@ impl<'a> Compiler<'a> {
                             }
                         }
                     }
+                    for &(osig, ref oname, oval, oinit, _, _) in &added_ovr_states {
+                        if let Some(&(_, _, aval, ainit, _, _)) = added_act_states
+                            .iter()
+                            .rev()
+                            .find(|a| a.0 == osig && a.1 == *oname)
+                        {
+                            if osig == VarSigil::Scalar && aval != oval {
+                                let tr = self.cur().alloc_reg();
+                                self.cur().sub.emit(
+                                    Op::LoadGlobal {
+                                        dst: tr,
+                                        sigil: GlobalSigil::Scalar,
+                                        pkg: SymId::MAIN,
+                                        name: aval,
+                                    },
+                                    line,
+                                );
+                                self.cur().sub.emit(
+                                    Op::StoreGlobal {
+                                        sigil: GlobalSigil::Scalar,
+                                        pkg: SymId::MAIN,
+                                        name: oval,
+                                        src: tr,
+                                    },
+                                    line,
+                                );
+                                self.cur().sub.emit(
+                                    Op::LoadGlobal {
+                                        dst: tr,
+                                        sigil: GlobalSigil::Scalar,
+                                        pkg: SymId::MAIN,
+                                        name: ainit,
+                                    },
+                                    line,
+                                );
+                                self.cur().sub.emit(
+                                    Op::StoreGlobal {
+                                        sigil: GlobalSigil::Scalar,
+                                        pkg: SymId::MAIN,
+                                        name: oinit,
+                                        src: tr,
+                                    },
+                                    line,
+                                );
+                                self.cur().free_to(tr);
+                            }
+                        }
+                    }
                     for lv in added_ovr_locals {
                         self.cur().locals.push(lv);
                     }
@@ -36595,6 +36729,17 @@ impl<'a> Compiler<'a> {
                             .any(|o| o.sigil == act_lv.sigil && o.name == act_lv.name);
                         if !already {
                             self.cur().locals.push(act_lv);
+                        }
+                    }
+                    for sv in added_ovr_states {
+                        self.cur().state_vars.push(sv);
+                    }
+                    for act_sv in added_act_states {
+                        let already = self.cur().state_vars[prev_state_len..]
+                            .iter()
+                            .any(|o| o.0 == act_sv.0 && o.1 == act_sv.1);
+                        if !already {
+                            self.cur().state_vars.push(act_sv);
                         }
                     }
                     if self.deferred_strict_errors.len() > prev_strict_act {
