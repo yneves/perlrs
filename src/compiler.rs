@@ -11632,7 +11632,189 @@ impl<'a> Compiler<'a> {
                                 self.cur().sub.patch_jump(jsd, end_pc);
                             }
                             return Ok(());
+                        } else if let ExprKind::Bareword(raw_cls) = &target.kind {
+                            let cur_pkg = self.cur().package;
+                            let state_sym = self.interner.intern("state");
+                            let cur_slot = self.active_hint_slot;
+                            let (is_pkg, cls_name) = match raw_cls.strip_prefix("\x00pkg:") {
+                                Some(n) => (true, n),
+                                None => (false, raw_cls.as_str()),
+                            };
+                            let msg = format!(
+                                "syntax error at {} line {}, near \"state {}\"\n",
+                                self.current_file, line, cls_name
+                            );
+                            self.deferred_feature_checks.push((
+                                cur_slot,
+                                "!feature_state".to_owned(),
+                                None,
+                                msg,
+                            ));
+                            let sidx = self.cur().sub.add_const_str(cls_name.to_owned());
+                            let state_predeclared = self
+                                .named_subs
+                                .iter()
+                                .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
+                            if is_pkg {
+                                let inv_r = self.cur().alloc_reg();
+                                self.cur().sub.emit(Op::LoadStr { dst: inv_r, idx: sidx }, line);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(
+                                    Op::CallMethod {
+                                        dst,
+                                        invocant: inv_r,
+                                        method: state_sym,
+                                        super_call: false,
+                                        ctx,
+                                    },
+                                    line,
+                                );
+                                self.cur().free_to(inv_r);
+                            } else if state_predeclared {
+                                let sr = self.cur().alloc_reg();
+                                self.cur().sub.emit(Op::LoadStr { dst: sr, idx: sidx }, line);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::PushList { src: sr }, line);
+                                self.cur().free_to(sr);
+                                self.emit_call_named_or_closure_lexsub(
+                                    cur_pkg, state_sym, false, ctx, dst, line,
+                                );
+                            } else {
+                                let sid = self.cur().sub.id;
+                                let j_sub_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                                self.pragma_nostate_sub_jump_pcs.push((
+                                    sid,
+                                    j_sub_state as u32,
+                                    cur_slot,
+                                    cur_pkg,
+                                ));
+                                let sr = self.cur().alloc_reg();
+                                self.cur().sub.emit(Op::LoadStr { dst: sr, idx: sidx }, line);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::PushList { src: sr }, line);
+                                self.cur().free_to(sr);
+                                self.emit_call_named_or_closure_lexsub(
+                                    cur_pkg, state_sym, false, ctx, dst, line,
+                                );
+                                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                                let method_pc = self.cur().sub.ops.len() as u32;
+                                self.cur().sub.patch_jump(j_sub_state, method_pc);
+                                let inv_r = self.cur().alloc_reg();
+                                self.cur().sub.emit(Op::LoadStr { dst: inv_r, idx: sidx }, line);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(
+                                    Op::CallMethod {
+                                        dst,
+                                        invocant: inv_r,
+                                        method: state_sym,
+                                        super_call: false,
+                                        ctx,
+                                    },
+                                    line,
+                                );
+                                self.cur().free_to(inv_r);
+                                let end_pc = self.cur().sub.ops.len() as u32;
+                                self.cur().sub.patch_jump(j_done, end_pc);
+                            }
+                            return Ok(());
+                        } else if let ExprKind::HashRef(items) = &target.kind {
+                            if items.len() == 1 {
+                                let cur_pkg = self.cur().package;
+                                let state_sym = self.interner.intern("state");
+                                let cur_slot = self.active_hint_slot;
+                                let msg = format!(
+                                    "syntax error at {} line {}, near \"state {{\"\n",
+                                    self.current_file, line
+                                );
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    msg,
+                                ));
+                                let state_predeclared = self
+                                    .named_subs
+                                    .iter()
+                                    .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
+                                if state_predeclared {
+                                    self.compile_list_args(std::slice::from_ref(target), line)?;
+                                    self.emit_call_named_or_closure_lexsub(
+                                        cur_pkg, state_sym, false, ctx, dst, line,
+                                    );
+                                } else {
+                                    let sid = self.cur().sub.id;
+                                    let j_sub_state =
+                                        self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                                    self.pragma_nostate_sub_jump_pcs.push((
+                                        sid,
+                                        j_sub_state as u32,
+                                        cur_slot,
+                                        cur_pkg,
+                                    ));
+                                    self.compile_list_args(std::slice::from_ref(target), line)?;
+                                    self.emit_call_named_or_closure_lexsub(
+                                        cur_pkg, state_sym, false, ctx, dst, line,
+                                    );
+                                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                                    let method_pc = self.cur().sub.ops.len() as u32;
+                                    self.cur().sub.patch_jump(j_sub_state, method_pc);
+                                    let inv_r = self.cur().alloc_reg();
+                                    self.compile_expr(&items[0], Context::Scalar, inv_r)?;
+                                    self.cur().sub.emit(Op::ClearList, line);
+                                    self.cur().sub.emit(
+                                        Op::CallMethod {
+                                            dst,
+                                            invocant: inv_r,
+                                            method: state_sym,
+                                            super_call: false,
+                                            ctx,
+                                        },
+                                        line,
+                                    );
+                                    self.cur().free_to(inv_r);
+                                    let end_pc = self.cur().sub.ops.len() as u32;
+                                    self.cur().sub.patch_jump(j_done, end_pc);
+                                }
+                                return Ok(());
+                            }
+                        } else if matches!(target.kind, ExprKind::DoBlock(_)) {
+                            let cur_pkg = self.cur().package;
+                            let state_sym = self.interner.intern("state");
+                            let cur_slot = self.active_hint_slot;
+                            let msg = format!(
+                                "syntax error at {} line {}, near \"state {{\"\n",
+                                self.current_file, line
+                            );
+                            self.deferred_feature_checks.push((
+                                cur_slot,
+                                "!feature_or_sub:feature_state".to_owned(),
+                                Some((cur_pkg, state_sym)),
+                                msg,
+                            ));
+                            let inv_r = self.cur().alloc_reg();
+                            self.compile_expr(target, Context::Scalar, inv_r)?;
+                            self.cur().sub.emit(Op::ClearList, line);
+                            self.cur().sub.emit(
+                                Op::CallMethod {
+                                    dst,
+                                    invocant: inv_r,
+                                    method: state_sym,
+                                    super_call: false,
+                                    ctx,
+                                },
+                                line,
+                            );
+                            self.cur().free_to(inv_r);
+                            return Ok(());
                         }
+                    } else if matches!(
+                        target.kind,
+                        ExprKind::Bareword(_) | ExprKind::HashRef(_) | ExprKind::DoBlock(_)
+                    ) {
+                        return Err(format!(
+                            "syntax error at {} line {}, near \"state\"\n",
+                            self.current_file, line
+                        ));
                     }
                 }
                 self.compile_decl(*kind, target, dst, line)?;
@@ -17320,6 +17502,119 @@ impl<'a> Compiler<'a> {
             | BinOp::StrBitXorAssign
             | BinOp::ShlAssign
             | BinOp::ShrAssign => {
+                if let ExprKind::Decl { kind: DeclKind::State, target } = &lhs.kind {
+                    if matches!(
+                        target.kind,
+                        ExprKind::Bareword(_) | ExprKind::HashRef(_) | ExprKind::DoBlock(_)
+                    ) {
+                        return Err(format!(
+                            "syntax error at {} line {}, near \"+=\"\n",
+                            self.current_file, line
+                        ));
+                    }
+                    if self.cur().saw_use_feature_state {
+                        if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &target.kind {
+                            let cur_pkg = self.cur().package;
+                            let state_sym = self.interner.intern("state");
+                            let cur_slot = self.active_hint_slot;
+                            let state_predeclared = self
+                                .named_subs
+                                .iter()
+                                .any(|&(p, s, _, _, _)| p == cur_pkg && s == state_sym);
+                            let prev_strict_len = self.deferred_strict_errors.len();
+                            let outer_binding = match self.resolve_var_target(VarSigil::Scalar, name) {
+                                VarResolution::Local(reg, is_cell) => {
+                                    Some(StateOuterBinding::Local(reg, is_cell))
+                                }
+                                VarResolution::Upvalue(idx) => {
+                                    Some(StateOuterBinding::Upvalue(idx))
+                                }
+                                VarResolution::Global(gpkg, gsym) => {
+                                    Some(StateOuterBinding::Global(gpkg, gsym))
+                                }
+                                _ => None,
+                            };
+                            let sid = self.cur().sub.id;
+                            let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                            self.pragma_nostate_call_pcs
+                                .push((sid, j_has_state as u32, cur_pkg, ctx));
+                            let mut j_sub_done = None;
+                            if !state_predeclared {
+                                let j_sub_state =
+                                    self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                                self.pragma_nostate_sub_jump_pcs.push((
+                                    sid,
+                                    j_sub_state as u32,
+                                    cur_slot,
+                                    cur_pkg,
+                                ));
+                                let rv = self.cur().alloc_reg();
+                                self.compile_binary(op, target, rhs, Context::Scalar, rv, line)?;
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::PushList { src: rv }, line);
+                                self.cur().free_to(rv);
+                                self.emit_call_named_or_closure_lexsub(
+                                    cur_pkg, state_sym, false, ctx, dst, line,
+                                );
+                                j_sub_done =
+                                    Some(self.cur().sub.emit(Op::Jump { target: 0 }, line));
+                                let method_pc = self.cur().sub.ops.len() as u32;
+                                self.cur().sub.patch_jump(j_sub_state, method_pc);
+                                let meth_expr = Expr {
+                                    kind: ExprKind::MethodCall {
+                                        invocant: target.clone(),
+                                        method: MethodName::Static("state".to_owned()),
+                                        args: Vec::new(),
+                                        super_call: false,
+                                    },
+                                    line,
+                                };
+                                self.compile_binary(op, &meth_expr, rhs, ctx, dst, line)?;
+                            } else {
+                                let rv = self.cur().alloc_reg();
+                                self.compile_binary(op, target, rhs, Context::Scalar, rv, line)?;
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::PushList { src: rv }, line);
+                                self.cur().free_to(rv);
+                                self.emit_call_named_or_closure_lexsub(
+                                    cur_pkg, state_sym, false, ctx, dst, line,
+                                );
+                            }
+                            self.drain_nostate_strict_vars(prev_strict_len);
+                            let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                            let decl_pc = self.cur().sub.ops.len() as u32;
+                            self.cur().sub.patch_jump(j_has_state, decl_pc);
+                            let prev_checks = self.deferred_feature_checks.len();
+                            let prev_state_len = self.cur().state_vars.len();
+                            let tmp_r = self.cur().alloc_reg();
+                            self.compile_decl(DeclKind::State, target, tmp_r, line)?;
+                            self.cur().free_to(tmp_r);
+                            self.deferred_feature_checks.truncate(prev_checks);
+                            let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
+                                [prev_state_len..]
+                                .iter()
+                                .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
+                                .collect();
+                            if let Some(ob) = outer_binding {
+                                for (nsig, nname, val_sym) in new_states {
+                                    if nsig == VarSigil::Scalar && nname == *name {
+                                        self.pragma_nostate_shadow_vars
+                                            .push((sid, cur_slot, val_sym, ob));
+                                        self.pragma_nostate_shadow_meta
+                                            .insert(val_sym, (cur_slot, nsig, nname, ob));
+                                    }
+                                }
+                            }
+                            self.compile_binary(op, target, rhs, ctx, dst, line)?;
+                            let end_pc = self.cur().sub.ops.len() as u32;
+                            self.cur().sub.patch_jump(j_done, end_pc);
+                            if let Some(jsd) = j_sub_done {
+                                self.cur().sub.patch_jump(jsd, end_pc);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
                 if matches!(
                     op,
                     BinOp::BitAndAssign
@@ -18826,6 +19121,52 @@ impl<'a> Compiler<'a> {
                             if handled {
                                 return Ok(());
                             }
+                        } else if matches!(
+                            target.kind,
+                            ExprKind::Bareword(_) | ExprKind::DoBlock(_)
+                        ) || matches!(&target.kind, ExprKind::HashRef(items) if items.len() == 1)
+                        {
+                            let cur_pkg = self.cur().package;
+                            let state_sym = self.interner.intern("state");
+                            let cur_slot = self.active_hint_slot;
+                            let msg = format!(
+                                "syntax error at {} line {}, near \"state\"\n",
+                                self.current_file, line
+                            );
+                            if matches!(target.kind, ExprKind::DoBlock(_)) {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "!feature_or_sub:feature_state".to_owned(),
+                                    Some((cur_pkg, state_sym)),
+                                    msg,
+                                ));
+                            } else {
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    msg,
+                                ));
+                            }
+                            let invocant_expr = match &target.kind {
+                                ExprKind::Bareword(raw_cls) => {
+                                    let cls = raw_cls.strip_prefix("\x00pkg:").unwrap_or(raw_cls);
+                                    Expr { kind: ExprKind::Str(cls.to_owned()), line }
+                                }
+                                ExprKind::HashRef(items) => items[0].clone(),
+                                _ => (**target).clone(),
+                            };
+                            let meth_expr = Expr {
+                                kind: ExprKind::MethodCall {
+                                    invocant: Box::new(invocant_expr),
+                                    method: MethodName::Static("state".to_owned()),
+                                    args: Vec::new(),
+                                    super_call: false,
+                                },
+                                line,
+                            };
+                            self.compile_assign(&meth_expr, rhs, ctx, dst, line)?;
+                            return Ok(());
                         } else {
                             let msg = format!(
                                 "syntax error at {} line {}, near \"state\"\n",
@@ -18838,6 +19179,14 @@ impl<'a> Compiler<'a> {
                                 msg,
                             ));
                         }
+                    } else if matches!(
+                        target.kind,
+                        ExprKind::Bareword(_) | ExprKind::HashRef(_) | ExprKind::DoBlock(_)
+                    ) {
+                        return Err(format!(
+                            "syntax error at {} line {}, near \"state\"\n",
+                            self.current_file, line
+                        ));
                     }
                     if self.compile_state_assign(target, rhs, ctx, dst, line)? {
                         return Ok(());
@@ -25564,7 +25913,17 @@ impl<'a> Compiler<'a> {
                             );
                             return Ok(());
                         }
-                        "say" | "\x00unparen_say" if !args.is_empty() => {
+                        "say" | "\x00unparen_say"
+                            if !args.is_empty()
+                                && !(self.cur().saw_use_feature_say
+                                    && name == "\x00unparen_say"
+                                    && args.len() >= 2
+                                    && matches!(
+                                        args[0].kind,
+                                        ExprKind::Var { sigil: VarSigil::Scalar, .. }
+                                            | ExprKind::Bareword(_)
+                                    )) =>
+                        {
                             let cur_pkg = self.cur().package;
                             let say_sym = self.interner.intern("say");
                             if self.cur().saw_use_feature_say && name == "\x00unparen_say" {
@@ -25805,18 +26164,33 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), String> {
         let lv_call = std::mem::take(&mut self.next_call_is_lvalue);
         if let ExprKind::Bareword(raw_name) = &callee.kind {
-            if raw_name == "\x00indirect_fc_args" {
+            if raw_name == "\x00indirect_fc_args" || raw_name == "\x00indirect_fc_pkg_args" {
                 let fc_sym = self.interner.intern("fc");
+                let cur_pkg = self.cur().package;
                 if self.cur().saw_use_feature_fc {
                     let msg = format!(
                         "String found where operator expected at {} line {}, near \"fc\"\n",
                         self.current_file, line
                     );
-                    self.deferred_feature_checks.push((
-                        self.active_hint_slot,
-                        "!feature_fc".to_owned(),
-                        None,
-                        msg,
+                    if raw_name == "\x00indirect_fc_pkg_args" {
+                        self.deferred_feature_checks.push((
+                            self.active_hint_slot,
+                            "!feature_fc".to_owned(),
+                            None,
+                            msg,
+                        ));
+                    } else {
+                        self.deferred_feature_checks.push((
+                            self.active_hint_slot,
+                            "!feature_or_sub:feature_fc".to_owned(),
+                            Some((cur_pkg, fc_sym)),
+                            msg,
+                        ));
+                    }
+                } else {
+                    return Err(format!(
+                        "String found where operator expected at {} line {}, near \"fc\"\n",
+                        self.current_file, line
                     ));
                 }
                 let inv_r = self.cur().alloc_reg();
@@ -25845,9 +26219,312 @@ impl<'a> Compiler<'a> {
                 self.cur().free_to(inv_r);
                 return Ok(());
             }
+            if raw_name == "\x00indirect_say_blk" {
+                let say_sym = self.interner.intern("say");
+                let cur_pkg = self.cur().package;
+                let msg = format!(
+                    "syntax error at {} line {}, near \"}};\"\n",
+                    self.current_file, line
+                );
+                if self.cur().saw_use_feature_say {
+                    self.deferred_feature_checks.push((
+                        self.active_hint_slot,
+                        "!feature_or_sub:feature_say".to_owned(),
+                        Some((cur_pkg, say_sym)),
+                        msg,
+                    ));
+                } else {
+                    return Err(msg);
+                }
+                let inv_r = self.cur().alloc_reg();
+                if let Some(fh) = filehandle {
+                    self.compile_expr(fh, Context::Scalar, inv_r)?;
+                } else {
+                    self.cur().sub.emit(Op::LoadUndef { dst: inv_r }, line);
+                }
+                self.cur().sub.emit(Op::ClearList, line);
+                self.cur().sub.emit(
+                    Op::CallMethod {
+                        dst,
+                        invocant: inv_r,
+                        method: say_sym,
+                        super_call: false,
+                        ctx,
+                    },
+                    line,
+                );
+                self.cur().free_to(inv_r);
+                return Ok(());
+            }
+            if raw_name == "\x00unparen_say_blk" {
+                let say_sym = self.interner.intern("say");
+                let cur_pkg = self.cur().package;
+                let cur_slot = self.active_hint_slot;
+                let msg = format!(
+                    "syntax error at {} line {}, near \"}};\"\n",
+                    self.current_file, line
+                );
+                if !self.cur().saw_use_feature_say {
+                    return Err(msg);
+                }
+                self.deferred_feature_checks.push((
+                    cur_slot,
+                    "!feature_say".to_owned(),
+                    None,
+                    msg,
+                ));
+                let sid = self.cur().sub.id;
+                let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_bare_feat_pcs
+                    .push((sid, j_has_feat as u32, cur_slot, cur_pkg, say_sym));
+                // State C (`!has_say && !sub_defined`): `$inv->say()`
+                let inv_r = self.cur().alloc_reg();
+                if let Some(fh) = filehandle {
+                    self.compile_expr(fh, Context::Scalar, inv_r)?;
+                } else {
+                    self.cur().sub.emit(Op::LoadUndef { dst: inv_r }, line);
+                }
+                self.cur().sub.emit(Op::ClearList, line);
+                self.cur().sub.emit(
+                    Op::CallMethod {
+                        dst,
+                        invocant: inv_r,
+                        method: say_sym,
+                        super_call: false,
+                        ctx,
+                    },
+                    line,
+                );
+                self.cur().free_to(inv_r);
+                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                // State B (`!has_say && sub_defined`): `main::say({ ... })`
+                let sub_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_has_feat, sub_pc);
+                self.compile_list_args(args, line)?;
+                self.emit_call_named_or_closure_lexsub(
+                    cur_pkg, say_sym, false, ctx, dst, line,
+                );
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_done, end_pc);
+                return Ok(());
+            }
+            if raw_name == "\x00unparen_fc_blk" {
+                let fc_sym = self.interner.intern("fc");
+                let cur_pkg = self.cur().package;
+                let cur_slot = self.active_hint_slot;
+                if !self.cur().saw_use_feature_fc {
+                    self.compile_list_args(args, line)?;
+                    self.cur().sub.emit(
+                        Op::CallBuiltin {
+                            dst,
+                            id: BuiltinId::Fc as u16,
+                            fh_reg: u16::MAX,
+                            ctx,
+                        },
+                        line,
+                    );
+                    return Ok(());
+                }
+                let sid = self.cur().sub.id;
+                let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_bare_feat_pcs
+                    .push((sid, j_has_feat as u32, cur_slot, cur_pkg, fc_sym));
+                // State C (`!has_fc && !sub_defined`): `$inv->fc()`
+                let inv_r = self.cur().alloc_reg();
+                if let Some(fh) = filehandle {
+                    self.compile_expr(fh, Context::Scalar, inv_r)?;
+                } else {
+                    self.cur().sub.emit(Op::LoadUndef { dst: inv_r }, line);
+                }
+                self.cur().sub.emit(Op::ClearList, line);
+                self.cur().sub.emit(
+                    Op::CallMethod {
+                        dst,
+                        invocant: inv_r,
+                        method: fc_sym,
+                        super_call: false,
+                        ctx,
+                    },
+                    line,
+                );
+                self.cur().free_to(inv_r);
+                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                // States A & B (`has_fc` -> `fc({$x})`, `!has_fc && sub_defined` -> `main::fc({$x})`)
+                let builtin_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_has_feat, builtin_pc);
+                self.compile_list_args(args, line)?;
+                let call_pc = self.cur().sub.ops.len() as u32;
+                self.pragma_fc_call_pcs.push((sid, call_pc, cur_pkg));
+                self.cur().sub.emit(
+                    Op::CallBuiltin {
+                        dst,
+                        id: BuiltinId::Fc as u16,
+                        fh_reg: u16::MAX,
+                        ctx,
+                    },
+                    line,
+                );
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_done, end_pc);
+                return Ok(());
+            }
+            if (raw_name == "\x00unparen_say_fh" || raw_name == "\x00unparen_say_pkg")
+                && filehandle.is_none()
+                && args.len() == 1
+            {
+                let say_sym = self.interner.intern("say");
+                let cur_pkg = self.cur().package;
+                let cur_slot = self.active_hint_slot;
+                if !self.cur().saw_use_feature_say {
+                    let fr = self.cur().alloc_reg();
+                    let prev_ab = self.allow_bareword_expr;
+                    self.allow_bareword_expr = true;
+                    let res = self.compile_expr(&args[0], Context::Scalar, fr);
+                    self.allow_bareword_expr = prev_ab;
+                    res?;
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(
+                        Op::CallBuiltin {
+                            dst,
+                            id: BuiltinId::Say as u16,
+                            fh_reg: fr,
+                            ctx,
+                        },
+                        line,
+                    );
+                    self.cur().free_to(fr);
+                    return Ok(());
+                }
+                let sid = self.cur().sub.id;
+                if raw_name == "\x00unparen_say_pkg" {
+                    // Declared package `say Obj;`: States B & C -> `Obj->say()`, State A -> `say` to fh `Obj`
+                    let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    self.pragma_bare_feat_pcs.push((
+                        sid,
+                        j_has_feat as u32,
+                        cur_slot,
+                        SymId(u32::MAX),
+                        say_sym,
+                    ));
+                    let inv_r = self.cur().alloc_reg();
+                    let prev_ab = self.allow_bareword_expr;
+                    self.allow_bareword_expr = true;
+                    let inv_res = self.compile_expr(&args[0], Context::Scalar, inv_r);
+                    self.allow_bareword_expr = prev_ab;
+                    inv_res?;
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(
+                        Op::CallMethod {
+                            dst,
+                            invocant: inv_r,
+                            method: say_sym,
+                            super_call: false,
+                            ctx,
+                        },
+                        line,
+                    );
+                    self.cur().free_to(inv_r);
+                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    let builtin_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_has_feat, builtin_pc);
+                    let fr = self.cur().alloc_reg();
+                    let prev_ab = self.allow_bareword_expr;
+                    self.allow_bareword_expr = true;
+                    let res = self.compile_expr(&args[0], Context::Scalar, fr);
+                    self.allow_bareword_expr = prev_ab;
+                    res?;
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(
+                        Op::CallBuiltin {
+                            dst,
+                            id: BuiltinId::Say as u16,
+                            fh_reg: fr,
+                            ctx,
+                        },
+                        line,
+                    );
+                    self.cur().free_to(fr);
+                    let end_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_done, end_pc);
+                    return Ok(());
+                }
+                // Bareword filehandle `say FH;`: State C -> `FH->say()`, State B -> `main::say("FH")`, State A -> `say` to fh `FH` (no strict subs)
+                let j_not_c = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_bare_feat_pcs
+                    .push((sid, j_not_c as u32, cur_slot, cur_pkg, say_sym));
+                let inv_r = self.cur().alloc_reg();
+                let prev_ab = self.allow_bareword_expr;
+                self.allow_bareword_expr = true;
+                let inv_res = self.compile_expr(&args[0], Context::Scalar, inv_r);
+                self.allow_bareword_expr = prev_ab;
+                inv_res?;
+                self.cur().sub.emit(Op::ClearList, line);
+                self.cur().sub.emit(
+                    Op::CallMethod {
+                        dst,
+                        invocant: inv_r,
+                        method: say_sym,
+                        super_call: false,
+                        ctx,
+                    },
+                    line,
+                );
+                self.cur().free_to(inv_r);
+                let j_done_c = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let ab_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_not_c, ab_pc);
+                let j_is_a = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                self.pragma_bare_feat_pcs.push((
+                    sid,
+                    j_is_a as u32,
+                    cur_slot,
+                    SymId(u32::MAX),
+                    say_sym,
+                ));
+                // State B (`!has_say && sub_defined`): `main::say("FH")`
+                let sr = self.cur().alloc_reg();
+                let prev_ab = self.allow_bareword_expr;
+                self.allow_bareword_expr = true;
+                let s_res = self.compile_expr(&args[0], Context::Scalar, sr);
+                self.allow_bareword_expr = prev_ab;
+                s_res?;
+                self.cur().sub.emit(Op::ClearList, line);
+                self.cur().sub.emit(Op::PushList { src: sr }, line);
+                self.cur().free_to(sr);
+                self.emit_call_named_or_closure_lexsub(
+                    cur_pkg, say_sym, false, ctx, dst, line,
+                );
+                let j_done_b = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                // State A (`has_say`): write `$_` to filehandle `FH` (no strict subs)
+                let a_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_is_a, a_pc);
+                let fr = self.cur().alloc_reg();
+                let prev_ab = self.allow_bareword_expr;
+                self.allow_bareword_expr = true;
+                let f_res = self.compile_expr(&args[0], Context::Scalar, fr);
+                self.allow_bareword_expr = prev_ab;
+                f_res?;
+                self.cur().sub.emit(Op::ClearList, line);
+                self.cur().sub.emit(
+                    Op::CallBuiltin {
+                        dst,
+                        id: BuiltinId::Say as u16,
+                        fh_reg: fr,
+                        ctx,
+                    },
+                    line,
+                );
+                self.cur().free_to(fr);
+                let end_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(j_done_c, end_pc);
+                self.cur().sub.patch_jump(j_done_b, end_pc);
+                return Ok(());
+            }
             let unparen_owned: String;
-            let (name, is_unparen_feat, is_bare_feat, is_paren_fh_say, is_unparen_inv_feat): (
+            let (name, is_unparen_feat, is_bare_feat, is_paren_fh_say, is_unparen_inv_feat, is_unparen_pkg_feat, is_fh_say_nonbare): (
                 &String,
+                bool,
+                bool,
                 bool,
                 bool,
                 bool,
@@ -25855,33 +26532,41 @@ impl<'a> Compiler<'a> {
             ) = match raw_name.as_str() {
                 "\x00unparen_say" => {
                     unparen_owned = "say".to_owned();
-                    (&unparen_owned, true, false, false, false)
+                    (&unparen_owned, true, false, false, false, false, false)
                 }
                 "\x00unparen_say_inv" => {
                     unparen_owned = "say".to_owned();
-                    (&unparen_owned, false, false, false, true)
+                    (&unparen_owned, false, false, false, true, false, false)
                 }
                 "\x00bare_say" => {
                     unparen_owned = "say".to_owned();
-                    (&unparen_owned, false, true, false, false)
+                    (&unparen_owned, false, true, false, false, false, false)
                 }
                 "\x00paren_fh_say" => {
                     unparen_owned = "say".to_owned();
-                    (&unparen_owned, false, false, true, false)
+                    (&unparen_owned, false, false, true, false, false, false)
+                }
+                "\x00fh_say_nonbare" => {
+                    unparen_owned = "say".to_owned();
+                    (&unparen_owned, false, false, false, false, false, true)
                 }
                 "\x00unparen_fc" => {
                     unparen_owned = "fc".to_owned();
-                    (&unparen_owned, true, false, false, false)
+                    (&unparen_owned, true, false, false, false, false, false)
                 }
                 "\x00unparen_fc_inv" => {
                     unparen_owned = "fc".to_owned();
-                    (&unparen_owned, false, false, false, true)
+                    (&unparen_owned, false, false, false, true, false, false)
+                }
+                "\x00unparen_fc_pkg" => {
+                    unparen_owned = "fc".to_owned();
+                    (&unparen_owned, false, false, false, true, true, false)
                 }
                 "\x00bare_fc" => {
                     unparen_owned = "fc".to_owned();
-                    (&unparen_owned, false, true, false, false)
+                    (&unparen_owned, false, true, false, false, false, false)
                 }
-                _ => (raw_name, false, false, false, false),
+                _ => (raw_name, false, false, false, false, false, false),
             };
             if filehandle.is_none()
                 && args.len() == 1
@@ -26365,7 +27050,7 @@ impl<'a> Compiler<'a> {
             }
 
             // Check package / CORE::GLOBAL builtin overrides before BuiltinId dispatch
-            if filehandle.is_none() && !name.contains("::") {
+            if filehandle.is_none() && !name.contains("::") && !is_unparen_pkg_feat {
                 let cur_pkg = self.cur().package;
                 let cg_pkg = self.interner.intern("CORE::GLOBAL");
                 let override_pkg = if self.known_bareword_subs.get(&cur_pkg).is_some_and(|s| s.contains(name)) {
@@ -26597,10 +27282,10 @@ impl<'a> Compiler<'a> {
                         sid,
                         j_has_feat as u32,
                         cur_slot,
-                        cur_pkg,
+                        if is_unparen_pkg_feat { SymId(u32::MAX) } else { cur_pkg },
                         sym,
                     ));
-                    // Indirect-object path (`!has_feat && !sub_defined_at_slot`): `$inv->say()` / `$inv->fc()`
+                    // Indirect-object path (`!has_feat && !sub_defined_at_slot`, or also State B when `is_unparen_pkg_feat`)
                     let inv_r = self.cur().alloc_reg();
                     let prev_ab = self.allow_bareword_expr;
                     if matches!(args[0].kind, ExprKind::Bareword(_)) {
@@ -26662,6 +27347,111 @@ impl<'a> Compiler<'a> {
                         Op::CallBuiltin {
                             dst,
                             id: bid as u16,
+                            fh_reg: u16::MAX,
+                            ctx,
+                        },
+                        line,
+                    );
+                    let end_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_done, end_pc);
+                    return Ok(());
+                }
+                if is_unparen_feat
+                    && fh_reg == u16::MAX
+                    && bid == BuiltinId::Fc
+                    && name == "fc"
+                    && self.cur().saw_use_feature_fc
+                    && args.len() == 1
+                {
+                    if let Some(rewritten) = rewrite_indirect_fc_left_leaf(&args[0]) {
+                        let cur_pkg = self.cur().package;
+                        let fc_sym = self.interner.intern("fc");
+                        let cur_slot = self.active_hint_slot;
+                        let sid = self.cur().sub.id;
+                        let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                        self.pragma_bare_feat_pcs.push((
+                            sid,
+                            j_has_feat as u32,
+                            cur_slot,
+                            cur_pkg,
+                            fc_sym,
+                        ));
+                        // State C (`!has_fc && !sub_defined`): `($inv->fc()) <op> rhs`
+                        self.compile_expr(&rewritten, ctx, dst)?;
+                        let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                        // States A & B: `fc($inv <op> rhs)` / `main::fc($inv <op> rhs)`
+                        let builtin_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_has_feat, builtin_pc);
+                        self.compile_list_args(args, line)?;
+                        let call_pc = self.cur().sub.ops.len() as u32;
+                        self.pragma_fc_call_pcs.push((sid, call_pc, cur_pkg));
+                        self.cur().sub.emit(
+                            Op::CallBuiltin {
+                                dst,
+                                id: BuiltinId::Fc as u16,
+                                fh_reg: u16::MAX,
+                                ctx,
+                            },
+                            line,
+                        );
+                        let end_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_done, end_pc);
+                        return Ok(());
+                    }
+                }
+                if is_unparen_feat
+                    && fh_reg == u16::MAX
+                    && bid == BuiltinId::Say
+                    && name == "say"
+                    && self.cur().saw_use_feature_say
+                    && args.len() >= 2
+                    && matches!(
+                        args[0].kind,
+                        ExprKind::Var { sigil: VarSigil::Scalar, .. } | ExprKind::Bareword(_)
+                    )
+                {
+                    let cur_pkg = self.cur().package;
+                    let say_sym = self.interner.intern("say");
+                    let cur_slot = self.active_hint_slot;
+                    let sid = self.cur().sub.id;
+                    let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    self.pragma_bare_feat_pcs.push((
+                        sid,
+                        j_has_feat as u32,
+                        cur_slot,
+                        cur_pkg,
+                        say_sym,
+                    ));
+                    // State C (`!has_say && !sub_defined`): `($inv->say(), arg1, ...)`
+                    let mut comma_items = Vec::with_capacity(args.len());
+                    let inv_expr = match &args[0].kind {
+                        ExprKind::Bareword(b) => Expr { kind: ExprKind::Str(b.clone()), line },
+                        _ => args[0].clone(),
+                    };
+                    comma_items.push(Expr {
+                        kind: ExprKind::MethodCall {
+                            invocant: Box::new(inv_expr),
+                            method: MethodName::Static("say".to_owned()),
+                            args: Vec::new(),
+                            super_call: false,
+                        },
+                        line,
+                    });
+                    comma_items.extend_from_slice(&args[1..]);
+                    let list_expr = Expr { kind: ExprKind::List(comma_items), line };
+                    self.compile_expr(&list_expr, ctx, dst)?;
+                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    // States A & B: `say($inv, arg1, ...)` / `main::say($inv, arg1, ...)`
+                    let builtin_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_has_feat, builtin_pc);
+                    self.compile_list_args(args, line)?;
+                    self.emit_print_nonempty_guard_cold(args, line);
+                    let call_pc = self.cur().sub.ops.len() as u32;
+                    self.pragma_say_call_pcs.push((sid, call_pc, cur_pkg));
+                    self.cur().sub.emit(
+                        Op::CallBuiltin {
+                            dst,
+                            id: BuiltinId::Say as u16,
                             fh_reg: u16::MAX,
                             ctx,
                         },
@@ -27562,6 +28352,18 @@ impl<'a> Compiler<'a> {
                 }
                 if bid == BuiltinId::Say && name == "say" {
                     let say_sym = self.interner.intern("say");
+                    if self.cur().saw_use_feature_say && is_fh_say_nonbare && fh_reg != u16::MAX {
+                        let msg = format!(
+                            "syntax error at {} line {}, near \"say\"\n",
+                            self.current_file, line
+                        );
+                        self.deferred_feature_checks.push((
+                            self.active_hint_slot,
+                            "!no_feature_with_sub:feature_say".to_owned(),
+                            Some((cur_pkg, say_sym)),
+                            msg,
+                        ));
+                    }
                     if self.cur().saw_use_feature_say && (is_unparen_feat || is_paren_fh_say) {
                         let msg = format!(
                             "String found where operator expected at {} line {}, near \"say\"\n",
@@ -32975,6 +33777,78 @@ fn is_list_ref_call_operand(operand: &Expr) -> bool {
                     )
             )
     )
+}
+
+/// Rewrites `fc $o <op> rhs` (parsed as `fc(Binary($o, op, rhs))` under named-unary precedence)
+/// into `Binary($o->fc(), op, rhs)` for the indirect-object fallback when `feature 'fc'` is
+/// inactive and no package `sub fc` is defined.
+fn rewrite_indirect_fc_left_leaf(e: &Expr) -> Option<Expr> {
+    fn rewrite_leaf(node: &Expr) -> Option<Expr> {
+        match &node.kind {
+            ExprKind::Var { sigil: VarSigil::Scalar, .. } => Some(Expr {
+                kind: ExprKind::MethodCall {
+                    invocant: Box::new(node.clone()),
+                    method: MethodName::Static("fc".to_owned()),
+                    args: Vec::new(),
+                    super_call: false,
+                },
+                line: node.line,
+            }),
+            ExprKind::Bareword(b) => Some(Expr {
+                kind: ExprKind::MethodCall {
+                    invocant: Box::new(Expr {
+                        kind: ExprKind::Str(b.clone()),
+                        line: node.line,
+                    }),
+                    method: MethodName::Static("fc".to_owned()),
+                    args: Vec::new(),
+                    super_call: false,
+                },
+                line: node.line,
+            }),
+            ExprKind::Binary { op, lhs, rhs }
+                if !matches!(
+                    op,
+                    BinOp::Assign
+                        | BinOp::AddAssign
+                        | BinOp::SubAssign
+                        | BinOp::MulAssign
+                        | BinOp::DivAssign
+                        | BinOp::ModAssign
+                        | BinOp::PowAssign
+                        | BinOp::ConcatAssign
+                        | BinOp::RepeatAssign
+                        | BinOp::BitAndAssign
+                        | BinOp::BitOrAssign
+                        | BinOp::BitXorAssign
+                        | BinOp::StrBitAndAssign
+                        | BinOp::StrBitOrAssign
+                        | BinOp::StrBitXorAssign
+                        | BinOp::ShlAssign
+                        | BinOp::ShrAssign
+                        | BinOp::OrAssign
+                        | BinOp::AndAssign
+                        | BinOp::DefOrAssign
+                ) =>
+            {
+                let new_lhs = rewrite_leaf(lhs)?;
+                Some(Expr {
+                    kind: ExprKind::Binary {
+                        op: *op,
+                        lhs: Box::new(new_lhs),
+                        rhs: rhs.clone(),
+                    },
+                    line: node.line,
+                })
+            }
+            _ => None,
+        }
+    }
+    if matches!(e.kind, ExprKind::Binary { .. }) {
+        rewrite_leaf(e)
+    } else {
+        None
+    }
 }
 
 fn expr_is_list_capable(e: &Expr) -> bool {

@@ -5299,7 +5299,9 @@ impl Vm {
             }
         }
         for &(_, _, slot, fpkg, fsym) in &compiled.pragma_bare_feat_pcs {
-            needed_sub_checks.push((slot, fpkg, fsym));
+            if fpkg != SymId(u32::MAX) {
+                needed_sub_checks.push((slot, fpkg, fsym));
+            }
         }
         let state_sym_seed = self.interner.intern("state");
         for &(_, _, slot, spkg) in &compiled.pragma_nostate_sub_jump_pcs {
@@ -5905,6 +5907,36 @@ impl Vm {
                             continue;
                         }
                     }
+                    if let Some(raw_key) = feat_key.strip_prefix("!feature_or_sub:") {
+                        let active = self
+                            .hint_snapshots
+                            .get((hint_base + *slot) as usize)
+                            .is_some_and(|(_, m)| {
+                                m.iter().any(|(k, v)| k == raw_key && v.is_truthy(&self.heap))
+                            });
+                        let sub_def = sub_fallback
+                            .as_ref()
+                            .is_some_and(|&(fpkg, fsym)| subs_defined_at_slot.contains(&(*slot, fpkg, fsym)));
+                        if active || sub_def {
+                            return Err(msg.clone());
+                        }
+                        continue;
+                    }
+                    if let Some(raw_key) = feat_key.strip_prefix("!no_feature_with_sub:") {
+                        let active = self
+                            .hint_snapshots
+                            .get((hint_base + *slot) as usize)
+                            .is_some_and(|(_, m)| {
+                                m.iter().any(|(k, v)| k == raw_key && v.is_truthy(&self.heap))
+                            });
+                        let sub_def = sub_fallback
+                            .as_ref()
+                            .is_some_and(|&(fpkg, fsym)| subs_defined_at_slot.contains(&(*slot, fpkg, fsym)));
+                        if !active && sub_def {
+                            return Err(msg.clone());
+                        }
+                        continue;
+                    }
                     if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
                         if subs_defined_at_slot.contains(&(*slot, fpkg, fsym)) {
                             continue;
@@ -6246,7 +6278,10 @@ impl Vm {
                         {
                             let (bslot, bpkg, bsym) = pragma_bare_feat_pcs[&(sub.id, pc_u32)];
                             let feat_active = if bsym == say_sym_hint { has_say } else { has_fc };
-                            if !feat_active && !subs_defined_at_slot.contains(&(bslot, bpkg, bsym)) {
+                            if !feat_active
+                                && (bpkg == SymId(u32::MAX)
+                                    || !subs_defined_at_slot.contains(&(bslot, bpkg, bsym)))
+                            {
                                 *op = Op::Nop;
                             }
                         }

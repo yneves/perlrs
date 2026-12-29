@@ -645,196 +645,502 @@ pub fn split_perlio_layers(spec: &str) -> Vec<&str> {
     out
 }
 
-/// Validates whether an encoding name in `:encoding(...)` is a recognized standard encoding.
-pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
-    let trimmed = raw_enc.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.ends_with('-')
-        || trimmed.starts_with('_')
-        || trimmed.ends_with('_')
-        || trimmed.contains("--")
-        || trimmed.contains("-_")
-        || trimmed.contains("_-")
-        || trimmed.contains("__")
-    {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    // Exact Perl 5.34 `Encode::find_encoding` rules where `-` / `_` / space are NOT interchangeable:
-    if matches!(
-        lower.as_str(),
-        "utf-8-strict"
+/// Returns `true` if `lc` (already lowercased and stripped of ASCII whitespace) matches one of
+/// the 125 canonical encoding names registered in Perl 5.34 `Encode` (`%Encode::Encoding`,
+/// `%Encode::ExtModule`, and `Encode->encodings(":all")`).
+fn is_canonical_perlio_encoding(lc: &str) -> bool {
+    matches!(
+        lc,
+        "7bit-jis"
+            | "adobestandardencoding"
+            | "adobesymbol"
+            | "adobezdingbat"
+            | "ascii"
+            | "ascii-ctrl"
+            | "big5-eten"
+            | "big5-hkscs"
+            | "cp1006"
+            | "cp1026"
+            | "cp1047"
+            | "cp1250"
+            | "cp1251"
+            | "cp1252"
+            | "cp1253"
+            | "cp1254"
+            | "cp1255"
+            | "cp1256"
+            | "cp1257"
+            | "cp1258"
+            | "cp37"
+            | "cp424"
+            | "cp437"
+            | "cp500"
+            | "cp737"
+            | "cp775"
+            | "cp850"
+            | "cp852"
+            | "cp855"
+            | "cp856"
+            | "cp857"
+            | "cp858"
+            | "cp860"
+            | "cp861"
+            | "cp862"
+            | "cp863"
+            | "cp864"
+            | "cp865"
+            | "cp866"
+            | "cp869"
+            | "cp874"
+            | "cp875"
+            | "cp932"
+            | "cp936"
+            | "cp949"
+            | "cp950"
+            | "dingbats"
+            | "euc-cn"
+            | "euc-jp"
+            | "euc-kr"
+            | "gb12345-raw"
+            | "gb2312-raw"
+            | "gsm0338"
+            | "hp-roman8"
+            | "hz"
             | "iso-2022-jp"
             | "iso-2022-jp-1"
             | "iso-2022-kr"
-            | "ascii-ctrl"
-            | "ascii_ctrl"
-            | "7bit-jis"
-            | "7bit_jis"
-            | "mime-header"
-            | "mime_header"
-            | "mime-b"
-            | "mime-q"
-    ) {
-        return true;
-    }
-    if lower.starts_with("iso_2022")
-        || lower.starts_with("iso-2022")
-        || lower.starts_with("iso 2022")
-        || lower.starts_with("ascii-ctrl")
-        || lower.starts_with("ascii_ctrl")
-        || lower.starts_with("ascii ctrl")
-        || lower == "asciictrl"
-        || lower.starts_with("7bit")
-        || lower.starts_with("mime")
-        || matches!(
-            lower.as_str(),
-            "utf_16_le"
-                | "utf_16_be"
-                | "utf_32_le"
-                | "utf_32_be"
-                | "ucs_2_le"
-                | "ucs_2_be"
-        )
-    {
-        return false;
-    }
-    // `iso_8859 1` and `iso-8859 1` are rejected by Perl 5.34 `Encode::Alias` (only `iso 8859-N`
-    // and `iso 8859 N` accept spaces before the number).
-    if lower.starts_with("iso-8859 ") || lower.starts_with("iso_8859 ") {
-        return false;
-    }
-    // Map valid token-boundary separators (`_`, `' '`) to `'-'` without stripping interior
-    // separators (so malformed names like `u-t-f-8`, `as-cii`, `lat-in-1` are rejected).
-    let canon: String = lower
-        .chars()
-        .map(|c| if c == '_' || c == ' ' { '-' } else { c })
-        .collect();
-    if canon.contains("--") {
-        return false;
-    }
-    if matches!(
-        canon.as_str(),
-        "utf8"
-            | "utf-8"
-            | "ascii"
-            | "us-ascii"
-            | "usascii"
-            | "latin1"
-            | "latin-1"
-            | "latin2"
-            | "latin-2"
-            | "latin3"
-            | "latin-3"
-            | "latin4"
-            | "latin-4"
-            | "latin5"
-            | "latin-5"
-            | "latin6"
-            | "latin-6"
-            | "latin7"
-            | "latin-7"
-            | "latin8"
-            | "latin-8"
-            | "latin9"
-            | "latin-9"
-            | "latin10"
-            | "latin-10"
-            | "cp437"
-            | "cp-437"
-            | "cp850"
-            | "cp-850"
-            | "cp852"
-            | "cp-852"
-            | "cp866"
-            | "cp-866"
-            | "utf16"
-            | "utf-16"
-            | "utf16le"
-            | "utf-16le"
-            | "utf-16-le"
-            | "utf16-le"
-            | "utf16be"
-            | "utf-16be"
-            | "utf-16-be"
-            | "utf16-be"
-            | "utf32"
-            | "utf-32"
-            | "utf32le"
-            | "utf-32le"
-            | "utf-32-le"
-            | "utf32-le"
-            | "utf32be"
-            | "utf-32be"
-            | "utf-32-be"
-            | "utf32-be"
-            | "ucs2"
-            | "ucs-2"
-            | "ucs2le"
-            | "ucs-2le"
-            | "ucs-2-le"
-            | "ucs2-le"
-            | "ucs2be"
-            | "ucs-2be"
-            | "ucs-2-be"
-            | "ucs2-be"
-            | "koi8r"
+            | "iso-8859-1"
+            | "iso-8859-2"
+            | "iso-8859-3"
+            | "iso-8859-4"
+            | "iso-8859-5"
+            | "iso-8859-6"
+            | "iso-8859-7"
+            | "iso-8859-8"
+            | "iso-8859-9"
+            | "iso-8859-10"
+            | "iso-8859-11"
+            | "iso-8859-13"
+            | "iso-8859-14"
+            | "iso-8859-15"
+            | "iso-8859-16"
+            | "iso-ir-165"
+            | "jis0201-raw"
+            | "jis0208-raw"
+            | "jis0212-raw"
+            | "johab"
+            | "koi8-f"
             | "koi8-r"
-            | "koi8u"
             | "koi8-u"
+            | "ksc5601-raw"
+            | "macarabic"
+            | "maccentraleurroman"
+            | "macchinesesimp"
+            | "macchinesetrad"
+            | "maccroatian"
+            | "maccyrillic"
+            | "macdingbats"
+            | "macfarsi"
+            | "macgreek"
+            | "machebrew"
+            | "macicelandic"
+            | "macjapanese"
+            | "mackorean"
             | "macroman"
-            | "mac-roman"
+            | "macromanian"
+            | "macrumanian"
+            | "macsami"
+            | "macsymbol"
+            | "macthai"
+            | "macturkish"
+            | "macukrainian"
+            | "mime-b"
+            | "mime-header"
+            | "mime-header-iso_2022_jp"
+            | "mime-q"
+            | "nextstep"
+            | "null"
+            | "posix-bc"
             | "shiftjis"
-            | "shift-jis"
-            | "sjis"
-            | "eucjp"
-            | "euc-jp"
-            | "euckr"
-            | "euc-kr"
-            | "gbk"
-            | "gb2312"
-            | "big5"
-            | "big5eten"
-            | "big5-eten"
-    ) {
-        return true;
+            | "symbol"
+            | "ucs-2be"
+            | "ucs-2le"
+            | "unicode"
+            | "utf-16"
+            | "utf-16be"
+            | "utf-16le"
+            | "utf-32"
+            | "utf-32be"
+            | "utf-32le"
+            | "utf-7"
+            | "utf-8-strict"
+            | "utf8"
+            | "viscii"
+    )
+}
+
+#[inline]
+fn enc_is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn enc_word_starts_at(bytes: &[u8], idx: usize) -> bool {
+    idx < bytes.len()
+        && enc_is_word_byte(bytes[idx])
+        && (idx == 0 || !enc_is_word_byte(bytes[idx - 1]))
+}
+
+fn enc_ends_with_word_lit(s: &str, lit: &str) -> bool {
+    if let Some(prefix) = s.strip_suffix(lit) {
+        prefix.is_empty() || !enc_is_word_byte(prefix.as_bytes()[prefix.len() - 1])
+    } else {
+        false
     }
-    if let Some(rest) = canon
-        .strip_prefix("iso-8859-")
-        .or_else(|| canon.strip_prefix("iso8859-"))
-        .or_else(|| canon.strip_prefix("iso8859"))
-    {
-        return matches!(
-            rest,
-            "1" | "2"
-                | "3"
-                | "4"
-                | "5"
-                | "6"
-                | "7"
-                | "8"
-                | "9"
-                | "10"
-                | "11"
-                | "13"
-                | "14"
-                | "15"
-                | "16"
-        );
-    }
-    if let Some(rest) = canon
-        .strip_prefix("cp-")
-        .or_else(|| canon.strip_prefix("cp"))
-        .or_else(|| canon.strip_prefix("windows-"))
-        .or_else(|| canon.strip_prefix("windows"))
-    {
-        return matches!(
-            rest,
-            "1250" | "1251" | "1252" | "1253" | "1254" | "1255" | "1256" | "1257" | "1258"
-        );
+}
+
+fn enc_strip_word_suffix_opt_sep<'a>(s: &'a str, head: &str, tail: &str) -> bool {
+    for sep in ["", "-", "_"] {
+        let mut pat = String::with_capacity(head.len() + sep.len() + tail.len());
+        pat.push_str(head);
+        pat.push_str(sep);
+        pat.push_str(tail);
+        if enc_ends_with_word_lit(s, &pat) {
+            return true;
+        }
     }
     false
+}
+
+/// Mirrors Perl 5.34 `Encode::Alias::init_aliases` + `find_alias` with bounded recursion.
+fn resolve_perlio_encoding_alias(lc: &str, depth: u8) -> bool {
+    if lc.is_empty() || depth > 4 {
+        return false;
+    }
+    if is_canonical_perlio_encoding(lc) {
+        return true;
+    }
+    let bytes = lc.as_bytes();
+
+    // UTF/UCS exact aliases
+    if matches!(
+        lc,
+        "utf7"
+            | "utf-7"
+            | "unicode-1-1-utf7"
+            | "unicode-1-1-utf-7"
+            | "ucs2le"
+            | "ucs-2le"
+            | "ucs2-le"
+            | "ucs-2-le"
+            | "ucs2"
+            | "ucs-2"
+            | "ucs2be"
+            | "ucs-2be"
+            | "ucs2-be"
+            | "ucs-2-be"
+            | "ucs4"
+            | "ucs-4"
+            | "ucs4be"
+            | "ucs-4be"
+            | "ucs4-be"
+            | "ucs-4-be"
+            | "ucs4le"
+            | "ucs-4le"
+            | "ucs4-le"
+            | "ucs-4-le"
+            | "iso-10646-1"
+            | "utf16"
+            | "utf-16"
+            | "utf16be"
+            | "utf-16be"
+            | "utf16-be"
+            | "utf-16-be"
+            | "utf16le"
+            | "utf-16le"
+            | "utf16-le"
+            | "utf-16-le"
+            | "utf32"
+            | "utf-32"
+            | "utf32be"
+            | "utf-32be"
+            | "utf32-be"
+            | "utf-32-be"
+            | "utf32le"
+            | "utf-32le"
+            | "utf32-le"
+            | "utf-32-le"
+            | "usascii"
+            | "us-ascii"
+            | "c"
+            | "cyrillic"
+            | "arabic"
+            | "greek"
+            | "hebrew"
+            | "thai"
+            | "macintosh"
+            | "macce"
+            | "gbk"
+            | "uhc"
+            | "x-uhc"
+            | "windows-949"
+            | "x-windows-949"
+    ) {
+        return true;
+    }
+
+    // `\b(?:ISO[-_]?)?646(?:[-_]?US)?$`
+    for tail in ["646", "646us", "646-us", "646_us"] {
+        if enc_ends_with_word_lit(lc, tail)
+            || enc_strip_word_suffix_opt_sep(lc, "iso", tail)
+        {
+            return true;
+        }
+    }
+
+    // `\biso[-_]?(\d+)[-_](\d+)$` -> `"iso-$1-$2"`
+    for i in 0..bytes.len() {
+        if enc_word_starts_at(bytes, i) && lc[i..].starts_with("iso") {
+            let mut rest = &lc[i + 3..];
+            if let Some(r) = rest.strip_prefix('-').or_else(|| rest.strip_prefix('_')) {
+                rest = r;
+            }
+            let d1_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if d1_len > 0 {
+                let after_d1 = &rest[d1_len..];
+                if let Some(d2) = after_d1.strip_prefix('-').or_else(|| after_d1.strip_prefix('_'))
+                {
+                    if !d2.is_empty() && d2.bytes().all(|b| b.is_ascii_digit()) {
+                        let cand = format!("iso-{}-{}", &rest[..d1_len], d2);
+                        if cand != lc && resolve_perlio_encoding_alias(&cand, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // `\biso8859(\d+)$` -> `"iso-8859-$1"`
+    for i in 0..bytes.len() {
+        if enc_word_starts_at(bytes, i) && lc[i..].starts_with("iso8859") {
+            let d = &lc[i + 7..];
+            if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) {
+                let cand = format!("iso-8859-{d}");
+                if cand != lc && resolve_perlio_encoding_alias(&cand, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // `\bANSI[-_]?X3\.4[-_]?1968$`
+    for s1 in ["", "-", "_"] {
+        for s2 in ["", "-", "_"] {
+            let pat = format!("ansi{s1}x3.4{s2}1968");
+            if enc_ends_with_word_lit(lc, &pat) {
+                return true;
+            }
+        }
+    }
+
+    // `^(.+)\@euro$` -> `"$1"`
+    if let Some(prefix) = lc.strip_suffix("@euro") {
+        if !prefix.is_empty() && resolve_perlio_encoding_alias(prefix, depth + 1) {
+            return true;
+        }
+    }
+
+    // `\b(?:iso[-_]?)?latin[-_]?(\d+)$` using `@Encode::Alias::Latin2iso`
+    for i in 0..bytes.len() {
+        if !enc_word_starts_at(bytes, i) {
+            continue;
+        }
+        let tail = &lc[i..];
+        let after_iso = if let Some(r) = tail.strip_prefix("iso") {
+            r.strip_prefix('-').or_else(|| r.strip_prefix('_')).unwrap_or(r)
+        } else {
+            tail
+        };
+        if let Some(after_lat) = after_iso.strip_prefix("latin") {
+            let digits = after_lat
+                .strip_prefix('-')
+                .or_else(|| after_lat.strip_prefix('_'))
+                .unwrap_or(after_lat);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = digits.parse::<usize>() {
+                    const LATIN2ISO: [u8; 11] = [0, 1, 2, 3, 4, 9, 10, 13, 14, 15, 16];
+                    if n >= 1 && n < LATIN2ISO.len() {
+                        let cand = format!("iso-8859-{}", LATIN2ISO[n]);
+                        if resolve_perlio_encoding_alias(&cand, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // `\bwin(latin[12]|cyrillic|baltic|greek|turkish|hebrew|arabic|vietnamese)$`
+    for w in [
+        "winlatin1",
+        "winlatin2",
+        "wincyrillic",
+        "winbaltic",
+        "wingreek",
+        "winturkish",
+        "winhebrew",
+        "winarabic",
+        "winvietnamese",
+    ] {
+        if enc_ends_with_word_lit(lc, w) {
+            return true;
+        }
+    }
+
+    // `\btis-?620\b`
+    for pat in ["tis620", "tis-620"] {
+        for i in 0..bytes.len() {
+            if enc_word_starts_at(bytes, i) && lc[i..].starts_with(pat) {
+                let end = i + pat.len();
+                if end == bytes.len() || !enc_is_word_byte(bytes[end]) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // `\b(?:cp|ibm|ms|windows)[-_]?(\d{2,4})$` -> `"cp$1"` (whitespace already stripped)
+    for i in 0..bytes.len() {
+        if !enc_word_starts_at(bytes, i) {
+            continue;
+        }
+        let tail = &lc[i..];
+        for pfx in ["cp", "ibm", "ms", "windows"] {
+            if let Some(after_pfx) = tail.strip_prefix(pfx) {
+                let digits = after_pfx
+                    .strip_prefix('-')
+                    .or_else(|| after_pfx.strip_prefix('_'))
+                    .unwrap_or(after_pfx);
+                if (2..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    let cand = format!("cp{digits}");
+                    if cand != lc && resolve_perlio_encoding_alias(&cand, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // `^(?:x[_-])?mac[_-](.*)$` -> `"mac$1"`
+    {
+        let after_x = lc
+            .strip_prefix("x-")
+            .or_else(|| lc.strip_prefix("x_"))
+            .unwrap_or(lc);
+        if let Some(rest) = after_x
+            .strip_prefix("mac-")
+            .or_else(|| after_x.strip_prefix("mac_"))
+        {
+            let cand = format!("mac{rest}");
+            if cand != lc && resolve_perlio_encoding_alias(&cand, depth + 1) {
+                return true;
+            }
+        }
+    }
+
+    // `\bkoi8[-_]*([ru])$`
+    for i in 0..bytes.len() {
+        if enc_word_starts_at(bytes, i) && lc[i..].starts_with("koi8") {
+            let rest = &lc[i + 4..];
+            let trimmed = rest.trim_start_matches(['-', '_']);
+            if matches!(trimmed, "r" | "u") {
+                return true;
+            }
+        }
+    }
+
+    // CN / JP / KR / TW aliases (matching `unless ($Encode::ON_EBCDIC)` in `Encode/Alias.pm`)
+    for i in 0..bytes.len() {
+        if !enc_word_starts_at(bytes, i) {
+            continue;
+        }
+        let tail = &lc[i..];
+        if (tail.starts_with("euc") && (tail.ends_with("cn") || tail.ends_with("jp") || tail.ends_with("kr")))
+            || ((tail.starts_with("cn") || tail.starts_with("jp") || tail.starts_with("kr")) && tail.ends_with("euc"))
+            || (tail.starts_with("shift") && tail.ends_with("jis"))
+        {
+            return true;
+        }
+        // `\bGB[-_]?2312(?!-?raw)`
+        if let Some(after_gb) = tail.strip_prefix("gb") {
+            let after_sep = after_gb
+                .strip_prefix('-')
+                .or_else(|| after_gb.strip_prefix('_'))
+                .unwrap_or(after_gb);
+            if let Some(after_2312) = after_sep.strip_prefix("2312") {
+                if !after_2312.starts_with("raw") && !after_2312.starts_with("-raw") {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if enc_ends_with_word_lit(lc, "jis")
+        || enc_ends_with_word_lit(lc, "ujis")
+        || enc_ends_with_word_lit(lc, "sjis")
+        || enc_ends_with_word_lit(lc, "windows-31j")
+        || enc_ends_with_word_lit(lc, "ks_c_5601-1987")
+        || enc_ends_with_word_lit(lc, "big5")
+        || enc_ends_with_word_lit(lc, "big-5")
+        || enc_ends_with_word_lit(lc, "big5et")
+        || enc_ends_with_word_lit(lc, "big5-et")
+        || enc_ends_with_word_lit(lc, "big5eten")
+        || enc_ends_with_word_lit(lc, "big5-eten")
+        || enc_ends_with_word_lit(lc, "big5hk")
+        || enc_ends_with_word_lit(lc, "big5-hk")
+        || enc_ends_with_word_lit(lc, "big5hkscs")
+        || enc_ends_with_word_lit(lc, "big5-hkscs")
+        || enc_strip_word_suffix_opt_sep(lc, "tca", "big5")
+        || enc_strip_word_suffix_opt_sep(lc, "hk", "big5")
+        || enc_strip_word_suffix_opt_sep(lc, "hkscs", "big5")
+        || enc_ends_with_word_lit(lc, "utf-8")
+        || lc.contains("cp65000")
+        || lc.contains("cp65001")
+    {
+        return true;
+    }
+
+    // Final `Encode::Alias` rule: `^([^\s_]+)[\s_]+([^\s_]*)$` -> `"$1-$2"`
+    // (ASCII whitespace was already removed by `getEncoding`, leaving `_+`.)
+    if let Some(first_us) = lc.find('_') {
+        if first_us > 0 {
+            let prefix = &lc[..first_us];
+            let rest = lc[first_us..].trim_start_matches('_');
+            if !rest.contains('_') {
+                let cand = format!("{prefix}-{rest}");
+                if cand != lc && resolve_perlio_encoding_alias(&cand, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Validates whether an encoding name in `:encoding(...)` is recognized by Perl 5.34
+/// `Encode::find_encoding` (`Encode::getEncoding` + `Encode::Alias`).
+pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
+    let stripped: String = raw_enc
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if stripped.is_empty() {
+        return false;
+    }
+    resolve_perlio_encoding_alias(&stripped, 0)
 }
 
 impl IoObj {
