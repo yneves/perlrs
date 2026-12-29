@@ -5291,10 +5291,19 @@ impl Vm {
                 vc.and_then(|(p, sig, sym)| if sig == b'&' { Some((*s, p, sym)) } else { None })
             })
             .collect();
-        for (s, _, fb, _) in &compiled.deferred_feature_checks {
-            if let Some(&(fpkg, fsym)) = fb.as_ref() {
-                needed_sub_checks.push((*s, fpkg, fsym));
+        for (s, fk, fb, _) in &compiled.deferred_feature_checks {
+            if !fk.starts_with("strict_vars:") {
+                if let Some(&(fpkg, fsym)) = fb.as_ref() {
+                    needed_sub_checks.push((*s, fpkg, fsym));
+                }
             }
+        }
+        for &(_, _, slot, fpkg, fsym) in &compiled.pragma_bare_feat_pcs {
+            needed_sub_checks.push((slot, fpkg, fsym));
+        }
+        let state_sym_seed = self.interner.intern("state");
+        for &(_, _, slot, spkg) in &compiled.pragma_nostate_sub_jump_pcs {
+            needed_sub_checks.push((slot, spkg, state_sym_seed));
         }
         let mut subs_defined_at_slot: HashSet<(u32, SymId, SymId)> = HashSet::default();
         let mut pre_bidx0_subs: HashSet<(SymId, SymId)> = HashSet::default();
@@ -5866,10 +5875,56 @@ impl Vm {
             }
             if pending_phase_abort.is_none() && !compiled.deferred_feature_checks.is_empty() {
                 for (slot, feat_key, sub_fallback, msg) in &compiled.deferred_feature_checks {
+                    if let Some(rest) = feat_key.strip_prefix("strict_vars:") {
+                        if let Some((sig_s, raw_key)) = rest.split_once(':') {
+                            let (h_bits, active) = self
+                                .hint_snapshots
+                                .get((hint_base + *slot) as usize)
+                                .map_or((0, false), |(b, m)| {
+                                    (
+                                        *b,
+                                        m.iter()
+                                            .any(|(k, v)| k == raw_key && v.is_truthy(&self.heap)),
+                                    )
+                                });
+                            if !active && (h_bits & 0x0400) != 0 {
+                                let imported = if let (Some(&(vpkg, vsym)), Some(&sig_byte)) =
+                                    (sub_fallback.as_ref(), sig_s.as_bytes().first())
+                                {
+                                    vars_imported_at_slot.get(slot).map_or_else(
+                                        || self.vars_imported.contains(&(vpkg, sig_byte, vsym)),
+                                        |snap| snap.contains(&(vpkg, sig_byte, vsym)),
+                                    )
+                                } else {
+                                    false
+                                };
+                                if !imported {
+                                    return Err(msg.clone());
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
                         if subs_defined_at_slot.contains(&(*slot, fpkg, fsym)) {
                             continue;
                         }
+                    }
+                    if let Some(strict_key) = feat_key.strip_prefix("strict_subs:") {
+                        let (h_bits, active) = self
+                            .hint_snapshots
+                            .get((hint_base + *slot) as usize)
+                            .map_or((0, false), |(b, m)| {
+                                (
+                                    *b,
+                                    m.iter()
+                                        .any(|(k, v)| k == strict_key && v.is_truthy(&self.heap)),
+                                )
+                            });
+                        if !active && (h_bits & 0x0200) != 0 {
+                            return Err(msg.clone());
+                        }
+                        continue;
                     }
                     let (invert, raw_key) = match feat_key.strip_prefix('!') {
                         Some(k) => (true, k),
@@ -5957,11 +6012,23 @@ impl Vm {
                 .iter()
                 .map(|&(sid, pc, p)| ((sid + offset, pc), p))
                 .collect();
+            let pragma_bare_feat_pcs: std::collections::HashMap<(u32, u32), (u32, SymId, SymId)> =
+                compiled
+                    .pragma_bare_feat_pcs
+                    .iter()
+                    .map(|&(sid, pc, slot, p, sym)| ((sid + offset, pc), (slot, p, sym)))
+                    .collect();
             let pragma_nostate_pcs: std::collections::HashMap<(u32, u32), (SymId, Context)> = compiled
                 .pragma_nostate_call_pcs
                 .iter()
                 .map(|&(sid, pc, p, c)| ((sid + offset, pc), (p, c)))
                 .collect();
+            let pragma_nostate_sub_jumps: std::collections::HashMap<(u32, u32), (u32, SymId)> =
+                compiled
+                    .pragma_nostate_sub_jump_pcs
+                    .iter()
+                    .map(|&(sid, pc, slot, p)| ((sid + offset, pc), (slot, p)))
+                    .collect();
             for &(sid, slot, val_sym, outer_binding) in &compiled.pragma_nostate_shadow_vars {
                 let has_state = self
                     .hint_snapshots
@@ -6138,16 +6205,34 @@ impl Vm {
                         Op::CallBuiltin { dst, id, fh_reg, ctx }
                             if !has_say
                                 && *id == BuiltinId::Say as u16
-                                && *fh_reg == u16::MAX
                                 && pragma_say_pcs.contains_key(&(sub.id, pc_u32)) =>
                         {
-                            let spkg = pragma_say_pcs[&(sub.id, pc_u32)];
-                            *op = Op::CallNamed {
-                                dst: *dst,
-                                pkg: spkg,
-                                name: say_sym_hint,
-                                ctx: *ctx,
-                            };
+                            if *fh_reg != u16::MAX {
+                                *op = Op::CallMethod {
+                                    dst: *dst,
+                                    invocant: *fh_reg,
+                                    method: say_sym_hint,
+                                    super_call: false,
+                                    ctx: *ctx,
+                                };
+                            } else {
+                                let spkg = pragma_say_pcs[&(sub.id, pc_u32)];
+                                *op = Op::CallNamed {
+                                    dst: *dst,
+                                    pkg: spkg,
+                                    name: say_sym_hint,
+                                    ctx: *ctx,
+                                };
+                            }
+                        }
+                        Op::Jump { .. }
+                            if pragma_bare_feat_pcs.contains_key(&(sub.id, pc_u32)) =>
+                        {
+                            let (bslot, bpkg, bsym) = pragma_bare_feat_pcs[&(sub.id, pc_u32)];
+                            let feat_active = if bsym == say_sym_hint { has_say } else { has_fc };
+                            if !feat_active && !subs_defined_at_slot.contains(&(bslot, bpkg, bsym)) {
+                                *op = Op::Nop;
+                            }
                         }
                         Op::LoadUndef { dst }
                             if !has_state && pragma_nostate_pcs.contains_key(&(sub.id, pc_u32)) =>
@@ -6164,6 +6249,14 @@ impl Vm {
                             if !has_state && pragma_nostate_pcs.contains_key(&(sub.id, pc_u32)) =>
                         {
                             *op = Op::Nop;
+                        }
+                        Op::Jump { .. }
+                            if !has_state && pragma_nostate_sub_jumps.contains_key(&(sub.id, pc_u32)) =>
+                        {
+                            let (sslot, spkg) = pragma_nostate_sub_jumps[&(sub.id, pc_u32)];
+                            if subs_defined_at_slot.contains(&(sslot, spkg, state_sym_hint)) {
+                                *op = Op::Nop;
+                            }
                         }
                         Op::BitOrNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
                             *op = Op::BitOr { dst: *dst, a: *a, b: *b };
@@ -51249,7 +51342,9 @@ mod re_eval_lane4_tests {
             pragma_nofc_call_pcs: Vec::new(),
             pragma_fc_call_pcs: Vec::new(),
             pragma_say_call_pcs: Vec::new(),
+            pragma_bare_feat_pcs: Vec::new(),
             pragma_nostate_call_pcs: Vec::new(),
+            pragma_nostate_sub_jump_pcs: Vec::new(),
             pragma_nostate_shadow_vars: Vec::new(),
             begin_pre_warn_masks: Vec::new(),
         };

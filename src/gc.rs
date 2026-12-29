@@ -656,88 +656,156 @@ pub fn is_known_perlio_encoding(raw_enc: &str) -> bool {
         || trimmed.contains("--")
         || trimmed.contains("-_")
         || trimmed.contains("_-")
+        || trimmed.contains("__")
     {
         return false;
     }
-    if trimmed.eq_ignore_ascii_case("utf-8-strict") {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "utf-8-strict" || lower == "iso-2022-jp" {
         return true;
     }
-    let norm: String = trimmed
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| *c != '_' && *c != '-' && *c != ' ')
-        .collect();
-    if norm.is_empty() {
+    if lower.starts_with("iso_2022") || lower.starts_with("iso-2022") {
         return false;
     }
-    matches!(
-        norm.as_str(),
+    if lower == "utf_16_le" || lower == "utf_16_be" || lower == "utf_32_le" || lower == "utf_32_be" {
+        return false;
+    }
+    // Map only valid token-boundary separators (`_`, `' '`) to `'-'` without stripping
+    // interior separators (so malformed names like `u-t-f-8`, `as-cii`, `lat-in-1` are rejected).
+    let canon: String = lower
+        .chars()
+        .map(|c| if c == '_' || c == ' ' { '-' } else { c })
+        .collect();
+    if canon.contains("--") {
+        return false;
+    }
+    if matches!(
+        canon.as_str(),
         "utf8"
+            | "utf-8"
             | "ascii"
+            | "us-ascii"
             | "usascii"
+            | "ascii-ctrl"
             | "asciictrl"
             | "latin1"
-            | "iso88591"
-            | "iso88592"
-            | "iso88593"
-            | "iso88594"
-            | "iso88595"
-            | "iso88596"
-            | "iso88597"
-            | "iso88598"
-            | "iso88599"
-            | "iso885910"
-            | "iso885911"
-            | "iso885913"
-            | "iso885914"
-            | "iso885915"
-            | "iso885916"
-            | "cp1250"
-            | "cp1251"
-            | "cp1252"
-            | "cp1253"
-            | "cp1254"
-            | "cp1255"
-            | "cp1256"
-            | "cp1257"
-            | "cp1258"
-            | "windows1250"
-            | "windows1251"
-            | "windows1252"
-            | "windows1253"
-            | "windows1254"
-            | "windows1255"
-            | "windows1256"
-            | "windows1257"
-            | "windows1258"
+            | "latin-1"
+            | "latin2"
+            | "latin-2"
+            | "latin3"
+            | "latin-3"
+            | "latin4"
+            | "latin-4"
+            | "latin5"
+            | "latin-5"
+            | "latin6"
+            | "latin-6"
+            | "latin7"
+            | "latin-7"
+            | "latin8"
+            | "latin-8"
+            | "latin9"
+            | "latin-9"
+            | "latin10"
+            | "latin-10"
             | "cp437"
+            | "cp-437"
             | "cp850"
+            | "cp-850"
             | "cp852"
+            | "cp-852"
             | "cp866"
+            | "cp-866"
             | "utf16"
+            | "utf-16"
             | "utf16le"
+            | "utf-16le"
+            | "utf-16-le"
+            | "utf16-le"
             | "utf16be"
+            | "utf-16be"
+            | "utf-16-be"
+            | "utf16-be"
             | "utf32"
+            | "utf-32"
             | "utf32le"
+            | "utf-32le"
+            | "utf-32-le"
+            | "utf32-le"
             | "utf32be"
+            | "utf-32be"
+            | "utf-32-be"
+            | "utf32-be"
             | "ucs2"
+            | "ucs-2"
             | "ucs2le"
+            | "ucs-2le"
+            | "ucs-2-le"
+            | "ucs2-le"
             | "ucs2be"
+            | "ucs-2be"
+            | "ucs-2-be"
+            | "ucs2-be"
             | "koi8r"
+            | "koi8-r"
             | "koi8u"
+            | "koi8-u"
             | "macroman"
+            | "mac-roman"
             | "shiftjis"
+            | "shift-jis"
             | "sjis"
             | "eucjp"
+            | "euc-jp"
             | "euckr"
+            | "euc-kr"
             | "gbk"
             | "gb2312"
             | "big5"
             | "big5eten"
-            | "iso2022jp"
+            | "big5-eten"
+            | "7bit-jis"
             | "7bitjis"
+            | "mime-header"
             | "mimeheader"
-    )
+    ) {
+        return true;
+    }
+    if let Some(rest) = canon
+        .strip_prefix("iso-8859-")
+        .or_else(|| canon.strip_prefix("iso8859-"))
+        .or_else(|| canon.strip_prefix("iso8859"))
+    {
+        return matches!(
+            rest,
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "10"
+                | "11"
+                | "13"
+                | "14"
+                | "15"
+                | "16"
+        );
+    }
+    if let Some(rest) = canon
+        .strip_prefix("cp-")
+        .or_else(|| canon.strip_prefix("cp"))
+        .or_else(|| canon.strip_prefix("windows-"))
+        .or_else(|| canon.strip_prefix("windows"))
+    {
+        return matches!(
+            rest,
+            "1250" | "1251" | "1252" | "1253" | "1254" | "1255" | "1256" | "1257" | "1258"
+        );
+    }
+    false
 }
 
 impl IoObj {

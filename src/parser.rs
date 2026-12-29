@@ -7863,12 +7863,16 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
-                let callee_word = if word == "say"
-                    && !has_paren
-                    && (!args.is_empty() || filehandle.is_some())
-                    && !self.is_declared_sub("say")
-                {
-                    "\x00unparen_say".to_owned()
+                let callee_word = if word == "say" && !self.is_declared_sub("say") {
+                    if !has_paren && args.is_empty() && filehandle.is_none() {
+                        "\x00bare_say".to_owned()
+                    } else if !has_paren && !args.is_empty() && filehandle.is_none() {
+                        "\x00unparen_say".to_owned()
+                    } else if has_paren && filehandle.is_some() {
+                        "\x00paren_fh_say".to_owned()
+                    } else {
+                        word
+                    }
                 } else {
                     word
                 };
@@ -8144,6 +8148,8 @@ impl<'a> Parser<'a> {
                 {
                     let callee_name = if word == "fc" && !self.feature_fc {
                         format!("{}::fc", self.current_package)
+                    } else if word == "fc" && self.feature_fc && !self.is_declared_sub("fc") {
+                        "\x00bare_fc".to_owned()
                     } else if word == "CORE::dump" {
                         "dump".to_owned()
                     } else {

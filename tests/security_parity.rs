@@ -12486,3 +12486,233 @@ print "G15_R4_OK\n";
     assert_eq!(res.exit_code, 0, "g15 stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "G15_R4_OK");
 }
+
+/// Final closure for V13 Round 5 gaps G16-G18 (SE-06, VM-02):
+/// - G16: `state($x)` / `state $x` under overridden `*feature::import = sub {}` preserves outer
+///   lexical capture across closures, mutating closures, nested named subs, doubly-nested closures,
+///   scalar refs, and unparenthesized `state $x` (sub call vs indirect-object method call).
+/// - G17: indirect-object `say $o "hi"` / `say STDOUT "hi"` / `say $fh "hi"` / `say { $o } "hi"`
+///   and 0-arg bareword `fc` / `say` (bareword string vs strict subs error vs predeclared sub)
+///   under overridden `*feature::import = sub {}`.
+/// - G18: `is_known_perlio_encoding` rejects interior-hyphenated malformed encodings
+///   (`u-t-f-8`, `as-cii`, `lat-in-1`, `utf8-strict`, `utf_8_strict`, `iso_2022_jp`) while
+///   accepting canonical Perl 5.34 encodings.
+#[test]
+fn final_closure_v13_r5_g16_g17_g18_state_closures_indirect_say_bare_feat_encoding() {
+    // G16a: closure read after state($x)
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; sub state { "ST:@_" } my $x = 99; my $r = state($x); my $c = sub { $x }; $x = 100; print "R=$r C=" . $c->() . " X=$x\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g16a stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "R=ST:99 C=100 X=100");
+
+    // G16b: mutating closure after state($x)
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; sub state { "ST:@_" } my $x = 99; my $r = state($x); my $c = sub { $x = 77 }; $c->(); print "R=$r X=$x\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g16b stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "R=ST:99 X=77");
+
+    // G16c: nested named sub after state($x)
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; sub state { "ST:@_" } my $x = 99; my $r = state($x); sub getx { $x } print "R=$r G=" . getx() . "\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g16c stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "R=ST:99 G=99");
+
+    // G16d: doubly-nested closure + ref + closure-only state($x)
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; sub state { "ST:@_" } my $x = 99; my $r = state($x); my $c = sub { sub { $x } }; my $ref = \$x; $$ref = 88; my $c2 = sub { state($x) }; print "R=$r C=" . $c->()->() . " C2=" . $c2->() . " X=$x\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g16d stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "R=ST:99 C=88 C2=ST:88 X=88");
+
+    // G16e: unparenthesized `state $x`, `state @a`, `state $x = 5`, and indirect-object `state $obj`
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; sub state { "ST:@_" } my $x = 99; my $r = state $x; my $c = sub { $x }; $x = 101; my @a = (1, 2); my $ra = state @a; print "R=$r C=" . $c->() . " X=$x RA=$ra\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g16e stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "R=ST:99 C=101 X=101 RA=ST:1 2");
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; sub state { (10, 20, @_) } my $x = 99; my @r = state $x; print "R=@r X=$x\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g16e_list stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "R=10 20 99 X=99");
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; sub state { "ST:@_" } my $x = 99; my $r = (state $x = 5); print "R=$r X=$x\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g16e_assign stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "R=ST:5 X=5");
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; package O; sub state { "O_OK" } package main; my $x = bless {}, "O"; my $r = state $x; print "R=$r\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g16e_obj stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "R=O_OK");
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; my $x = 99; my $r = state $x; print "R=$r\n"; sub state { "LATER" }"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r.exit_code, 0, "g16e_later_sub must fail indirect method lookup");
+    assert!(r.stderr.contains("Can't locate object method \"state\""));
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "state"; my @a = (1, 2); my $r = state @a; print "R=$r\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r.exit_code, 0, "g16e_arr_nosub must fail at compile time");
+
+    // G16f: real (non-overridden) `use feature "state"` with closure still preserves state semantics
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"use feature "state"; my $x = 99; { state $x = 10; my $c = sub { ++$x }; print "C=" . $c->() . "," . $c->() . "\n"; } print "X=$x\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g16f stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "C=11,12\nX=99");
+
+    // G17a: indirect-object `say $o "hi"`, `say STDOUT "hi"`, `say $fh "hi"`, `say { $o } "hi"`
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "say"; package Obj; sub say { shift; print "OBJ_SAY:@_\n" } package main; my $o = bless {}, "Obj"; say $o "hi"; say { $o } "blk";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g17a_obj stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "OBJ_SAY:hi\nOBJ_SAY:blk");
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "say"; print "RAN\n"; say STDOUT "hi"; my $fh = *STDOUT; say $fh "glob";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g17a_stdout stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "RAN\nhi\nglob");
+
+    // G17b: parenthesized `say(STDOUT "hi")` still aborts at compile time when feature 'say' is off
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "say"; print "RAN\n"; say(STDOUT "hi");"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r.exit_code, 0, "g17b_paren_fh must abort at compile time");
+    assert_eq!(r.stdout, "");
+
+    // G17c: 0-arg bareword `fc` and `say` (bareword string vs strict subs vs predeclared sub vs parens)
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "fc", "say"; $_ = "A"; my $r1 = fc; my @a1 = (1, fc); say; my $r2 = say; my @a2 = say; print "$r1|@a1|$r2|@a2\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g17c_bare stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "fc|1 fc|say|say");
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"use strict; BEGIN { require feature; *feature::import = sub {}; } use feature "fc"; my $r = fc; print "R=$r\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r.exit_code, 0, "g17c_fc_strict must fail strict subs");
+    assert!(r.stderr.contains("Bareword \"fc\" not allowed"));
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"use strict; BEGIN { require feature; *feature::import = sub {}; } use feature "say"; say;"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r.exit_code, 0, "g17c_say_strict must fail strict subs");
+    assert!(r.stderr.contains("Bareword \"say\" not allowed"));
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "fc", "say"; sub fc { "SUBFC" } sub say { "SUBSAY" } print fc . ":" . say . "\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(r.exit_code, 0, "g17c_predecl stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "SUBFC:SUBSAY");
+
+    let r = execute_captured_with_config(
+        RunConfig::default().with_eval(
+            r#"BEGIN { require feature; *feature::import = sub {}; } use feature "fc"; my $r = fc(); print "R=$r\n";"#,
+        ),
+        b"",
+        Some(4096),
+    );
+    assert_ne!(r.exit_code, 0, "g17c_fc_paren must die Undefined subroutine");
+    assert!(r.stderr.contains("Undefined subroutine"));
+
+    // G18: interior-hyphenated malformed encodings rejected, valid canonical encodings accepted
+    let g18 = r#"
+my @bad = qw(u-t-f-8 as-cii lat-in-1 utf8-strict utf_8_strict iso_2022_jp utf_16_le -utf8 utf8- _utf8 utf8_);
+for my $e (@bad) {
+    my $ok = open(my $fh, "<:encoding($e)", "/dev/null") ? 1 : 0;
+    die "BAD_ACCEPTED:$e\n" if $ok;
+}
+my @good = qw(utf8 utf-8 UTF-8 utf_8 utf-8-strict ascii us-ascii latin1 latin-1 iso-8859-1 iso-8859-15 cp1252 windows-1252 utf-16 utf-16-le utf-16-be utf-32 koi8-r shift_jis euc-jp iso-2022-jp mime-header);
+for my $e (@good) {
+    my $ok = open(my $fh, "<:encoding($e)", "/dev/null") ? 1 : 0;
+    die "GOOD_REJECTED:$e\n" unless $ok;
+    close($fh);
+}
+print "G18_R5_OK\n";
+"#;
+    let r = execute_captured_with_config(RunConfig::default().with_eval(g18), b"", Some(4096));
+    assert_eq!(r.exit_code, 0, "g18 stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "G18_R5_OK");
+}
