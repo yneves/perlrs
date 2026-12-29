@@ -11622,3 +11622,199 @@ print "G56_OK\n";
     assert_eq!(res.exit_code, 0, "g56 stderr={}", res.stderr);
     assert_eq!(res.stdout.trim(), "G56_OK", "g56 stdout={}", res.stdout);
 }
+
+#[test]
+fn final_closure_v12_r2_g54_to_g57_strict_eval_perlio_via_warnings_features_and_exporter() {
+    // G54 (Round 2): (1) pre-existing non-imported glob slot must NOT bypass strict vars on no-op import;
+    // (2) string eval inherits caller $^H strict vars/subs/refs (including with no-op strict::unimport).
+    let g54_r2 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    local $INC{"Config.pm"} = 1;
+    local *Config::import = sub {};
+    my $ok = eval q{
+        package G54R2Cfg;
+        BEGIN { $G54R2Cfg::Config{x} = 1; }
+        use strict;
+        use Config;
+        my $v = $Config{x};
+        1
+    } ? 1 : 0;
+    ok_eq("g54_r2_preexisting_config_slot", $ok, 0);
+}
+{
+    local $INC{"vars.pm"} = 1;
+    local *vars::import = sub {};
+    my $ok = eval q{
+        package G54R2Vars;
+        BEGIN { $G54R2Vars::foo = 1; }
+        use strict;
+        use vars '$foo';
+        my $v = $foo;
+        1
+    } ? 1 : 0;
+    ok_eq("g54_r2_preexisting_vars_slot", $ok, 0);
+}
+{
+    my $ok_v = eval q{ use strict; eval q{ $g54r2_v = 1; 1 } ? 1 : 0 };
+    my $ok_s = eval q{ use strict; eval q{ my $x = G54R2_BARE; 1 } ? 1 : 0 };
+    my $ok_r = eval q{ use strict; eval q{ my $n = "g54r2_r"; $$n = 1; 1 } ? 1 : 0 };
+    ok_eq("g54_r2_eval_inherits_strict", "$ok_v:$ok_s:$ok_r", "0:0:0");
+}
+{
+    require strict;
+    local *strict::unimport = sub {};
+    my $ok_v = eval q{ use strict; eval q{ no strict 'vars'; $g54r2_nv = 1; 1 } ? 1 : 0 };
+    my $ok_s = eval q{ use strict; eval q{ no strict 'subs'; my $x = G54R2_NB; 1 } ? 1 : 0 };
+    my $ok_r = eval q{ use strict; eval q{ no strict 'refs'; my $n = "g54r2_nr"; $$n = 1; 1 } ? 1 : 0 };
+    ok_eq("g54_r2_eval_noop_unimport", "$ok_v:$ok_s:$ok_r", "0:0:0");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G54_R2_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g54_r2), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g54_r2 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G54_R2_OK");
+
+    // G55 (Round 2): (1) paren-aware :via(Foo::Bar) layer splitting; (2) implicit scalar-ref open
+    // returns undef (exit 0) when PerlIO/scalar.pm is poisoned; (3) :via(FakeVia) without PUSHED fails.
+    let g55_r2 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    local @INC = ();
+    eval { open my $fh, '<:via(Foo::Bar)', '/dev/null'; 1 };
+    ok_eq("g55_r2_via_nested_empty_inc", ($@ =~ /Can't locate PerlIO\.pm/ ? 1 : 0), 1);
+}
+{
+    package My::Via::TestR2;
+    sub PUSHED { bless {}, shift }
+    package main;
+    my $ok1 = open(my $fh1, '<:via(My::Via::TestR2)', '/dev/null') ? 1 : 0;
+    my $ok2 = open(my $fh2, '<:raw:via(My::Via::TestR2)', '/dev/null') ? 1 : 0;
+    my $ok3 = ($fh1 && binmode($fh1, ':via(My::Via::TestR2)')) ? 1 : 0;
+    ok_eq("g55_r2_via_nested_inmem", "$ok1:$ok2:$ok3", "1:1:1");
+}
+{
+    local $INC{"PerlIO/scalar.pm"} = undef;
+    my $buf = "abc";
+    my $ok = open(my $fh, '<', \$buf) ? 1 : 0;
+    ok_eq("g55_r2_scalar_poison_undef", $ok, 0);
+}
+{
+    local $INC{"PerlIO/via/FakeViaR2.pm"} = 1;
+    my $ok = open(my $fh, '<:via(FakeViaR2)', '/dev/null') ? 1 : 0;
+    ok_eq("g55_r2_via_no_pushed", $ok, 0);
+}
+die "FAILURES=$fail\n" if $fail;
+print "G55_R2_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g55_r2), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g55_r2 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G55_R2_OK");
+
+    // G56 (Round 2): (1) -t taint warning & redefine warning under no-op warnings::unimport;
+    // (2) use feature 'fc' / use v5.16 + no feature 'fc' with no-op feature::unimport;
+    // (3) use v5.28 + no feature 'bitwise' with no-op feature::unimport;
+    // (4) string bitwise ops (|., &., ^., ~.) rejected under no-op feature::import.
+    let g56_r2_taint = r#"
+BEGIN { require warnings; *warnings::unimport = sub {}; }
+no warnings 'taint';
+my $t = substr($ENV{PATH}, 0, 0);
+eval ("1" . $t);
+print "DONE\n";
+"#;
+    let res = execute_captured_with_config(
+        RunConfig::default().with_taint_mode(-1).with_eval(g56_r2_taint),
+        b"",
+        Some(4096),
+    );
+    assert_eq!(res.exit_code, 0, "g56_r2_taint stderr={}", res.stderr);
+    assert!(
+        res.stderr.contains("Insecure dependency in eval while running with -t switch"),
+        "expected -t taint warning under no-op warnings::unimport, stderr={}",
+        res.stderr
+    );
+
+    let g56_r2 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    require warnings;
+    local *warnings::unimport = sub {};
+    my $w = "";
+    local $SIG{__WARN__} = sub { $w .= $_[0] };
+    eval q{ use warnings; no warnings 'redefine'; sub g56r2_f { 1 } sub g56r2_f { 2 } 1 } or die $@;
+    ok_eq("g56_r2_redefine_noop", ($w =~ /redefined/ ? 1 : 0), 1);
+}
+{
+    require feature;
+    local *feature::unimport = sub {};
+    my $r1 = eval q{ use feature 'fc'; no feature 'fc'; fc('ABC') } // 'ERR';
+    my $r2 = eval q{ use v5.16; no feature 'fc'; fc('ABC') } // 'ERR';
+    my $r3 = eval q{ use v5.28; no feature 'bitwise'; ('a' | 'b') } // 'ERR';
+    ok_eq("g56_r2_fc_v516_v528_noop", "$r1:$r2:$r3", "abc:abc:0");
+}
+{
+    local $INC{"feature.pm"} = 1;
+    local *feature::import = sub {};
+    my $ok1 = eval q{ use feature 'bitwise'; my $r = 'a' |. 'b'; 1 } ? 1 : 0;
+    my $ok2 = eval q{ use feature 'bitwise'; my $r = 'a' &. 'b'; 1 } ? 1 : 0;
+    my $ok3 = eval q{ use feature 'bitwise'; my $r = 'a' ^. 'b'; 1 } ? 1 : 0;
+    my $ok4 = eval q{ use feature 'bitwise'; my $r = ~. 'a'; 1 } ? 1 : 0;
+    my $ok5 = eval q{ use feature 'bitwise'; my $r = 'a'; $r |.= 'b'; 1 } ? 1 : 0;
+    ok_eq("g56_r2_strbit_noop", "$ok1:$ok2:$ok3:$ok4:$ok5", "0:0:0:0:0");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G56_R2_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g56_r2), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g56_r2 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G56_R2_OK");
+
+    // G57 (Round 2): Exporter allowlist enforcement (@EXPORT / @EXPORT_OK) for direct & :tag imports,
+    // croak on undefined :tag, and variable export ($var) via %EXPORT_TAGS + strict vars.
+    let g57_r2 = r#"
+my $fail = 0;
+sub ok_eq {
+    my ($n, $g, $e) = @_;
+    if (($g // '<U>') ne ($e // '<U>')) { warn "FAIL $n: got=[$g] exp=[$e]\n"; $fail++; }
+}
+{
+    package G57Mod;
+    require Exporter;
+    our @ISA = ('Exporter');
+    our @EXPORT_OK = ('pub_fn', '$pub_var');
+    our %EXPORT_TAGS = (
+        bad => ['secret_fn'],
+        good => ['$pub_var', 'pub_fn'],
+    );
+    our $pub_var = 42;
+    sub pub_fn { 7 }
+    sub secret_fn { 99 }
+    $INC{"G57Mod.pm"} = 1;
+}
+{
+    my $ok_dir = eval q{ package G57U1; use G57Mod 'secret_fn'; 1 } ? 1 : 0;
+    my $ok_tag = eval q{ package G57U2; use G57Mod ':bad'; 1 } ? 1 : 0;
+    my $ok_mis = eval q{ package G57U3; use G57Mod ':missing'; 1 } ? 1 : 0;
+    my $res_good = eval q{ package G57U4; use strict; use G57Mod ':good'; "$pub_var:" . pub_fn() } // "ERR:$@";
+    ok_eq("g57_r2_allowlist_and_vars", "$ok_dir:$ok_tag:$ok_mis:$res_good", "0:0:0:42:7");
+}
+die "FAILURES=$fail\n" if $fail;
+print "G57_R2_OK\n";
+"#;
+    let res = execute_captured_with_config(RunConfig::default().with_eval(g57_r2), b"", Some(4096));
+    assert_eq!(res.exit_code, 0, "g57_r2 stderr={}", res.stderr);
+    assert_eq!(res.stdout.trim(), "G57_R2_OK");
+}

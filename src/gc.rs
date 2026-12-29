@@ -606,6 +606,34 @@ fn bytes_to_string_lossy_exact(bytes: Vec<u8>, max_alloc: Option<usize>) -> Opti
     }
 }
 
+/// Split a PerlIO layer specification on `:` characters outside parentheses,
+/// preserving nested package names like `:via(Foo::Bar)` intact.
+pub fn split_perlio_layers(spec: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = spec.as_bytes();
+    let mut depth: usize = 0;
+    let mut start: usize = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth = depth.saturating_add(1),
+            b')' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => {
+                let seg = spec[start..i].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = spec[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 impl IoObj {
     pub const PERLIO_F_OPEN: u32 = 0x0000_0200;
     pub const PERLIO_F_UTF8: u32 = 0x0000_8000;
@@ -1001,8 +1029,7 @@ impl IoObj {
             new_layers = Self::default_layers();
         }
         let mut new_binmode = self.binmode;
-        for part in trimmed.split(':') {
-            let p = part.trim();
+        for p in split_perlio_layers(trimmed) {
             if p.is_empty() {
                 continue;
             }

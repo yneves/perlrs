@@ -9546,9 +9546,22 @@ pub fn perl_vec_set(s: &mut String, off: usize, bits: usize, val: u64) {
 
 #[cold]
 #[inline(never)]
+fn has_via_pushed_method(vm: &mut Vm, full_pkg: &str, via_pkg: &str) -> bool {
+    let pushed_sym = vm.interner.intern("PUSHED");
+    for pkg_name in [full_pkg, via_pkg] {
+        let pkg_sym = vm.interner.intern(pkg_name);
+        let mro = vm.linear_isa(pkg_sym);
+        if mro.iter().any(|&p| vm.find_sub_in_pkg(p, pushed_sym).is_some()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
 fn ensure_perlio_layer_loaded(vm: &mut Vm, layer_spec: &str) -> VmResult<Option<(i32, String)>> {
-    for raw in layer_spec.split(':') {
-        let p = raw.trim();
+    for p in crate::gc::split_perlio_layers(layer_spec) {
         if p.is_empty() {
             continue;
         }
@@ -9596,22 +9609,21 @@ fn ensure_perlio_layer_loaded(vm: &mut Vm, layer_spec: &str) -> VmResult<Option<
                 return Ok(Some((22, "Cannot find package ''".to_owned())));
             }
             let full_pkg = format!("PerlIO::via::{}", via_pkg);
-            let pushed_sym = vm.interner.intern("PUSHED");
-            let full_sym = vm.interner.intern(&full_pkg);
-            let bare_sym = vm.interner.intern(via_pkg);
-            let has_in_mem = vm.find_sub_in_pkg(full_sym, pushed_sym).is_some()
-                || vm.find_sub_in_pkg(bare_sym, pushed_sym).is_some();
-            if !has_in_mem {
+            if !has_via_pushed_method(vm, &full_pkg, via_pkg) {
                 if let Err(e1) = crate::stdlib::require_module(vm, &full_pkg) {
                     if !e1.starts_with("Can't locate ") && !e1.starts_with("Attempt to reload ") {
                         return Err(e1);
                     }
+                }
+                if !has_via_pushed_method(vm, &full_pkg, via_pkg) {
                     if let Err(e2) = crate::stdlib::require_module(vm, via_pkg) {
                         if !e2.starts_with("Can't locate ") && !e2.starts_with("Attempt to reload ") {
                             return Err(e2);
                         }
-                        return Ok(Some((22, format!("Cannot find package '{}'", via_pkg))));
                     }
+                }
+                if !has_via_pushed_method(vm, &full_pkg, via_pkg) {
+                    return Ok(Some((22, format!("Cannot find package '{}'", via_pkg))));
                 }
             }
         }
@@ -10047,11 +10059,25 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 return Err(vm.err_at("Recursive call to Perl_load_module in PerlIO_find_layer"));
             }
         }
-        if let Err(e) = crate::stdlib::require_module(vm, "PerlIO")
-            .and_then(|()| crate::stdlib::require_module(vm, "PerlIO::scalar"))
-        {
+        if let Err(e) = crate::stdlib::require_module(vm, "PerlIO") {
             if target_owned {
                 vm.heap.release(target_val);
+            }
+            return Err(e);
+        }
+        if let Err(e) = crate::stdlib::require_module(vm, "PerlIO::scalar") {
+            if target_owned {
+                vm.heap.release(target_val);
+            }
+            if e.starts_with("Can't locate ") || e.starts_with("Attempt to reload ") {
+                let msg = format!(
+                    "Unknown PerlIO layer \"scalar\" at {} line {}.\n",
+                    vm.current_file(),
+                    vm.current_line()
+                );
+                let _ = vm.emit_runtime_warning(msg);
+                set_os_errno(vm, 22);
+                return Ok(Value::UNDEF);
             }
             return Err(e);
         }

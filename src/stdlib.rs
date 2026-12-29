@@ -957,6 +957,201 @@ fn export_symbols(vm: &mut Vm, from_pkg: SymId, to_pkg: SymId, requested: &[Valu
 
 #[cold]
 #[inline(never)]
+fn read_export_list_array(vm: &mut Vm, pkg: SymId, arr_sym: SymId) -> VmResult<Vec<String>> {
+    let Some(arr_id) = vm.get_global_array_opt(pkg, arr_sym) else {
+        return Ok(Vec::new());
+    };
+    if let Some(tie_obj) = vm.tied_arrays.get_live(arr_id, &vm.heap) {
+        vm.heap.retain(tie_obj);
+        let sz = match call_tied_inc_method(vm, tie_obj, "FETCHSIZE", &[]) {
+            Ok(Some(v)) => {
+                let raw_sz = v.to_i64(&vm.heap);
+                vm.heap.release(v);
+                if raw_sz < 0 || raw_sz > i32::MAX as i64 {
+                    vm.heap.release(tie_obj);
+                    let msg = if raw_sz < 0 {
+                        "FETCHSIZE returned a negative value"
+                    } else {
+                        "FETCHSIZE returned an out-of-range value"
+                    };
+                    return Err(vm.err_at(msg));
+                }
+                raw_sz as usize
+            }
+            Ok(None) => 0,
+            Err(e) => {
+                vm.heap.release(tie_obj);
+                return Err(e);
+            }
+        };
+        let mut out = Vec::new();
+        for i in 0..sz {
+            let idx_v = Value::from_i48_unchecked(i as i64);
+            match call_tied_inc_method(vm, tie_obj, "FETCH", &[idx_v]) {
+                Ok(Some(v)) => {
+                    let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    vm.heap.release(v);
+                    out.push(s);
+                }
+                Ok(None) => out.push(String::new()),
+                Err(e) => {
+                    vm.heap.release(tie_obj);
+                    return Err(e);
+                }
+            }
+        }
+        vm.heap.release(tie_obj);
+        Ok(out)
+    } else {
+        match vm.heap.get(arr_id) {
+            Some(HeapObj::Array(arr)) => Ok(arr
+                .iter()
+                .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                .collect()),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn export_single_symbol(
+    vm: &mut Vm,
+    from_pkg: SymId,
+    to_pkg: SymId,
+    raw_name: &str,
+    allowed: Option<&HashSet<String>>,
+) -> VmResult<()> {
+    if raw_name.is_empty() {
+        return Ok(());
+    }
+    let first = raw_name.as_bytes()[0];
+    if matches!(first, b'$' | b'@' | b'%' | b'*') {
+        if let Some(ok_set) = allowed {
+            if !ok_set.contains(raw_name) {
+                let from_s = vm.interner.resolve(from_pkg).to_owned();
+                return Err(vm.err_at(&format!(
+                    "\"{}\" is not exported by the {} module",
+                    raw_name, from_s
+                )));
+            }
+        }
+        let short = &raw_name[1..];
+        if short.is_empty() {
+            return Ok(());
+        }
+        vm.check_stash_write_allowed(to_pkg, short)?;
+        let sym = vm.interner.intern(short);
+        match first {
+            b'$' => {
+                let src_cid = vm.ensure_global_scalar_cell(from_pkg, sym);
+                let dst_gid = vm.get_or_create_glob(to_pkg, sym);
+                vm.heap.retain_id(src_cid);
+                let old = if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(dst_gid) {
+                    g.scalar.replace(src_cid)
+                } else {
+                    vm.heap.release_id(src_cid);
+                    None
+                };
+                if let Some(o) = old {
+                    vm.heap.release_id(o);
+                }
+                vm.vars_imported.insert((to_pkg, b'$', sym));
+            }
+            b'@' => {
+                let src_aid = vm.get_global_array(from_pkg, sym);
+                let dst_gid = vm.get_or_create_glob(to_pkg, sym);
+                vm.heap.retain_id(src_aid);
+                let old = if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(dst_gid) {
+                    g.array.replace(src_aid)
+                } else {
+                    vm.heap.release_id(src_aid);
+                    None
+                };
+                if let Some(o) = old {
+                    vm.heap.release_id(o);
+                }
+                vm.vars_imported.insert((to_pkg, b'@', sym));
+                for e in &mut vm.container_ic4 {
+                    e.1 = SymId::EMPTY;
+                }
+            }
+            b'%' => {
+                let src_hid = vm.get_global_hash(from_pkg, sym);
+                let dst_gid = vm.get_or_create_glob(to_pkg, sym);
+                vm.heap.retain_id(src_hid);
+                let old = if let Some(HeapObj::Glob(g)) = vm.heap.get_mut(dst_gid) {
+                    g.hash.replace(src_hid)
+                } else {
+                    vm.heap.release_id(src_hid);
+                    None
+                };
+                if let Some(o) = old {
+                    vm.heap.release_id(o);
+                }
+                vm.vars_imported.insert((to_pkg, b'%', sym));
+                for e in &mut vm.container_ic4 {
+                    e.1 = SymId::EMPTY;
+                }
+            }
+            b'*' => {
+                let src_gid = vm.get_or_create_glob(from_pkg, sym);
+                vm.heap.retain_id(src_gid);
+                let old = vm.stashes.insert((to_pkg, sym), src_gid);
+                if let Some(o) = old {
+                    vm.heap.release_id(o);
+                }
+                vm.vars_imported.insert((to_pkg, b'$', sym));
+                vm.vars_imported.insert((to_pkg, b'@', sym));
+                vm.vars_imported.insert((to_pkg, b'%', sym));
+                if vm.find_sub_in_pkg(from_pkg, sym).is_some() {
+                    if vm.const_subs.contains(&(from_pkg, sym)) {
+                        vm.const_subs.insert((to_pkg, sym));
+                    }
+                    if let Some(proto) = vm.sub_proto_cache.get(&(from_pkg, sym)).cloned() {
+                        vm.set_sub_proto_cache(to_pkg, sym, proto);
+                    }
+                    if to_pkg != from_pkg {
+                        vm.imported_cvs.insert((to_pkg, sym));
+                    }
+                }
+                for e in &mut vm.container_ic4 {
+                    e.1 = SymId::EMPTY;
+                }
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    let short = raw_name.strip_prefix('&').unwrap_or(raw_name);
+    if let Some(ok_set) = allowed {
+        if !ok_set.contains(short) {
+            let from_s = vm.interner.resolve(from_pkg).to_owned();
+            return Err(vm.err_at(&format!(
+                "\"{}\" is not exported by the {} module",
+                raw_name, from_s
+            )));
+        }
+    }
+    let sym = vm.interner.intern(short);
+    if let Some(code) = vm.find_sub_in_pkg(from_pkg, sym) {
+        vm.check_stash_write_allowed(to_pkg, short)?;
+        vm.set_sub_val(to_pkg, sym, code);
+        if vm.const_subs.contains(&(from_pkg, sym)) {
+            vm.const_subs.insert((to_pkg, sym));
+        }
+        if let Some(proto) = vm.sub_proto_cache.get(&(from_pkg, sym)).cloned() {
+            vm.set_sub_proto_cache(to_pkg, sym, proto);
+        }
+        if to_pkg != from_pkg {
+            vm.imported_cvs.insert((to_pkg, sym));
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
 fn export_symbols_inner(
     vm: &mut Vm,
     from_pkg: SymId,
@@ -969,56 +1164,22 @@ fn export_symbols_inner(
     if depth >= max_depth {
         return Ok(());
     }
-    let names: Vec<String> = if requested.is_empty() {
-        if let Some(exp_id) = vm.get_global_array_opt(from_pkg, SymId::EXPORT) {
-            if let Some(tie_obj) = vm.tied_arrays.get_live(exp_id, &vm.heap) {
-                vm.heap.retain(tie_obj);
-                let sz = match call_tied_inc_method(vm, tie_obj, "FETCHSIZE", &[]) {
-                    Ok(Some(v)) => {
-                        let raw_sz = v.to_i64(&vm.heap);
-                        vm.heap.release(v);
-                        if raw_sz < 0 || raw_sz > i32::MAX as i64 {
-                            vm.heap.release(tie_obj);
-                            return Err(vm.err_at("FETCHSIZE returned a negative value"));
-                        }
-                        raw_sz as usize
-                    }
-                    Ok(None) => 0,
-                    Err(e) => {
-                        vm.heap.release(tie_obj);
-                        return Err(e);
-                    }
-                };
-                let mut out = Vec::new();
-                for i in 0..sz {
-                    let idx_v = Value::from_i48_unchecked(i as i64);
-                    match call_tied_inc_method(vm, tie_obj, "FETCH", &[idx_v]) {
-                        Ok(Some(v)) => {
-                            let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
-                            vm.heap.release(v);
-                            out.push(s);
-                        }
-                        Ok(None) => out.push(String::new()),
-                        Err(e) => {
-                            vm.heap.release(tie_obj);
-                            return Err(e);
-                        }
-                    }
-                }
-                vm.heap.release(tie_obj);
-                out
-            } else {
-                match vm.heap.get(exp_id) {
-                    Some(HeapObj::Array(arr)) => arr
-                        .iter()
-                        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                        .collect(),
-                    _ => Vec::new(),
-                }
-            }
-        } else {
-            Vec::new()
+    let default_exports = read_export_list_array(vm, from_pkg, SymId::EXPORT)?;
+    let ok_exports = read_export_list_array(vm, from_pkg, SymId::EXPORT_OK)?;
+    let mut allowed: HashSet<String> = HashSet::with_capacity(default_exports.len() + ok_exports.len());
+    for item in default_exports.iter().chain(ok_exports.iter()) {
+        if item.is_empty() {
+            continue;
         }
+        if matches!(item.as_bytes()[0], b'$' | b'@' | b'%' | b'*') {
+            allowed.insert(item.clone());
+        } else {
+            allowed.insert(item.strip_prefix('&').unwrap_or(item).to_owned());
+        }
+    }
+    let is_default_import = requested.is_empty();
+    let names: Vec<String> = if is_default_import {
+        default_exports
     } else {
         requested
             .iter()
@@ -1027,6 +1188,10 @@ fn export_symbols_inner(
     };
 
     for n in names {
+        if is_default_import {
+            export_single_symbol(vm, from_pkg, to_pkg, &n, None)?;
+            continue;
+        }
         let short = n.strip_prefix('&').unwrap_or(&n);
         if short == ":DEFAULT" {
             if seen.insert(":DEFAULT".to_owned()) {
@@ -1035,7 +1200,8 @@ fn export_symbols_inner(
             continue;
         }
         let mut prefetched_tag_val: Option<Value> = None;
-        let tag_opt = if let Some(t) = short.strip_prefix(':') {
+        let explicit_colon_tag = short.strip_prefix(':');
+        let tag_opt = if let Some(t) = explicit_colon_tag {
             Some(t)
         } else if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
             if let Some(tie_obj) = vm.tied_hashes.get_live(tags_id, &vm.heap) {
@@ -1109,22 +1275,51 @@ fn export_symbols_inner(
                 continue;
             }
             // Export tag from `%EXPORT_TAGS` (supports both `:tag` and bare POSIX `*_h` tags, plus tied `%EXPORT_TAGS`)
-            if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
-                let tag_ref_val: Option<(Value, bool)> = if let Some(pv) = prefetched_tag_val.take() {
-                    Some((pv, true))
-                } else if let Some(tie_obj) = vm.tied_hashes.get_live(tags_id, &vm.heap) {
+            let tag_ref_val: Option<(Value, bool)> = if let Some(pv) = prefetched_tag_val.take() {
+                Some((pv, true))
+            } else if let Some(tags_id) = vm.get_global_hash_opt(from_pkg, SymId::EXPORT_TAGS) {
+                if let Some(tie_obj) = vm.tied_hashes.get_live(tags_id, &vm.heap) {
                     vm.heap.retain(tie_obj);
                     let kv = vm.heap.alloc_str(tag.to_owned());
-                    let fetch_res = vm.call_tied_container_method(
-                        tie_obj,
-                        SymId::FETCH,
-                        &[kv],
-                        Context::Scalar,
-                    );
+                    let mut tag_exists = true;
+                    if explicit_colon_tag.is_some() {
+                        if let Some(er) = vm.call_tied_container_method(
+                            tie_obj,
+                            SymId::EXISTS_METHOD,
+                            &[kv],
+                            Context::Scalar,
+                        ) {
+                            match er {
+                                Ok(ev) => {
+                                    tag_exists = ev.is_truthy(&vm.heap);
+                                    vm.heap.release(ev);
+                                }
+                                Err(e) => {
+                                    vm.heap.release(kv);
+                                    vm.heap.release(tie_obj);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                    let fetch_res = if tag_exists {
+                        vm.call_tied_container_method(
+                            tie_obj,
+                            SymId::FETCH,
+                            &[kv],
+                            Context::Scalar,
+                        )
+                    } else {
+                        None
+                    };
                     vm.heap.release(kv);
                     vm.heap.release(tie_obj);
                     match fetch_res {
-                        Some(Ok(v)) => Some((v, true)),
+                        Some(Ok(v)) if v.is_defined(&vm.heap) => Some((v, true)),
+                        Some(Ok(v)) => {
+                            vm.heap.release(v);
+                            None
+                        }
                         Some(Err(e)) => return Err(e),
                         None => None,
                     }
@@ -1133,30 +1328,57 @@ fn export_symbols_inner(
                         Some(HeapObj::Hash(m)) => m.get(tag).map(|&v| (v, false)),
                         _ => None,
                     }
-                };
-                let tag_vals: Vec<String> = if let Some((v, owned)) = tag_ref_val {
-                    let res_vals = if let Some(aid) = v.as_ref_target(&vm.heap) {
-                        if let Some(atie) = vm.tied_arrays.get_live(aid, &vm.heap) {
-                            vm.heap.retain(atie);
-                            let sz = match call_tied_inc_method(vm, atie, "FETCHSIZE", &[]) {
-                                Ok(Some(sv)) => {
-                                    let raw_sz = sv.to_i64(&vm.heap);
-                                    vm.heap.release(sv);
-                                    if raw_sz < 0 || raw_sz > i32::MAX as i64 {
-                                        vm.heap.release(atie);
-                                        if owned {
-                                            vm.heap.release(v);
-                                        }
-                                        let msg = if raw_sz < 0 {
-                                            "FETCHSIZE returned a negative value"
-                                        } else {
-                                            "FETCHSIZE returned an out-of-range value"
-                                        };
-                                        return Err(vm.err_at(msg));
+                }
+            } else {
+                None
+            };
+            if tag_ref_val.is_none() && explicit_colon_tag.is_some() {
+                let from_s = vm.interner.resolve(from_pkg).to_owned();
+                return Err(vm.err_at(&format!(
+                    "\"{}\" is not defined in %{}::EXPORT_TAGS",
+                    tag, from_s
+                )));
+            }
+            let tag_vals: Vec<String> = if let Some((v, owned)) = tag_ref_val {
+                let res_vals = if let Some(aid) = v.as_ref_target(&vm.heap) {
+                    if let Some(atie) = vm.tied_arrays.get_live(aid, &vm.heap) {
+                        vm.heap.retain(atie);
+                        let sz = match call_tied_inc_method(vm, atie, "FETCHSIZE", &[]) {
+                            Ok(Some(sv)) => {
+                                let raw_sz = sv.to_i64(&vm.heap);
+                                vm.heap.release(sv);
+                                if raw_sz < 0 || raw_sz > i32::MAX as i64 {
+                                    vm.heap.release(atie);
+                                    if owned {
+                                        vm.heap.release(v);
                                     }
-                                    raw_sz as usize
+                                    let msg = if raw_sz < 0 {
+                                        "FETCHSIZE returned a negative value"
+                                    } else {
+                                        "FETCHSIZE returned an out-of-range value"
+                                    };
+                                    return Err(vm.err_at(msg));
                                 }
-                                Ok(None) => 0,
+                                raw_sz as usize
+                            }
+                            Ok(None) => 0,
+                            Err(e) => {
+                                vm.heap.release(atie);
+                                if owned {
+                                    vm.heap.release(v);
+                                }
+                                return Err(e);
+                            }
+                        };
+                        let mut out = Vec::new();
+                        for idx in 0..sz {
+                            let iv = Value::from_i48_unchecked(idx as i64);
+                            match call_tied_inc_method(vm, atie, "FETCH", &[iv]) {
+                                Ok(Some(ev)) => {
+                                    out.push(ev.to_perl_string(&vm.heap, &vm.interner).into_owned());
+                                    vm.heap.release(ev);
+                                }
+                                Ok(None) => out.push(String::new()),
                                 Err(e) => {
                                     vm.heap.release(atie);
                                     if owned {
@@ -1164,79 +1386,33 @@ fn export_symbols_inner(
                                     }
                                     return Err(e);
                                 }
-                            };
-                            let mut out = Vec::new();
-                            for idx in 0..sz {
-                                let iv = Value::from_i48_unchecked(idx as i64);
-                                match call_tied_inc_method(vm, atie, "FETCH", &[iv]) {
-                                    Ok(Some(ev)) => {
-                                        out.push(ev.to_perl_string(&vm.heap, &vm.interner).into_owned());
-                                        vm.heap.release(ev);
-                                    }
-                                    Ok(None) => out.push(String::new()),
-                                    Err(e) => {
-                                        vm.heap.release(atie);
-                                        if owned {
-                                            vm.heap.release(v);
-                                        }
-                                        return Err(e);
-                                    }
-                                }
                             }
-                            vm.heap.release(atie);
-                            out
-                        } else if let Some(HeapObj::Array(a)) = vm.heap.get(aid) {
-                            a.iter()
-                                .map(|x| x.to_perl_string(&vm.heap, &vm.interner).into_owned())
-                                .collect()
-                        } else {
-                            Vec::new()
                         }
+                        vm.heap.release(atie);
+                        out
+                    } else if let Some(HeapObj::Array(a)) = vm.heap.get(aid) {
+                        a.iter()
+                            .map(|x| x.to_perl_string(&vm.heap, &vm.interner).into_owned())
+                            .collect()
                     } else {
                         Vec::new()
-                    };
-                    if owned {
-                        vm.heap.release(v);
                     }
-                    res_vals
                 } else {
                     Vec::new()
                 };
-                for tv in tag_vals {
-                    let sym = vm.interner.intern(&tv);
-                    if let Some(code) = vm.find_sub_in_pkg(from_pkg, sym) {
-                        vm.check_stash_write_allowed(to_pkg, &tv)?;
-                        vm.set_sub_val(to_pkg, sym, code);
-                        if vm.const_subs.contains(&(from_pkg, sym)) {
-                            vm.const_subs.insert((to_pkg, sym));
-                        }
-                        if let Some(proto) = vm.sub_proto_cache.get(&(from_pkg, sym)).cloned() {
-                            vm.set_sub_proto_cache(to_pkg, sym, proto);
-                        }
-                        if to_pkg != from_pkg {
-                            vm.imported_cvs.insert((to_pkg, sym));
-                        }
-                    }
+                if owned {
+                    vm.heap.release(v);
                 }
-            } else if let Some(pv) = prefetched_tag_val.take() {
-                vm.heap.release(pv);
+                res_vals
+            } else {
+                Vec::new()
+            };
+            for tv in tag_vals {
+                export_single_symbol(vm, from_pkg, to_pkg, &tv, Some(&allowed))?;
             }
             continue;
         }
-        let sym = vm.interner.intern(short);
-        if let Some(code) = vm.find_sub_in_pkg(from_pkg, sym) {
-            vm.check_stash_write_allowed(to_pkg, short)?;
-            vm.set_sub_val(to_pkg, sym, code);
-            if vm.const_subs.contains(&(from_pkg, sym)) {
-                vm.const_subs.insert((to_pkg, sym));
-            }
-            if let Some(proto) = vm.sub_proto_cache.get(&(from_pkg, sym)).cloned() {
-                vm.set_sub_proto_cache(to_pkg, sym, proto);
-            }
-            if to_pkg != from_pkg {
-                vm.imported_cvs.insert((to_pkg, sym));
-            }
-        }
+        export_single_symbol(vm, from_pkg, to_pkg, &n, Some(&allowed))?;
     }
     Ok(())
 }
@@ -3067,6 +3243,7 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
     let matched = match name {
         "Exporter" => {
             register_native_if_absent(vm, pkg, "import", exporter_import, false);
+            register_export_ok(vm, pkg, &["import"]);
             true
         }
         "warnings" => {
@@ -3544,6 +3721,15 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "openhandle", su_openhandle, false);
             register_native(vm, pkg, "readonly", su_readonly, false);
             register_native(vm, pkg, "isvstring", su_isvstring, false);
+            register_export_ok(
+                vm,
+                pkg,
+                &[
+                    "blessed", "reftype", "refaddr", "weaken", "isweak", "unweaken",
+                    "looks_like_number", "dualvar", "tainted", "isdual", "openhandle",
+                    "readonly", "isvstring",
+                ],
+            );
             true
         }
         "List::Util" => {
@@ -3561,6 +3747,14 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "uniqnum", lu_uniqnum, false);
             register_native(vm, pkg, "shuffle", lu_shuffle, false);
             register_native(vm, pkg, "reduce", lu_reduce, false);
+            register_export_ok(
+                vm,
+                pkg,
+                &[
+                    "min", "max", "minstr", "maxstr", "sum", "sum0", "first", "any", "all",
+                    "none", "uniq", "uniqnum", "shuffle", "reduce",
+                ],
+            );
             true
         }
         "Time::HiRes" => {
@@ -3569,6 +3763,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "tv_interval", hr_tv_interval, false);
             register_native(vm, pkg, "sleep", hr_sleep, false);
             register_native(vm, pkg, "usleep", hr_usleep, false);
+            register_export_ok(vm, pkg, &["time", "gettimeofday", "tv_interval", "sleep", "usleep"]);
             true
         }
         "Fcntl" => {
@@ -3604,6 +3799,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             }
             register_native(vm, pkg, "S_IMODE", fcntl_s_imode, false);
             register_native(vm, pkg, "S_IFMT", fcntl_s_ifmt, true);
+            register_export_ok(vm, pkg, &["S_IMODE"]);
             register_export_tag(vm, pkg, "flock", &["LOCK_SH", "LOCK_EX", "LOCK_NB", "LOCK_UN"]);
             register_export_tag(vm, pkg, "seek", &["SEEK_SET", "SEEK_CUR", "SEEK_END"]);
             register_export_tag(vm, pkg, "mode", &["S_IFMT", "S_IFIFO", "S_IFCHR", "S_IFDIR", "S_IFBLK", "S_IFREG", "S_IFLNK", "S_IFSOCK", "S_IMODE"]);
@@ -3642,6 +3838,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "unpack_sockaddr_un", sock_unpack_un, true);
             register_native(vm, pkg, "sockaddr_un", sock_sockaddr_un, true);
             register_native(vm, pkg, "getprotobyname", sock_getprotobyname, false);
+            register_export_ok(vm, pkg, &["getprotobyname"]);
             register_native(vm, SymId::CORE, "getprotobyname", sock_getprotobyname, false);
             true
         }
@@ -3881,6 +4078,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "remove_tree", fp_remove_tree, false);
             register_native(vm, pkg, "mkpath", fp_make_path, true);
             register_native(vm, pkg, "rmtree", fp_remove_tree, true);
+            register_export_ok(vm, pkg, &["make_path", "remove_tree"]);
             true
         }
         "Cwd" => {
@@ -9465,8 +9663,7 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
     }
     if set_std {
         let check_std_layer = |vm: &mut Vm, layer_spec: &str| -> VmResult<bool> {
-            for raw in layer_spec.split(':') {
-                let p = raw.trim();
+            for p in crate::gc::split_perlio_layers(layer_spec) {
                 if p.is_empty() {
                     continue;
                 }
@@ -9526,24 +9723,34 @@ fn pragma_open_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<
                         return Ok(false);
                     }
                     let full_pkg = format!("PerlIO::via::{}", via_pkg);
-                    let pushed_sym = vm.interner.intern("PUSHED");
-                    let full_sym = vm.interner.intern(&full_pkg);
-                    let bare_sym = vm.interner.intern(via_pkg);
-                    if vm.find_sub_in_pkg(full_sym, pushed_sym).is_none()
-                        && vm.find_sub_in_pkg(bare_sym, pushed_sym).is_none()
-                    {
+                    let has_pushed = |vm: &mut Vm| -> bool {
+                        let pushed_sym = vm.interner.intern("PUSHED");
+                        for pkg_name in [full_pkg.as_str(), via_pkg] {
+                            let pkg_sym = vm.interner.intern(pkg_name);
+                            let mro = vm.linear_isa(pkg_sym);
+                            if mro.iter().any(|&pm| vm.find_sub_in_pkg(pm, pushed_sym).is_some()) {
+                                return true;
+                            }
+                        }
+                        false
+                    };
+                    if !has_pushed(vm) {
                         if let Err(e1) = require_module(vm, &full_pkg) {
                             if !e1.starts_with("Can't locate ") && !e1.starts_with("Attempt to reload ") {
                                 return Err(e1);
                             }
+                        }
+                        if !has_pushed(vm) {
                             if let Err(e2) = require_module(vm, via_pkg) {
                                 if !e2.starts_with("Can't locate ") && !e2.starts_with("Attempt to reload ") {
                                     return Err(e2);
                                 }
-                                let w = format!("Cannot find package '{}' at {} line {}.\n", via_pkg, vm.current_file(), vm.current_line());
-                                let _ = vm.emit_runtime_warning(w);
-                                return Ok(false);
                             }
+                        }
+                        if !has_pushed(vm) {
+                            let w = format!("Cannot find package '{}' at {} line {}.\n", via_pkg, vm.current_file(), vm.current_line());
+                            let _ = vm.emit_runtime_warning(w);
+                            return Ok(false);
                         }
                     }
                 }
@@ -11252,6 +11459,16 @@ fn register_b_module(vm: &mut Vm, pkg: SymId) {
     for (cname, cval) in consts {
         register_const(vm, pkg, cname, Value::from_i48_unchecked(cval), false);
     }
+    register_export_ok(
+        vm,
+        pkg,
+        &[
+            "svref_2object", "class", "sv_undef", "sv_yes", "sv_no", "walkoptree",
+            "GVf_IMPORTED_SV", "GVf_IMPORTED_AV", "GVf_IMPORTED_HV", "GVf_IMPORTED_CV",
+            "GVf_IMPORTED", "CVf_METHOD", "CVf_ANON", "CVf_CLONE", "CVf_CLONED",
+            "CVf_CONST", "CVf_LVALUE", "CVf_ISXSUB",
+        ],
+    );
 
     let b_sv_pkg = vm.interner.intern("B::SV");
     register_native(vm, b_sv_pkg, "REFCNT", b_sv_refcnt, false);
