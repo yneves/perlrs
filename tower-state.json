@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T11:30:37.740Z",
-  "seq": 1238,
-  "clearances": [
-    {
-      "id": "clr-7e60934540f5",
-      "flightId": "land-final-v16-r1-strict-fc",
-      "flightName": "land-final-v16-r1-strict-fc",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T11:30:37.740Z",
-      "initialAcquiredAtMs": 1798543837740,
-      "renewCount": 0,
-      "ownerPid": 23163,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T11:35:37.740Z",
-      "expiresAtMs": 1798544137740,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T11:30:49.243Z",
+  "seq": 1239,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2211,6 +2190,17 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-final-v16-r1-g21-to-g24 landed 1d0386bd touching zones [src/compiler.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-2bdcce58b5",
+      "ts": "2026-12-29T11:30:49.243Z",
+      "kind": "LANDED",
+      "flightId": "land-final-v16-r1-strict-fc",
+      "headSha": "3b52b162401bb105c1a87c4fee54eee2ac45713f",
+      "zones": [
+        "src/compiler.rs"
+      ],
+      "summary": "Flight land-final-v16-r1-strict-fc landed 3b52b162 touching zones [src/compiler.rs]"
     }
   ],
   "waiters": []
