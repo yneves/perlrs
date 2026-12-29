@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T06:17:44.027Z",
-  "seq": 1141,
-  "clearances": [],
+  "updatedAt": "2026-12-29T06:18:21.073Z",
+  "seq": 1142,
+  "clearances": [
+    {
+      "id": "clr-212d853a95b6",
+      "flightId": "land-final-v14-r3-stress-polish",
+      "flightName": "land-final-v14-r3-stress-polish",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-29T06:18:21.073Z",
+      "initialAcquiredAtMs": 1798525101073,
+      "renewCount": 0,
+      "ownerPid": 82073,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-29T06:23:21.073Z",
+      "expiresAtMs": 1798525401073,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
