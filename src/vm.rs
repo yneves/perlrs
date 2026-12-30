@@ -40593,7 +40593,7 @@ impl<'a> VmCompileTimeHost<'a> {
         let mut innermost: HashMap<(crate::ast::VarSigil, String), (u32, u32, u32)> =
             HashMap::default();
         for &(sid, did, occ, sigil, ref name) in lexicals {
-            if sid == u32::MAX {
+            if sid == u32::MAX && is_sub_def {
                 continue;
             }
             innermost.insert((sigil, name.clone()), (sid, did, occ));
@@ -40712,9 +40712,7 @@ impl<'a> VmCompileTimeHost<'a> {
         for (vars_check, msg) in &self.pending_strict_errors {
             if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
                 if vsig == b'&' {
-                    if self.vm.find_sub_in_pkg(vpkg, vsym).is_some() {
-                        continue;
-                    }
+                    continue;
                 } else if self.vm.vars_imported.contains(&(vpkg, vsig, vsym)) {
                     continue;
                 }

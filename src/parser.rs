@@ -10948,6 +10948,35 @@ impl<'a> Parser<'a> {
                 return self.sub_protos.get(&entry.fq_name).map(|s| s.as_str());
             }
         }
+        if self.exact_compile_time
+            && !word.contains("::")
+            && matches!(
+                word,
+                "die" | "warn" | "print" | "printf" | "length" | "uc" | "lc" | "ucfirst"
+                    | "lcfirst" | "chr" | "ord" | "abs" | "int" | "hex" | "oct" | "sin"
+                    | "cos" | "atan2" | "sqrt" | "exp" | "log" | "rand" | "srand" | "substr"
+                    | "index" | "rindex" | "sprintf" | "pack" | "unpack" | "vec"
+                    | "quotemeta" | "chomp" | "chop" | "join" | "split" | "reverse" | "open"
+                    | "close" | "read" | "seek" | "tell" | "eof" | "binmode" | "select"
+                    | "getc" | "fileno" | "stat" | "lstat" | "unlink" | "rename" | "mkdir"
+                    | "rmdir" | "chdir" | "chmod" | "chown" | "utime" | "link" | "symlink"
+                    | "readlink" | "truncate" | "umask" | "flock" | "fcntl" | "ioctl"
+                    | "opendir" | "readdir" | "closedir" | "glob" | "caller" | "localtime"
+                    | "gmtime" | "tie" | "untie" | "tied" | "kill" | "alarm" | "wait"
+                    | "waitpid" | "fork" | "exit" | "sleep" | "system" | "exec" | "bless"
+                    | "ref" | "defined" | "undef" | "push" | "pop" | "shift" | "unshift"
+                    | "splice" | "scalar" | "keys" | "values" | "each" | "exists" | "delete"
+                    | "sort" | "map" | "grep" | "return" | "last" | "next" | "redo" | "goto"
+                    | "prototype" | "pos" | "reset" | "study" | "pipe" | "socket" | "bind"
+                    | "listen" | "accept" | "connect" | "setsockopt" | "getsockopt"
+                    | "getsockname" | "getpeername" | "shutdown" | "send" | "recv"
+                    | "socketpair" | "sysopen" | "sysread" | "syswrite" | "sysseek" | "time"
+                    | "times" | "wantarray"
+            )
+            && !self.overridden_builtins.iter().any(|s| s == word)
+        {
+            return None;
+        }
         if word.contains("::") {
             self.sub_protos.get(word).map(|s| s.as_str())
         } else if self.current_package == "main" {

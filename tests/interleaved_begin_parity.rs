@@ -1276,6 +1276,18 @@ fn diff_round5_g20_to_g26_interleaved_regressions() {
             r#"use subs "print"; sub print () { 10 } print "still_core\n";"#,
         ),
         (
+            "r6_use_constant_die_does_not_shadow_core_die",
+            r#"use constant die => 42; eval { die "boom\n" }; print $@, main::die(), "\n";"#,
+        ),
+        (
+            "r5_strict_subs_bareword_does_not_abort_begin",
+            r#"use strict "subs"; my $x = BAREWORD; BEGIN { print "RAN\n"; exit 0; }"#,
+        ),
+        (
+            "r7_if_cond_my_visible_in_body_begin_under_strict",
+            r#"use strict; if (my $x = 10) { BEGIN { $x = 99 } print "$x\n"; }"#,
+        ),
+        (
             "r7_our_inside_begin_does_not_leak_scope",
             r#"use strict; BEGIN { our $OK = 1; } print "$OK\n";"#,
         ),
