@@ -1,34 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:50:14.846Z",
-  "seq": 1789,
-  "clearances": [
-    {
-      "id": "clr-daf26588d102",
-      "flightId": "m2-interleaved",
-      "flightName": "m2-interleaved",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/cli.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T12:43:55.506Z",
-      "initialAcquiredAtMs": 1798634635506,
-      "renewCount": 2,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T12:55:14.846Z",
-      "expiresAtMs": 1798635314846,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T12:53:07.382Z",
+  "seq": 1790,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-0aa9e24bf4",
