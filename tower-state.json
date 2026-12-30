@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:14:25.564Z",
-  "seq": 1768,
-  "clearances": [],
+  "updatedAt": "2026-12-30T12:22:28.538Z",
+  "seq": 1769,
+  "clearances": [
+    {
+      "id": "clr-2a331475716e",
+      "flightId": "docs-playbook-1",
+      "flightName": "docs-playbook-1",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "docs/README.md",
+        "docs/guides/hardening-playbook.md",
+        "docs/iso/plain-writing.json",
+        "docs/iso/user-docs.json"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T12:22:28.538Z",
+      "initialAcquiredAtMs": 1798633348538,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T12:27:28.538Z",
+      "expiresAtMs": 1798633648538,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-aa0ab901d4",
