@@ -1,9 +1,35 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T22:03:23.800Z",
-  "seq": 2038,
-  "clearances": [],
+  "updatedAt": "2026-12-30T22:04:45.154Z",
+  "seq": 2039,
+  "clearances": [
+    {
+      "id": "clr-7756e78d8de4",
+      "flightId": "land-r5-refute-r1-r7",
+      "flightName": "land-r5-refute-r1-r7",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/ast.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T22:04:45.154Z",
+      "initialAcquiredAtMs": 1798668285154,
+      "renewCount": 0,
+      "ownerPid": 49143,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T22:09:45.154Z",
+      "expiresAtMs": 1798668585154,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-492358c462",
