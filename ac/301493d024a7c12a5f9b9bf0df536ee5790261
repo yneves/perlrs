@@ -1,0 +1,19 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-m3-delete-dual-mode",
+  "clearanceId": "clr-8e779fb11fb4",
+  "commitSha": "ac301493d024a7c12a5f9b9bf0df536ee5790261",
+  "treeSha": "55c7436b0919c749b400af79d475fa5fb112009c",
+  "zones": [
+    "src/lexer.rs",
+    "src/parser.rs",
+    "src/compiler.rs",
+    "src/vm.rs"
+  ],
+  "mapHash": "4912a1598689dff54cef0a14846e4e051a5443bf66fbfec40a3b0dae6e94587f",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-30T15:36:03.979Z"
+}
