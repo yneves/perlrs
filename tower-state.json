@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T03:38:21.794Z",
-  "seq": 1628,
-  "clearances": [
-    {
-      "id": "clr-3ef691683e9e",
-      "flightId": "land-v19-r4-amp-ops",
-      "flightName": "land-v19-r4-amp-ops",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/lexer.rs",
-        "src/parser.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T03:38:21.794Z",
-      "initialAcquiredAtMs": 1798601901794,
-      "renewCount": 0,
-      "ownerPid": 39501,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T03:43:21.794Z",
-      "expiresAtMs": 1798602201794,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T03:38:25.519Z",
+  "seq": 1629,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2776,6 +2753,19 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v19-r4-g36-to-g39 landed 12b9c0d6 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-f13bb0dc23",
+      "ts": "2026-12-30T03:38:25.519Z",
+      "kind": "LANDED",
+      "flightId": "land-v19-r4-amp-ops",
+      "headSha": "24af6332ed635b193c4e8ebeb9161d5fbd5edada",
+      "zones": [
+        "src/lexer.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v19-r4-amp-ops landed 24af6332 touching zones [src/lexer.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
