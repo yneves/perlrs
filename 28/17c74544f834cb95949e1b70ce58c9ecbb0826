@@ -1,0 +1,22 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-r5-g20-g26",
+  "clearanceId": "clr-00ade0586618",
+  "commitSha": "2817c74544f834cb95949e1b70ce58c9ecbb0826",
+  "treeSha": "f18f94b5cee7a5d41d7f6236582004bac65970d4",
+  "zones": [
+    "src/ast.rs",
+    "src/cli.rs",
+    "src/compiler.rs",
+    "src/lexer.rs",
+    "src/parser.rs",
+    "src/vm.rs",
+    "tests/interleaved_begin_parity.rs"
+  ],
+  "mapHash": "42b88b3add8a9225950dc12d5e004cf9fa49877b1975ad33fe9b37eaeaebac27",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-30T21:47:17.274Z"
+}
