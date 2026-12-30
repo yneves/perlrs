@@ -888,7 +888,12 @@ impl<'a> Parser<'a> {
                 args,
             } => {
                 let remaining = self.remaining_source_for_host();
-                let lexicals = self.top_my_decls.clone();
+                let mut lexicals = self.top_my_decls.clone();
+                for decl in &self.block_my_decls {
+                    if !lexicals.contains(decl) {
+                        lexicals.push(decl.clone());
+                    }
+                }
                 let check_stmts: &[Stmt] =
                     if self.block_depth == 0 && self.sub_parse_depth == 0 {
                         stmts.as_slice()

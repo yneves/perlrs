@@ -404,6 +404,31 @@ my $r = evalbytes '1 + 2';
 sub END { print "SUB_END_OK\n"; }"#
                 .to_owned(),
         ),
+        // Block-local `my %STATE` captured by `use overload` closures inside `{ package ... }`
+        (
+            "use_overload_captures_block_local_my",
+            r#"use strict;
+use warnings;
+{
+    package OvBox;
+    my %STATE;
+    my $SEQ = 0;
+    use overload
+        '""' => sub { my $id = ${$_[0]}; "Box($STATE{$id})" },
+        '+'  => sub { my ($a, $b) = @_; OvBox->new($STATE{$$a} + (ref($b) ? $STATE{$$b} : $b)) },
+        fallback => 1;
+    sub new {
+        my ($cls, $v) = @_;
+        my $id = ++$SEQ;
+        $STATE{$id} = $v;
+        bless \$id, $cls;
+    }
+}
+my $a = OvBox->new(10);
+my $b = OvBox->new(32);
+print "$a|$b|", ($a + $b), "\n";"#
+                .to_owned(),
+        ),
         // Parse error after an earlier BEGIN runs BEGIN exactly once
         (
             "parse_error_after_begin_runs_once",

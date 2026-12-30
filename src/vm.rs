@@ -39078,6 +39078,7 @@ struct VmCompileTimeHost<'a> {
     )>,
     last_known_subs: HashMap<String, (Option<String>, bool)>,
     last_all_protos: HashMap<(SymId, SymId), String>,
+    has_non_main_known_subs: bool,
     checked_stmt_count: usize,
     cur_state: crate::ast::CompiledHintState,
     exited: bool,
@@ -39182,6 +39183,7 @@ impl<'a> VmCompileTimeHost<'a> {
             last_lexer_state: None,
             last_known_subs: HashMap::default(),
             last_all_protos: HashMap::default(),
+            has_non_main_known_subs: false,
             checked_stmt_count: 0,
             cur_state,
             exited: false,
@@ -39771,6 +39773,7 @@ impl<'a> VmCompileTimeHost<'a> {
             None => false,
         };
         self.last_lexer_state = Some(new_lex_key);
+        self.has_non_main_known_subs = cur_map.keys().any(|k| !k.starts_with("main::"));
         self.last_known_subs = cur_map;
         self.cur_state = state.clone();
         crate::ast::CompileTimeSnapshot {
@@ -40478,12 +40481,14 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             let val = self.vm.heap.alloc_str(ver.to_owned());
             self.vm.set_global_scalar(pkg_sym, ver_sym, val);
             self.vm.heap.release(val);
-        } else if self.vm.interner.get(new_pkg).is_none()
+        } else if new_pkg != "main"
+            && !self.has_non_main_known_subs
             && !self.vm.initial_mro_c3
             && !self.cur_state.mro_c3
-            && self.last_known_subs.keys().all(|k| k.starts_with("main::"))
+            && self.vm.mro_c3_pkgs.is_empty()
+            && !self.source_pkg_idents.contains_key(new_pkg)
         {
-            // O(1) fast path for fresh empty packages (prevents O(|code|^2) in dense `package P_i;` evals, SE-04).
+            // O(1) fast path for empty packages without bare idents (prevents O(|code|^2) in dense `package P_i;` evals, SE-04).
             return crate::ast::CompileTimeSnapshot {
                 state: self.cur_state.clone(),
                 added_subs: Vec::new(),
@@ -40753,6 +40758,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             },
             line,
         };
+        self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(&stmt), in_scope_lexicals);
         let filtered = self.exec_compile_time_stmts(pkg, vec![stmt], remaining_source, line)?;
         Ok(self.capture_snapshot(pkg, filtered, self.exited))
     }
