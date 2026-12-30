@@ -1,9 +1,34 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T15:39:45.573Z",
-  "seq": 1928,
-  "clearances": [],
+  "updatedAt": "2026-12-30T15:40:05.970Z",
+  "seq": 1929,
+  "clearances": [
+    {
+      "id": "clr-3c94b1f4754f",
+      "flightId": "land-m4-interleaved-tests",
+      "flightName": "land-m4-interleaved-tests",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        ".fly/repo.map.fbw",
+        "crates/perlrs-vm/src/stdlib.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T15:40:05.970Z",
+      "initialAcquiredAtMs": 1798645205970,
+      "renewCount": 0,
+      "ownerPid": 6941,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T15:45:05.970Z",
+      "expiresAtMs": 1798645505970,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-9c5f4f31ab",
