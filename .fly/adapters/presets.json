@@ -1,0 +1,57 @@
+{
+  "schema": "fbw-agent-presets/v1",
+  "activePrimary": "agy",
+  "activeCold": "claude",
+  "presets": {
+    "agy": {
+      "cli": "/Applications/Gemini.app/Contents/Helpers/agy",
+      "defaultModel": "gemini-helium-medium",
+      "envVars": [
+        "FBW_AGY_BIN",
+        "FBW_AGY_MODEL"
+      ]
+    },
+    "claude": {
+      "cli": "claude",
+      "defaultArgs": [
+        "-p",
+        "<prompt>",
+        "--permission-mode",
+        "acceptEdits",
+        "--output-format",
+        "text"
+      ],
+      "envVars": [
+        "FBW_CLAUDE_BIN",
+        "FBW_COLD_MODEL"
+      ]
+    },
+    "grok": {
+      "endpoint": "https://api.x.ai/v1/chat/completions",
+      "defaultModel": "grok-4",
+      "envVars": [
+        "XAI_API_KEY",
+        "FBW_GROK_MODEL",
+        "XAI_API_URL"
+      ]
+    },
+    "codex": {
+      "cli": "codex",
+      "defaultArgs": [
+        "exec",
+        "<prompt>"
+      ],
+      "envVars": [
+        "FBW_CODEX_BIN"
+      ]
+    },
+    "shell": {
+      "cli": "/bin/sh",
+      "defaultArgs": [
+        "-c",
+        "<cmd>"
+      ],
+      "envVars": []
+    }
+  }
+}

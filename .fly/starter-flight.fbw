@@ -1,0 +1,45 @@
+# Starter Fly-by-Wire flight wired to agy (lanes) + claude (blind cold audit)
+# Prove before takeoff:
+#   git fly prove .fly/starter-flight.fbw --envelope .fly/repo.envelope.fbw --map .fly/repo.map.fbw --repo . --strict-map
+# Fly under Control Tower:
+#   git fly run .fly/starter-flight.fbw --envelope .fly/repo.envelope.fbw --map .fly/repo.map.fbw --repo . --strict-map --require-proof --tower --adapter dry-run --no-soak
+flight starter_flight in repo {
+  destination initial_change_verified on perl_map {
+    reach    [crates]
+    require  beacons [unit_suite, mut_guard, cold_audit]
+    intent   "Starter proven flight for perl using agy lanes and claude cold audit"
+    exclude  ["untracked dependency upgrades", "locked spec edits"]
+  }
+
+  lane implement_change {
+    agent  "agy"
+    owns   ["crates/perlrs-compiler/src/lib.rs"]
+    budget $2.00
+    cmd    "bash .fly/adapters/run-lane.sh 'Implement the scoped change in crates/perlrs-compiler/src/lib.rs'"
+  }
+
+  pulse fast {
+    cmd "true"  every 60s  timeout 60s  quarantine_flakes  error_hash <= 2
+  }
+
+  vote verify {
+    quorum  unanimous
+    channel det  "true"                  beacon unit_suite
+    channel mut  "echo 'kill_rate=95%'"  beacon mut_guard min 80%
+    channel cold "bash .fly/adapters/cold-audit.sh" beacon cold_audit blind
+  }
+
+  sequence {
+    bar 1: implement_change under fast
+      on flutter  -> reset bar 1 max 1
+      on shock    -> abort
+      on limit(2) -> manual
+
+    bar 2: verify
+      on clash -> back bar 1 max 1
+
+    bar 3: ~soak(0s)
+      >> land(serial, packet: ast)
+      >> wake(subtract: unused, distill: ".fbw/learnings")
+  }
+}

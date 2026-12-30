@@ -1,0 +1,8 @@
+# Monotonic Fly-by-Wire safety envelope for perl
+envelope repo {
+  tension <= 3
+  measure <= 300 loc
+  budget  <= $25.00
+  stale   <= 60m
+  vote    >= 3 dissimilar
+}
