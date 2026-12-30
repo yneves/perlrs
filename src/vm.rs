@@ -26472,6 +26472,9 @@ impl Vm {
                             self.heap.release_id(stub);
                             None
                         };
+                        self.builtin_override_subs.remove(&(pkg, name));
+                        self.const_subs.remove(&(pkg, name));
+                        self.sub_proto_cache.remove(&(pkg, name));
                         if let Some(ov) = old {
                             if ov.is_heap() {
                                 self.heap.release(ov);
@@ -39303,6 +39306,7 @@ struct VmCompileTimeHost<'a> {
     lvalue_subs: Vec<(SymId, SymId)>,
     lvalue_kv_slice_subs: Vec<(SymId, SymId, bool)>,
     our_vars: Vec<(SymId, crate::ast::VarSigil, String)>,
+    our_var_counts: Vec<usize>,
     scope_stack: Vec<((i64, Vec<(String, Value)>), Value, crate::ast::CompiledHintState)>,
     saved_outer_hints: Option<((i64, Vec<(String, Value)>), Value)>,
     last_lexer_state: Option<(
@@ -39428,6 +39432,7 @@ impl<'a> VmCompileTimeHost<'a> {
             lvalue_subs: Vec::new(),
             lvalue_kv_slice_subs: Vec::new(),
             our_vars: Vec::new(),
+            our_var_counts: Vec::new(),
             scope_stack: Vec::new(),
             saved_outer_hints: Some((saved_h, saved_wb)),
             last_lexer_state: None,
@@ -39739,7 +39744,9 @@ impl<'a> VmCompileTimeHost<'a> {
                             _ => None,
                         })
                 });
-            let is_const = self.vm.const_subs.contains(&(spkg, sname));
+            let is_const = self.vm.const_subs.contains(&(spkg, sname))
+                || (proto.as_deref() == Some("")
+                    && self.vm.builtin_override_subs.contains(&(spkg, sname)));
             if !is_const && proto.as_deref() == Some("") {
                 let is_undef_sub = cv.as_heap().is_some_and(|cid| {
                     matches!(
@@ -39769,23 +39776,34 @@ impl<'a> VmCompileTimeHost<'a> {
             let key = format!("{}::{}", self.vm.interner.resolve(spkg), sname_str);
             out.push((key, proto, is_const));
         }
-        // If `CORE::GLOBAL::fc` overrides `fc` and current pkg has no own `fc` override,
-        // expose `CORE::GLOBAL::fc`'s declaration/prototype under the active package so
-        // unparenthesized `fc` / `fc ()` parses with the global override's prototype.
-        if let (Some(cg_sym), Some(fc_sym)) = (
-            self.vm.interner.get("CORE::GLOBAL"),
-            self.vm.interner.get("fc"),
-        ) {
-            if self.vm.builtin_override_subs.contains(&(cg_sym, fc_sym))
-                && !self.vm.builtin_override_subs.contains(&(cur_pkg, fc_sym))
-            {
-                if let Some(&gid) = self.vm.stashes.get(&(cg_sym, fc_sym)) {
+        // Expose active `CORE::GLOBAL::*` builtin overrides (including `fc`, `length`, etc.)
+        // under the active package when current pkg has no own override so unparenthesized
+        // calls and `()`-prototyped overrides parse with the global override's prototype.
+        if let Some(cg_sym) = self.vm.interner.get("CORE::GLOBAL") {
+            let cg_overrides: Vec<SymId> = self
+                .vm
+                .builtin_override_subs
+                .iter()
+                .filter_map(|&(p, n)| {
+                    if p == cg_sym && !self.vm.builtin_override_subs.contains(&(cur_pkg, n)) {
+                        Some(n)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for ov_sym in cg_overrides {
+                if let Some(&gid) = self.vm.stashes.get(&(cg_sym, ov_sym)) {
                     if let Some(HeapObj::Glob(g)) = self.vm.heap.get(gid) {
                         if let Some(cv) = g.code {
+                            let ov_name = self.vm.interner.resolve(ov_sym).to_owned();
+                            if ov_name.is_empty() || ov_name.starts_with("__perlrs_") {
+                                continue;
+                            }
                             let proto = self
                                 .vm
                                 .sub_proto_cache
-                                .get(&(cg_sym, fc_sym))
+                                .get(&(cg_sym, ov_sym))
                                 .cloned()
                                 .or_else(|| {
                                     cv.as_heap().and_then(|cid| match self.vm.heap.get(cid) {
@@ -39801,9 +39819,9 @@ impl<'a> VmCompileTimeHost<'a> {
                                         _ => None,
                                     })
                                 });
-                            let is_const = self.vm.const_subs.contains(&(cg_sym, fc_sym))
+                            let is_const = self.vm.const_subs.contains(&(cg_sym, ov_sym))
                                 || proto.as_deref() == Some("");
-                            let key = format!("{}::fc", pkg_name);
+                            let key = format!("{}::{}", pkg_name, ov_name);
                             out.retain(|(k, _, _)| k != &key);
                             out.push((key, proto, is_const));
                         }
@@ -41016,11 +41034,15 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         let wb = self.vm.snapshot_live_warning_bits();
         self.scope_stack.push((h, wb, self.cur_state.clone()));
         self.checked_stmt_counts.push(0);
+        self.our_var_counts.push(self.our_vars.len());
     }
 
     fn on_scope_pop(&mut self, current_pkg: &str) -> Result<crate::ast::CompileTimeSnapshot, String> {
         if self.checked_stmt_counts.len() > 1 {
             self.checked_stmt_counts.pop();
+        }
+        if let Some(prev_our_len) = self.our_var_counts.pop() {
+            self.our_vars.truncate(prev_our_len);
         }
         if let Some((saved_h, saved_wb, saved_st)) = self.scope_stack.pop() {
             if saved_h.0 != 0 || !saved_h.1.is_empty() || self.vm.has_live_h_glob() {
@@ -41088,6 +41110,10 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             };
         }
         self.capture_snapshot_ex(new_pkg, None, self.exited, false)
+    }
+
+    fn on_set_file(&mut self, file: &str) {
+        self.file_name = file.to_owned();
     }
 
     fn on_top_my_decls(&mut self, _decls: &[(crate::ast::VarSigil, String)]) {}

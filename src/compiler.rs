@@ -10253,7 +10253,7 @@ impl<'a> Compiler<'a> {
             ExprKind::Qw(words) => {
                 for w in words {
                     let r = self.cur().alloc_reg();
-                    let sidx = self.cur().sub.add_const_str(w.clone());
+                    let sidx = self.add_str_const(w.clone());
                     self.cur().sub.emit(Op::LoadStr { dst: r, idx: sidx }, line);
                     self.cur().sub.emit(Op::PushList { src: r }, line);
                     self.cur().free_to(r);
@@ -12772,12 +12772,12 @@ impl<'a> Compiler<'a> {
                 if ctx == Context::List {
                     self.cur().sub.emit(Op::ClearList, line);
                     for w in words {
-                        let sidx = self.cur().sub.add_const_str(w.clone());
+                        let sidx = self.add_str_const(w.clone());
                         self.cur().sub.emit(Op::LoadStr { dst, idx: sidx }, line);
                         self.cur().sub.emit(Op::PushList { src: dst }, line);
                     }
                 } else if let Some(last) = words.last() {
-                    let sidx = self.cur().sub.add_const_str(last.clone());
+                    let sidx = self.add_str_const(last.clone());
                     self.cur().sub.emit(Op::LoadStr { dst, idx: sidx }, line);
                 } else {
                     self.cur().sub.emit(Op::LoadUndef { dst }, line);

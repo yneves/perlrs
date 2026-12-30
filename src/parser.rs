@@ -1187,6 +1187,27 @@ impl<'a> Parser<'a> {
                         _ => false,
                     }
                 }
+                if bare_name == "END" && self.sub_parse_depth == 0 {
+                    let lexicals = self.build_ct_lexicals();
+                    let installed = {
+                        let Some(host) = self.ct_host.as_deref_mut() else {
+                            if let Some(cur) = self.enclosing_stmts.last_mut() {
+                                cur.push(stmt);
+                            }
+                            return Ok(());
+                        };
+                        host.on_end_block(&cur_pkg, body, line, &lexicals)?
+                    };
+                    if let Some(end_state) = installed {
+                        if let Some(cur) = self.enclosing_stmts.last_mut() {
+                            cur.push(Stmt {
+                                kind: StmtKind::CompiledHintSync(Box::new(end_state)),
+                                line,
+                            });
+                        }
+                    }
+                    return Ok(());
+                }
                 if !is_phase_sub
                     && !stmts_have_format(body)
                     && self.sub_parse_depth == 0
@@ -1236,6 +1257,15 @@ impl<'a> Parser<'a> {
                             self.splice_relex_tail(None, true)?;
                         }
                     }
+                }
+                if let Some(cur) = self.enclosing_stmts.last_mut() {
+                    cur.push(stmt);
+                }
+                Ok(())
+            }
+            StmtKind::SetFile(fname) => {
+                if let Some(host) = self.ct_host.as_deref_mut() {
+                    host.on_set_file(fname);
                 }
                 if let Some(cur) = self.enclosing_stmts.last_mut() {
                     cur.push(stmt);
@@ -2139,6 +2169,7 @@ impl<'a> Parser<'a> {
             self.expect_token(&TokenKind::LParen, "'('")?;
             let topic = self.parse_expr(0)?;
             self.expect_token(&TokenKind::RParen, "')'")?;
+            self.check_expr_strict_if_needed(&topic, line);
             let body = self.parse_block()?;
             return Ok(Some(Stmt {
                 kind: StmtKind::Given { topic: Box::new(topic), body },
@@ -2152,6 +2183,7 @@ impl<'a> Parser<'a> {
             self.expect_token(&TokenKind::LParen, "'('")?;
             let cond = self.parse_expr(0)?;
             self.expect_token(&TokenKind::RParen, "')'")?;
+            self.check_expr_strict_if_needed(&cond, line);
             let body = self.parse_block()?;
             return Ok(Some(Stmt {
                 kind: StmtKind::When { cond: Box::new(cond), body },
@@ -3113,12 +3145,45 @@ impl<'a> Parser<'a> {
             self.expect_token(&TokenKind::RParen, "')'")?;
             let mut for_lex = Vec::new();
             if let Some(ref e) = init {
+                self.check_expr_strict_if_needed(e, line);
                 collect_expr_my_decls_parser(e, &mut for_lex);
             }
             if let Some(ref e) = cond {
+                if for_lex.is_empty() {
+                    self.check_expr_strict_if_needed(e, line);
+                } else {
+                    let mut saved = 0usize;
+                    let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
+                    for (sigil, name) in &for_lex {
+                        let did = self.next_ct_decl_id;
+                        self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
+                        self.block_my_decls
+                            .push((cur_sid, did, 0, *sigil, name.clone()));
+                        saved += 1;
+                    }
+                    self.check_expr_strict_if_needed(e, line);
+                    let new_len = self.block_my_decls.len().saturating_sub(saved);
+                    self.block_my_decls.truncate(new_len);
+                }
                 collect_expr_my_decls_parser(e, &mut for_lex);
             }
             if let Some(ref e) = step {
+                if for_lex.is_empty() {
+                    self.check_expr_strict_if_needed(e, line);
+                } else {
+                    let mut saved = 0usize;
+                    let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
+                    for (sigil, name) in &for_lex {
+                        let did = self.next_ct_decl_id;
+                        self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
+                        self.block_my_decls
+                            .push((cur_sid, did, 0, *sigil, name.clone()));
+                        saved += 1;
+                    }
+                    self.check_expr_strict_if_needed(e, line);
+                    let new_len = self.block_my_decls.len().saturating_sub(saved);
+                    self.block_my_decls.truncate(new_len);
+                }
                 collect_expr_my_decls_parser(e, &mut for_lex);
             }
             let body = self.parse_block_with_lexicals(&for_lex, true)?;
@@ -3249,6 +3314,7 @@ impl<'a> Parser<'a> {
             self.expect_token(&TokenKind::LParen, "'('")?;
             let list = self.parse_expr(0)?;
             self.expect_token(&TokenKind::RParen, "')'")?;
+            self.check_expr_strict_if_needed(&list, line);
             let effective_decl = if refalias && decl == Some(DeclKind::State) {
                 Some(DeclKind::My)
             } else {
@@ -3309,6 +3375,7 @@ impl<'a> Parser<'a> {
         self.expect_token(&TokenKind::LParen, "'('")?;
         let list = self.parse_expr(0)?;
         self.expect_token(&TokenKind::RParen, "')'")?;
+        self.check_expr_strict_if_needed(&list, line);
         let body = self.parse_block()?;
         let continue_block = if self.eat_word("continue") {
             Some(self.parse_block()?)
@@ -4851,6 +4918,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 self.bump_expr_depth()?;
+                self.check_expr_strict_if_needed(&lhs, line);
                 self.bump();
                 let then_expr = self.parse_expr(0)?;
                 self.expect_token(&TokenKind::Colon, "':'")?;

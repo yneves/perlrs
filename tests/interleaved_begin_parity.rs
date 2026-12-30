@@ -1218,6 +1218,59 @@ fn diff_round5_g20_to_g26_interleaved_regressions() {
             "g26_state_arr_hash_begin",
             r#"use feature "state"; state @a; state %h; BEGIN { @a = (1, 2); %h = (k => 3); } print join(",", @a), "|", $h{k}, "\n";"#,
         ),
+        // Invariant-refutation regressions R1-R7 (PT-01, SE-04):
+        (
+            "r1_line_directive_file_across_begin",
+            "#line 100 \"fake.pl\"\nBEGIN { our $L = __LINE__; our $F = __FILE__; }\nuse feature \"fc\";\nprint \"$L|$F|\", __LINE__, \"|\", __FILE__, \"\\n\";",
+        ),
+        (
+            "r2_utf8_qw_under_hint_h",
+            "BEGIN { $^H |= 0x00800000; }\nmy ($s) = qw(é);\nprint((utf8::is_utf8($s)?\"U\":\"B\"), \"|\", ord(uc($s)), \"\\n\");",
+        ),
+        (
+            "r2_utf8_raw_eval_heredoc",
+            "eval qq{BEGIN { \\$^H |= 0x00800000; }\nmy \\$s = <<'EOF';\n\\xc3\\xa9\nEOF\nchomp \\$s;\nprint((utf8::is_utf8(\\$s)?\"U\":\"B\"), \"|\", ord(uc(\\$s)), \"\\n\");}; print \"ERR:\\$@\" if \\$@;",
+        ),
+        (
+            "r3_sub_end_keyword_before_dying_begin",
+            r#"sub END { print "SUB_END\n"; } BEGIN { die "BOOM\n"; }"#,
+        ),
+        (
+            "r4_undef_constant_clears_proto_and_const",
+            r#"use constant K => 10; BEGIN { undef &K; } sub K { "S:@_" } print K "hi", "\n";"#,
+        ),
+        (
+            "r5_for_list_strict_before_begin",
+            r#"use strict; for my $i ($undecl) { BEGIN { print "RAN\n"; exit 0; } }"#,
+        ),
+        (
+            "r5_cfor_init_strict_before_begin",
+            r#"use strict; for (my $i = $undecl; $i < 1; $i++) { BEGIN { print "RAN\n"; exit 0; } }"#,
+        ),
+        (
+            "r5_cfor_cond_strict_before_begin",
+            r#"use strict; for (my $i = 0; $i < $undecl; $i++) { BEGIN { print "RAN\n"; exit 0; } }"#,
+        ),
+        (
+            "r5_given_topic_strict_before_begin",
+            r#"use strict; use feature "switch"; no warnings "experimental::smartmatch"; given ($undecl) { BEGIN { print "RAN\n"; exit 0; } }"#,
+        ),
+        (
+            "r5_ternary_cond_strict_before_do_begin",
+            r#"use strict; my $x = $undecl ? do { BEGIN { print "RAN\n"; exit 0; } } : 1;"#,
+        ),
+        (
+            "r6_core_global_length_proto0_div",
+            r#"BEGIN { *CORE::GLOBAL::length = sub () { 10 }; } print length / 2, "\n";"#,
+        ),
+        (
+            "r6_use_subs_length_proto0_div",
+            r#"use subs "length"; sub length () { 10 } print length / 2, "\n";"#,
+        ),
+        (
+            "r7_our_inside_begin_does_not_leak_scope",
+            r#"use strict; BEGIN { our $OK = 1; } print "$OK\n";"#,
+        ),
     ];
 
     for (name, code) in cases {

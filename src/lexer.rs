@@ -1169,6 +1169,53 @@ impl Lexer {
                     for b in line_str.as_bytes() {
                         body.push(*b as char);
                     }
+                } else if !self.raw_utf8_source
+                    && (self.utf8_mode || self.utf8_from_hint_h)
+                    && !line_str.is_ascii()
+                {
+                    let lchars: Vec<char> = line_str.chars().collect();
+                    let mut li = 0usize;
+                    while li < lchars.len() {
+                        let c = lchars[li];
+                        let b0 = c as u32;
+                        if (0x80..=0xFF).contains(&b0) {
+                            let need = match b0 {
+                                0xC2..=0xDF => 2,
+                                0xE0..=0xEF => 3,
+                                0xF0..=0xF7 => 4,
+                                _ => 0,
+                            };
+                            let mut decoded_opt = None;
+                            if need >= 2 && li + need <= lchars.len() {
+                                let mut buf = [0u8; 4];
+                                buf[0] = b0 as u8;
+                                let mut ok = true;
+                                for k in 1..need {
+                                    let ck = lchars[li + k] as u32;
+                                    if !(0x80..=0xBF).contains(&ck) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    buf[k] = ck as u8;
+                                }
+                                if ok {
+                                    if let Ok(s) = std::str::from_utf8(&buf[..need]) {
+                                        decoded_opt = s.chars().next();
+                                    }
+                                }
+                            }
+                            if let Some(dc) = decoded_opt {
+                                body.push(dc);
+                                li += need;
+                                continue;
+                            } else if self.utf8_from_hint_h {
+                                let err = self.format_malformed_utf8_err(b0 as u8, self.line);
+                                return Err(err);
+                            }
+                        }
+                        body.push(c);
+                        li += 1;
+                    }
                 } else {
                     body.push_str(&line_str);
                 }
@@ -4091,7 +4138,7 @@ impl Lexer {
                         && !self.const_subs.iter().any(|s| s == p)
             );
 
-        self.expect_term = matches!(
+        self.expect_term = (matches!(
             word.as_str(),
             "return" | "print" | "printf" | "CORE::say" | "die" | "warn" | "if" | "unless" | "while"
                 | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor" | "not" | "eq" | "ne"
@@ -4115,7 +4162,7 @@ impl Lexer {
                 | "getpeername" | "shutdown" | "send" | "recv" | "socketpair"
                 | "last" | "next" | "redo" | "goto" | "CORE::dump" | "new" | "package" | "sub" | "elsif"
                 | "ok" | "is" | "isnt" | "like" | "unlike" | "cmp_ok" | "pass" | "fail" | "diag" | "note"
-        ) || (if self.exact_feature_mode {
+        ) && !self.const_subs.iter().any(|s| s == &word)) || (if self.exact_feature_mode {
             prev_is_print_fh_intro
                 || prev_is_indirect_pkg_inv
                 || (word == "say" && self.feature_say)
