@@ -1075,3 +1075,152 @@ print "ERRS=$errs|", s_400(), "\n";
         elapsed.as_secs_f64()
     );
 }
+
+#[test]
+fn diff_round5_g20_to_g26_interleaved_regressions() {
+    let cases: &[(&str, &str)] = &[
+        // G20: same-line heredocs across splice-relex boundaries (PT-01).
+        (
+            "g20_two_use_constant_heredocs_same_line",
+            "use constant A => <<'E1'; use constant B => <<'E2';\nAAA\nE1\nBBB\nE2\nprint A, B;",
+        ),
+        (
+            "g20_three_use_constant_heredocs_same_line",
+            "use constant A => <<'E1'; use constant B => <<'E2'; use constant C => <<'E3';\nAAA\nE1\nBBB\nE2\nCCC\nE3\nprint A, B, C;",
+        ),
+        (
+            "g20_use_constant_feature_fc_heredoc_same_line",
+            "use constant K => <<'E1'; use feature \"fc\"; my $b = <<'E2';\nFIRST\nE1\nSECOND\nE2\nprint K, \"|\", $b;",
+        ),
+        (
+            "g20_begin_heredoc_feature_fc_heredoc_same_line",
+            "BEGIN { my $h = <<'E1'; print $h; } use feature \"fc\"; my $b = <<'E2';\nONE\nE1\nTWO\nE2\nprint fc($b);",
+        ),
+        // G21: UTF-8 hint bit (`$^H |= 0x00800000`) on UTF-8 decoded source & raw-byte eval (PT-01).
+        (
+            "g21_hint_h_utf8_top_level",
+            "BEGIN { $^H |= 0x00800000; }\nmy $s = \"é\";\nprint((utf8::is_utf8($s)?\"U\":\"B\"), \"|\", ord(uc($s)), \"\\n\");",
+        ),
+        (
+            "g21_hint_h_utf8_eval_raw_bytes",
+            "eval qq{BEGIN { \\$^H |= 0x00800000; }\nmy \\$s = \"\\xc3\\xa9\";\nprint((utf8::is_utf8(\\$s)?\"U\":\"B\"), \"|\", ord(uc(\\$s)), \"\\\\n\");}; print \"ERR:\\$@\" if \\$@;",
+        ),
+        (
+            "g21_hint_h_utf8_eval_single_quoted",
+            "eval qq{BEGIN { \\$^H |= 0x00800000; }\nmy \\$s = '\\xc3\\xa9';\nprint((utf8::is_utf8(\\$s)?\"U\":\"B\"), \"|\", ord(uc(\\$s)), \"\\\\n\");}; print \"ERR:\\$@\" if \\$@;",
+        ),
+        // G22: END blocks parsed before a dying BEGIN still run in LIFO order (PT-01).
+        (
+            "g22_top_end_before_dying_begin",
+            r#"END { print "E0\n"; } BEGIN { die "BOOM\n"; } END { print "E2\n"; }"#,
+        ),
+        (
+            "g22_sub_end_before_dying_begin",
+            r#"use strict; sub f { END { print "E0\n"; } } BEGIN { die "BOOM\n"; }"#,
+        ),
+        (
+            "g22_if_end_before_dying_begin",
+            r#"if (0) { END { print "E0\n"; } } BEGIN { die "BOOM\n"; }"#,
+        ),
+        (
+            "g22_end_before_and_inside_dying_begin_lifo",
+            r#"END { print "E0\n"; } BEGIN { END { print "E1\n"; } die "BOOM\n"; } END { print "E2\n"; }"#,
+        ),
+        (
+            "g22_end_captures_my_mutated_by_dying_begin",
+            r#"my $x = 7; END { print "E:$x\n"; } BEGIN { $x = 9; die "BOOM\n"; }"#,
+        ),
+        // G23: package switch away from and back to main & qualified main::const / 2 (PT-01).
+        (
+            "g23_package_roundtrip_main_const_div",
+            r#"use constant foo => 10; package Q; package main; print foo / 2, "\n";"#,
+        ),
+        (
+            "g23_qualified_main_const_div_from_other_pkg",
+            r#"use constant foo => 10; package Q; print main::foo / 2, "\n";"#,
+        ),
+        (
+            "g23_qualified_other_pkg_const_div_from_main",
+            r#"package P; use constant K => 12; package main; print P::K / 3, "\n";"#,
+        ),
+        (
+            "g23_block_pkg_qualified_and_unqualified_const_div",
+            r#"use constant foo => 10; { package Q; print main::foo / 2, "\n"; } print foo / 2, "\n";"#,
+        ),
+        // G24: cross-block & exited-block `use strict` aborts before BEGIN/use (SE-04 / PT-01).
+        (
+            "g24_outer_strict_before_block_begin",
+            r#"use strict; $undecl = 1; { BEGIN { print "RAN\n"; exit 0; } }"#,
+        ),
+        (
+            "g24_outer_strict_before_sub_begin",
+            r#"use strict; $undecl = 1; sub f { BEGIN { print "RAN\n"; exit 0; } }"#,
+        ),
+        (
+            "g24_exited_strict_block_before_begin",
+            r#"{ use strict; $undecl = 1; } BEGIN { print "RAN\n"; exit 0; }"#,
+        ),
+        (
+            "g24_if_then_strict_before_else_begin",
+            r#"use strict; if (0) { $undecl = 1; } else { BEGIN { print "RAN\n"; exit 0; } }"#,
+        ),
+        (
+            "g24_if_cond_strict_before_then_begin",
+            r#"use strict; if ($undecl) { BEGIN { print "RAN\n"; exit 0; } }"#,
+        ),
+        (
+            "g24_exited_strict_block_before_use_mod",
+            r#"{ use strict; $undecl = 1; } BEGIN { $INC{"M.pm"}=1; *M::import=sub{ print "IMP\n" }; } use M;"#,
+        ),
+        // G25: unparenthesized `fc` & `fc ()` overrides (`use subs "fc"`, `*CORE::GLOBAL::fc`) under `use feature "fc"` (PT-01).
+        (
+            "g25_use_subs_fc_unparen_list",
+            r#"use feature "fc"; use subs "fc"; sub fc { join(",", @_) } print fc "A", "B"; print "\n";"#,
+        ),
+        (
+            "g25_core_global_fc_unparen_list",
+            r#"use feature "fc"; BEGIN { *CORE::GLOBAL::fc = sub { join(",", @_) }; } print fc "A", "B"; print "\n";"#,
+        ),
+        (
+            "g25_use_subs_fc_proto0_div",
+            r#"use feature "fc"; use subs "fc"; sub fc () { 10 } print fc / 2, "\n";"#,
+        ),
+        (
+            "g25_core_global_fc_proto0_div",
+            r#"use feature "fc"; BEGIN { *CORE::GLOBAL::fc = sub () { 10 }; } print fc / 2, "\n";"#,
+        ),
+        (
+            "g25_local_sub_fc_without_use_subs_keeps_builtin",
+            r#"use feature "fc"; sub fc { join(",", @_) } print fc "A", "B"; print "\n";"#,
+        ),
+        // G26: `state` variables shared with `BEGIN` (PT-01).
+        (
+            "g26_state_scalar_top_begin",
+            r#"use feature "state"; state $x; BEGIN { $x = 42 } print(($x//"u"), "\n");"#,
+        ),
+        (
+            "g26_state_scalar_loop_begin",
+            r#"use feature "state"; for my $i (1, 2) { state $x; BEGIN { $x = 42 } print "$i:", ($x//"u"), "\n"; $x = $i; }"#,
+        ),
+        (
+            "g26_state_scalar_init_begin",
+            r#"use feature "state"; state $x = 99; BEGIN { $x = 42 } print "$x\n";"#,
+        ),
+        (
+            "g26_state_scalar_loop_init_begin",
+            r#"use feature "state"; for my $i (1, 2) { state $x = 99; BEGIN { $x = 42 } print "$i:$x\n"; $x = $i; }"#,
+        ),
+        (
+            "g26_state_sub_begin",
+            r#"use feature "state"; sub f { state $x; BEGIN { $x = 42 } return ++$x; } print f(), ",", f(), "\n";"#,
+        ),
+        (
+            "g26_state_arr_hash_begin",
+            r#"use feature "state"; state @a; state %h; BEGIN { @a = (1, 2); %h = (k => 3); } print join(",", @a), "|", $h{k}, "\n";"#,
+        ),
+    ];
+
+    for (name, code) in cases {
+        assert_diff_matches_perl(name, code);
+    }
+}

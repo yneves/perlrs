@@ -12413,7 +12413,12 @@ impl<'a> Compiler<'a> {
             .iter()
             .filter(|(s, n, _, _, d, _)| *d == cur_depth && *s == sigil && n == name)
             .count();
-        (loc_cnt + plex_cnt) as u32
+        let state_cnt = fc
+            .state_vars
+            .iter()
+            .filter(|(s, n, _, _, d, _)| *d == cur_depth && *s == sigil && n == name)
+            .count();
+        (loc_cnt + plex_cnt + state_cnt) as u32
     }
 
     fn is_top_phase_lexical(&self, sigil: VarSigil, name: &str) -> bool {
@@ -12477,11 +12482,35 @@ impl<'a> Compiler<'a> {
             && self.stack[0].block_phase_my_refs.contains(&(sigil, name.to_owned()))
     }
 
+    fn lookup_state_phase_lexical(&self, sigil: VarSigil, name: &str) -> Option<SymId> {
+        let cur_depth = self.cur_ref().scope_depth;
+        let occ = self.current_my_occ(sigil, name);
+        if let Some(&(_, _, _pkg, sym, _, _, _)) = self
+            .cur_ref()
+            .scoped_phase_lexicals
+            .iter()
+            .rev()
+            .find(|(s, n, _, _, d, o, _)| *d == cur_depth && *s == sigil && n == name && *o == occ)
+        {
+            return Some(sym);
+        }
+        if self.stack.len() == 1 && cur_depth == 0 && occ == 0 {
+            if let Some(&(_pkg, sym)) = self.phase_lexicals.get(&(sigil, name.to_owned())) {
+                return Some(sym);
+            }
+        }
+        None
+    }
+
     #[inline(never)]
     fn alloc_state_syms(&mut self, sigil: VarSigil, name: &str) -> (SymId, SymId) {
         let uid = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
         self.state_counter = self.state_counter.saturating_add(1);
-        let val_sym = self.interner.intern(&format!("__perlrs_state_{}_{}", uid, name));
+        let val_sym = if let Some(plex_sym) = self.lookup_state_phase_lexical(sigil, name) {
+            plex_sym
+        } else {
+            self.interner.intern(&format!("__perlrs_state_{}_{}", uid, name))
+        };
         let init_sym = self.interner.intern(&format!("__perlrs_state_init_{}", uid));
         let d = self.cur().scope_depth;
         let seq = self.cur().next_seq();
@@ -20050,7 +20079,14 @@ impl<'a> Compiler<'a> {
                     return Ok(true);
                 }
                 let uid = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
-                let val_sym = self.interner.intern(&format!("__perlrs_state_{}_{}", uid, name));
+                let val_sym = if let Some(plex_sym) =
+                    self.lookup_state_phase_lexical(VarSigil::Scalar, name)
+                {
+                    plex_sym
+                } else {
+                    self.interner
+                        .intern(&format!("__perlrs_state_{}_{}", uid, name))
+                };
                 let init_sym = self.interner.intern(&format!("__perlrs_state_init_{}", uid));
                 let init_r = self.cur().alloc_reg();
                 self.cur().sub.emit(

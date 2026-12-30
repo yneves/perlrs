@@ -1389,6 +1389,7 @@ pub struct Vm {
     pub bootstrapping_core_utf8: bool,
     pub cg_require_done_mod: Option<SymId>,
     pub pending_utf8_source_decoded: bool,
+    pub source_is_raw_latin1: bool,
     pub warnings_import_seq: u64,
     pub warnings_unimport_seq: u64,
     pub module_reg_err: Option<String>,
@@ -1680,6 +1681,7 @@ impl Vm {
             bootstrapping_core_utf8: false,
             cg_require_done_mod: None,
             pending_utf8_source_decoded: false,
+            source_is_raw_latin1: false,
             warnings_import_seq: 0,
             warnings_unimport_seq: 0,
             module_reg_err: None,
@@ -3754,7 +3756,7 @@ impl Vm {
     ) -> VmResult<Value> {
         self.heap.max_str_bytes = self.budget.max_str_bytes;
         let saved_utf8_dec = self.pending_utf8_source_decoded;
-        if !source.is_ascii() {
+        if !source.is_ascii() && !self.source_is_raw_latin1 {
             self.pending_utf8_source_decoded = true;
         }
         let res = self.exec_compiled_in_file(compiled, source, file_name, SymId::MAIN);
@@ -3929,10 +3931,12 @@ impl Vm {
         let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
         let use_interleaved =
             source.contains("BEGIN") || source.contains("use") || source.contains("no");
+        let saved_end_len = self.end_ids.len();
         let (compiled, exited_in_begin) = if use_interleaved {
             let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
                 let init_imp: Vec<(SymId, SymId)> =
                     self.builtin_override_subs.iter().copied().collect();
+                let raw_utf8_src = !source.is_ascii() && !self.source_is_raw_latin1;
                 let mut host = VmCompileTimeHost::new(
                     self,
                     file_name,
@@ -3953,7 +3957,7 @@ impl Vm {
                     "main",
                     false,
                     false,
-                    !source.is_ascii(),
+                    raw_utf8_src,
                     &mut host,
                 );
                 let dconsts = host.defined_const_subs.clone();
@@ -3965,6 +3969,7 @@ impl Vm {
                     host.committed = true;
                 }
                 drop(host);
+                self.end_ids.truncate(saved_end_len);
                 let prog = prog_res.map_err(|(e, _)| e)?;
                 (prog, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, ours)
             };
@@ -4014,7 +4019,7 @@ impl Vm {
         let check_ids = compiled.check_ids.clone();
         let offset = self.subs.len() as u32;
         let saved_utf8_dec = self.pending_utf8_source_decoded;
-        if !source.is_ascii() {
+        if !source.is_ascii() && !self.source_is_raw_latin1 {
             self.pending_utf8_source_decoded = true;
         }
         let inst_res = self.install_compiled_program(compiled, SymId::MAIN, file_name, Some(source), true, false);
@@ -4383,7 +4388,7 @@ impl Vm {
             }
         };
         let saved_utf8_dec = self.pending_utf8_source_decoded;
-        if !source.is_ascii() {
+        if !source.is_ascii() && !self.source_is_raw_latin1 {
             self.pending_utf8_source_decoded = true;
         }
         let res = self.exec_compiled_in_file(compiled, source, eff_file, pkg);
@@ -39092,6 +39097,7 @@ impl Vm {
         let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
             let init_imp: Vec<(SymId, SymId)> =
                 self.builtin_override_subs.iter().copied().collect();
+            let raw_utf8_src = !source.is_ascii() && !self.source_is_raw_latin1;
             let mut host = VmCompileTimeHost::new(
                 self,
                 eff_file,
@@ -39112,7 +39118,7 @@ impl Vm {
                 &init_pkg_name,
                 false,
                 false,
-                !source.is_ascii(),
+                raw_utf8_src,
                 &mut host,
             );
             let dconsts = host.defined_const_subs.clone();
@@ -39313,6 +39319,8 @@ struct VmCompileTimeHost<'a> {
     last_imported_subs: HashSet<(SymId, SymId)>,
     has_non_main_known_subs: bool,
     checked_stmt_counts: Vec<usize>,
+    any_strict_seen: bool,
+    pending_strict_errors: Vec<(Option<(SymId, u8, SymId)>, String)>,
     utf8_source_decoded: bool,
     cur_state: crate::ast::CompiledHintState,
     exited: bool,
@@ -39401,7 +39409,7 @@ impl<'a> VmCompileTimeHost<'a> {
         let utf8_source_decoded = if in_eval {
             vm.pending_utf8_source_decoded
         } else {
-            !source.is_ascii()
+            !source.is_ascii() && !vm.source_is_raw_latin1
         };
         let mut host = Self {
             vm,
@@ -39428,6 +39436,8 @@ impl<'a> VmCompileTimeHost<'a> {
             last_imported_subs,
             has_non_main_known_subs: false,
             checked_stmt_counts: vec![0],
+            any_strict_seen: false,
+            pending_strict_errors: Vec::new(),
             utf8_source_decoded,
             cur_state,
             exited: false,
@@ -39688,6 +39698,17 @@ impl<'a> VmCompileTimeHost<'a> {
                 }
             }
         }
+        for (p_str, n_str) in &self.source_qual_idents {
+            if let (Some(spkg), Some(sname)) =
+                (self.vm.interner.get(p_str), self.vm.interner.get(n_str))
+            {
+                if seen_keys.insert((spkg, sname)) {
+                    if let Some(&gid) = self.vm.stashes.get(&(spkg, sname)) {
+                        keys.push((spkg, sname, gid));
+                    }
+                }
+            }
+        }
         for (spkg, sname, gid) in keys {
             let Some(HeapObj::Glob(g)) = self.vm.heap.get(gid) else {
                 continue;
@@ -39748,6 +39769,48 @@ impl<'a> VmCompileTimeHost<'a> {
             let key = format!("{}::{}", self.vm.interner.resolve(spkg), sname_str);
             out.push((key, proto, is_const));
         }
+        // If `CORE::GLOBAL::fc` overrides `fc` and current pkg has no own `fc` override,
+        // expose `CORE::GLOBAL::fc`'s declaration/prototype under the active package so
+        // unparenthesized `fc` / `fc ()` parses with the global override's prototype.
+        if let (Some(cg_sym), Some(fc_sym)) = (
+            self.vm.interner.get("CORE::GLOBAL"),
+            self.vm.interner.get("fc"),
+        ) {
+            if self.vm.builtin_override_subs.contains(&(cg_sym, fc_sym))
+                && !self.vm.builtin_override_subs.contains(&(cur_pkg, fc_sym))
+            {
+                if let Some(&gid) = self.vm.stashes.get(&(cg_sym, fc_sym)) {
+                    if let Some(HeapObj::Glob(g)) = self.vm.heap.get(gid) {
+                        if let Some(cv) = g.code {
+                            let proto = self
+                                .vm
+                                .sub_proto_cache
+                                .get(&(cg_sym, fc_sym))
+                                .cloned()
+                                .or_else(|| {
+                                    cv.as_heap().and_then(|cid| match self.vm.heap.get(cid) {
+                                        Some(HeapObj::Closure { func_id, .. })
+                                            if *func_id != u32::MAX
+                                                && (*func_id & 0x8000_0000) == 0 =>
+                                        {
+                                            self.vm
+                                                .subs
+                                                .get(*func_id as usize)
+                                                .and_then(|s| s.proto.clone())
+                                        }
+                                        _ => None,
+                                    })
+                                });
+                            let is_const = self.vm.const_subs.contains(&(cg_sym, fc_sym))
+                                || proto.as_deref() == Some("");
+                            let key = format!("{}::fc", pkg_name);
+                            out.retain(|(k, _, _)| k != &key);
+                            out.push((key, proto, is_const));
+                        }
+                    }
+                }
+            }
+        }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out.dedup_by(|a, b| a.0 == b.0);
         out
@@ -39786,6 +39849,9 @@ impl<'a> VmCompileTimeHost<'a> {
         }
         st.strict_flags = strict_flags;
         st.strict_ever_enabled |= strict_flags;
+        if (strict_flags & 6) != 0 {
+            self.any_strict_seen = true;
+        }
         st.bytes_mode = (h_bits & 0x0008) != 0;
         st.integer_mode = (h_bits & 0x0001) != 0;
         st.utf8_mode = (h_bits & 0x0080_0000) != 0;
@@ -39806,6 +39872,15 @@ impl<'a> VmCompileTimeHost<'a> {
                 .is_some_and(|v| v.is_truthy(&vm.heap))
         };
         st.feature_fc = hh_flag(self.vm, "feature_fc");
+        let cur_pkg_sym_for_fc = self.vm.interner.intern(current_pkg);
+        let cg_pkg_sym = self.vm.interner.get("CORE::GLOBAL");
+        st.fc_overridden = self.vm.interner.get("fc").is_some_and(|fc_sym| {
+            self.vm
+                .builtin_override_subs
+                .contains(&(cur_pkg_sym_for_fc, fc_sym))
+                || cg_pkg_sym
+                    .is_some_and(|cg| self.vm.builtin_override_subs.contains(&(cg, fc_sym)))
+        });
         st.feature_say = hh_flag(self.vm, "feature_say");
         st.feature_state = hh_flag(self.vm, "feature_state");
         st.feature_bitwise = hh_flag(self.vm, "feature_bitwise") || self.vm.initial_bitwise;
@@ -40061,7 +40136,7 @@ impl<'a> VmCompileTimeHost<'a> {
             })
             .collect();
         let new_lex_key = (
-            state.feature_fc,
+            state.feature_fc && !state.fc_overridden,
             state.feature_say,
             state.feature_state,
             state.feature_signatures,
@@ -40503,23 +40578,14 @@ impl<'a> VmCompileTimeHost<'a> {
     }
 
     #[inline(never)]
-    fn validate_preceding_strict(
+    fn collect_strict_errors_for_slice(
         &mut self,
         pkg: &str,
-        preceding_stmts: &[crate::ast::Stmt],
+        slice: &[crate::ast::Stmt],
         in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
-        abort_line: u32,
-    ) -> Result<(), String> {
-        let prev_checked = self.checked_stmt_counts.last().copied().unwrap_or(0);
-        if (self.cur_state.strict_flags & 6) == 0 || preceding_stmts.len() <= prev_checked {
-            if let Some(last) = self.checked_stmt_counts.last_mut() {
-                *last = preceding_stmts.len();
-            }
-            return Ok(());
-        }
-        let slice = &preceding_stmts[prev_checked..];
-        if let Some(last) = self.checked_stmt_counts.last_mut() {
-            *last = preceding_stmts.len();
+    ) {
+        if !self.any_strict_seen || slice.is_empty() {
+            return;
         }
         let mut combined_env = self.eval_env.clone();
         for &(_, _, _, sigil, ref name) in in_scope_lexicals {
@@ -40559,8 +40625,7 @@ impl<'a> VmCompileTimeHost<'a> {
         if let Ok(c) =
             comp.compile_eval_program_with_env_ctx(&check_prog, pkg_sym, &combined_env, Context::Void)
         {
-            let mut errs = String::new();
-            for (_slot, bit, vars_check, msg) in &c.deferred_strict_errors {
+            for (slot, bit, vars_check, msg) in &c.deferred_strict_errors {
                 if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
                     if vsig == b'&' {
                         if self.vm.find_sub_in_pkg(vpkg, vsym).is_some() {
@@ -40570,17 +40635,57 @@ impl<'a> VmCompileTimeHost<'a> {
                         continue;
                     }
                 }
-                if (self.cur_state.hint_bits & *bit) != 0 {
-                    errs.push_str(msg);
+                let h_bits = self
+                    .vm
+                    .hint_snapshots
+                    .get(*slot as usize)
+                    .map_or(self.cur_state.hint_bits, |(b, _)| *b);
+                if (h_bits & *bit) != 0
+                    && !self.pending_strict_errors.iter().any(|(_, m)| m == msg)
+                {
+                    self.pending_strict_errors
+                        .push((*vars_check, msg.clone()));
                 }
             }
-            if !errs.is_empty() {
-                errs.push_str(&format!(
-                    "BEGIN not safe after errors--compilation aborted at {} line {}.\n",
-                    self.file_name, abort_line
-                ));
-                return Err(errs);
+        }
+    }
+
+    #[inline(never)]
+    fn validate_preceding_strict(
+        &mut self,
+        pkg: &str,
+        preceding_stmts: &[crate::ast::Stmt],
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
+        abort_line: u32,
+    ) -> Result<(), String> {
+        <Self as crate::ast::CompileTimeHost>::check_strict_stmts(
+            self,
+            pkg,
+            preceding_stmts,
+            in_scope_lexicals,
+        );
+        if self.pending_strict_errors.is_empty() {
+            return Ok(());
+        }
+        let mut errs = String::new();
+        for (vars_check, msg) in &self.pending_strict_errors {
+            if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
+                if vsig == b'&' {
+                    if self.vm.find_sub_in_pkg(vpkg, vsym).is_some() {
+                        continue;
+                    }
+                } else if self.vm.vars_imported.contains(&(vpkg, vsig, vsym)) {
+                    continue;
+                }
             }
+            errs.push_str(msg);
+        }
+        if !errs.is_empty() {
+            errs.push_str(&format!(
+                "BEGIN not safe after errors--compilation aborted at {} line {}.\n",
+                self.file_name, abort_line
+            ));
+            return Err(errs);
         }
         Ok(())
     }
@@ -40756,11 +40861,10 @@ impl<'a> VmCompileTimeHost<'a> {
                 self.vm.set_perl_sub_at(spkg, sname, fid + offset, sline);
             }
         }
-        let pre_end_ids: Vec<u32> = compiled
-            .end_ids
-            .iter()
-            .map(|&eid| Vm::resolve_compiled_fid(eid, offset))
-            .collect();
+        for &eid in &compiled.end_ids {
+            self.vm.end_ids.push(Vm::resolve_compiled_fid(eid, offset));
+        }
+        let pre_end_ids: Vec<u32> = Vec::new();
         let pre_check_ids: Vec<u32> = compiled
             .check_ids
             .iter()
@@ -40960,6 +41064,10 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             self.vm.heap.release(val);
         } else if new_pkg != "main"
             && !self.has_non_main_known_subs
+            && self
+                .last_lexer_state
+                .as_ref()
+                .is_none_or(|st| st.5.is_empty())
             && !self.vm.initial_mro_c3
             && !self.cur_state.mro_c3
             && self.vm.mro_c3_pkgs.is_empty()
@@ -41224,11 +41332,10 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             self.cur_state.hint_bits,
             self.utf8_source_decoded,
         );
-        let pre_end_ids: Vec<u32> = compiled
-            .end_ids
-            .iter()
-            .map(|&eid| Vm::resolve_compiled_fid(eid, offset))
-            .collect();
+        for &eid in &compiled.end_ids {
+            self.vm.end_ids.push(Vm::resolve_compiled_fid(eid, offset));
+        }
+        let pre_end_ids: Vec<u32> = Vec::new();
         let pre_check_ids: Vec<u32> = compiled
             .check_ids
             .iter()
@@ -41319,6 +41426,219 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             preinstalled_init_ids: pre_init_ids,
             ..Default::default()
         }))
+    }
+
+    fn on_end_block(
+        &mut self,
+        pkg: &str,
+        body: &[crate::ast::Stmt],
+        line: u32,
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
+    ) -> Result<Option<crate::ast::CompiledHintState>, String> {
+        self.ensure_phase_lexicals_for_stmts(body, in_scope_lexicals, false);
+        let stmt = crate::ast::Stmt {
+            kind: crate::ast::StmtKind::PhaseBlock {
+                phase: "END".to_owned(),
+                body: body.to_vec(),
+            },
+            line,
+        };
+        let pkg_sym = self.vm.interner.intern(pkg);
+        let prog = crate::ast::Program {
+            stmts: vec![stmt],
+            data_section: None,
+            typed_my_classes: Vec::new(),
+            typed_field_checks: Vec::new(),
+            lex_warnings: Vec::new(),
+            has_format: false,
+            has_tie_or_overload: false,
+            needs_phase_lexical_scan: false,
+            pre_snapshotted_hints: true,
+            exited_in_begin: false,
+        };
+        let ct_protos = self.all_vm_sub_protos();
+        let live_imported: Vec<(SymId, SymId)> =
+            self.vm.builtin_override_subs.iter().copied().collect();
+        let active_plex = self.active_phase_lexicals(in_scope_lexicals);
+        let is_devel_dbg_mod = self.file_name.contains("Devel/") && self.file_name.ends_with(".pm");
+        let live_emit_dbg =
+            (self.emit_dbg || (self.vm.get_caret_p_bits() & 0x02) != 0) && !is_devel_dbg_mod;
+        let compiled = {
+            let mut comp = Compiler::new(&mut self.vm.interner, &self.file_name);
+            comp.emit_debug_lines = live_emit_dbg;
+            comp.set_initial_has_svreadonly(self.vm.has_svreadonly || self.source_may_svreadonly);
+            comp.set_initial_pragmas(
+                self.cur_state.feature_current_sub,
+                self.cur_state.feature_bitwise,
+                self.cur_state.mro_c3,
+            );
+            comp.set_initial_warnings(self.cur_state.uses_warnings, self.cur_state.warnings_mask);
+            if self.cur_state.strict_flags != 0 {
+                comp.set_initial_strict(self.cur_state.strict_flags);
+            }
+            if self.cur_state.feature_state {
+                comp.set_initial_feature_state(true);
+            }
+            comp.set_initial_hint_state(self.cur_state.clone());
+            comp.seed_imported_subs(&live_imported);
+            comp.seed_phase_lexicals(&active_plex);
+            comp.seed_defined_const_subs(&self.defined_const_subs);
+            comp.seed_undef_const_subs(&self.undef_const_subs);
+            comp.seed_lvalue_subs(&self.lvalue_subs, &self.lvalue_kv_slice_subs);
+            comp.seed_our_vars(&self.our_vars);
+            if !ct_protos.is_empty() {
+                comp.set_initial_sub_protos(ct_protos);
+            }
+            if self.in_eval {
+                let eff_env: Vec<(crate::ast::VarSigil, String)> = self
+                    .eval_env
+                    .iter()
+                    .map(|(sig, name)| {
+                        if active_plex.contains_key(&(*sig, name.clone())) {
+                            (*sig, String::new())
+                        } else {
+                            (*sig, name.clone())
+                        }
+                    })
+                    .collect();
+                comp.compile_eval_program_with_env_ctx(&prog, pkg_sym, &eff_env, Context::Void)?
+            } else {
+                comp.compile_program_with_warnings(&prog, pkg_sym, self.cur_state.uses_warnings)?
+            }
+        };
+        for w in &compiled.compile_warnings {
+            self.vm.emit_runtime_warning(w.clone())?;
+        }
+        if !compiled.deferred_strict_errors.is_empty() {
+            let mut active_errs = String::new();
+            for (slot, bit, vars_check, msg) in &compiled.deferred_strict_errors {
+                if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
+                    if vsig == b'&' {
+                        if self.vm.find_sub_in_pkg(vpkg, vsym).is_some() {
+                            continue;
+                        }
+                    } else if self.vm.vars_imported.contains(&(vpkg, vsig, vsym)) {
+                        continue;
+                    }
+                }
+                let h_bits = self
+                    .vm
+                    .hint_snapshots
+                    .get(*slot as usize)
+                    .map_or(self.cur_state.hint_bits, |(b, _)| *b);
+                if (h_bits & *bit) != 0 {
+                    active_errs.push_str(msg);
+                }
+            }
+            if !active_errs.is_empty() {
+                return Err(active_errs);
+            }
+        }
+        if !compiled.deferred_feature_checks.is_empty() {
+            let empty_subs = HashMap::default();
+            let empty_vars = HashMap::default();
+            let fb_slot = if self.cur_state.hint_slot != u32::MAX {
+                Some(self.cur_state.hint_slot)
+            } else {
+                None
+            };
+            self.vm.run_deferred_feature_checks(
+                &compiled.deferred_feature_checks,
+                &empty_subs,
+                &empty_vars,
+                fb_slot,
+            )?;
+        }
+        if compiled.has_svreadonly {
+            self.vm.has_svreadonly = true;
+            self.vm.has_arg_lvalue_writer = true;
+            self.vm.has_perl_arg_lvalue_writer = true;
+        }
+        for lv in compiled.lvalue_subs_out {
+            if !self.lvalue_subs.contains(&lv) {
+                self.lvalue_subs.push(lv);
+            }
+        }
+        for klv in compiled.lvalue_kv_slice_subs_out {
+            if !self.lvalue_kv_slice_subs.contains(&klv) {
+                self.lvalue_kv_slice_subs.push(klv);
+            }
+        }
+        let offset = self.vm.append_compiled_subs_raw(compiled.subs)?;
+        self.vm.apply_utf8_const_strs(
+            offset,
+            &compiled.utf8_const_strs,
+            self.cur_state.hint_bits,
+            self.utf8_source_decoded,
+        );
+        for &(spkg, sname, fid, _, sline) in &compiled.named_subs {
+            let sks = self.vm.interner.resolve(sname).to_owned();
+            self.vm.check_stash_write_allowed(spkg, &sks)?;
+            if fid == u32::MAX {
+                self.vm.declare_perl_sub_stub(spkg, sname);
+            } else {
+                self.vm.set_perl_sub_at(spkg, sname, fid + offset, sline);
+            }
+        }
+        for &eid in &compiled.end_ids {
+            self.vm.end_ids.push(Vm::resolve_compiled_fid(eid, offset));
+        }
+        let pre_check_ids: Vec<u32> = compiled
+            .check_ids
+            .iter()
+            .map(|&cid| Vm::resolve_compiled_fid(cid, offset))
+            .collect();
+        let pre_init_ids: Vec<u32> = compiled
+            .init_ids
+            .iter()
+            .map(|&iid| Vm::resolve_compiled_fid(iid, offset))
+            .collect();
+        let mut pre_unitcheck_ids: Vec<u32> = Vec::new();
+        for bid in compiled.begin_ids {
+            let begin_fid = Vm::resolve_compiled_fid(bid, offset);
+            if self.vm.interner.resolve(self.vm.sub_at(begin_fid as usize).name) == "UNITCHECK" {
+                pre_unitcheck_ids.push(begin_fid);
+            }
+        }
+        pre_unitcheck_ids.reverse();
+        if pre_unitcheck_ids.is_empty() && pre_check_ids.is_empty() && pre_init_ids.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(crate::ast::CompiledHintState {
+                hints_present: false,
+                hint_slot: u32::MAX,
+                preinstalled_unitcheck_ids: pre_unitcheck_ids,
+                preinstalled_check_ids: pre_check_ids,
+                preinstalled_init_ids: pre_init_ids,
+                ..Default::default()
+            }))
+        }
+    }
+
+    fn check_strict_stmts(
+        &mut self,
+        pkg: &str,
+        stmts: &[crate::ast::Stmt],
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
+    ) {
+        let prev_checked = self.checked_stmt_counts.last().copied().unwrap_or(0);
+        if stmts.len() <= prev_checked {
+            return;
+        }
+        let slice = &stmts[prev_checked..];
+        if let Some(last) = self.checked_stmt_counts.last_mut() {
+            *last = stmts.len();
+        }
+        self.collect_strict_errors_for_slice(pkg, slice, in_scope_lexicals);
+    }
+
+    fn check_strict_slice(
+        &mut self,
+        pkg: &str,
+        stmts: &[crate::ast::Stmt],
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
+    ) {
+        self.collect_strict_errors_for_slice(pkg, stmts, in_scope_lexicals);
     }
 
     fn on_begin_block(
@@ -44171,6 +44491,7 @@ impl Vm {
             let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
                 let init_imp: Vec<(SymId, SymId)> =
                     self.builtin_override_subs.iter().copied().collect();
+                let raw_utf8_src = !source.is_ascii() && !self.source_is_raw_latin1;
                 let mut host = VmCompileTimeHost::new(
                     self,
                     eff_file,
@@ -44191,7 +44512,7 @@ impl Vm {
                     &init_pkg_name,
                     false,
                     false,
-                    !source.is_ascii(),
+                    raw_utf8_src,
                     &mut host,
                 );
                 let dconsts = host.defined_const_subs.clone();
@@ -50310,11 +50631,17 @@ fn sub_may_write_arg_lvalue(sub: &CompiledSub) -> bool {
 /// Decode a Perl source file's raw bytes, handling UTF-8 BOM, UTF-16BE/LE BOM,
 /// BOM-less UTF-16BE/LE (per Perl 5 `S_utf16_textfilter` heuristic), and Latin-1 fallback.
 pub fn decode_perl_source_bytes(bytes: &[u8]) -> String {
+    decode_perl_source_bytes_ex(bytes).0
+}
+
+/// Like `decode_perl_source_bytes`, also returning `true` when input bytes were not
+/// valid UTF-8 and fell back to 1-byte-per-char raw Latin-1 decoding.
+pub fn decode_perl_source_bytes_ex(bytes: &[u8]) -> (String, bool) {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         let rest = &bytes[3..];
         return match std::str::from_utf8(rest) {
-            Ok(s) => s.to_owned(),
-            Err(_) => rest.iter().map(|&b| b as char).collect(),
+            Ok(s) => (s.to_owned(), false),
+            Err(_) => (rest.iter().map(|&b| b as char).collect(), true),
         };
     }
     if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 && bytes.len() % 2 == 0 {
@@ -50322,14 +50649,14 @@ pub fn decode_perl_source_bytes(bytes: &[u8]) -> String {
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
-        return String::from_utf16_lossy(&units);
+        return (String::from_utf16_lossy(&units), false);
     }
     if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 && bytes.len() % 2 == 0 {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        return String::from_utf16_lossy(&units);
+        return (String::from_utf16_lossy(&units), false);
     }
     if bytes.len() >= 4
         && bytes.len() % 2 == 0
@@ -50342,7 +50669,7 @@ pub fn decode_perl_source_bytes(bytes: &[u8]) -> String {
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
-        return String::from_utf16_lossy(&units);
+        return (String::from_utf16_lossy(&units), false);
     }
     if bytes.len() >= 4
         && bytes.len() % 2 == 0
@@ -50355,11 +50682,11 @@ pub fn decode_perl_source_bytes(bytes: &[u8]) -> String {
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        return String::from_utf16_lossy(&units);
+        return (String::from_utf16_lossy(&units), false);
     }
     match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_owned(),
-        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+        Ok(s) => (s.to_owned(), false),
+        Err(_) => (bytes.iter().map(|&b| b as char).collect(), true),
     }
 }
 

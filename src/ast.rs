@@ -492,6 +492,7 @@ pub struct CompiledHintState {
     pub re_eval_mode: bool,
     pub mro_c3: bool,
     pub feature_fc: bool,
+    pub fc_overridden: bool,
     pub feature_say: bool,
     pub feature_state: bool,
     pub feature_bitwise: bool,
@@ -563,6 +564,25 @@ pub trait CompileTimeHost {
         stmt: &Stmt,
         in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
     ) -> Result<Option<CompiledHintState>, String>;
+    fn on_end_block(
+        &mut self,
+        pkg: &str,
+        body: &[Stmt],
+        line: u32,
+        in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
+    ) -> Result<Option<CompiledHintState>, String>;
+    fn check_strict_stmts(
+        &mut self,
+        pkg: &str,
+        stmts: &[Stmt],
+        in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
+    );
+    fn check_strict_slice(
+        &mut self,
+        pkg: &str,
+        stmts: &[Stmt],
+        in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
+    );
     fn on_begin_block(
         &mut self,
         pkg: &str,

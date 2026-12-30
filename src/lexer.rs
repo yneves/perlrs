@@ -158,6 +158,7 @@ struct PendingHeredoc {
     is_qx: bool,    // <<`CMD`
     placeholder_idx: usize,
     start_line: u32,
+    intro_char: usize,
 }
 
 pub struct Lexer {
@@ -206,7 +207,7 @@ pub struct Lexer {
     exact_feature_mode: bool,
     char_offset: usize,
     skip_heredoc_ranges: Vec<(usize, usize)>,
-    collected_heredoc_ranges: Vec<(usize, usize)>,
+    collected_heredoc_ranges: Vec<(usize, usize, usize)>,
     pending_bareword_diags: Vec<String>,
     in_attr_list: bool,
     expect_attr_param_body: bool,
@@ -541,10 +542,16 @@ impl Lexer {
             if !self.declared_subs_lex.iter().any(|s| s == short) {
                 self.declared_subs_lex.push(short.to_owned());
             }
-            if protos.get(sub).map(String::as_str) == Some("")
-                && !self.const_subs.iter().any(|s| s == short)
-            {
-                self.const_subs.push(short.to_owned());
+            if short != sub.as_str() && !self.declared_subs_lex.iter().any(|s| s == sub) {
+                self.declared_subs_lex.push(sub.clone());
+            }
+            if protos.get(sub).map(String::as_str) == Some("") {
+                if !self.const_subs.iter().any(|s| s == short) {
+                    self.const_subs.push(short.to_owned());
+                }
+                if short != sub.as_str() && !self.const_subs.iter().any(|s| s == sub) {
+                    self.const_subs.push(sub.clone());
+                }
             }
         }
     }
@@ -570,8 +577,14 @@ impl Lexer {
             if !self.const_subs.iter().any(|s| s == short) {
                 self.const_subs.push(short.to_owned());
             }
+            if short != sub.as_str() && !self.const_subs.iter().any(|s| s == sub) {
+                self.const_subs.push(sub.clone());
+            }
             if !self.declared_subs_lex.iter().any(|s| s == short) {
                 self.declared_subs_lex.push(short.to_owned());
+            }
+            if short != sub.as_str() && !self.declared_subs_lex.iter().any(|s| s == sub) {
+                self.declared_subs_lex.push(sub.clone());
             }
         }
     }
@@ -610,7 +623,7 @@ impl Lexer {
         consts: &std::collections::HashSet<String>,
         declared_packages: &std::collections::HashSet<String>,
         next_heredoc_id: usize,
-        skip_heredoc_ranges: &[(usize, usize)],
+        skip_heredoc_ranges: &[(usize, usize, usize)],
         expect_term: bool,
     ) -> Result<
         (
@@ -619,7 +632,7 @@ impl Lexer {
             Vec<(u32, String)>,
             Vec<usize>,
             Vec<(usize, usize)>,
-            Vec<(usize, usize)>,
+            Vec<(usize, usize, usize)>,
             usize,
         ),
         String,
@@ -640,8 +653,7 @@ impl Lexer {
         lex.declared_packages_lex = declared_packages.iter().cloned().collect();
         lex.skip_heredoc_ranges = skip_heredoc_ranges
             .iter()
-            .copied()
-            .filter(|&(_, he)| he > char_offset)
+            .filter_map(|&(_, hs, he)| if he > char_offset { Some((hs, he)) } else { None })
             .collect();
         lex.seed_known_subs(declared, protos, current_pkg);
         lex.set_const_subs(consts, current_pkg);
@@ -678,7 +690,7 @@ impl Lexer {
             Vec<(u32, String)>,
             Vec<usize>,
             Vec<(usize, usize)>,
-            Vec<(usize, usize)>,
+            Vec<(usize, usize, usize)>,
             usize,
         ),
         String,
@@ -934,29 +946,37 @@ impl Lexer {
         Some(ch)
     }
 
+    #[inline]
+    fn skip_consumed_heredocs_at_pos(&mut self) {
+        if self.skip_heredoc_ranges.is_empty() {
+            return;
+        }
+        while let Some(&(_, he)) = self.skip_heredoc_ranges.iter().find(|&&(hs, he)| {
+            let abs = self.pos + self.char_offset;
+            abs >= hs && abs < he
+        }) {
+            while self.pos + self.char_offset < he {
+                if self.bump().is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
     fn skip_ws_and_comments(&mut self) -> Result<(), String> {
         loop {
             // Skip whitespace
             while let Some(ch) = self.peek() {
                 if ch == '\n' {
                     self.bump();
+                    // Skip heredoc bodies already consumed before a splice-relex boundary FIRST
+                    // so post-splice heredocs on the same line read their own bodies.
+                    self.skip_consumed_heredocs_at_pos();
                     // Collect any pending heredocs right after newline
                     if !self.pending_heredocs.is_empty() {
                         self.collect_heredocs()?;
                     }
-                    // Skip heredoc bodies already consumed before a splice-relex boundary
-                    if !self.skip_heredoc_ranges.is_empty() {
-                        while let Some(&(_, he)) = self.skip_heredoc_ranges.iter().find(|&&(hs, he)| {
-                            let abs = self.pos + self.char_offset;
-                            abs >= hs && abs < he
-                        }) {
-                            while self.pos + self.char_offset < he {
-                                if self.bump().is_none() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    self.skip_consumed_heredocs_at_pos();
                     // Skip POD directives at column 0
                     if self.peek() == Some('=') {
                         self.skip_pod_if_at_bol();
@@ -1155,7 +1175,8 @@ impl Lexer {
             }
             let hd_range_end = self.pos + self.char_offset;
             if hd_range_end > hd_range_start {
-                self.collected_heredoc_ranges.push((hd_range_start, hd_range_end));
+                self.collected_heredoc_ranges
+                    .push((hd.intro_char, hd_range_start, hd_range_end));
             }
             if !found_delim {
                 // Blank-line terminator (`<<""` / `<<''`) accepts EOF immediately following a newline
@@ -1357,6 +1378,7 @@ impl Lexer {
                         is_qx: q == Some('`'),
                         placeholder_idx,
                         start_line: self.line,
+                        intro_char: self.cur_tok_start + self.char_offset,
                     });
                     out.push_str(&format!("\x00HEREDOC:{}", placeholder_idx));
                     i = j + usize::from(q.is_some());
@@ -2558,6 +2580,7 @@ impl Lexer {
                 num
             }
             c if self.utf8_from_hint_h
+                && !self.raw_utf8_source
                 && (0x80..=0xFF).contains(&(c as u32))
                 && !self.is_valid_raw_utf8_at_cold(self.pos) =>
             {
@@ -2766,7 +2789,7 @@ impl Lexer {
                 line,
             });
         }
-        if self.utf8_from_hint_h && (0x80..=0xFF).contains(&code) {
+        if self.utf8_from_hint_h && !self.raw_utf8_source && (0x80..=0xFF).contains(&code) {
             return Err(self.format_malformed_utf8_err(code as u8, line));
         }
         let mut ls = self.pos;
@@ -3877,8 +3900,8 @@ impl Lexer {
         }
 
         if word == "package" && !after_arrow {
-            self.const_subs.clear();
-            self.declared_subs_lex.clear();
+            self.const_subs.retain(|s| s.contains("::"));
+            self.declared_subs_lex.retain(|s| s.contains("::"));
         }
         if self.prev_word.as_deref() == Some("sub")
             && !after_arrow
@@ -4887,11 +4910,62 @@ impl Lexer {
         }
     }
 
+    fn decode_raw_utf8_char_cold(&mut self, first: char) -> Result<Option<char>, String> {
+        let ch_pos = self.pos - 1;
+        let b = first as u32;
+        let need = match b {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 0,
+        };
+        if need >= 2 && ch_pos + need <= self.chars.len() {
+            let mut buf = [0u8; 4];
+            buf[0] = b as u8;
+            let mut ok = true;
+            for k in 1..need {
+                let c = self.chars[ch_pos + k] as u32;
+                if !(0x80..=0xBF).contains(&c) {
+                    ok = false;
+                    break;
+                }
+                buf[k] = c as u8;
+            }
+            if ok {
+                if let Ok(s) = std::str::from_utf8(&buf[..need]) {
+                    if let Some(decoded) = s.chars().next() {
+                        for _ in 1..need {
+                            self.bump();
+                        }
+                        return Ok(Some(decoded));
+                    }
+                }
+            }
+        }
+        if self.utf8_from_hint_h {
+            let saved = self.pos;
+            self.pos = ch_pos;
+            let err = self.format_malformed_utf8_err(first as u8, self.line);
+            self.pos = saved;
+            return Err(err);
+        }
+        Ok(None)
+    }
+
     fn read_single_quoted(&mut self) -> Result<String, String> {
         let start_line = self.line;
         self.bump(); // opening '
         let mut out = String::new();
         while let Some(ch) = self.bump() {
+            if !self.raw_utf8_source
+                && (self.utf8_mode || self.utf8_from_hint_h)
+                && (0x80..=0xFF).contains(&(ch as u32))
+            {
+                if let Some(decoded) = self.decode_raw_utf8_char_cold(ch)? {
+                    out.push(decoded);
+                    continue;
+                }
+            }
             if ch == '\'' {
                 return Ok(out);
             }
@@ -4929,21 +5003,25 @@ impl Lexer {
         let mut at_bol = false;
         let mut out = String::new();
         while let Some(ch) = self.bump() {
-            if self.utf8_from_hint_h && (0x80..=0xFF).contains(&(ch as u32)) {
-                let ch_pos = self.pos - 1;
-                if !self.is_valid_raw_utf8_at_cold(ch_pos) {
-                    let saved = self.pos;
-                    self.pos = ch_pos;
-                    let err = self.format_malformed_utf8_err(ch as u8, self.line);
-                    self.pos = saved;
-                    return Err(err);
+            if !self.raw_utf8_source
+                && (self.utf8_mode || self.utf8_from_hint_h)
+                && (0x80..=0xFF).contains(&(ch as u32))
+            {
+                if let Some(decoded) = self.decode_raw_utf8_char_cold(ch)? {
+                    out.push(decoded);
+                    at_bol = false;
+                    prev_ch = '\0';
+                    continue;
                 }
             }
             if keep_escapes && at_bol && interp_code_depth > 0 && ch == '#' {
                 self.maybe_apply_interp_line_directive_cold();
             }
-            if keep_escapes && ch == '\n' && !self.pending_heredocs.is_empty() {
-                self.collect_heredocs()?;
+            if keep_escapes && ch == '\n' {
+                self.skip_consumed_heredocs_at_pos();
+                if !self.pending_heredocs.is_empty() {
+                    self.collect_heredocs()?;
+                }
             }
             if ch == '\\' && close != '\\' {
                 if let Some(next) = self.bump() {
@@ -5526,6 +5604,7 @@ impl Lexer {
                             is_qx: q == Some('`'),
                             placeholder_idx: idx,
                             start_line: self.line,
+                            intro_char: self.cur_tok_start + self.char_offset,
                         },
                     ));
                     while self.pos < end_pos {
@@ -5720,6 +5799,7 @@ impl Lexer {
             }
             if ch == '\n' && !rx_heredocs.is_empty() {
                 out.push('\n');
+                self.skip_consumed_heredocs_at_pos();
                 let pending_rx: Vec<PendingHeredoc> =
                     rx_heredocs.drain(..).map(|(_, hd)| hd).collect();
                 let saved = std::mem::replace(&mut self.pending_heredocs, pending_rx);
@@ -5988,8 +6068,20 @@ impl Lexer {
         let start_line = self.line;
         let mut out = String::new();
         while let Some(ch) = self.bump() {
-            if keep_escapes && ch == '\n' && !self.pending_heredocs.is_empty() {
-                self.collect_heredocs()?;
+            if !self.raw_utf8_source
+                && (self.utf8_mode || self.utf8_from_hint_h)
+                && (0x80..=0xFF).contains(&(ch as u32))
+            {
+                if let Some(decoded) = self.decode_raw_utf8_char_cold(ch)? {
+                    out.push(decoded);
+                    continue;
+                }
+            }
+            if keep_escapes && ch == '\n' {
+                self.skip_consumed_heredocs_at_pos();
+                if !self.pending_heredocs.is_empty() {
+                    self.collect_heredocs()?;
+                }
             }
             if ch == '\\' && close != '\\' {
                 if let Some(next) = self.bump() {
@@ -6419,6 +6511,7 @@ impl Lexer {
             is_qx,
             placeholder_idx,
             start_line,
+            intro_char: header_start + self.char_offset,
         });
         Ok(format!("\x00HEREDOC:{}", placeholder_idx))
     }
@@ -10465,7 +10558,9 @@ impl Lexer {
         if start >= end || start >= self.chars.len() {
             return Ok(());
         }
-        if !self.utf8_from_hint_h && self.chars.iter().any(|&c| (c as u32) > 0xFF) {
+        if self.raw_utf8_source
+            || (!self.utf8_from_hint_h && self.chars.iter().any(|&c| (c as u32) > 0xFF))
+        {
             return Ok(());
         }
         let lim = end.min(self.chars.len());
