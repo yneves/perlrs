@@ -1,56 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:26:30.600Z",
-  "seq": 1772,
-  "clearances": [
-    {
-      "id": "clr-c7b768a05f31",
-      "flightId": "land-sync-dotfly-main",
-      "flightName": "land-sync-dotfly-main",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".fly/adapters/cold-audit.sh",
-        ".fly/adapters/presets.json",
-        ".fly/adapters/run-lane.sh",
-        ".fly/repo.envelope.fbw",
-        ".fly/starter-flight.fbw",
-        ".gitattributes"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T12:26:30.600Z",
-      "initialAcquiredAtMs": 1798633590600,
-      "renewCount": 0,
-      "ownerPid": 21452,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T12:31:30.600Z",
-      "expiresAtMs": 1798633890600,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T12:26:39.272Z",
+  "seq": 1773,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-51186bca4f",
-      "ts": "2026-12-27T06:03:43.719Z",
-      "kind": "LANDED",
-      "flightId": "land-r9-cold-split",
-      "headSha": "6bbc179212ac0c86d4b078b5e0bcf94c1e85f57a",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/perlfunc_ext.rs",
-        "src/platform.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/vm_hot.rs"
-      ],
-      "summary": "Flight land-r9-cold-split landed 6bbc1792 touching zones [src/builtins.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/perlfunc_ext.rs, src/platform.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/vm_hot.rs]"
-    },
     {
       "id": "ntm-875444cf6c",
       "ts": "2026-12-27T06:30:44.670Z",
@@ -2924,6 +2878,22 @@
         "docs/iso/user-docs.json"
       ],
       "summary": "Flight land-docs-playbook-1 landed 755607a0 touching zones [docs/README.md, docs/guides/hardening-playbook.md, docs/iso/plain-writing.json, docs/iso/user-docs.json]"
+    },
+    {
+      "id": "ntm-34cafd063b",
+      "ts": "2026-12-30T12:26:39.272Z",
+      "kind": "LANDED",
+      "flightId": "land-sync-dotfly-main",
+      "headSha": "e854bfc3ecbc0a39c0ffcdef82dc357a7de265c5",
+      "zones": [
+        ".fly/adapters/cold-audit.sh",
+        ".fly/adapters/presets.json",
+        ".fly/adapters/run-lane.sh",
+        ".fly/repo.envelope.fbw",
+        ".fly/starter-flight.fbw",
+        ".gitattributes"
+      ],
+      "summary": "Flight land-sync-dotfly-main landed e854bfc3 touching zones [.fly/adapters/cold-audit.sh, .fly/adapters/presets.json, .fly/adapters/run-lane.sh, .fly/repo.envelope.fbw, .fly/starter-flight.fbw, .gitattributes]"
     }
   ],
   "waiters": []
