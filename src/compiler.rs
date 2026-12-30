@@ -706,6 +706,7 @@ pub struct CompiledProgram {
     pub pragma_nobytes_op_pcs: Vec<(u32, u32)>,
     pub pragma_noint_op_pcs: Vec<(u32, u32)>,
     pub pragma_nobitwise_op_pcs: Vec<(u32, u32)>,
+    pub pragma_bool_bit_pcs: Vec<(u32, u32)>,
     pub pragma_nofc_call_pcs: Vec<(u32, u32)>,
     pub pragma_fc_call_pcs: Vec<(u32, u32, SymId)>,
     pub pragma_say_call_pcs: Vec<(u32, u32, SymId)>,
@@ -713,6 +714,7 @@ pub struct CompiledProgram {
     pub pragma_nostate_call_pcs: Vec<(u32, u32, SymId, Context)>,
     pub pragma_nostate_sub_jump_pcs: Vec<(u32, u32, u32, SymId)>,
     pub pragma_nostate_shadow_vars: Vec<(u32, u32, SymId, StateOuterBinding)>,
+    pub pragma_nostate_shadow_upvals: Vec<(u32, u32, u16, StateOuterBinding)>,
     pub begin_pre_warn_masks: Vec<u32>,
 }
 
@@ -786,6 +788,7 @@ pub struct Compiler<'a> {
     pragma_nobytes_op_pcs: Vec<(u32, u32)>,
     pragma_noint_op_pcs: Vec<(u32, u32)>,
     pragma_nobitwise_op_pcs: Vec<(u32, u32)>,
+    pragma_bool_bit_pcs: Vec<(u32, u32)>,
     pragma_nofc_call_pcs: Vec<(u32, u32)>,
     pragma_fc_call_pcs: Vec<(u32, u32, SymId)>,
     pragma_say_call_pcs: Vec<(u32, u32, SymId)>,
@@ -793,6 +796,7 @@ pub struct Compiler<'a> {
     pragma_nostate_call_pcs: Vec<(u32, u32, SymId, Context)>,
     pragma_nostate_sub_jump_pcs: Vec<(u32, u32, u32, SymId)>,
     pragma_nostate_shadow_vars: Vec<(u32, u32, SymId, StateOuterBinding)>,
+    pragma_nostate_shadow_upvals: Vec<(u32, u32, u16, StateOuterBinding)>,
     pragma_nostate_shadow_meta: HashMap<SymId, (u32, VarSigil, String, StateOuterBinding)>,
     begin_pre_warn_masks: Vec<u32>,
     compile_fatal_errors: Vec<String>,
@@ -887,6 +891,7 @@ impl<'a> Compiler<'a> {
             pragma_nobytes_op_pcs: Vec::new(),
             pragma_noint_op_pcs: Vec::new(),
             pragma_nobitwise_op_pcs: Vec::new(),
+            pragma_bool_bit_pcs: Vec::new(),
             pragma_nofc_call_pcs: Vec::new(),
             pragma_fc_call_pcs: Vec::new(),
             pragma_say_call_pcs: Vec::new(),
@@ -894,6 +899,7 @@ impl<'a> Compiler<'a> {
             pragma_nostate_call_pcs: Vec::new(),
             pragma_nostate_sub_jump_pcs: Vec::new(),
             pragma_nostate_shadow_vars: Vec::new(),
+            pragma_nostate_shadow_upvals: Vec::new(),
             pragma_nostate_shadow_meta: HashMap::new(),
             begin_pre_warn_masks: Vec::new(),
             compile_fatal_errors: Vec::new(),
@@ -1670,6 +1676,7 @@ impl<'a> Compiler<'a> {
             pragma_nobytes_op_pcs: self.pragma_nobytes_op_pcs,
             pragma_noint_op_pcs: self.pragma_noint_op_pcs,
             pragma_nobitwise_op_pcs: self.pragma_nobitwise_op_pcs,
+            pragma_bool_bit_pcs: self.pragma_bool_bit_pcs,
             pragma_nofc_call_pcs: self.pragma_nofc_call_pcs,
             pragma_fc_call_pcs: self.pragma_fc_call_pcs,
             pragma_say_call_pcs: self.pragma_say_call_pcs,
@@ -1677,6 +1684,7 @@ impl<'a> Compiler<'a> {
             pragma_nostate_call_pcs: self.pragma_nostate_call_pcs,
             pragma_nostate_sub_jump_pcs: self.pragma_nostate_sub_jump_pcs,
             pragma_nostate_shadow_vars: self.pragma_nostate_shadow_vars,
+            pragma_nostate_shadow_upvals: self.pragma_nostate_shadow_upvals,
             begin_pre_warn_masks: self.begin_pre_warn_masks,
         })
     }
@@ -1896,6 +1904,7 @@ impl<'a> Compiler<'a> {
             pragma_nobytes_op_pcs: self.pragma_nobytes_op_pcs,
             pragma_noint_op_pcs: self.pragma_noint_op_pcs,
             pragma_nobitwise_op_pcs: self.pragma_nobitwise_op_pcs,
+            pragma_bool_bit_pcs: self.pragma_bool_bit_pcs,
             pragma_nofc_call_pcs: self.pragma_nofc_call_pcs,
             pragma_fc_call_pcs: self.pragma_fc_call_pcs,
             pragma_say_call_pcs: self.pragma_say_call_pcs,
@@ -1903,6 +1912,7 @@ impl<'a> Compiler<'a> {
             pragma_nostate_call_pcs: self.pragma_nostate_call_pcs,
             pragma_nostate_sub_jump_pcs: self.pragma_nostate_sub_jump_pcs,
             pragma_nostate_shadow_vars: self.pragma_nostate_shadow_vars,
+            pragma_nostate_shadow_upvals: self.pragma_nostate_shadow_upvals,
             begin_pre_warn_masks: self.begin_pre_warn_masks,
         })
     }
@@ -27007,27 +27017,159 @@ impl<'a> Compiler<'a> {
             BinOp::SmartMatch => Op::SmartMatch { dst, topic: a, pat: b },
             BinOp::Isa => Op::Isa { dst, obj: a, class: b },
             BinOp::BitAnd => {
+                let bool_num = matches!(
+                    &lhs.kind,
+                    ExprKind::Match { .. }
+                        | ExprKind::Unary { op: UnOp::Not, .. }
+                        | ExprKind::Binary {
+                            op: BinOp::NumEq
+                                | BinOp::NumNe
+                                | BinOp::NumLt
+                                | BinOp::NumLe
+                                | BinOp::NumGt
+                                | BinOp::NumGe
+                                | BinOp::StrEq
+                                | BinOp::StrNe
+                                | BinOp::StrLt
+                                | BinOp::StrLe
+                                | BinOp::StrGt
+                                | BinOp::StrGe,
+                            ..
+                        }
+                ) || matches!(
+                    &rhs.kind,
+                    ExprKind::Match { .. }
+                        | ExprKind::Unary { op: UnOp::Not, .. }
+                        | ExprKind::Binary {
+                            op: BinOp::NumEq
+                                | BinOp::NumNe
+                                | BinOp::NumLt
+                                | BinOp::NumLe
+                                | BinOp::NumGt
+                                | BinOp::NumGe
+                                | BinOp::StrEq
+                                | BinOp::StrNe
+                                | BinOp::StrLt
+                                | BinOp::StrLe
+                                | BinOp::StrGt
+                                | BinOp::StrGe,
+                            ..
+                        }
+                );
                 if self.cur().integer_mode {
                     Op::BitAndInt { dst, a, b }
-                } else if self.cur().bitwise_mode {
+                } else if self.cur().bitwise_mode || bool_num {
+                    if bool_num {
+                        let pc = self.cur().sub.ops.len() as u32;
+                        let sid = self.cur().sub.id;
+                        self.pragma_bool_bit_pcs.push((sid, pc));
+                    }
                     Op::BitAndNum { dst, a, b }
                 } else {
                     Op::BitAnd { dst, a, b }
                 }
             }
             BinOp::BitOr => {
+                let bool_num = matches!(
+                    &lhs.kind,
+                    ExprKind::Match { .. }
+                        | ExprKind::Unary { op: UnOp::Not, .. }
+                        | ExprKind::Binary {
+                            op: BinOp::NumEq
+                                | BinOp::NumNe
+                                | BinOp::NumLt
+                                | BinOp::NumLe
+                                | BinOp::NumGt
+                                | BinOp::NumGe
+                                | BinOp::StrEq
+                                | BinOp::StrNe
+                                | BinOp::StrLt
+                                | BinOp::StrLe
+                                | BinOp::StrGt
+                                | BinOp::StrGe,
+                            ..
+                        }
+                ) || matches!(
+                    &rhs.kind,
+                    ExprKind::Match { .. }
+                        | ExprKind::Unary { op: UnOp::Not, .. }
+                        | ExprKind::Binary {
+                            op: BinOp::NumEq
+                                | BinOp::NumNe
+                                | BinOp::NumLt
+                                | BinOp::NumLe
+                                | BinOp::NumGt
+                                | BinOp::NumGe
+                                | BinOp::StrEq
+                                | BinOp::StrNe
+                                | BinOp::StrLt
+                                | BinOp::StrLe
+                                | BinOp::StrGt
+                                | BinOp::StrGe,
+                            ..
+                        }
+                );
                 if self.cur().integer_mode {
                     Op::BitOrInt { dst, a, b }
-                } else if self.cur().bitwise_mode {
+                } else if self.cur().bitwise_mode || bool_num {
+                    if bool_num {
+                        let pc = self.cur().sub.ops.len() as u32;
+                        let sid = self.cur().sub.id;
+                        self.pragma_bool_bit_pcs.push((sid, pc));
+                    }
                     Op::BitOrNum { dst, a, b }
                 } else {
                     Op::BitOr { dst, a, b }
                 }
             }
             BinOp::BitXor => {
+                let bool_num = matches!(
+                    &lhs.kind,
+                    ExprKind::Match { .. }
+                        | ExprKind::Unary { op: UnOp::Not, .. }
+                        | ExprKind::Binary {
+                            op: BinOp::NumEq
+                                | BinOp::NumNe
+                                | BinOp::NumLt
+                                | BinOp::NumLe
+                                | BinOp::NumGt
+                                | BinOp::NumGe
+                                | BinOp::StrEq
+                                | BinOp::StrNe
+                                | BinOp::StrLt
+                                | BinOp::StrLe
+                                | BinOp::StrGt
+                                | BinOp::StrGe,
+                            ..
+                        }
+                ) || matches!(
+                    &rhs.kind,
+                    ExprKind::Match { .. }
+                        | ExprKind::Unary { op: UnOp::Not, .. }
+                        | ExprKind::Binary {
+                            op: BinOp::NumEq
+                                | BinOp::NumNe
+                                | BinOp::NumLt
+                                | BinOp::NumLe
+                                | BinOp::NumGt
+                                | BinOp::NumGe
+                                | BinOp::StrEq
+                                | BinOp::StrNe
+                                | BinOp::StrLt
+                                | BinOp::StrLe
+                                | BinOp::StrGt
+                                | BinOp::StrGe,
+                            ..
+                        }
+                );
                 if self.cur().integer_mode {
                     Op::BitXorInt { dst, a, b }
-                } else if self.cur().bitwise_mode {
+                } else if self.cur().bitwise_mode || bool_num {
+                    if bool_num {
+                        let pc = self.cur().sub.ops.len() as u32;
+                        let sid = self.cur().sub.id;
+                        self.pragma_bool_bit_pcs.push((sid, pc));
+                    }
                     Op::BitXorNum { dst, a, b }
                 } else {
                     Op::BitXor { dst, a, b }
@@ -28120,12 +28262,19 @@ impl<'a> Compiler<'a> {
                             } else {
                                 let prev_checks = self.deferred_feature_checks.len();
                                 let prev_state_len = self.cur().state_vars.len();
+                                let prev_cstate_len = self.cur().closure_state_vars.len();
                                 let h = self.compile_state_assign(target, rhs, ctx, dst, line)?;
                                 self.deferred_feature_checks.truncate(prev_checks);
                                 let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
                                     [prev_state_len..]
                                     .iter()
                                     .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
+                                    .collect();
+                                let new_cstates: Vec<(VarSigil, String, String)> = self
+                                    .cur()
+                                    .closure_state_vars[prev_cstate_len..]
+                                    .iter()
+                                    .map(|(s, n, va, _, _, _)| (*s, n.clone(), va.clone()))
                                     .collect();
                                 if let Some((patch_idx, sync_r)) = begin_sync_patch {
                                     if let Some((_, _, val_sym)) = new_states
@@ -28149,6 +28298,18 @@ impl<'a> Compiler<'a> {
                                                 .push((sid, cur_slot, val_sym, ob));
                                             self.pragma_nostate_shadow_meta
                                                 .insert(val_sym, (cur_slot, nsig, nname, ob));
+                                        }
+                                    }
+                                    for (nsig, nname, val_alias) in new_cstates {
+                                        if nsig == VarSigil::Scalar && nname == *name {
+                                            if let Some(val_up) = self.resolve_upvalue(
+                                                self.stack.len() - 1,
+                                                nsig,
+                                                &val_alias,
+                                            ) {
+                                                self.pragma_nostate_shadow_upvals
+                                                    .push((sid, cur_slot, val_up, ob));
+                                            }
                                         }
                                     }
                                 }
@@ -28289,6 +28450,7 @@ impl<'a> Compiler<'a> {
                             } else {
                                 let prev_checks = self.deferred_feature_checks.len();
                                 let prev_state_len = self.cur().state_vars.len();
+                                let prev_cstate_len = self.cur().closure_state_vars.len();
                                 let h = self.compile_state_assign(target, rhs, ctx, dst, line)?;
                                 self.deferred_feature_checks.truncate(prev_checks);
                                 if typed_cls.is_none() && !state_predeclared {
@@ -28308,6 +28470,12 @@ impl<'a> Compiler<'a> {
                                     .iter()
                                     .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
                                     .collect();
+                                let new_cstates: Vec<(VarSigil, String, String)> = self
+                                    .cur()
+                                    .closure_state_vars[prev_cstate_len..]
+                                    .iter()
+                                    .map(|(s, n, va, _, _, _)| (*s, n.clone(), va.clone()))
+                                    .collect();
                                 if let Some(ob) = outer_binding {
                                     for (nsig, nname, val_sym) in new_states {
                                         if nsig == *sig && nname == *name {
@@ -28315,6 +28483,18 @@ impl<'a> Compiler<'a> {
                                                 .push((sid, cur_slot, val_sym, ob));
                                             self.pragma_nostate_shadow_meta
                                                 .insert(val_sym, (cur_slot, nsig, nname, ob));
+                                        }
+                                    }
+                                    for (nsig, nname, val_alias) in new_cstates {
+                                        if nsig == *sig && nname == *name {
+                                            if let Some(val_up) = self.resolve_upvalue(
+                                                self.stack.len() - 1,
+                                                nsig,
+                                                &val_alias,
+                                            ) {
+                                                self.pragma_nostate_shadow_upvals
+                                                    .push((sid, cur_slot, val_up, ob));
+                                            }
                                         }
                                     }
                                 }

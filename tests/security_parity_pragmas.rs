@@ -7472,6 +7472,41 @@ fn final_closure_v19_r4_g36_to_g39_const_ops_slash_amp_begin_state() {
             r#"BEGIN { $INC{"bytes.pm"} = 1; *bytes::import = sub {}; } BEGIN { use bytes; print length("\x{100}"); }"#.to_owned(),
             "1",
         ),
+        (
+            "g39_closure_state_ovr_begin",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} my $x = 99; BEGIN {{ my $f = sub {{ my $r = (state $x = 7); "$r|$x" }}; print $f->(); }}"#),
+            "S:7|7",
+        ),
+        (
+            "g39_closure_state_ovr_main",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} my $x = 99; my $f = sub {{ my $r = (state $x = 7); "$r|$x" }}; print $f->();"#),
+            "S:7|7",
+        ),
+        (
+            "g37_ovr_f_spaceship",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ 5 }} print fc //i *1. &f <=> 6;"#),
+            "I:-1",
+        ),
+        (
+            "g37_act_f_nmatch_bool_bitand",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub f { 5 } print fc //i *1. &f !~ /5/;"#.to_owned(),
+            "0",
+        ),
+        (
+            "g37_ovr_f_div_div",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ 10 }} print fc //i *1. &f / 2 / 2;"#),
+            "I:*main::12.5",
+        ),
+        (
+            "g37_act_f_rx",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub f { 10 } print fc //i *1. &f /2/;"#.to_owned(),
+            "0",
+        ),
+        (
+            "g37_ovr_f_proto1_div",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f ($) {{ $_[0] }} print fc //i *1. &f / 2;"#),
+            "I:*main::10",
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
         assert_eq!(
@@ -7550,6 +7585,30 @@ fn final_closure_v19_r4_g36_to_g39_const_ops_slash_amp_begin_state() {
         (
             "g39_v516_const_state_rx_err",
             r#"use v5.16; use constant K => state /2/i; print K;"#.to_owned(),
+        ),
+        (
+            "g37_act_f_spaceship_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub f { 5 } print fc //i *1. &f <=> 6;"#.to_owned(),
+        ),
+        (
+            "g37_act_f_div_div_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub f { 10 } print fc //i *1. &f / 2 / 2;"#.to_owned(),
+        ),
+        (
+            "g37_ovr_f_rx_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ 10 }} print fc //i *1. &f /2/;"#),
+        ),
+        (
+            "g38_hexfloat_p_plus_us_err",
+            r#"print 0x1p+_1;"#.to_owned(),
+        ),
+        (
+            "g38_hexfloat_p_neg_us_err",
+            r#"print 0x4p-_1;"#.to_owned(),
+        ),
+        (
+            "g38_hexfloat_p_us_err",
+            r#"print 0x1p_1;"#.to_owned(),
         ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));

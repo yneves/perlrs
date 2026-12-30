@@ -8251,15 +8251,18 @@ impl<'a> Parser<'a> {
                                         self.bump(); // &
                                         self.bump(); // fname
                                         act_compile_err = Some("act_err_kv_subscript");
-                                        mid_prepend_ops.push((
-                                            BinOp::BitAnd,
-                                            39,
-                                            40,
-                                            Expr {
-                                                kind: ExprKind::Bareword(fname),
-                                                line,
-                                            },
-                                        ));
+                                        let base_fn = Expr {
+                                            kind: ExprKind::Bareword(fname),
+                                            line,
+                                        };
+                                        let fn_tight = collect_tail(self)?;
+                                        let rhs_fn = if fn_tight.is_empty() {
+                                            base_fn
+                                        } else {
+                                            let mut pf = 0;
+                                            fold_pratt(base_fn, &fn_tight, &mut pf, 0, line)
+                                        };
+                                        mid_prepend_ops.push((BinOp::BitAnd, 39, 40, rhs_fn));
                                     }
                                 }
                             }
@@ -8967,6 +8970,64 @@ impl<'a> Parser<'a> {
                                             )),
                                             _ => None,
                                         }
+                                    } else if !is_ident_paren
+                                        && !is_ident_arrow
+                                        && matches!(
+                                            &first_rhs.kind,
+                                            ExprKind::Call { callee, args, filehandle: None }
+                                                if matches!(callee.kind, ExprKind::Bareword(_))
+                                                    && args.len() == 1
+                                                    && matches!(
+                                                        args[0].kind,
+                                                        ExprKind::Match { target: None, .. }
+                                                    )
+                                        )
+                                    {
+                                        let mut handled_div = None;
+                                        if let ExprKind::Call { callee, args, .. } = &first_rhs.kind {
+                                            if let (
+                                                ExprKind::Bareword(fname),
+                                                ExprKind::Match { regex, .. },
+                                            ) = (&callee.kind, &args[0].kind)
+                                            {
+                                                let has_trailing_term = regex.flags.is_empty()
+                                                    && !matches!(
+                                                        self.peek().kind,
+                                                        TokenKind::Semi
+                                                            | TokenKind::RBrace
+                                                            | TokenKind::RParen
+                                                            | TokenKind::Comma
+                                                            | TokenKind::Eof
+                                                    );
+                                                if has_trailing_term {
+                                                    if let Some(div1) = self.try_parse_inline_expr(
+                                                        &regex.pattern,
+                                                        line,
+                                                    ) {
+                                                        act_compile_err =
+                                                            Some("act_err_kv_subscript");
+                                                        let div2 = self.parse_expr(52)?;
+                                                        let mut extra_ops = vec![
+                                                            (BinOp::Div, 51, 52, div1),
+                                                            (BinOp::Div, 51, 52, div2),
+                                                        ];
+                                                        extra_ops.extend(collect_tail(self)?);
+                                                        mid_tail.extend(collect_mid_tail(self)?);
+                                                        handled_div = Some((
+                                                            Expr {
+                                                                kind: ExprKind::Var {
+                                                                    sigil: VarSigil::Code,
+                                                                    name: fname.clone(),
+                                                                },
+                                                                line,
+                                                            },
+                                                            extra_ops,
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        handled_div
                                     } else {
                                         rewrite_amp_chain(
                                             &first_rhs,
@@ -8990,6 +9051,7 @@ impl<'a> Parser<'a> {
                                                 | TokenKind::SlashSlash
                                                 | TokenKind::StarStar
                                                 | TokenKind::Shl
+                                                | TokenKind::Spaceship
                                         )
                                     ) || matches!(
                                         self.tokens.get(mid_start_pos + 2).map(|t| &t.kind),

@@ -5396,6 +5396,79 @@ impl Vm {
     }
 
     #[cold]
+    fn rewrite_nostate_shadow_upval_ops(
+        sub: &mut CompiledSub,
+        val_up: u16,
+        outer_binding: crate::compiler::StateOuterBinding,
+    ) {
+        for i in 0..sub.ops.len() {
+            match sub.ops[i] {
+                Op::LoadUpval { dst, idx } if idx == val_up => {
+                    sub.ops[i] = match outer_binding {
+                        crate::compiler::StateOuterBinding::Local(reg, false) => {
+                            Op::Move { dst, src: reg }
+                        }
+                        crate::compiler::StateOuterBinding::Local(reg, true) => {
+                            Op::LoadCell { dst, cell: reg }
+                        }
+                        crate::compiler::StateOuterBinding::Upvalue(oidx) => {
+                            Op::LoadUpval { dst, idx: oidx }
+                        }
+                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
+                            Op::LoadGlobal {
+                                dst,
+                                sigil: GlobalSigil::Scalar,
+                                pkg: opkg,
+                                name: osym,
+                            }
+                        }
+                    };
+                }
+                Op::StoreUpval { idx, src } if idx == val_up => {
+                    sub.ops[i] = match outer_binding {
+                        crate::compiler::StateOuterBinding::Local(reg, false) => {
+                            Op::Move { dst: reg, src }
+                        }
+                        crate::compiler::StateOuterBinding::Local(reg, true) => {
+                            Op::StoreCell { cell: reg, src }
+                        }
+                        crate::compiler::StateOuterBinding::Upvalue(oidx) => {
+                            Op::StoreUpval { idx: oidx, src }
+                        }
+                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
+                            Op::StoreGlobal {
+                                sigil: GlobalSigil::Scalar,
+                                pkg: opkg,
+                                name: osym,
+                                src,
+                            }
+                        }
+                    };
+                }
+                Op::GetUpvalContainer { dst, idx } if idx == val_up => {
+                    sub.ops[i] = match outer_binding {
+                        crate::compiler::StateOuterBinding::Local(reg, _) => {
+                            Op::Move { dst, src: reg }
+                        }
+                        crate::compiler::StateOuterBinding::Upvalue(oidx) => {
+                            Op::GetUpvalContainer { dst, idx: oidx }
+                        }
+                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
+                            Op::GetGlobalContainer {
+                                dst,
+                                sigil: GlobalSigil::Scalar,
+                                pkg: opkg,
+                                name: osym,
+                            }
+                        }
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cold]
     #[allow(clippy::too_many_arguments)]
     fn patch_sub_pragma_ops(
         sub: &mut CompiledSub,
@@ -5409,6 +5482,7 @@ impl Vm {
         pragma_nobytes_pcs: &std::collections::HashSet<(u32, u32)>,
         pragma_noint_pcs: &std::collections::HashSet<(u32, u32)>,
         pragma_nobitwise_pcs: &std::collections::HashSet<(u32, u32)>,
+        pragma_bool_bit_pcs: &std::collections::HashSet<(u32, u32)>,
         pragma_nofc_pcs: &std::collections::HashSet<(u32, u32)>,
         pragma_fc_pcs: &std::collections::HashMap<(u32, u32), SymId>,
         pragma_say_pcs: &std::collections::HashMap<(u32, u32), SymId>,
@@ -5570,13 +5644,22 @@ impl Vm {
                         *op = Op::Nop;
                     }
                 }
-                Op::BitOrNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
+                Op::BitOrNum { dst, a, b }
+                    if bitwise_noop_slots.contains(&s)
+                        && !pragma_bool_bit_pcs.contains(&(sub.id, pc_u32)) =>
+                {
                     *op = Op::BitOr { dst: *dst, a: *a, b: *b };
                 }
-                Op::BitAndNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
+                Op::BitAndNum { dst, a, b }
+                    if bitwise_noop_slots.contains(&s)
+                        && !pragma_bool_bit_pcs.contains(&(sub.id, pc_u32)) =>
+                {
                     *op = Op::BitAnd { dst: *dst, a: *a, b: *b };
                 }
-                Op::BitXorNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
+                Op::BitXorNum { dst, a, b }
+                    if bitwise_noop_slots.contains(&s)
+                        && !pragma_bool_bit_pcs.contains(&(sub.id, pc_u32)) =>
+                {
                     *op = Op::BitXor { dst: *dst, a: *a, b: *b };
                 }
                 Op::BitNotNum { dst, src } if bitwise_noop_slots.contains(&s) => {
@@ -5956,6 +6039,11 @@ impl Vm {
                 .iter()
                 .map(|&(sid, pc)| (sid + offset, pc))
                 .collect();
+            let pragma_bool_bit_pcs: std::collections::HashSet<(u32, u32)> = compiled
+                .pragma_bool_bit_pcs
+                .iter()
+                .map(|&(sid, pc)| (sid + offset, pc))
+                .collect();
             let pragma_nofc_pcs: std::collections::HashSet<(u32, u32)> = compiled
                 .pragma_nofc_call_pcs
                 .iter()
@@ -5991,6 +6079,7 @@ impl Vm {
             let mut captured_slots: HashSet<u32> = HashSet::default();
             let mut patched_fids: HashSet<usize> = HashSet::default();
             let mut patched_shadow_idxs: HashSet<usize> = HashSet::default();
+            let mut patched_shadow_upval_idxs: HashSet<usize> = HashSet::default();
             let hint_events = compiled.hint_events;
             for (ev_idx, ev) in hint_events.iter().cloned().enumerate() {
                 match ev {
@@ -6294,6 +6383,30 @@ impl Vm {
                                     }
                                 }
                             }
+                            for (sh_idx, &(sid, slot, val_up, outer_binding)) in
+                                compiled.pragma_nostate_shadow_upvals.iter().enumerate()
+                            {
+                                let fidx = (sid + offset) as usize;
+                                if fidx <= offset as usize
+                                    || fidx >= compiled_end
+                                    || patched_shadow_upval_idxs.contains(&sh_idx)
+                                    || !captured_slots.contains(&(hint_base + slot))
+                                {
+                                    continue;
+                                }
+                                patched_shadow_upval_idxs.insert(sh_idx);
+                                let has_state = self
+                                    .hint_snapshots
+                                    .get((hint_base + slot) as usize)
+                                    .is_some_and(|(_, m)| {
+                                        m.iter().any(|(k, v)| k == "feature_state" && v.is_truthy(&self.heap))
+                                    });
+                                if !has_state {
+                                    if let Some(sub) = self.subs.get_mut(fidx) {
+                                        Self::rewrite_nostate_shadow_upval_ops(sub, val_up, outer_binding);
+                                    }
+                                }
+                            }
                             for fidx in (offset as usize + 1)..compiled_end {
                                 if patched_fids.contains(&fidx) {
                                     continue;
@@ -6319,6 +6432,7 @@ impl Vm {
                                     &pragma_nobytes_pcs,
                                     &pragma_noint_pcs,
                                     &pragma_nobitwise_pcs,
+                                    &pragma_bool_bit_pcs,
                                     &pragma_nofc_pcs,
                                     &pragma_fc_pcs,
                                     &pragma_say_pcs,
@@ -6752,6 +6866,24 @@ impl Vm {
                     }
                 }
             }
+            for (sh_idx, &(sid, slot, val_up, outer_binding)) in
+                compiled.pragma_nostate_shadow_upvals.iter().enumerate()
+            {
+                if patched_shadow_upval_idxs.contains(&sh_idx) {
+                    continue;
+                }
+                let has_state = self
+                    .hint_snapshots
+                    .get((hint_base + slot) as usize)
+                    .is_some_and(|(_, m)| {
+                        m.iter().any(|(k, v)| k == "feature_state" && v.is_truthy(&self.heap))
+                    });
+                if !has_state {
+                    if let Some(sub) = self.subs.get_mut((sid + offset) as usize) {
+                        Self::rewrite_nostate_shadow_upval_ops(sub, val_up, outer_binding);
+                    }
+                }
+            }
             for fidx in (offset as usize)..compiled_end {
                 if patched_fids.contains(&fidx) {
                     continue;
@@ -6768,6 +6900,7 @@ impl Vm {
                     &pragma_nobytes_pcs,
                     &pragma_noint_pcs,
                     &pragma_nobitwise_pcs,
+                    &pragma_bool_bit_pcs,
                     &pragma_nofc_pcs,
                     &pragma_fc_pcs,
                     &pragma_say_pcs,
@@ -51658,6 +51791,7 @@ mod re_eval_lane4_tests {
             pragma_nobytes_op_pcs: Vec::new(),
             pragma_noint_op_pcs: Vec::new(),
             pragma_nobitwise_op_pcs: Vec::new(),
+            pragma_bool_bit_pcs: Vec::new(),
             pragma_nofc_call_pcs: Vec::new(),
             pragma_fc_call_pcs: Vec::new(),
             pragma_say_call_pcs: Vec::new(),
@@ -51665,6 +51799,7 @@ mod re_eval_lane4_tests {
             pragma_nostate_call_pcs: Vec::new(),
             pragma_nostate_sub_jump_pcs: Vec::new(),
             pragma_nostate_shadow_vars: Vec::new(),
+            pragma_nostate_shadow_upvals: Vec::new(),
             begin_pre_warn_masks: Vec::new(),
         };
         let (off, _) = vm

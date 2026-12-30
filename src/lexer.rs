@@ -2443,7 +2443,21 @@ impl Lexer {
                     } else {
                         TokenKind::Shl
                     }
-                } else if expect && self.looks_like_diamond() {
+                } else if expect
+                    && self.looks_like_diamond()
+                    && !(self.saw_feature_fc
+                        && !self.force_active_fc_mode
+                        && self.const_subs.iter().any(|s| s == "fc")
+                        && self.peek_at(1) == Some('=')
+                        && self.peek_at(2) == Some('>')
+                        && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Ident(_)))
+                        && matches!(
+                            self.tokens
+                                .get(self.tokens.len().saturating_sub(2))
+                                .map(|t| &t.kind),
+                            Some(TokenKind::Amp)
+                        ))
+                {
                     if self.prev_word.as_deref() == Some("require") {
                         return Err(format!(
                             "<> at require-statement should be quotes at - line {}.",
@@ -2880,6 +2894,13 @@ impl Lexer {
                         }
                         (!hex.is_empty() || has_frac_digit)
                             && matches!(self.peek_at(k), Some('p' | 'P'))
+                            && {
+                                let mut ek = k + 1;
+                                if matches!(self.peek_at(ek), Some('+' | '-')) {
+                                    ek += 1;
+                                }
+                                self.peek_at(ek).is_some_and(|c| c.is_ascii_digit())
+                            }
                     };
                     if has_hex_exp {
                         let mut frac = String::new();
@@ -3049,24 +3070,24 @@ impl Lexer {
                         };
                         return Ok(TokenKind::Float(fval));
                     }
+                    if matches!(self.peek(), Some('p' | 'P')) {
+                        let mut bad = String::new();
+                        while let Some(c) = self.peek() {
+                            if c.is_ascii_alphanumeric() || c == '_' {
+                                bad.push(c);
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        let l = self.line;
+                        return Err(format!(
+                            "\x01LEXWARN:{l}:Bareword found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"0x{hex}{bad}\""
+                        ));
+                    }
                     if hex.is_empty() {
                         if self.peek() == Some('.') {
                             return Err(format!("Bareword found where operator expected at line {}", self.line));
-                        }
-                        if matches!(self.peek(), Some('p' | 'P')) {
-                            let mut bad = String::new();
-                            while let Some(c) = self.peek() {
-                                if c.is_ascii_alphanumeric() || c == '_' {
-                                    bad.push(c);
-                                    self.bump();
-                                } else {
-                                    break;
-                                }
-                            }
-                            let l = self.line;
-                            return Err(format!(
-                                "\x01LEXWARN:{l}:Bareword found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"0x{bad}\""
-                            ));
                         }
                         if !expect
                             && self.peek() == Some('@')
