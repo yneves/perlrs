@@ -2482,8 +2482,9 @@ fn final_closure_v2_r2_eval_escapes_posix_rx_empty_rx_linear_eval_and_inmem_io_g
         let elapsed = t0.elapsed();
         assert_eq!(run.exit_code, 0, "G33 240-stash 200KB comment eval failed: stderr={}", run.stderr);
         assert_eq!(run.stdout, "OK\n");
+        let g33b_budget = std::time::Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 2 });
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
+            elapsed < g33b_budget,
             "G33 240-stash 200KB comment eval regressed to O(S*|code|): elapsed={elapsed:?}"
         );
     }
@@ -2542,8 +2543,9 @@ fn final_closure_v2_r3_alt_retry_cache_short_uniprop_eval_ternary_and_lossy_io_g
         let elapsed = t0.elapsed();
         assert_eq!(run.exit_code, 0, "G35 cached alt-retry failed: stderr={}", run.stderr);
         assert_eq!(run.stdout, "OK\n");
+        let g35_budget = std::time::Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 2 });
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
+            elapsed < g35_budget,
             "G35 alt-retry recompiled on every call: elapsed={elapsed:?}"
         );
     }
