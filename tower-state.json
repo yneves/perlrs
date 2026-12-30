@@ -1,9 +1,33 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T22:04:48.098Z",
-  "seq": 2040,
-  "clearances": [],
+  "updatedAt": "2026-12-30T22:09:38.037Z",
+  "seq": 2041,
+  "clearances": [
+    {
+      "id": "clr-6114fdc91506",
+      "flightId": "clr-r5-overridden-const-builtins",
+      "flightName": "clr-r5-overridden-const-builtins",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/ast.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T22:09:38.037Z",
+      "initialAcquiredAtMs": 1798668578037,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T22:14:38.037Z",
+      "expiresAtMs": 1798668878037,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a4084a9093",
