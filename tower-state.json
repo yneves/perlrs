@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T22:11:53.871Z",
-  "seq": 2045,
-  "clearances": [
-    {
-      "id": "clr-1795c337de8f",
-      "flightId": "land-r5-overridden-builtins",
-      "flightName": "land-r5-overridden-builtins",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/ast.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T22:11:53.871Z",
-      "initialAcquiredAtMs": 1798668713871,
-      "renewCount": 0,
-      "ownerPid": 66214,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T22:16:53.871Z",
-      "expiresAtMs": 1798669013871,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T22:11:58.005Z",
+  "seq": 2046,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-a4084a9093",
-      "ts": "2026-12-27T14:41:25.614Z",
-      "kind": "LANDED",
-      "flightId": "sec-07",
-      "headSha": "4b8a61f0e4c657125d0f11aa456577c06f0e0e23",
-      "zones": [
-        "src/gc.rs",
-        "src/intern.rs"
-      ],
-      "summary": "Flight sec-07 landed 4b8a61f0 touching zones [src/gc.rs, src/intern.rs]"
-    },
     {
       "id": "ntm-a2f1e0e19d",
       "ts": "2026-12-27T14:41:45.654Z",
@@ -2901,6 +2864,21 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r5-refute-r1-r7 landed 081a8f10 touching zones [src/ast.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-b3bc217552",
+      "ts": "2026-12-30T22:11:58.005Z",
+      "kind": "LANDED",
+      "flightId": "land-r5-overridden-builtins",
+      "headSha": "cd68bf38e23ac55a2c3f92b98364a660f3804057",
+      "zones": [
+        "src/ast.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r5-overridden-builtins landed cd68bf38 touching zones [src/ast.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
