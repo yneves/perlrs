@@ -1,50 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T17:52:40.081Z",
-  "seq": 1975,
-  "clearances": [
-    {
-      "id": "clr-6c2f28cef28a",
-      "flightId": "land-r2-g1-g7",
-      "flightName": "land-r2-g1-g7",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/ast.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T17:52:40.081Z",
-      "initialAcquiredAtMs": 1798653160081,
-      "renewCount": 0,
-      "ownerPid": 95616,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T17:57:40.081Z",
-      "expiresAtMs": 1798653460081,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T17:52:44.177Z",
+  "seq": 1976,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-2b0a29c09e",
-      "ts": "2026-12-27T14:18:35.841Z",
-      "kind": "LANDED",
-      "flightId": "land-perl-bg-colors",
-      "headSha": "8f85a6fcc510177d7eb09f7d219fac3ce9d41467",
-      "zones": [
-        "docs/design/manifest.json",
-        "docs/design/variations.html",
-        "web/index.html",
-        "web/style.css"
-      ],
-      "summary": "Flight land-perl-bg-colors landed 8f85a6fc touching zones [docs/design/manifest.json, docs/design/variations.html, web/index.html, web/style.css]"
-    },
     {
       "id": "ntm-0ea947e5b6",
       "ts": "2026-12-27T14:23:57.575Z",
@@ -2886,6 +2846,22 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-utf8-raw-vs-esc landed 7d3988a7 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-0bdbbf6ea1",
+      "ts": "2026-12-30T17:52:44.177Z",
+      "kind": "LANDED",
+      "flightId": "land-r2-g1-g7",
+      "headSha": "c036c2931afa9428b1aa618b4f7b12e96c382c1b",
+      "zones": [
+        "src/ast.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r2-g1-g7 landed c036c293 touching zones [src/ast.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
