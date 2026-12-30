@@ -1,44 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T22:31:42.785Z",
-  "seq": 2048,
-  "clearances": [
-    {
-      "id": "clr-b810e7c0c35b",
-      "flightId": "land-r5-c22-c32-c40",
-      "flightName": "land-r5-c22-c32-c40",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T22:31:42.785Z",
-      "initialAcquiredAtMs": 1798669902785,
-      "renewCount": 0,
-      "ownerPid": 57103,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T22:36:42.785Z",
-      "expiresAtMs": 1798670202785,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T22:31:46.011Z",
+  "seq": 2049,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-a2f1e0e19d",
-      "ts": "2026-12-27T14:41:45.654Z",
-      "kind": "LANDED",
-      "flightId": "land-bytecode-linksec",
-      "headSha": "6d61b6230a8cd05fdd015ab5157080022eeb54bc",
-      "zones": [
-        "src/bytecode.rs"
-      ],
-      "summary": "Flight land-bytecode-linksec landed 6d61b623 touching zones [src/bytecode.rs]"
-    },
     {
       "id": "ntm-dfb1510b13",
       "ts": "2026-12-27T14:43:06.932Z",
@@ -2902,6 +2868,19 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r5-overridden-builtins landed cd68bf38 touching zones [src/ast.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-758c30d2ec",
+      "ts": "2026-12-30T22:31:46.011Z",
+      "kind": "LANDED",
+      "flightId": "land-r5-c22-c32-c40",
+      "headSha": "5c1f1c56d5d3350d57571b1883b4575409e80109",
+      "zones": [
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r5-c22-c32-c40 landed 5c1f1c56 touching zones [src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
