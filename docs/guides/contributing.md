@@ -78,8 +78,8 @@ bash scripts/parity.sh --gate
   [`docs/spec/conformance.md`](../spec/conformance.md).
 - Keep `docs/iso/*.json` baselines monotonic against `HEAD` (`PT-03`): never drop existing
   IDs, soften normative modals, or weaken assertions.
-- Keep `fbw/repo.map.fbw` synchronized when adding or moving tracked source or script
-  files (`git fly map-check fbw/repo.map.fbw --repo . --strict`).
+- Keep `.fly/repo.map.fbw` synchronized when adding or moving tracked source or script
+  files (`git fly map-check .fly/repo.map.fbw --repo . --strict`).
 - Never commit `.perl5-tests/` or temporary scratch outputs.
 - Record user-visible changes in [`CHANGELOG.md`](../../CHANGELOG.md).
 

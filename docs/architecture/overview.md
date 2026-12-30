@@ -73,7 +73,7 @@ compilation, regex matching, and hot VM dispatch stay statically isolated from O
 | `perlrs` (root) | `perlrs-frontend`, `perlrs-sys`, `perlrs-core`, `perlrs-compiler`, `perlrs-vm`, `perlrs-vm-hot` | `main.rs`/`cli.rs` `#![forbid(unsafe_code)]`; Miri `wasm.rs` |
 
 Every crate boundary is mechanically verified by `cargo test --workspace`, `audit.mjs map`
-(`0` dependency cycles), and `git fly map-check fbw/repo.map.fbw --repo . --strict`.
+(`0` dependency cycles), and `git fly map-check .fly/repo.map.fbw --repo . --strict`.
 
 ---
 

@@ -1,6 +1,6 @@
 # Auto-grounded Fly-by-Wire airspace map for perl
-# Re-verify after edits with: git fly map-check fbw/repo.map.fbw --repo . --strict
-# Sync drift suggestions with: git fly map-sync fbw/repo.map.fbw --repo .
+# Re-verify after edits with: git fly map-check .fly/repo.map.fbw --repo . --strict
+# Sync drift suggestions with: git fly map-sync .fly/repo.map.fbw --repo .
 map perl_map {
   zone crates ["crates/perlrs-compiler/src/lib.rs", "crates/perlrs-core/src/lib.rs", "crates/perlrs-frontend/src/lib.rs", "crates/perlrs-regex-vm/src/lib.rs", "crates/perlrs-regex-vm/src/unidata.rs", "crates/perlrs-sys/src/lib.rs", "crates/perlrs-vm-hot/src/lib.rs", "crates/perlrs-vm/src/lib.rs", "crates/perlrs-vm/src/stdlib.rs", "crates/perlrs-sys/src/sysops.rs"] tier internal
   zone examples ["examples/bench/baselines/apples_to_apples.mjs", "examples/bench/baselines/apples_to_apples.py", "examples/bench/baselines/node_server.mjs", "examples/bench/baselines/python_server.py", "examples/bench/loadgen.mjs"] tier internal
