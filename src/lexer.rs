@@ -1879,7 +1879,7 @@ impl Lexer {
                         TokenKind::Star
                     }
                 } else {
-                    self.lex_star_cold(expect, had_ws, was_indirect_var)
+                    self.lex_star_cold(expect, had_ws, was_indirect_var)?
                 }
             }
             '/' => {
@@ -3300,16 +3300,34 @@ impl Lexer {
 
         let mut buf = String::new();
         let mut is_float = false;
+        let mut had_underscore = false;
         while let Some(c) = self.peek() {
             if c.is_ascii_digit() {
                 buf.push(c);
                 self.bump();
             } else if c == '_' {
+                had_underscore = true;
                 self.bump();
             } else {
                 break;
             }
         }
+        let allow_fc_star_dot_rhs = !had_underscore
+            && !(buf.len() > 1 && buf.starts_with('0'))
+            && self.saw_feature_fc
+            && !self.force_active_fc_mode
+            && self.tokens.len() >= 3
+            && matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::Star)
+            && matches!(
+                &self.tokens[self.tokens.len() - 2].kind,
+                TokenKind::Regex(rx)
+                    if rx.pattern.is_empty()
+                        && !rx.flags.is_empty()
+                        && self.declared_subs_lex.iter().any(|s| s == &rx.flags)
+                        && !self.const_subs.iter().any(|s| s == &rx.flags)
+            )
+            && matches!(&self.tokens[self.tokens.len() - 3].kind, TokenKind::Ident(w) if w == "fc");
+
         // Decimal point (don't eat `..` range operator!)
         if self.peek() == Some('.') && self.peek_at(1) != Some('.') {
             if self
@@ -3409,6 +3427,10 @@ impl Lexer {
                         is_float = true;
                         buf.push('.');
                         self.bump();
+                    } else if allow_fc_star_dot_rhs {
+                        is_float = true;
+                        buf.push('.');
+                        self.bump();
                     } else {
                         self.bump(); // '.'
                         let mut bad = String::new();
@@ -3426,14 +3448,15 @@ impl Lexer {
                         ));
                     }
                 }
-            } else if matches!(self.peek_at(1), Some('p' | 'P'))
-                || (self.peek_at(1) == Some('_') && {
-                    let mut k = 2usize;
-                    while matches!(self.peek_at(k), Some('0'..='9' | '_')) {
-                        k += 1;
-                    }
-                    matches!(self.peek_at(k), Some('p' | 'P'))
-                })
+            } else if !allow_fc_star_dot_rhs
+                && (matches!(self.peek_at(1), Some('p' | 'P'))
+                    || (self.peek_at(1) == Some('_') && {
+                        let mut k = 2usize;
+                        while matches!(self.peek_at(k), Some('0'..='9' | '_')) {
+                            k += 1;
+                        }
+                        matches!(self.peek_at(k), Some('p' | 'P'))
+                    }))
             {
                 self.bump(); // '.'
                 let mut bad = String::new();
@@ -3519,7 +3542,9 @@ impl Lexer {
             )
             && matches!(&self.tokens[self.tokens.len() - 6].kind, TokenKind::Ident(w) if w == "fc");
 
-        if !allow_fc_star_oct_frac && matches!(self.peek(), Some('p' | 'P')) {
+        let allow_fc_star_dot_p = is_float && buf.ends_with('.') && allow_fc_star_dot_rhs;
+
+        if !allow_fc_star_oct_frac && !allow_fc_star_dot_p && matches!(self.peek(), Some('p' | 'P')) {
             let mut look = 1usize;
             if matches!(self.peek_at(look), Some('+' | '-')) {
                 look += 1;
@@ -3550,7 +3575,7 @@ impl Lexer {
             }
         }
 
-        if is_float && self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+        if !allow_fc_star_dot_p && is_float && self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
             let mut look = 0usize;
             let mut tail_word = String::new();
             while let Some(c) = self.peek_at(look) {
@@ -3564,7 +3589,7 @@ impl Lexer {
             let is_valid_op = matches!(
                 tail_word.as_str(),
                 "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "and" | "or" | "xor" | "isa"
-                    | "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "x" | "y"
+                    | "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "x"
             ) || (tail_word.starts_with('x')
                 && tail_word.len() >= 2
                 && tail_word.as_bytes()[1].is_ascii_digit());
@@ -3578,11 +3603,13 @@ impl Lexer {
                 ));
             }
         }
-        if is_float
-            && matches!(
+        if !allow_fc_star_dot_p
+            && is_float
+            && (matches!(
                 self.peek(),
-                Some('"' | '\'' | '$' | '@' | '(' | '[' | '{' | '`')
-            )
+                Some('"' | '\'' | '$' | '@' | '(' | '[' | '{' | '`' | '\\')
+            ) || (self.peek() == Some('~') && self.peek_at(1) != Some('~'))
+                || (self.peek() == Some('!') && !matches!(self.peek_at(1), Some('=' | '~'))))
         {
             let ch = self.peek().unwrap_or('(');
             let l = self.line;
@@ -4824,7 +4851,7 @@ impl Lexer {
 
     #[cold]
     #[inline(never)]
-    fn lex_star_cold(&mut self, expect: bool, had_ws: bool, was_indirect_var: bool) -> TokenKind {
+    fn lex_star_cold(&mut self, expect: bool, had_ws: bool, was_indirect_var: bool) -> Result<TokenKind, String> {
         let after_postfix_sigil = match self.tokens.last().map(|t| &t.kind) {
             Some(
                 TokenKind::At
@@ -4849,7 +4876,7 @@ impl Lexer {
         }
         if after_postfix_sigil {
             self.expect_term = false;
-            TokenKind::Star
+            Ok(TokenKind::Star)
         } else if expect
             && !after_arrow
             && matches!(self.peek(), Some(' ' | '\t'))
@@ -4860,20 +4887,20 @@ impl Lexer {
             }
             self.bump();
             self.expect_term = false;
-            TokenKind::VarGlob("*".to_owned())
+            Ok(TokenKind::VarGlob("*".to_owned()))
         } else if self.peek() == Some('*') {
             self.bump();
             self.expect_term = !after_arrow;
             if self.peek() == Some('=') {
                 self.bump();
-                TokenKind::StarStarEq
+                Ok(TokenKind::StarStarEq)
             } else {
-                TokenKind::StarStar
+                Ok(TokenKind::StarStar)
             }
         } else if self.peek() == Some('=') {
             self.bump();
             self.expect_term = true;
-            TokenKind::StarEq
+            Ok(TokenKind::StarEq)
         } else if let Some(nc) = self.peek().filter(|&c| {
             (expect
                 && (self.is_ident_start(c)
@@ -4894,18 +4921,18 @@ impl Lexer {
             if nc == '{' {
                 if let Some(ctrl_glob) = self.try_lex_braced_ctrl_glob() {
                     self.expect_term = false;
-                    TokenKind::VarGlob(ctrl_glob)
+                    Ok(TokenKind::VarGlob(ctrl_glob))
                 } else {
                     self.expect_term = true;
-                    TokenKind::Star
+                    Ok(TokenKind::Star)
                 }
             } else if nc == '$' {
                 self.expect_term = true;
-                TokenKind::Star
+                Ok(TokenKind::Star)
             } else if self.is_ident_start(nc) || nc == ':' {
                 let name = self.read_qualified_ident();
                 self.expect_term = false;
-                TokenKind::VarGlob(name)
+                Ok(TokenKind::VarGlob(name))
             } else if nc.is_ascii_digit() {
                 let mut digits = String::new();
                 while let Some(d) = self.peek() {
@@ -4916,20 +4943,26 @@ impl Lexer {
                         break;
                     }
                 }
+                if digits.len() > 1 && digits.starts_with('0') {
+                    return Err(format!(
+                        "Numeric variables with more than one digit may not start with '0' at - line {}.\n",
+                        self.line
+                    ));
+                }
                 self.expect_term = false;
-                TokenKind::VarGlob(digits)
+                Ok(TokenKind::VarGlob(digits))
             } else if nc == '^' {
                 let name = self.read_var_name('*');
                 self.expect_term = false;
-                TokenKind::VarGlob(name)
+                Ok(TokenKind::VarGlob(name))
             } else {
                 self.bump();
                 self.expect_term = false;
-                TokenKind::VarGlob(nc.to_string())
+                Ok(TokenKind::VarGlob(nc.to_string()))
             }
         } else {
             self.expect_term = true;
-            TokenKind::Star
+            Ok(TokenKind::Star)
         }
     }
 
@@ -6461,7 +6494,7 @@ impl Lexer {
             let is_valid_op = matches!(
                 tail_word.as_str(),
                 "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "and" | "or" | "xor" | "isa"
-                    | "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "x" | "y"
+                    | "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "x"
             ) || (tail_word.starts_with('x')
                 && tail_word.len() >= 2
                 && tail_word.as_bytes()[1].is_ascii_digit());
@@ -6475,6 +6508,18 @@ impl Lexer {
                     "Bareword found where operator expected at - line {l}, near \"{prefix}{tail_word}\"\n\t(Missing operator before {tail_word}?)\nsyntax error at - line {l}, near \"{prefix}{tail_word}\"\nExecution of - aborted due to compilation errors."
                 ));
             }
+        } else if matches!(
+            self.peek(),
+            Some('"' | '\'' | '$' | '@' | '(' | '[' | '{' | '`' | '\\')
+        ) || (self.peek() == Some('~') && self.peek_at(1) != Some('~'))
+            || (self.peek() == Some('!') && !matches!(self.peek_at(1), Some('=' | '~')))
+        {
+            let prefix: String = self.chars[start..self.pos].iter().collect();
+            let ch = self.peek().unwrap_or('(');
+            let l = self.line;
+            return Err(format!(
+                "syntax error at - line {l}, near \"{prefix}{ch}\"\nExecution of - aborted due to compilation errors."
+            ));
         }
         Ok(())
     }

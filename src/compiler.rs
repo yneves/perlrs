@@ -16140,6 +16140,7 @@ impl<'a> Compiler<'a> {
                     | ExprKind::Var { sigil: VarSigil::Array | VarSigil::Hash, .. }
                     | ExprKind::Deref { sigil: VarSigil::Array | VarSigil::Hash, .. }
                     | ExprKind::DoBlock(_)
+                    | ExprKind::EvalBlock(_)
             ) || expr_has_do_block(v)
                 || is_list_assign_expr(v)
                 || (self.cur().saw_use_feature_fc && extract_fc_pkg_xterm_outer(v).is_some())
@@ -46273,6 +46274,32 @@ fn is_lvalue_pos(e: &Expr) -> bool {
 }
 
 #[inline(never)]
+fn stmt_block_has_list_assign(stmts: &[Stmt]) -> bool {
+    let Some(last) = stmts.iter().rev().find(|s| {
+        !matches!(
+            s.kind,
+            StmtKind::PhaseBlock { .. } | StmtKind::SubDef { .. } | StmtKind::SubDecl { .. } | StmtKind::Empty
+        )
+    }) else {
+        return false;
+    };
+    match &last.kind {
+        StmtKind::Expr(e) => is_list_assign_expr(e),
+        StmtKind::Block(bs) => stmt_block_has_list_assign(bs),
+        StmtKind::Modifier { stmt, kind: ModifierKind::If | ModifierKind::Unless, .. } => {
+            stmt_block_has_list_assign(std::slice::from_ref(stmt.as_ref()))
+        }
+        StmtKind::If { then_block, elsifs, else_block, .. }
+        | StmtKind::Unless { then_block, elsifs, else_block, .. } => {
+            stmt_block_has_list_assign(then_block)
+                || elsifs.iter().any(|(_, b)| stmt_block_has_list_assign(b))
+                || else_block.as_deref().is_some_and(stmt_block_has_list_assign)
+        }
+        _ => false,
+    }
+}
+
+#[inline(never)]
 fn is_list_assign_expr(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Binary { op: BinOp::Assign, lhs, .. } => is_list_like_lvalue(lhs),
@@ -46290,6 +46317,7 @@ fn is_list_assign_expr(e: &Expr) -> bool {
             branches.iter().any(|(_, t, _)| is_list_assign_expr(t))
                 || is_list_assign_expr(else_expr)
         }
+        ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) => stmt_block_has_list_assign(bs),
         _ => false,
     }
 }
@@ -46316,6 +46344,14 @@ fn expr_tail_has_container_expr(e: &Expr) -> bool {
         ExprKind::TernaryChain { branches, else_expr } => {
             branches.iter().any(|(_, t, _)| expr_tail_has_container_expr(t))
                 || expr_tail_has_container_expr(else_expr)
+        }
+        ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) => {
+            bs.iter().rev().find(|s| {
+                !matches!(
+                    s.kind,
+                    StmtKind::PhaseBlock { .. } | StmtKind::SubDef { .. } | StmtKind::SubDecl { .. } | StmtKind::Empty
+                )
+            }).is_some_and(stmt_tail_has_container_expr)
         }
         _ => false,
     }

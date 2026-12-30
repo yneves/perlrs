@@ -9195,6 +9195,326 @@ fn final_closure_v20_r4_g15_to_g20() {
     }
 }
 
+/// PT-01, PT-02, PT-03, SE-04: non-nullary `sub x2` sigil/operator parity (`% Ident`, `& Ident`,
+/// `& $var`, `<<`), empty `print`/`say`/`printf fc ()` & capitalized indirect filehandle
+/// `printf FOO $x`, overridden `fc //i *1.<term>` & leading-zero multi-digit `*010` rejection,
+/// float literals followed by `y///`/`\`/`~`/`!` and whitespace-separated terms, and
+/// `state`/`my (undef) = (...)` list-assignment context through `eval {}` / `do {}`.
+#[test]
+fn final_closure_v20_r5_g21_to_g25() {
+    const OVR: &str = r#"BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } "#;
+
+    for (label, code, expected) in [
+        // G21: % Ident, & Ident, & $var, << after non-nullary sub x2
+        (
+            "g21_fc_x2_pct_hash",
+            r#"use feature "fc"; sub x2 { join(":", @_) } our %h = (a => 1); my $r = fc x2 % h; print $r;"#.to_owned(),
+            "a:1",
+        ),
+        (
+            "g21_const_fc_x2_pct_hash_rt",
+            r#"use feature "fc"; sub x2 { join(":", @_) } our %h = (a => 1); use constant K => fc x2 % h; print K;"#.to_owned(),
+            "",
+        ),
+        (
+            "g21_const_fc_x2_pct_hash_begin",
+            r#"use feature "fc"; sub x2 { join(":", @_) } BEGIN { our %h = (a => 1); } use constant K => fc x2 % h; print K;"#.to_owned(),
+            "a:1",
+        ),
+        (
+            "g21_say_x2_pct_hash",
+            r#"use feature "say"; sub x2 { join(":", @_) } our %h = (a => 1); say x2 % h;"#.to_owned(),
+            "a:1\n",
+        ),
+        (
+            "g21_fc_x2_amp_sub",
+            r#"use feature "fc"; sub x2 { join(":", @_) } sub g { "G" } my $r = fc x2 & g; print $r;"#.to_owned(),
+            "g",
+        ),
+        (
+            "g21_const_fc_x2_amp_sub",
+            r#"use feature "fc"; sub x2 { join(":", @_) } sub g { "G" } use constant K => fc x2 & g; print K;"#.to_owned(),
+            "g",
+        ),
+        (
+            "g21_say_x2_amp_sub",
+            r#"use feature "say"; sub x2 { join(":", @_) } sub g { "G" } say x2 & g;"#.to_owned(),
+            "G\n",
+        ),
+        (
+            "g21_fc_x2_amp_coderef",
+            r#"use feature "fc"; sub x2 { join(":", @_) } my $y = sub { "CR" }; my $r = fc x2 & $y; print $r;"#.to_owned(),
+            "cr",
+        ),
+        (
+            "g21_ovr_fc_x2_amp_var",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 5 }} sub x2 {{ 9 }} my $y = 3; my $r = fc x2 & $y; print $r;"#),
+            "3",
+        ),
+        (
+            "g21_ovr_const_fc_x2_shl",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 5 }} sub x2 {{ 1 }} use constant K => fc x2 << 2; print K;"#),
+            "220",
+        ),
+        // G22: active print/say/printf fc () + overridden print fc () + capitalized printf FOO $x
+        (
+            "g22_act_print_fc_empty",
+            r#"use feature "fc"; $_ = "AB"; print fc ();"#.to_owned(),
+            "ab",
+        ),
+        (
+            "g22_act_say_fc_empty",
+            r#"use feature "fc", "say"; $_ = "AB"; say fc ();"#.to_owned(),
+            "ab\n",
+        ),
+        (
+            "g22_act_printf_fc_empty",
+            r#"use feature "fc"; $_ = "AB"; printf fc ();"#.to_owned(),
+            "ab",
+        ),
+        (
+            "g22_act_print_fc_empty_concat",
+            r#"use feature "fc"; $_ = "AB"; print fc () . "Z";"#.to_owned(),
+            "abZ",
+        ),
+        (
+            "g22_ovr_print_fc_empty",
+            format!(r#"{OVR}use feature "fc"; $_ = "AB"; my $b=""; open(my $fh, ">", \$b); *fc = $fh; print fc (); print "B=[$b]";"#),
+            "B=[]",
+        ),
+        (
+            "g22_printf_upper_FOO",
+            r#"my $buf=""; open(my $fh, ">", \$buf); *FOO = $fh; my $x = "AB"; printf FOO $x; print "BUF=[$buf]";"#.to_owned(),
+            "BUF=[AB]",
+        ),
+        (
+            "g22_printf_title_Foo",
+            r#"my $buf=""; open(my $fh, ">", \$buf); *Foo = $fh; my $x = "AB"; printf Foo $x; print "BUF=[$buf]";"#.to_owned(),
+            "BUF=[AB]",
+        ),
+        (
+            "g22_printf_upper_FOO_1",
+            r#"my $buf=""; open(my $fh, ">", \$buf); *FOO_1 = $fh; my $x = "AB"; printf FOO_1 $x; print "BUF=[$buf]";"#.to_owned(),
+            "BUF=[AB]",
+        ),
+        (
+            "g22_printf_paren_FOO",
+            r#"my $buf=""; open(my $fh, ">", \$buf); *FOO = $fh; my $x = "AB"; printf(FOO $x); print "BUF=[$buf]";"#.to_owned(),
+            "BUF=[AB]",
+        ),
+        (
+            "g22_printf_pkg_FOO",
+            r#"my $buf=""; open(my $fh, ">", \$buf); *Pkg::FOO = $fh; my $x = "hi"; printf Pkg::FOO $x; print "BUF=[$buf]";"#.to_owned(),
+            "BUF=[hi]",
+        ),
+        (
+            "g22_printf_paren_pkg_FOO",
+            r#"my $buf=""; open(my $fh, ">", \$buf); *Pkg::FOO = $fh; my $x = "hi"; printf(Pkg::FOO $x); print "BUF=[$buf]";"#.to_owned(),
+            "BUF=[hi]",
+        ),
+        // G23: overridden fc //i *1.<term>
+        (
+            "g23_ovr_undecl_1p1",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *1.p1);"#),
+            "2",
+        ),
+        (
+            "g23_ovr_const_1p1",
+            format!(r#"{OVR}use feature "fc"; use constant fc => "FC"; sub i {{ "I:@_" }} print length(fc //i *1.p1);"#),
+            "2",
+        ),
+        (
+            "g23_ovr_subfc_1p1",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print(fc //i *1.p1);"#),
+            "I:*main::1p1",
+        ),
+        (
+            "g23_ovr_undecl_1_terms",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} my $x=5; print join("|", length(fc //i *1.p+1), length(fc //i *1._p1), length(fc //i *1."a"), length(fc //i *1.!0), length(fc //i *1.y/a/b/));"#),
+            "2|2|2|2|2",
+        ),
+        (
+            "g23_ovr_subfc_1_terms",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $x=5; print join("|", (fc //i *1."a"), (fc //i *1.$x), (fc //i *1.(2)), (fc //i *1.!0), (fc //i *1.foo));"#),
+            "I:*main::1a|I:*main::15|I:*main::12|I:*main::11|I:*main::1foo",
+        ),
+        // G24: valid float operators preserved
+        (
+            "g24_valid_float_ops",
+            r#"print join("|", (1. != 2 ? 1 : 0), (1. !~ /z/ ? 1 : 0), (1.0 == 1 ? 1 : 0));"#.to_owned(),
+            "1|1|1",
+        ),
+        // G25: state/my (undef) = (...) through eval {} / do {}
+        (
+            "g25_return_eval_state_undef",
+            r#"use feature "state"; sub f { return eval { state (undef) = (10, 20) }; } my @a = f(); my $s = f(); print scalar(@a), ":", join(",", @a), "|", $s;"#.to_owned(),
+            "1:10|2",
+        ),
+        (
+            "g25_eval_if_state_undef",
+            r#"use feature "state"; sub f { eval { (state (undef) = (10, 20)) if 1 } if 1; } my @a = f(); my $s = f(); print scalar(@a), ":", join(",", @a), "|", $s;"#.to_owned(),
+            "1:10|2",
+        ),
+        (
+            "g25_and_do_state_undef",
+            r#"use feature "state"; sub f { 1 && do { state (undef) = (10, 20) } } my @a = f(); my $s = f(); print scalar(@a), ":", join(",", @a), "|", $s;"#.to_owned(),
+            "1:10|2",
+        ),
+        (
+            "g25_ternary_do_state_undef",
+            r#"use feature "state"; sub f { 1 ? do { state (undef) = (10, 20) } : 0 } my @a = f(); my $s = f(); print scalar(@a), ":", join(",", @a), "|", $s;"#.to_owned(),
+            "1:10|2",
+        ),
+        (
+            "g25_do_and_if_state_undef",
+            r#"use feature "state"; sub f { do { 1 && (state (undef) = (10, 20)) } if 1; } my @a = f(); my $s = f(); print scalar(@a), ":", join(",", @a), "|", $s;"#.to_owned(),
+            "1:10|2",
+        ),
+        (
+            "g25_eval_and_if_state_undef",
+            r#"use feature "state"; sub f { eval { 1 && (state (undef) = (10, 20)) } if 1; } my @a = f(); my $s = f(); print scalar(@a), ":", join(",", @a), "|", $s;"#.to_owned(),
+            "1:10|2",
+        ),
+        (
+            "g25_return_do_my_undef",
+            r#"sub f { return do { my (undef) = (10, 20) }; } my @a = f(); my $s = f(); print scalar(@a), ":", join(",", @a), "|", $s;"#.to_owned(),
+            "1:10|2",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "expected exit 0 for {label}: stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "stdout mismatch for {label}");
+    }
+
+    for (label, bad) in [
+        (
+            "g21_fc_x2_amp_num_err",
+            r#"use feature "fc"; sub x2 { join(":", @_) } my $y = 3; my $r = fc x2 & $y; print $r;"#.to_owned(),
+        ),
+        (
+            "g21_const_fc_x2_amp_num_err",
+            r#"use feature "fc"; sub x2 { join(":", @_) } my $y = 3; use constant K => fc x2 & $y; print K;"#.to_owned(),
+        ),
+        (
+            "g21_say_x2_amp_num_err",
+            r#"use feature "say"; sub x2 { join(":", @_) } my $y = 3; say x2 & $y;"#.to_owned(),
+        ),
+        (
+            "g21_fc_x2_shl_err",
+            r#"use feature "fc"; sub x2 { 1 } my $r = fc x2 << 2; print $r;"#.to_owned(),
+        ),
+        (
+            "g21_const_fc_x2_shl_err",
+            r#"use feature "fc"; sub x2 { 1 } use constant K => fc x2 << 2; print K;"#.to_owned(),
+        ),
+        (
+            "g22_printf_lower_bar_err",
+            r#"my $buf=""; open(my $fh, ">", \$buf); *bar = $fh; my $x = "AB"; printf bar $x;"#.to_owned(),
+        ),
+        (
+            "g23_star_010_5_err",
+            r#"print *010.5;"#.to_owned(),
+        ),
+        (
+            "g23_ovr_undecl_010_5_err",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *010.5);"#),
+        ),
+        (
+            "g23_ovr_undecl_010_e1_err",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *010.e1);"#),
+        ),
+        (
+            "g23_ovr_undecl_010_eplus1_err",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *010.e+1);"#),
+        ),
+        (
+            "g23_ovr_undecl_010_p1_err",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *010.p1);"#),
+        ),
+        (
+            "g23_act_subfc_1p1_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } print(fc //i *1.p1);"#.to_owned(),
+        ),
+        ("g24_1_dot_y_err", r#"print 1.y/a/b/;"#.to_owned()),
+        ("g24_assign_1_dot_y_err", r#"my $r = 1.y/a/b/; print $r;"#.to_owned()),
+        ("g24_1_dot_bs_err", r#"my $x=1; print 1.\$x;"#.to_owned()),
+        ("g24_1_dot_tilde_err", r#"print 1.~0;"#.to_owned()),
+        ("g24_1_dot_bang_err", r#"print 1.!0;"#.to_owned()),
+        ("g24_1_0_bs_err", r#"my $x=1; print 1.0\$x;"#.to_owned()),
+        ("g24_1_0_tilde_err", r#"print 1.0~0;"#.to_owned()),
+        ("g24_1_0_bang_err", r#"print 1.0!0;"#.to_owned()),
+        ("g24_sp_bs_err", r#"my $x=1; print 1. \$x;"#.to_owned()),
+        ("g24_sp_tilde_err", r#"print 1. ~0;"#.to_owned()),
+        ("g24_sp_bang_err", r#"print 1. !0;"#.to_owned()),
+        ("g24_sp_y_err", r#"print 1. y/a/b/;"#.to_owned()),
+        ("g24_sp_str_err", r#"print 1. "a";"#.to_owned()),
+        ("g24_sp_subst_err", r#"print 1. s/a/b/;"#.to_owned()),
+        ("g24_sp_match_err", r#"print 1. m/a/;"#.to_owned()),
+        ("g24_sp_qr_err", r#"print 1. qr/a/;"#.to_owned()),
+        ("g24_sp_q_err", r#"print 1. q/a/;"#.to_owned()),
+        ("g24_sp_assign_str_err", r#"my $r = 1. "a"; print $r;"#.to_owned()),
+        (
+            "g21_fc_x2_amp_3_err",
+            r#"use feature "fc"; sub x2 { 7 } my $r = fc x2 & 3; print $r;"#.to_owned(),
+        ),
+        (
+            "g21_say_x2_amp_3_err",
+            r#"use feature "say"; sub x2 { 7 } my $r = say x2 & 3; print $r;"#.to_owned(),
+        ),
+        (
+            "g21_const_fc_x2_amp_3_err",
+            r#"use feature "fc"; sub x2 { 7 } use constant K => fc x2 & 3; print K;"#.to_owned(),
+        ),
+        (
+            "g21_print_fc_x2_shl_err",
+            r#"use feature "fc"; sub x2 { 7 } print fc x2 << 2;"#.to_owned(),
+        ),
+        (
+            "g21_print_fc_x2_amp3_err",
+            r#"use feature "fc"; sub x2 { 7 } print fc x2 & 3;"#.to_owned(),
+        ),
+        (
+            "g21_print_fc_x2_slash_err",
+            r#"use feature "fc"; sub x2 { 6 } print fc x2 / 2;"#.to_owned(),
+        ),
+        (
+            "g21_print_fc_x2_x3_err",
+            r#"use feature "fc"; sub x2 { "A" } print fc x2 x 3;"#.to_owned(),
+        ),
+        (
+            "g22_printf_main_FOO_err",
+            r#"my $buf=""; open(my $fh, ">", \$buf); *main::FOO = $fh; my $x = "hi"; printf main::FOO $x;"#.to_owned(),
+        ),
+        (
+            "g23_act_1_us_p1_err",
+            r#"use feature "fc"; sub i { 2 } my $r = fc //i *1_.p1; print $r;"#.to_owned(),
+        ),
+        (
+            "g23_act_1_0_us_p1_err",
+            r#"use feature "fc"; sub i { 2 } my $r = fc //i *1_0.p1; print $r;"#.to_owned(),
+        ),
+        ("g24_print_1_dot_brack_err", r#"print 1. [2];"#.to_owned()),
+        ("g24_print_0x1p2_brack_err", r#"print 0x1p2[2];"#.to_owned()),
+        ("g24_return_1_dot_2_err", r#"sub f { return 1. 2; } print f();"#.to_owned()),
+        ("g24_return_1_dot_y_err", r#"sub f { return 1. y/a/b/; } print f();"#.to_owned()),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert_eq!(r.stdout, "", "expected empty stdout on error for {label}");
+        assert!(
+            !r.stderr.contains('\0')
+                && !r.stderr.contains("fc_proto0_dual")
+                && !r.stderr.contains("fc_stmt_dual")
+                && !r.stderr.contains("const_feat_key")
+                && !r.stderr.contains("const_feat_call")
+                && !r.stderr.contains("ovr_bareword")
+                && !r.stderr.contains("feat_expr_dual"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}
+
 
 
 
