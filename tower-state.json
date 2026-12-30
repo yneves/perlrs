@@ -1,45 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T09:21:20.092Z",
-  "seq": 1714,
-  "clearances": [
-    {
-      "id": "clr-f885ea94ef2a",
-      "flightId": "land-v20-r2-helium-polish",
-      "flightName": "land-v20-r2-helium-polish",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/parser.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T09:21:20.092Z",
-      "initialAcquiredAtMs": 1798622480092,
-      "renewCount": 0,
-      "ownerPid": 89090,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T09:26:20.092Z",
-      "expiresAtMs": 1798622780092,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T09:21:23.490Z",
+  "seq": 1715,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-baf5a15c56",
-      "ts": "2026-12-27T04:22:38.913Z",
-      "kind": "LANDED",
-      "flightId": "land-r8c-final",
-      "headSha": "89570c07e41d0ad8bcdd422a621e935d702d5649",
-      "zones": [
-        "src/builtins.rs",
-        "src/vm_hot.rs"
-      ],
-      "summary": "Flight land-r8c-final landed 89570c07 touching zones [src/builtins.rs, src/vm_hot.rs]"
-    },
     {
       "id": "ntm-4c7168a486",
       "ts": "2026-12-27T04:32:44.071Z",
@@ -2904,6 +2869,19 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v20-r2-g1-to-g8 landed 9500d884 touching zones [src/builtins.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-4b7b30f83f",
+      "ts": "2026-12-30T09:21:23.490Z",
+      "kind": "LANDED",
+      "flightId": "land-v20-r2-helium-polish",
+      "headSha": "51aeab6015f57afcff9beff8d309ebd7d1091e5b",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v20-r2-helium-polish landed 51aeab60 touching zones [src/compiler.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
