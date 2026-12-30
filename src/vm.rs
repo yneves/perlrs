@@ -40075,6 +40075,16 @@ impl<'a> VmCompileTimeHost<'a> {
                 Some(Err(e)) => return Err(e),
                 None => None,
             }
+        } else if !remaining_source.is_empty()
+            && crate::stdlib::filter_util_has_active_filters(self.vm)
+        {
+            crate::stdlib::filter_util_set_stream_source(self.vm, remaining_source);
+            let res = crate::stdlib::filter_util_drain_filtered(self.vm);
+            crate::stdlib::filter_util_pop_stream(self.vm);
+            match res {
+                Ok(s) => Some(s),
+                Err(e) => return Err(e),
+            }
         } else {
             None
         };

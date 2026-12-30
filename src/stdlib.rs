@@ -65,6 +65,7 @@ pub fn ensure_hooks() {
         universal_version,
         expand_user_props,
         filter_util_push_stream,
+        filter_util_set_stream_source,
         filter_util_pop_stream,
         filter_util_has_active_filters,
         filter_util_drain_filtered,
@@ -12507,6 +12508,25 @@ pub fn filter_util_push_stream(vm: &mut Vm, remaining_source: String) {
     };
     vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
         .push(stream);
+}
+
+/// Populate the raw remaining source on the topmost filter stream (used when a `BEGIN`
+/// block loads `Filter::Util::Call` and calls `filter_add` dynamically).
+#[cold]
+#[inline(never)]
+pub fn filter_util_set_stream_source(vm: &mut Vm, remaining_source: &str) {
+    let lines = split_lines_deque(remaining_source);
+    let base_eof = lines.is_empty();
+    let inc_residual_flush = lines.len() > 1 && !remaining_source.contains("BEGIN");
+    if let Some(top) = vm
+        .ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
+        .last_mut()
+    {
+        top.source = FilterSource::RawLines(lines);
+        top.base_pending.clear();
+        top.base_eof = base_eof;
+        top.inc_residual_flush = inc_residual_flush;
+    }
 }
 
 /// Push a new source filter stream backed by `@INC` filehandle lines plus an
