@@ -198,6 +198,7 @@ pub struct Lexer {
     pending_pkg_prev: Option<String>,
     pkg_scope_stack: Vec<String>,
     saw_feature_fc: bool,
+    force_active_fc_mode: bool,
     feature_fc_scope_stack: Vec<bool>,
     in_use_feature: bool,
     in_no_feature: bool,
@@ -279,6 +280,7 @@ impl Lexer {
             pending_pkg_prev: None,
             pkg_scope_stack: Vec::new(),
             saw_feature_fc: false,
+            force_active_fc_mode: false,
             feature_fc_scope_stack: Vec::new(),
             in_use_feature: false,
             in_no_feature: false,
@@ -356,6 +358,93 @@ impl Lexer {
 
     pub fn set_saw_feature_fc(&mut self, v: bool) {
         self.saw_feature_fc = v;
+    }
+
+    pub fn set_force_active_fc_mode(&mut self, v: bool) {
+        self.force_active_fc_mode = v;
+    }
+
+    pub fn is_valid_x_repeat_suffix(rest: &str) -> bool {
+        Self::is_valid_x_repeat_suffix_with_next(rest, None, None)
+    }
+
+    fn is_valid_x_repeat_suffix_with_next(
+        rest: &str,
+        next_ch: Option<char>,
+        next2_ch: Option<char>,
+    ) -> bool {
+        let bytes = rest.as_bytes();
+        if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+            return false;
+        }
+        let check_exp = |tail: &[u8]| -> bool {
+            if tail.is_empty() {
+                return matches!(next_ch, Some('+' | '-'))
+                    && next2_ch.is_some_and(|c| c.is_ascii_digit());
+            }
+            let mut has_exp = false;
+            for &b in tail {
+                if b.is_ascii_digit() {
+                    has_exp = true;
+                } else if b != b'_' {
+                    return false;
+                }
+            }
+            has_exp
+        };
+        if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            let hb = hex.as_bytes();
+            let mut i = 0usize;
+            let mut has_digit = false;
+            while i < hb.len() && (hb[i].is_ascii_hexdigit() || hb[i] == b'_') {
+                if hb[i].is_ascii_hexdigit() {
+                    has_digit = true;
+                }
+                i += 1;
+            }
+            if !has_digit {
+                return false;
+            }
+            if i == hb.len() {
+                return true;
+            }
+            return matches!(hb[i], b'p' | b'P') && check_exp(&hb[i + 1..]);
+        }
+        if let Some(bin) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+            let bb = bin.as_bytes();
+            let mut i = 0usize;
+            let mut has_digit = false;
+            while i < bb.len() && (bb[i] == b'0' || bb[i] == b'1' || bb[i] == b'_') {
+                if bb[i] == b'0' || bb[i] == b'1' {
+                    has_digit = true;
+                }
+                i += 1;
+            }
+            if !has_digit {
+                return false;
+            }
+            if i == bb.len() {
+                return true;
+            }
+            return matches!(bb[i], b'p' | b'P') && check_exp(&bb[i + 1..]);
+        }
+        if bytes[0] == b'0'
+            && bytes.len() >= 2
+            && (bytes[1].is_ascii_digit() || bytes[1] == b'_')
+            && next_ch != Some('.')
+        {
+            return bytes[1..]
+                .iter()
+                .all(|&b| (b'0'..=b'7').contains(&b) || b == b'_');
+        }
+        let mut i = 0usize;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i == bytes.len() {
+            return true;
+        }
+        matches!(bytes[i], b'e' | b'E') && check_exp(&bytes[i + 1..])
     }
 
     pub fn seed_known_subs(
@@ -1752,15 +1841,37 @@ impl Lexer {
                             && matches!(self.prev_word.as_deref(), Some("shift") | Some("pop") | Some("undef"))))
                 {
                     // Bare regex literal `/pattern/flags`
-                    let (pattern, flags) = self.read_regex_literal()?;
-                    self.expect_term = false;
-                    self.prev_word = None;
-                    TokenKind::Regex(Box::new(RegexTok {
-                        pattern,
-                        interpolate: true,
-                        flags,
-                        display_pattern: None,
-                    }))
+                    let saved_pos = self.pos;
+                    let saved_line = self.line;
+                    match self.read_regex_literal() {
+                        Ok((pattern, flags)) => {
+                            self.expect_term = false;
+                            self.prev_word = None;
+                            TokenKind::Regex(Box::new(RegexTok {
+                                pattern,
+                                interpolate: true,
+                                flags,
+                                display_pattern: None,
+                            }))
+                        }
+                        Err(_)
+                            if self.saw_feature_fc
+                                && !self.force_active_fc_mode
+                                && self.const_subs.iter().any(|s| s == "fc")
+                                && matches!(
+                                    self.tokens.last().map(|t| &t.kind),
+                                    Some(TokenKind::Slash | TokenKind::SlashSlash)
+                                ) =>
+                        {
+                            self.pos = saved_pos;
+                            self.line = saved_line;
+                            self.bump();
+                            self.prev_word = None;
+                            self.expect_term = true;
+                            TokenKind::Slash
+                        }
+                        Err(e) => return Err(e),
+                    }
                 } else {
                     self.bump();
                     self.prev_word = None;
@@ -3587,7 +3698,8 @@ impl Lexer {
                 | "ok" | "is" | "isnt" | "like" | "unlike" | "cmp_ok" | "pass" | "fail" | "diag" | "note"
         ) || (word == "state" && !self.const_subs.iter().any(|s| s == "state"))
             || (word == "fc"
-                && (!self.const_subs.iter().any(|s| s == "fc")
+                && ((self.force_active_fc_mode && self.saw_feature_fc)
+                    || !self.const_subs.iter().any(|s| s == "fc")
                     || self.fc_slash_looks_like_regex()))
             || (!after_arrow
                 && !after_sub
@@ -4016,6 +4128,13 @@ impl Lexer {
             && word.len() >= 2
             && word.as_bytes()[1].is_ascii_digit()
         {
+            if !Self::is_valid_x_repeat_suffix_with_next(&word[1..], self.peek(), self.peek_at(1)) {
+                return Err(format!(
+                    "Bareword found where operator expected at - line {}, near \"{}\"\n",
+                    self.line,
+                    &word[1..]
+                ));
+            }
             self.pos = word_start + 1;
             self.expect_term = true;
             self.prev_word = Some("x".to_owned());

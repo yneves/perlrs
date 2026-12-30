@@ -6457,10 +6457,376 @@ fn final_closure_v19_r1_g24_to_g26_fc_blocks_state_const_strict_star1dot_hex() {
             !r.stderr.contains('\0')
                 && !r.stderr.contains("fc_proto0_dual")
                 && !r.stderr.contains("fc_stmt_dual")
-                && !r.stderr.contains("const_feat_key"),
+                && !r.stderr.contains("const_feat_key")
+                && !r.stderr.contains("const_feat_call"),
             "internal sentinel leaked in stderr for {label}: {:?}",
             r.stderr
         );
     }
 }
+
+/// Parity coverage for mixed `no feature "fc"` blocks inside `fc_stmt_dual`,
+/// argument-taking pre-declared `fc`/`say` in `use constant`, `fc //i *1.`
+/// slash/deref/call/subscript tails, and `x<num>` repeat literal validation
+/// (PT-01, PT-02, PT-03, SE-04).
+#[test]
+fn final_closure_v19_r2_g27_to_g31_fc_mix_const_args_star1dot_xrep() {
+    const OVR: &str = r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } "#;
+    const ACT_FC: &str = r#"use feature "fc"; sub fc () { undef } sub i { 2 } "#;
+    const OVR_FC: &str = r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } use feature "fc"; sub fc () { undef } sub i { "I:@_" } "#;
+
+    for (label, code, expected) in [
+        // G27: mixed inner `no feature "fc"` block + outer `fc /`
+        (
+            "g27_do_mix_act",
+            r#"use feature "fc"; sub fc () { 12 } local $_ = "a"; my $x = do { no feature "fc"; fc / 2 } + fc / 2 or /a/ + 5; print $x;"#.to_owned(),
+            "6",
+        ),
+        (
+            "g27_do_mix_ovr",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} local $_ = "a"; my $x = do {{ no feature "fc"; fc / 2 }} + fc / 2 or /a/ + 5; print $x;"#),
+            "12",
+        ),
+        (
+            "g27_hash_mix_act",
+            r#"use feature "fc"; sub fc () { 12 } local $_ = "a"; my $h = { a => do { no feature "fc"; fc / 2 }, b => fc / 2, c => /a/ + 5 }; print "$h->{a}|$h->{b}|", ($h->{c}//"");"#.to_owned(),
+            "6|0|",
+        ),
+        (
+            "g27_hash_mix_ovr",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} local $_ = "a"; my $h = {{ a => do {{ no feature "fc"; fc / 2 }}, b => fc / 2, c => /a/ + 5 }}; print "$h->{{a}}|$h->{{b}}|", ($h->{{c}}//"");"#),
+            "6|6|6",
+        ),
+        // G28: argument-taking pre-declared sub fc($)/say($) in use constant
+        (
+            "g28_fc_ovr_proto",
+            format!(r#"{OVR}use feature "fc"; sub fc ($) {{ "K_$_[0]" }} use constant fc "X", 12; print K_X;"#),
+            "12",
+        ),
+        (
+            "g28_say_ovr_proto",
+            format!(r#"{OVR}use feature "say"; sub say ($) {{ "K_$_[0]" }} use constant say "X", 12; print K_X;"#),
+            "12",
+        ),
+        (
+            "g28_fc_act_proto",
+            r#"use feature "fc"; sub fc ($) { "K_$_[0]" } use constant fc "X", 12; print x;"#.to_owned(),
+            "12",
+        ),
+        (
+            "g28_fc_act_val",
+            r#"use feature "fc"; sub fc ($) { "K_$_[0]" } use constant K => fc "X"; print K;"#.to_owned(),
+            "x",
+        ),
+        (
+            "g28_fc_ovr_val",
+            format!(r#"{OVR}use feature "fc"; sub fc ($) {{ "K_$_[0]" }} use constant K => fc "X"; print K;"#),
+            "K_X",
+        ),
+        (
+            "g28_fc_nofeat",
+            r#"sub fc ($) { "K_$_[0]" } use constant fc "X", 12; print K_X;"#.to_owned(),
+            "12",
+        ),
+        (
+            "g28_say_nofeat",
+            r#"sub say ($) { "K_$_[0]" } use constant say "X", 12; print K_X;"#.to_owned(),
+            "12",
+        ),
+        (
+            "g28_fc_act_paren",
+            r#"use feature "fc"; sub fc ($) { "K_$_[0]" } use constant fc("X"), 12; print x;"#.to_owned(),
+            "12",
+        ),
+        (
+            "g28_fc_ovr_paren",
+            format!(r#"{OVR}use feature "fc"; sub fc ($) {{ "K_$_[0]" }} use constant fc("X"), 12; print K_X;"#),
+            "12",
+        ),
+        (
+            "g28_fc_act_noproto",
+            r#"use feature "fc"; sub fc { "K_$_[0]" } use constant fc "X", 12; print x;"#.to_owned(),
+            "12",
+        ),
+        (
+            "g28_fc_ovr_noproto",
+            format!(r#"{OVR}use feature "fc"; sub fc {{ "K_$_[0]" }} use constant fc "X", 12; print defined(K_X) ? K_X : "U";"#),
+            "U",
+        ),
+        (
+            "g28_fc_0proto_with_arg_act",
+            r#"use feature "fc"; sub fc () { "K0" } use constant fc "X", 12; print x;"#.to_owned(),
+            "12",
+        ),
+        (
+            "g29_act_ss_i_plus2",
+            format!(r#"{ACT_FC}local $_ = "a"; print fc //i *1. //i + 2;"#),
+            "1",
+        ),
+        (
+            "g29_act_ss_i_mul4",
+            format!(r#"{ACT_FC}local $_ = "a"; print fc //i *1. //i * 4;"#),
+            "1",
+        ),
+        (
+            "g29_act_s2s_i_mul4",
+            format!(r#"{ACT_FC}local $_ = "2"; print fc //i *1. /2/i * 4;"#),
+            "0.25",
+        ),
+        (
+            "g29_act_s2s_1plus1",
+            format!(r#"{ACT_FC}local $_ = "a"; print fc //i *1. /1+1/ + 1;"#),
+            "2",
+        ),
+        (
+            "g29_ovr_ss_slash2",
+            format!(r#"{OVR_FC}local $_ = "a"; print fc //i *1. // / 2;"#),
+            "I:*main::10.5",
+        ),
+        // G29: fc //i *1. Slash/SlashSlash term starters and variable/sub-flag parity
+        (
+            "g29_ovr_ss_i",
+            format!(r#"{OVR_FC}local $_ = "a"; print fc //i *1. //i;"#),
+            "I:*main::11",
+        ),
+        (
+            "g29_act_ss_i",
+            format!(r#"{ACT_FC}local $_ = "a"; print fc //i *1. //i;"#),
+            "1",
+        ),
+        (
+            "g29_ovr_ss_plus2",
+            format!(r#"{OVR_FC}local $_ = "a"; print fc //i *1. // + 2;"#),
+            "I:2",
+        ),
+        (
+            "g29_act_ss_plus2",
+            format!(r#"{ACT_FC}local $_ = "a"; print fc //i *1. // + 2;"#),
+            "1",
+        ),
+        (
+            "g29_ovr_ss_mul4",
+            format!(r#"{OVR_FC}local $_ = "a"; print fc //i *1. // * 4;"#),
+            "I:*main::14",
+        ),
+        (
+            "g29_act_ss_mul4",
+            format!(r#"{ACT_FC}local $_ = "a"; print fc //i *1. // * 4;"#),
+            "1",
+        ),
+        (
+            "g29_ovr_ss_dot",
+            format!(r#"{OVR_FC}local $_ = "a"; print fc //i *1. // . "Z";"#),
+            "I:*main::11Z",
+        ),
+        (
+            "g29_ovr_s2s_mul4",
+            format!(r#"{OVR_FC}local $_ = "2"; print fc //i *1. /2/ * 4;"#),
+            "I:*main::14",
+        ),
+        (
+            "g29_ovr_s2s_div4",
+            format!(r#"{OVR_FC}local $_ = "2"; print fc //i *1. /2/ / 4;"#),
+            "I:*main::10.25",
+        ),
+        (
+            "g29_ovr_s2s_dot",
+            format!(r#"{OVR_FC}local $_ = "2"; print fc //i *1. /2/ . "Z";"#),
+            "I:*main::11Z",
+        ),
+        (
+            "g29_ovr_s2s_mod4",
+            format!(r#"{OVR_FC}local $_ = "2"; print fc //i *1. /2/ % 4;"#),
+            "I:*main::11",
+        ),
+        (
+            "g29_ovr_s2s_x3",
+            format!(r#"{OVR_FC}local $_ = "2"; print fc //i *1. /2/ x 3;"#),
+            "I:*main::1111",
+        ),
+        (
+            "g29_ovr_s2s_pow2",
+            format!(r#"{OVR_FC}local $_ = "2"; print fc //i *1. /2/ ** 2;"#),
+            "I:*main::11",
+        ),
+        (
+            "g29_act_var_p",
+            format!(r#"{ACT_FC}my $p = 2; local $_ = "a"; print fc //i *1. /$p/ + 1;"#),
+            "0.5",
+        ),
+        (
+            "g29_ovr_var_p",
+            format!(r#"{OVR_FC}my $p = 2; local $_ = "2"; print fc //i *1. /$p/ + 1;"#),
+            "I:1",
+        ),
+        (
+            "g29_act_i_noproto",
+            format!(r#"{ACT_FC}local $_ = "a"; print fc //i *1. /2/i + 1;"#),
+            "0.25",
+        ),
+        (
+            "g29_act_i_0proto",
+            r#"use feature "fc"; sub fc () { undef } sub i () { 2 } local $_ = "a"; print fc //i *1. /2/i + 1;"#.to_owned(),
+            "1.25",
+        ),
+        (
+            "g29_act_i_1proto",
+            r#"use feature "fc"; sub fc () { undef } sub i ($) { $_[0] + 1 } local $_ = "a"; print fc //i *1. /2/i + 1;"#.to_owned(),
+            "0.25",
+        ),
+        // G30: deref/subscript/coderef-call parity after *1.
+        (
+            "g30_ovr_h_arrow",
+            format!(r#"{OVR_FC}my $h = {{ a => {{ b => 7 }} }}; print fc //i *1. %$h{{a}}->{{b}};"#),
+            "I:*main::17",
+        ),
+        (
+            "g30_ovr_h_multi_arrow",
+            format!(r#"{OVR_FC}my $h = {{ a => {{ b => 7 }}, c => {{ b => 9 }} }}; print fc //i *1. %$h{{a,c}}->{{b}};"#),
+            "I:*main::19",
+        ),
+        (
+            "g30_ovr_cr_brace",
+            format!(r#"{OVR_FC}my $cr = sub {{ "Z:@_" }}; print fc //i *1. &{{$cr}}(1,2);"#),
+            "I:*main::1Z:1 2",
+        ),
+        (
+            "g30_ovr_cr_var",
+            format!(r#"{OVR_FC}my $cr = sub {{ "Z:@_" }}; print fc //i *1. &$cr(1,2);"#),
+            "I:*main::1Z:1 2",
+        ),
+        (
+            "g30_ovr_gr_name",
+            format!(r#"{OVR_FC}my $gr = \*main::z; print fc //i *1. *$gr{{NAME}};"#),
+            "I:*main::1z",
+        ),
+        (
+            "g30_act_gr_name",
+            format!(r#"{ACT_FC}my $gr = \*main::z; our %gr = (NAME => 5); print fc //i *1. *$gr{{NAME}};"#),
+            "5",
+        ),
+        (
+            "g30_act_gr_arr",
+            format!(r#"{ACT_FC}my $gr = \*main::z; our @gr = (5); print fc //i *1. *$gr[0];"#),
+            "5",
+        ),
+        // G31: valid x-repeat forms and active *0x0x0x_10/*0x0x0xa/*0x0x0x1a
+        ("g31_x1_5", r#"print "a" x1.5;"#.to_owned(), "a"),
+        ("g31_x1e_plus1", r#"print "a" x1e+1;"#.to_owned(), "aaaaaaaaaa"),
+        ("g31_x1e_minus1", r#"print "a" x1e-1;"#.to_owned(), ""),
+        ("g31_x0x1p_plus2", r#"print "a" x0x1p+2;"#.to_owned(), "aaaa"),
+        ("g31_x0x1p2", r#"print "a" x0x1p2;"#.to_owned(), "aaaa"),
+        ("g31_x0x1_fp_plus2", r#"print "a" x0x1.fp+2;"#.to_owned(), "aaaaaaa"),
+        (
+            "g31_act_0x0x0x_10",
+            format!(r#"{ACT_FC}print fc //i *0x0x0x_10;"#),
+            "0000000000000000",
+        ),
+        (
+            "g31_act_0x0x0xa",
+            format!(r#"{ACT_FC}print fc //i *0x0x0xa;"#),
+            "0000000000",
+        ),
+        (
+            "g31_act_0x0x0x1a",
+            format!(r#"{ACT_FC}print fc //i *0x0x0x1a;"#),
+            "00000000000000000000000000",
+        ),
+        (
+            "g31_act_0x0x0b_10",
+            format!(r#"{ACT_FC}print fc //i *0x0x0b_10;"#),
+            "00",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "expected exit 0 for {label}: stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "stdout mismatch for {label}");
+    }
+
+    for (label, bad) in [
+        (
+            "g28_say_act_proto_err",
+            r#"use feature "say"; sub say ($) { "K_$_[0]" } use constant say "X", 12; print "DONE";"#.to_owned(),
+        ),
+        (
+            "g29_act_ss_dot_err",
+            format!(r#"{ACT_FC}local $_ = "a"; print fc //i *1. // . "Z";"#),
+        ),
+        (
+            "g29_act_s2s_mul4_err",
+            format!(r#"{ACT_FC}local $_ = "2"; print fc //i *1. /2/ * 4;"#),
+        ),
+        (
+            "g29_act_s2s_div4_err",
+            format!(r#"{ACT_FC}local $_ = "2"; print fc //i *1. /2/ / 4;"#),
+        ),
+        (
+            "g29_act_s2s_dot_err",
+            format!(r#"{ACT_FC}local $_ = "2"; print fc //i *1. /2/ . "Z";"#),
+        ),
+        (
+            "g29_act_s2s_mod4_err",
+            format!(r#"{ACT_FC}local $_ = "2"; print fc //i *1. /2/ % 4;"#),
+        ),
+        (
+            "g29_act_s2s_x3_err",
+            format!(r#"{ACT_FC}local $_ = "2"; print fc //i *1. /2/ x 3;"#),
+        ),
+        (
+            "g29_act_s2s_pow2_err",
+            format!(r#"{ACT_FC}local $_ = "2"; print fc //i *1. /2/ ** 2;"#),
+        ),
+        (
+            "g30_act_h_arrow_err",
+            format!(r#"{ACT_FC}my $h = {{ a => {{ b => 7 }} }}; print fc //i *1. %$h{{a}}->{{b}};"#),
+        ),
+        (
+            "g30_act_cr_brace_err",
+            format!(r#"{ACT_FC}my $cr = sub {{ 5 }}; print fc //i *1. &{{$cr}}(1,2);"#),
+        ),
+        (
+            "g30_act_cr_var_err",
+            format!(r#"{ACT_FC}my $cr = sub {{ 5 }}; print fc //i *1. &$cr(1,2);"#),
+        ),
+        (
+            "g30_ovr_gr_arr_err",
+            format!(r#"{OVR_FC}my $gr = \*main::z; our @gr = (5); print fc //i *1. *$gr[0];"#),
+        ),
+        (
+            "g30_act_gr_brace_arr_err",
+            format!(r#"{ACT_FC}my $gr = \*main::z; print fc //i *1. *{{$gr}}[0];"#),
+        ),
+        ("g31_x1a_err", r#"print "a" x1a;"#.to_owned()),
+        ("g31_x2foo_err", r#"print "a" x2foo;"#.to_owned()),
+        ("g31_x2_foo_err", r#"print "a" x2_foo;"#.to_owned()),
+        ("g31_x0x1g_err", r#"print "a" x0x1g;"#.to_owned()),
+        ("g31_x0b12_err", r#"print "a" x0b12;"#.to_owned()),
+        ("g31_x018_err", r#"print "a" x018;"#.to_owned()),
+        (
+            "g31_ovr_0x0x0x_10_err",
+            format!(r#"{OVR_FC}print fc //i *0x0x0x_10;"#),
+        ),
+        (
+            "g31_ovr_0x0x0xa_err",
+            format!(r#"{OVR_FC}print fc //i *0x0x0xa;"#),
+        ),
+        (
+            "g31_ovr_0x0x0x1a_err",
+            format!(r#"{OVR_FC}print fc //i *0x0x0x1a;"#),
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert!(
+            !r.stderr.contains('\0')
+                && !r.stderr.contains("fc_proto0_dual")
+                && !r.stderr.contains("fc_stmt_dual")
+                && !r.stderr.contains("const_feat_key")
+                && !r.stderr.contains("const_feat_call"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}
+
 

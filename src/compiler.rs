@@ -36668,6 +36668,44 @@ impl<'a> Compiler<'a> {
                     return Ok(());
                 }
             }
+            if raw_name == "\x00const_feat_call" && args.len() == 3 {
+                if let ExprKind::Str(feat_name) = &args[0].kind {
+                    let h_sym = self.interner.intern("^H");
+                    let hh_r = self.cur().alloc_reg();
+                    let vr = self.cur().alloc_reg();
+                    self.cur().sub.emit(
+                        Op::GetGlobalContainer {
+                            dst: hh_r,
+                            sigil: GlobalSigil::Hash,
+                            pkg: SymId::MAIN,
+                            name: h_sym,
+                        },
+                        line,
+                    );
+                    let fk_idx = self.cur().sub.add_const_str(format!("feature_{}", feat_name));
+                    self.cur().sub.emit(
+                        Op::HashGetConst {
+                            dst: vr,
+                            target: hh_r,
+                            key_idx: fk_idx,
+                        },
+                        line,
+                    );
+                    let j_ovr = self.cur().sub.emit(
+                        Op::JumpIfFalse { cond: vr, target: 0 },
+                        line,
+                    );
+                    self.cur().free_to(hh_r);
+                    self.compile_expr(&args[1], ctx, dst)?;
+                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    let ovr_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_ovr, ovr_pc);
+                    self.compile_expr(&args[2], ctx, dst)?;
+                    let end_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_done, end_pc);
+                    return Ok(());
+                }
+            }
             if raw_name == "\x00fc_stmt_dual" && args.len() == 3 {
                 if let ExprKind::Str(mode) = &args[0].kind {
                     let fc_sym = self.interner.intern("fc");

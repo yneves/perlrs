@@ -108,6 +108,7 @@ pub struct Parser<'a> {
     begin_require_resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
     in_use_constant_args: bool,
     suppress_fc_slash_dual: bool,
+    in_active_fc_stmt_slice: bool,
     current_min_bp: u8,
 }
 
@@ -363,6 +364,7 @@ impl<'a> Parser<'a> {
             begin_require_resolver,
             in_use_constant_args: false,
             suppress_fc_slash_dual: false,
+            in_active_fc_stmt_slice: false,
             current_min_bp: 0,
         };
         let mut has_format = false;
@@ -565,6 +567,7 @@ impl<'a> Parser<'a> {
             begin_require_resolver: None,
             in_use_constant_args: false,
             suppress_fc_slash_dual: false,
+            in_active_fc_stmt_slice: false,
             current_min_bp: 0,
         };
         let expr = parser.parse_expr(0)?;
@@ -5969,6 +5972,7 @@ impl<'a> Parser<'a> {
                             .is_some_and(is_unary_proto_str);
                         let mut ovr_compile_err = false;
                         let mut act_compile_err: Option<&'static str> = None;
+                        let mut act_defor_rhs: Option<Expr> = None;
                         let mut ovr_prepend_ops: Vec<(BinOp, u8, u8, Expr)> = Vec::new();
                         let mut act_prepend_ops: Vec<(BinOp, u8, u8, Expr)> = Vec::new();
                         let mut ovr_trailing_dot = false;
@@ -6107,7 +6111,11 @@ impl<'a> Parser<'a> {
                                                         if hex_raw.starts_with("0x") {
                                                             self.bump(); // 'x'
                                                             self.bump(); // Int
-                                                            rep_opt = Some(0);
+                                                            rep_opt = if crate::lexer::Lexer::is_valid_x_repeat_suffix(&hex_raw[2..]) {
+                                                                Some(0)
+                                                            } else {
+                                                                None
+                                                            };
                                                             act_prepend_ops.push((
                                                                 BinOp::Repeat,
                                                                 51,
@@ -6196,7 +6204,11 @@ impl<'a> Parser<'a> {
                                                                 parse_perl_int_lit(hex_rest)
                                                             {
                                                                 self.bump(); // x0x<hex>
-                                                                rep_opt = Some(0);
+                                                                rep_opt = if crate::lexer::Lexer::is_valid_x_repeat_suffix(&w[3..]) {
+                                                                    Some(0)
+                                                                } else {
+                                                                    None
+                                                                };
                                                                 act_prepend_ops.push((
                                                                     BinOp::Repeat,
                                                                     51,
@@ -6480,9 +6492,85 @@ impl<'a> Parser<'a> {
                                                     ovr_trailing_dot = false;
                                                     act_compile_err =
                                                         Some("act_err_kv_subscript");
-                                                } else if self.at(&TokenKind::SlashSlash)
-                                                    && matches!(
-                                                        self.peek_at(1).kind,
+                                                } else if self.at(&TokenKind::SlashSlash) {
+                                                    let ss_idx = self.pos;
+                                                    self.bump();
+                                                    let contig_flags = self
+                                                        .token_spans
+                                                        .get(ss_idx)
+                                                        .zip(self.token_spans.get(self.pos))
+                                                        .is_some_and(|(a, b)| a.1 == b.0)
+                                                        .then(|| match &self.peek().kind {
+                                                            TokenKind::Ident(fl)
+                                                                if !fl.is_empty()
+                                                                    && fl.bytes().all(|b| {
+                                                                        matches!(
+                                                                            b,
+                                                                            b'm' | b's'
+                                                                                | b'i'
+                                                                                | b'x'
+                                                                                | b'p'
+                                                                                | b'o'
+                                                                                | b'd'
+                                                                                | b'u'
+                                                                                | b'a'
+                                                                                | b'l'
+                                                                                | b'n'
+                                                                                | b'g'
+                                                                                | b'c'
+                                                                        )
+                                                                    }) =>
+                                                            {
+                                                                Some(fl.clone())
+                                                            }
+                                                            _ => None,
+                                                        })
+                                                        .flatten();
+                                                    if let Some(fl) = contig_flags {
+                                                        self.bump();
+                                                        let lit = self.make_regex_lit(
+                                                            String::new(),
+                                                            false,
+                                                            fl.clone(),
+                                                            line,
+                                                            false,
+                                                            None,
+                                                        )?;
+                                                        ovr_prepend_ops.push((
+                                                            BinOp::Concat,
+                                                            49,
+                                                            50,
+                                                            Expr {
+                                                                kind: ExprKind::Match {
+                                                                    target: None,
+                                                                    regex: Box::new(lit),
+                                                                    negated: false,
+                                                                },
+                                                                line,
+                                                            },
+                                                        ));
+                                                        ovr_trailing_dot = false;
+                                                        let fl_expr = if self.is_declared_sub(&fl) {
+                                                            Expr {
+                                                                kind: ExprKind::Call {
+                                                                    callee: Box::new(Expr {
+                                                                        kind: ExprKind::Bareword(fl),
+                                                                        line,
+                                                                    }),
+                                                                    args: Vec::new(),
+                                                                    filehandle: None,
+                                                                },
+                                                                line,
+                                                            }
+                                                        } else {
+                                                            Expr {
+                                                                kind: ExprKind::Bareword(fl),
+                                                                line,
+                                                            }
+                                                        };
+                                                        act_defor_rhs = Some(fl_expr);
+                                                    } else if matches!(
+                                                        self.peek().kind,
                                                         TokenKind::RParen
                                                             | TokenKind::Semi
                                                             | TokenKind::Comma
@@ -6490,33 +6578,147 @@ impl<'a> Parser<'a> {
                                                             | TokenKind::RBracket
                                                             | TokenKind::Eof
                                                             | TokenKind::FatArrow
-                                                    )
-                                                {
-                                                    self.bump();
-                                                    let lit = self.make_regex_lit(
-                                                        String::new(),
-                                                        false,
-                                                        String::new(),
-                                                        line,
-                                                        false,
-                                                        None,
-                                                    )?;
-                                                    ovr_prepend_ops.push((
-                                                        BinOp::Concat,
-                                                        49,
-                                                        50,
-                                                        Expr {
-                                                            kind: ExprKind::Match {
-                                                                target: None,
-                                                                regex: Box::new(lit),
-                                                                negated: false,
-                                                            },
+                                                    ) {
+                                                        let lit = self.make_regex_lit(
+                                                            String::new(),
+                                                            false,
+                                                            String::new(),
                                                             line,
-                                                        },
-                                                    ));
-                                                    ovr_trailing_dot = false;
-                                                    act_compile_err =
-                                                        Some("act_err_kv_subscript");
+                                                            false,
+                                                            None,
+                                                        )?;
+                                                        ovr_prepend_ops.push((
+                                                            BinOp::Concat,
+                                                            49,
+                                                            50,
+                                                            Expr {
+                                                                kind: ExprKind::Match {
+                                                                    target: None,
+                                                                    regex: Box::new(lit),
+                                                                    negated: false,
+                                                                },
+                                                                line,
+                                                            },
+                                                        ));
+                                                        ovr_trailing_dot = false;
+                                                        act_compile_err =
+                                                            Some("act_err_kv_subscript");
+                                                    } else if matches!(
+                                                        self.peek().kind,
+                                                        TokenKind::Plus
+                                                            | TokenKind::Minus
+                                                            | TokenKind::Star
+                                                            | TokenKind::Dot
+                                                            | TokenKind::Slash
+                                                            | TokenKind::Percent
+                                                    ) {
+                                                        let lit = self.make_regex_lit(
+                                                            String::new(),
+                                                            false,
+                                                            String::new(),
+                                                            line,
+                                                            false,
+                                                            None,
+                                                        )?;
+                                                        ovr_prepend_ops.push((
+                                                            BinOp::Concat,
+                                                            49,
+                                                            50,
+                                                            Expr {
+                                                                kind: ExprKind::Match {
+                                                                    target: None,
+                                                                    regex: Box::new(lit),
+                                                                    negated: false,
+                                                                },
+                                                                line,
+                                                            },
+                                                        ));
+                                                        ovr_trailing_dot = false;
+                                                        match self.peek().kind {
+                                                            TokenKind::Plus | TokenKind::Minus => {
+                                                                let is_plus =
+                                                                    self.at(&TokenKind::Plus);
+                                                                self.bump();
+                                                                let rhs = self.parse_expr(52)?;
+                                                                ovr_prepend_ops.push((
+                                                                    if is_plus {
+                                                                        BinOp::Add
+                                                                    } else {
+                                                                        BinOp::Sub
+                                                                    },
+                                                                    49,
+                                                                    50,
+                                                                    rhs.clone(),
+                                                                ));
+                                                                act_defor_rhs = Some(Expr {
+                                                                    kind: ExprKind::Unary {
+                                                                        op: if is_plus {
+                                                                            UnOp::Pos
+                                                                        } else {
+                                                                            UnOp::Neg
+                                                                        },
+                                                                        operand: Box::new(rhs),
+                                                                    },
+                                                                    line,
+                                                                });
+                                                            }
+                                                            TokenKind::Star => {
+                                                                self.bump();
+                                                                let rhs = self.parse_expr(52)?;
+                                                                ovr_prepend_ops.push((
+                                                                    BinOp::Mul,
+                                                                    51,
+                                                                    52,
+                                                                    rhs.clone(),
+                                                                ));
+                                                                let g_rhs = match &rhs.kind {
+                                                                    ExprKind::Int(n) => Expr {
+                                                                        kind: ExprKind::Var {
+                                                                            sigil: VarSigil::Glob,
+                                                                            name: format!(
+                                                                                "main::{}",
+                                                                                n
+                                                                            ),
+                                                                        },
+                                                                        line,
+                                                                    },
+                                                                    ExprKind::Bareword(id) => Expr {
+                                                                        kind: ExprKind::Var {
+                                                                            sigil: VarSigil::Glob,
+                                                                            name: id.clone(),
+                                                                        },
+                                                                        line,
+                                                                    },
+                                                                    _ => Expr {
+                                                                        kind: ExprKind::Deref {
+                                                                            sigil: VarSigil::Glob,
+                                                                            operand: Box::new(rhs),
+                                                                        },
+                                                                        line,
+                                                                    },
+                                                                };
+                                                                act_defor_rhs = Some(g_rhs);
+                                                            }
+                                                            TokenKind::Slash => {
+                                                                self.bump();
+                                                                let rhs = self.parse_expr(52)?;
+                                                                ovr_prepend_ops.push((
+                                                                    BinOp::Div,
+                                                                    51,
+                                                                    52,
+                                                                    rhs,
+                                                                ));
+                                                                act_compile_err =
+                                                                    Some("act_err_kv_subscript");
+                                                            }
+                                                            _ => {
+                                                                act_compile_err =
+                                                                    Some("act_err_kv_subscript");
+                                                            }
+                                                        }
+                                                    } else {
+                                                        self.pos = ss_idx;
+                                                    }
                                                 } else if self.at(&TokenKind::Slash) {
                                                     if let Some(&(start_char, _)) =
                                                         self.token_spans.get(self.pos)
@@ -6619,6 +6821,13 @@ impl<'a> Parser<'a> {
                                                                             kind: ExprKind::Int(iv),
                                                                             line,
                                                                         }
+                                                                    } else if let Some(parsed_mid) =
+                                                                        self.try_parse_inline_fc_expr(
+                                                                            &rx.pattern,
+                                                                            line,
+                                                                        )
+                                                                    {
+                                                                        parsed_mid
                                                                     } else {
                                                                         Expr {
                                                                             kind:
@@ -6629,6 +6838,42 @@ impl<'a> Parser<'a> {
                                                                             line,
                                                                         }
                                                                     };
+                                                                    let push_mid_div =
+                                                                        |ops: &mut Vec<(
+                                                                            BinOp,
+                                                                            u8,
+                                                                            u8,
+                                                                            Expr,
+                                                                        )>,
+                                                                         mid: Expr| {
+                                                                            if let ExprKind::Binary {
+                                                                                op:
+                                                                                    op @ (BinOp::Add
+                                                                                    | BinOp::Sub
+                                                                                    | BinOp::Concat),
+                                                                                lhs,
+                                                                                rhs,
+                                                                            } = mid.kind
+                                                                            {
+                                                                                ops.push((
+                                                                                    BinOp::Div,
+                                                                                    51,
+                                                                                    52,
+                                                                                    *lhs,
+                                                                                ));
+                                                                                ops.push((
+                                                                                    op, 49, 50,
+                                                                                    *rhs,
+                                                                                ));
+                                                                            } else {
+                                                                                ops.push((
+                                                                                    BinOp::Div,
+                                                                                    51,
+                                                                                    52,
+                                                                                    mid,
+                                                                                ));
+                                                                            }
+                                                                        };
                                                                     if rx.flags.is_empty()
                                                                         && matches!(
                                                                             self.peek().kind,
@@ -6666,12 +6911,10 @@ impl<'a> Parser<'a> {
                                                                             50,
                                                                             rhs.clone(),
                                                                         ));
-                                                                        act_prepend_ops.push((
-                                                                            BinOp::Div,
-                                                                            51,
-                                                                            52,
+                                                                        push_mid_div(
+                                                                            &mut act_prepend_ops,
                                                                             mid_expr,
-                                                                        ));
+                                                                        );
                                                                         act_prepend_ops.push((
                                                                             BinOp::Div,
                                                                             51,
@@ -6693,21 +6936,230 @@ impl<'a> Parser<'a> {
                                                                                 line,
                                                                             },
                                                                         ));
-                                                                    } else if !rx.flags.is_empty() {
+                                                                    } else if rx.flags.is_empty()
+                                                                        && matches!(
+                                                                            self.peek().kind,
+                                                                            TokenKind::Star
+                                                                                | TokenKind::Percent
+                                                                        )
+                                                                    {
+                                                                        let is_star = self
+                                                                            .at(&TokenKind::Star);
+                                                                        self.bump();
+                                                                        let rhs =
+                                                                            self.parse_expr(52)?;
+                                                                        ovr_prepend_ops.push((
+                                                                            if is_star {
+                                                                                BinOp::Mul
+                                                                            } else {
+                                                                                BinOp::Mod
+                                                                            },
+                                                                            51,
+                                                                            52,
+                                                                            rhs.clone(),
+                                                                        ));
                                                                         act_prepend_ops.push((
                                                                             BinOp::Div,
                                                                             51,
                                                                             52,
                                                                             mid_expr,
                                                                         ));
+                                                                        let act_sig = if is_star {
+                                                                            VarSigil::Glob
+                                                                        } else {
+                                                                            VarSigil::Hash
+                                                                        };
+                                                                        let act_rhs = match &rhs
+                                                                            .kind
+                                                                        {
+                                                                            ExprKind::Int(n)
+                                                                                if is_star =>
+                                                                            {
+                                                                                Expr {
+                                                                                    kind: ExprKind::Var {
+                                                                                        sigil: VarSigil::Glob,
+                                                                                        name: format!("main::{}", n),
+                                                                                    },
+                                                                                    line,
+                                                                                }
+                                                                            }
+                                                                            ExprKind::Int(n) => {
+                                                                                Expr {
+                                                                                    kind: ExprKind::Var {
+                                                                                        sigil: VarSigil::Hash,
+                                                                                        name: format!("{}", n),
+                                                                                    },
+                                                                                    line,
+                                                                                }
+                                                                            }
+                                                                            ExprKind::Bareword(
+                                                                                id,
+                                                                            ) => Expr {
+                                                                                kind: ExprKind::Var {
+                                                                                    sigil: act_sig,
+                                                                                    name: id.clone(),
+                                                                                },
+                                                                                line,
+                                                                            },
+                                                                            _ => Expr {
+                                                                                kind: ExprKind::Deref {
+                                                                                    sigil: act_sig,
+                                                                                    operand: Box::new(rhs),
+                                                                                },
+                                                                                line,
+                                                                            },
+                                                                        };
+                                                                        act_prepend_ops.push((
+                                                                            BinOp::Div,
+                                                                            51,
+                                                                            52,
+                                                                            act_rhs,
+                                                                        ));
+                                                                    } else if rx.flags.is_empty()
+                                                                        && self
+                                                                            .at(&TokenKind::Slash)
+                                                                    {
+                                                                        self.bump();
+                                                                        let rhs =
+                                                                            self.parse_expr(52)?;
+                                                                        ovr_prepend_ops.push((
+                                                                            BinOp::Div,
+                                                                            51,
+                                                                            52,
+                                                                            rhs,
+                                                                        ));
+                                                                        act_compile_err = Some(
+                                                                            "act_err_kv_subscript",
+                                                                        );
+                                                                    } else if rx.flags.is_empty()
+                                                                        && (matches!(
+                                                                            self.peek().kind,
+                                                                            TokenKind::Dot
+                                                                                | TokenKind::StarStar
+                                                                        ) || matches!(
+                                                                            &self.peek().kind,
+                                                                            TokenKind::Ident(w) if w == "x"
+                                                                        ))
+                                                                    {
+                                                                        act_compile_err = Some(
+                                                                            "act_err_kv_subscript",
+                                                                        );
+                                                                    } else if !rx.flags.is_empty() {
+                                                                        push_mid_div(
+                                                                            &mut act_prepend_ops,
+                                                                            mid_expr,
+                                                                        );
                                                                         let flag_rhs = if self
                                                                             .is_declared_sub(
                                                                                 &rx.flags,
                                                                             )
                                                                         {
-                                                                            Expr {
-                                                                                kind:
-                                                                                    ExprKind::Call {
+                                                                            let fproto = self
+                                                                                .lookup_sub_proto(
+                                                                                    &rx.flags,
+                                                                                );
+                                                                            if fproto != Some("")
+                                                                                && matches!(
+                                                                                    self.peek().kind,
+                                                                                    TokenKind::Plus
+                                                                                        | TokenKind::Minus
+                                                                                )
+                                                                            {
+                                                                                let is_plus = self.at(
+                                                                                    &TokenKind::Plus,
+                                                                                );
+                                                                                self.bump();
+                                                                                let rhs = self
+                                                                                    .parse_expr(
+                                                                                        52,
+                                                                                    )?;
+                                                                                ovr_prepend_ops
+                                                                                    .push((
+                                                                                        if is_plus {
+                                                                                            BinOp::Add
+                                                                                        } else {
+                                                                                            BinOp::Sub
+                                                                                        },
+                                                                                        49,
+                                                                                        50,
+                                                                                        rhs.clone(),
+                                                                                    ));
+                                                                                Expr {
+                                                                                    kind: ExprKind::Call {
+                                                                                        callee: Box::new(Expr {
+                                                                                            kind: ExprKind::Bareword(rx.flags.clone()),
+                                                                                            line,
+                                                                                        }),
+                                                                                        args: vec![Expr {
+                                                                                            kind: ExprKind::Unary {
+                                                                                                op: if is_plus {
+                                                                                                    UnOp::Pos
+                                                                                                } else {
+                                                                                                    UnOp::Neg
+                                                                                                },
+                                                                                                operand: Box::new(rhs),
+                                                                                            },
+                                                                                            line,
+                                                                                        }],
+                                                                                        filehandle: None,
+                                                                                    },
+                                                                                    line,
+                                                                                }
+                                                                            } else if fproto
+                                                                                != Some("")
+                                                                                && self.at(
+                                                                                    &TokenKind::Star,
+                                                                                )
+                                                                            {
+                                                                                self.bump();
+                                                                                let rhs = self
+                                                                                    .parse_expr(
+                                                                                        52,
+                                                                                    )?;
+                                                                                ovr_prepend_ops
+                                                                                    .push((
+                                                                                        BinOp::Mul,
+                                                                                        51,
+                                                                                        52,
+                                                                                        rhs.clone(),
+                                                                                    ));
+                                                                                let g_arg = match &rhs.kind {
+                                                                                    ExprKind::Int(n) => Expr {
+                                                                                        kind: ExprKind::Var {
+                                                                                            sigil: VarSigil::Glob,
+                                                                                            name: format!("main::{}", n),
+                                                                                        },
+                                                                                        line,
+                                                                                    },
+                                                                                    ExprKind::Bareword(id) => Expr {
+                                                                                        kind: ExprKind::Var {
+                                                                                            sigil: VarSigil::Glob,
+                                                                                            name: id.clone(),
+                                                                                        },
+                                                                                        line,
+                                                                                    },
+                                                                                    _ => Expr {
+                                                                                        kind: ExprKind::Deref {
+                                                                                            sigil: VarSigil::Glob,
+                                                                                            operand: Box::new(rhs),
+                                                                                        },
+                                                                                        line,
+                                                                                    },
+                                                                                };
+                                                                                Expr {
+                                                                                    kind: ExprKind::Call {
+                                                                                        callee: Box::new(Expr {
+                                                                                            kind: ExprKind::Bareword(rx.flags.clone()),
+                                                                                            line,
+                                                                                        }),
+                                                                                        args: vec![g_arg],
+                                                                                        filehandle: None,
+                                                                                    },
+                                                                                    line,
+                                                                                }
+                                                                            } else {
+                                                                                Expr {
+                                                                                    kind: ExprKind::Call {
                                                                                         callee: Box::new(Expr {
                                                                                             kind: ExprKind::Bareword(rx.flags.clone()),
                                                                                             line,
@@ -6715,7 +7167,8 @@ impl<'a> Parser<'a> {
                                                                                         args: Vec::new(),
                                                                                         filehandle: None,
                                                                                     },
-                                                                                line,
+                                                                                    line,
+                                                                                }
                                                                             }
                                                                         } else {
                                                                             Expr {
@@ -7212,7 +7665,7 @@ impl<'a> Parser<'a> {
                             ovr_trailing_sub_expr = Some(sub_node);
                             tight_tail.extend(collect_tail(self)?);
                         }
-                        let mid_tail = collect_mid_tail(self)?;
+                        let mut mid_tail = collect_mid_tail(self)?;
                         let mut ovr_tail_src: Vec<(BinOp, u8, u8, Expr)> =
                             Vec::with_capacity(tight_tail.len() + 1);
                         let mut ovr_mid_skip = 0usize;
@@ -7231,6 +7684,146 @@ impl<'a> Parser<'a> {
                                 }
                                 acc
                             };
+                            fn rewrite_mul_glob_slot(e: &Expr, line: u32) -> Option<Expr> {
+                                match &e.kind {
+                                    ExprKind::Index {
+                                        target,
+                                        index,
+                                        is_hash: true,
+                                        is_arrow: false,
+                                    } => match &target.kind {
+                                        ExprKind::Var {
+                                            sigil: VarSigil::Scalar | VarSigil::Hash,
+                                            name,
+                                        } => Some(Expr {
+                                            kind: ExprKind::Index {
+                                                target: Box::new(Expr {
+                                                    kind: ExprKind::Deref {
+                                                        sigil: VarSigil::Glob,
+                                                        operand: Box::new(Expr {
+                                                            kind: ExprKind::Var {
+                                                                sigil: VarSigil::Scalar,
+                                                                name: name.clone(),
+                                                            },
+                                                            line,
+                                                        }),
+                                                    },
+                                                    line,
+                                                }),
+                                                index: index.clone(),
+                                                is_hash: true,
+                                                is_arrow: false,
+                                            },
+                                            line,
+                                        }),
+                                        _ => None,
+                                    },
+                                    ExprKind::Index {
+                                        target,
+                                        index,
+                                        is_hash,
+                                        is_arrow: true,
+                                    } => rewrite_mul_glob_slot(target, line).map(|nt| Expr {
+                                        kind: ExprKind::Index {
+                                            target: Box::new(nt),
+                                            index: index.clone(),
+                                            is_hash: *is_hash,
+                                            is_arrow: true,
+                                        },
+                                        line,
+                                    }),
+                                    _ => None,
+                                }
+                            }
+                            fn rewrite_mod_kv_slice(e: &Expr, line: u32) -> Option<Expr> {
+                                match &e.kind {
+                                    ExprKind::Index {
+                                        target,
+                                        index,
+                                        is_hash,
+                                        is_arrow: false,
+                                    } => match &target.kind {
+                                        ExprKind::Var {
+                                            sigil:
+                                                VarSigil::Scalar
+                                                | VarSigil::Hash
+                                                | VarSigil::Array,
+                                            name,
+                                        } => {
+                                            let slice_indices = if *is_hash {
+                                                match &index.kind {
+                                                    ExprKind::Call {
+                                                        callee,
+                                                        args,
+                                                        filehandle: None,
+                                                    } if matches!(
+                                                        &callee.kind,
+                                                        ExprKind::Bareword(b) if b == "join"
+                                                    ) && matches!(
+                                                        args.first().map(|a| &a.kind),
+                                                        Some(ExprKind::Var {
+                                                            sigil: VarSigil::Scalar,
+                                                            name: vn,
+                                                        }) if vn == ";"
+                                                    ) =>
+                                                    {
+                                                        Expr {
+                                                            kind: ExprKind::List(
+                                                                args[1..].to_vec(),
+                                                            ),
+                                                            line,
+                                                        }
+                                                    }
+                                                    _ => (**index).clone(),
+                                                }
+                                            } else {
+                                                (**index).clone()
+                                            };
+                                            Some(Expr {
+                                                kind: ExprKind::Slice {
+                                                    target: Box::new(Expr {
+                                                        kind: ExprKind::Deref {
+                                                            sigil: if *is_hash {
+                                                                VarSigil::Hash
+                                                            } else {
+                                                                VarSigil::Array
+                                                            },
+                                                            operand: Box::new(Expr {
+                                                                kind: ExprKind::Var {
+                                                                    sigil: VarSigil::Scalar,
+                                                                    name: name.clone(),
+                                                                },
+                                                                line,
+                                                            }),
+                                                        },
+                                                        line,
+                                                    }),
+                                                    indices: Box::new(slice_indices),
+                                                    is_hash: *is_hash,
+                                                    is_kv: true,
+                                                },
+                                                line,
+                                            })
+                                        }
+                                        _ => None,
+                                    },
+                                    ExprKind::Index {
+                                        target,
+                                        index,
+                                        is_hash,
+                                        is_arrow: true,
+                                    } => rewrite_mod_kv_slice(target, line).map(|nt| Expr {
+                                        kind: ExprKind::Index {
+                                            target: Box::new(nt),
+                                            index: index.clone(),
+                                            is_hash: *is_hash,
+                                            is_arrow: true,
+                                        },
+                                        line,
+                                    }),
+                                    _ => None,
+                                }
+                            }
                             if let Some(sub_node) = ovr_trailing_sub_expr {
                                 ovr_tail_src.push((BinOp::Concat, 49, 50, sub_node));
                                 ovr_tail_src.extend(tight_tail[1..].iter().cloned());
@@ -7250,36 +7843,41 @@ impl<'a> Parser<'a> {
                                         },
                                         line,
                                     }),
-                                    BinOp::Mul => Some(match &first_rhs.kind {
-                                        ExprKind::Int(n) => Expr {
+                                    BinOp::Mul => match &first_rhs.kind {
+                                        ExprKind::Int(n) => Some(Expr {
                                             kind: ExprKind::Var {
                                                 sigil: VarSigil::Glob,
                                                 name: format!("main::{}", n),
                                             },
                                             line,
-                                        },
-                                        ExprKind::Bareword(id) => Expr {
+                                        }),
+                                        ExprKind::Bareword(id) => Some(Expr {
                                             kind: ExprKind::Var {
                                                 sigil: VarSigil::Glob,
                                                 name: id.clone(),
                                             },
                                             line,
-                                        },
-                                        ExprKind::HashRef(items) if !items.is_empty() => Expr {
-                                            kind: ExprKind::Deref {
-                                                sigil: VarSigil::Glob,
-                                                operand: Box::new(fold_hashref_block(items)),
-                                            },
-                                            line,
-                                        },
-                                        _ => Expr {
+                                        }),
+                                        ExprKind::HashRef(items) if !items.is_empty() => {
+                                            Some(Expr {
+                                                kind: ExprKind::Deref {
+                                                    sigil: VarSigil::Glob,
+                                                    operand: Box::new(fold_hashref_block(items)),
+                                                },
+                                                line,
+                                            })
+                                        }
+                                        ExprKind::Index { .. } => {
+                                            rewrite_mul_glob_slot(first_rhs, line)
+                                        }
+                                        _ => Some(Expr {
                                             kind: ExprKind::Deref {
                                                 sigil: VarSigil::Glob,
                                                 operand: Box::new(first_rhs.clone()),
                                             },
                                             line,
-                                        },
-                                    }),
+                                        }),
+                                    },
                                     BinOp::Mod => match &first_rhs.kind {
                                         ExprKind::Bareword(id) => Some(Expr {
                                             kind: ExprKind::Var {
@@ -7297,76 +7895,9 @@ impl<'a> Parser<'a> {
                                                 line,
                                             })
                                         }
-                                        ExprKind::Index {
-                                            target,
-                                            index,
-                                            is_hash,
-                                            is_arrow: false,
-                                        } => match &target.kind {
-                                            ExprKind::Var {
-                                                sigil:
-                                                    VarSigil::Scalar
-                                                    | VarSigil::Hash
-                                                    | VarSigil::Array,
-                                                name,
-                                            } => {
-                                                let slice_indices = if *is_hash {
-                                                    match &index.kind {
-                                                        ExprKind::Call {
-                                                            callee,
-                                                            args,
-                                                            filehandle: None,
-                                                        } if matches!(
-                                                            &callee.kind,
-                                                            ExprKind::Bareword(b) if b == "join"
-                                                        ) && matches!(
-                                                            args.first().map(|a| &a.kind),
-                                                            Some(ExprKind::Var {
-                                                                sigil: VarSigil::Scalar,
-                                                                name: vn,
-                                                            }) if vn == ";"
-                                                        ) =>
-                                                        {
-                                                            Expr {
-                                                                kind: ExprKind::List(
-                                                                    args[1..].to_vec(),
-                                                                ),
-                                                                line,
-                                                            }
-                                                        }
-                                                        _ => (**index).clone(),
-                                                    }
-                                                } else {
-                                                    (**index).clone()
-                                                };
-                                                Some(Expr {
-                                                    kind: ExprKind::Slice {
-                                                        target: Box::new(Expr {
-                                                            kind: ExprKind::Deref {
-                                                                sigil: if *is_hash {
-                                                                    VarSigil::Hash
-                                                                } else {
-                                                                    VarSigil::Array
-                                                                },
-                                                                operand: Box::new(Expr {
-                                                                    kind: ExprKind::Var {
-                                                                        sigil: VarSigil::Scalar,
-                                                                        name: name.clone(),
-                                                                    },
-                                                                    line,
-                                                                }),
-                                                            },
-                                                            line,
-                                                        }),
-                                                        indices: Box::new(slice_indices),
-                                                        is_hash: *is_hash,
-                                                        is_kv: true,
-                                                    },
-                                                    line,
-                                                })
-                                            }
-                                            _ => None,
-                                        },
+                                        ExprKind::Index { .. } => {
+                                            rewrite_mod_kv_slice(first_rhs, line)
+                                        }
                                         _ => Some(Expr {
                                             kind: ExprKind::Deref {
                                                 sigil: VarSigil::Hash,
@@ -7385,6 +7916,22 @@ impl<'a> Parser<'a> {
                                 }
                             } else if let Some((BinOp::BitAnd, _, _, first_rhs)) = mid_tail.first()
                             {
+                                let first_rhs = first_rhs.clone();
+                                let mut extra_call_args: Option<Vec<Expr>> = None;
+                                if mid_tail.len() == 1
+                                    && matches!(
+                                        first_rhs.kind,
+                                        ExprKind::HashRef(_)
+                                            | ExprKind::Var {
+                                                sigil: VarSigil::Scalar,
+                                                ..
+                                            }
+                                    )
+                                    && self.at(&TokenKind::LParen)
+                                {
+                                    extra_call_args = Some(self.parse_paren_args()?);
+                                    act_compile_err = Some("act_err_kv_subscript");
+                                }
                                 let call_rhs = match &first_rhs.kind {
                                     ExprKind::Int(n) => Some(Expr {
                                         kind: ExprKind::Call {
@@ -7420,7 +7967,7 @@ impl<'a> Parser<'a> {
                                                 },
                                                 line,
                                             }),
-                                            args: Vec::new(),
+                                            args: extra_call_args.clone().unwrap_or_default(),
                                             filehandle: None,
                                         },
                                         line,
@@ -7437,7 +7984,7 @@ impl<'a> Parser<'a> {
                                                 },
                                                 line,
                                             }),
-                                            args: Vec::new(),
+                                            args: extra_call_args.clone().unwrap_or_default(),
                                             filehandle: None,
                                         },
                                         line,
@@ -7448,6 +7995,12 @@ impl<'a> Parser<'a> {
                                 if let Some(rhs_term) = call_rhs {
                                     ovr_tail_src.push((BinOp::Concat, 49, 50, rhs_term));
                                     ovr_mid_skip = 1;
+                                    if extra_call_args.is_some() {
+                                        let extra_tight = collect_tail(self)?;
+                                        ovr_tail_src.extend(extra_tight);
+                                        let extra_mid = collect_mid_tail(self)?;
+                                        mid_tail.extend(extra_mid);
+                                    }
                                 } else {
                                     ovr_compile_err = true;
                                 }
@@ -7516,7 +8069,9 @@ impl<'a> Parser<'a> {
                         let mut act_tail_full =
                             Vec::with_capacity(tight_tail.len() + act_prepend_ops.len());
                         act_tail_full.extend(act_prepend_ops);
-                        act_tail_full.extend(tight_tail.iter().cloned());
+                        if act_defor_rhs.is_none() {
+                            act_tail_full.extend(tight_tail.iter().cloned());
+                        }
                         let mut p_act = 0;
                         let act_fc_arg = fold_pratt(act_init, &act_tail_full, &mut p_act, 0, line);
                         let act_fc = Expr {
@@ -7530,8 +8085,25 @@ impl<'a> Parser<'a> {
                             },
                             line,
                         };
-                        let mut p_mid = 0;
-                        let mut act_expr = fold_pratt(act_fc, &mid_tail, &mut p_mid, 0, line);
+                        let mut act_expr = if let Some(drhs) = act_defor_rhs {
+                            let mut drhs_ops =
+                                Vec::with_capacity(tight_tail.len() + mid_tail.len());
+                            drhs_ops.extend(tight_tail.iter().cloned());
+                            drhs_ops.extend(mid_tail.iter().cloned());
+                            let mut p_drhs = 0;
+                            let drhs_full = fold_pratt(drhs, &drhs_ops, &mut p_drhs, 0, line);
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::DefOr,
+                                    lhs: Box::new(act_fc),
+                                    rhs: Box::new(drhs_full),
+                                },
+                                line,
+                            }
+                        } else {
+                            let mut p_mid = 0;
+                            fold_pratt(act_fc, &mid_tail, &mut p_mid, 0, line)
+                        };
                         if !extra_comma.is_empty() {
                             let mut items = Vec::with_capacity(1 + extra_comma.len());
                             items.push(act_expr);
@@ -8419,6 +8991,94 @@ impl<'a> Parser<'a> {
 
     #[cold]
     #[inline(never)]
+    fn try_parse_inline_fc_expr(&self, raw: &str, line: u32) -> Option<Expr> {
+        if self.sub_parse_depth >= 8 || raw.trim().is_empty() {
+            return None;
+        }
+        let mut lex = crate::lexer::Lexer::new_with_utf8(raw, self.utf8_mode);
+        lex.seed_known_subs(&self.declared_subs, &self.sub_protos, &self.current_package);
+        let (mut tokens, data_section) = lex.tokenize_all().ok()?;
+        let delta = line.saturating_sub(1);
+        if delta > 0 {
+            for t in &mut tokens {
+                t.line = t.line.saturating_add(delta);
+            }
+        }
+        let mut sub_p = Self {
+            tokens,
+            pos: 0,
+            data_section,
+            declared_subs: Rc::clone(&self.declared_subs),
+            sub_protos: Rc::clone(&self.sub_protos),
+            lex_subs: Rc::clone(&self.lex_subs),
+            current_package: self.current_package.clone(),
+            current_file: self.current_file.clone(),
+            expr_depth: self.expr_depth.saturating_add(1),
+            stmt_depth: self.stmt_depth.saturating_add(1),
+            block_depth: self.block_depth,
+            sub_parse_depth: self.sub_parse_depth.saturating_add(1),
+            declared_ref_nodes: Rc::clone(&self.declared_ref_nodes),
+            brace_deref_depth: 0,
+            tmp_counter: self.tmp_counter,
+            feature_evalbytes: self.feature_evalbytes,
+            feature_fc: self.feature_fc,
+            feature_state: self.feature_state,
+            feature_say: self.feature_say,
+            feature_try: self.feature_try,
+            feature_signatures: self.feature_signatures,
+            feature_declared_refs: self.feature_declared_refs,
+            feature_refaliasing: self.feature_refaliasing,
+            feature_postderef_qq: self.feature_postderef_qq,
+            feature_bitwise: self.feature_bitwise,
+            feature_unicode_strings: self.feature_unicode_strings,
+            no_warn_declared_refs: self.no_warn_declared_refs,
+            no_warn_refaliasing: self.no_warn_refaliasing,
+            no_warn_illegalproto: self.no_warn_illegalproto,
+            no_warn_smartmatch: self.no_warn_smartmatch,
+            warn_redefine_on: self.warn_redefine_on,
+            no_warn_redefine: self.no_warn_redefine,
+            warn_closure_on: self.warn_closure_on,
+            in_locale: self.in_locale,
+            re_default_charset: self.re_default_charset,
+            re_debug_parse: self.re_debug_parse,
+            utf8_mode: self.utf8_mode,
+            anon_sub_depth: self.anon_sub_depth,
+            has_line_file_directive: false,
+            defined_formats: HashSet::new(),
+            declared_packages: Rc::clone(&self.declared_packages),
+            typed_my_classes: Vec::new(),
+            typed_var_types: HashMap::new(),
+            begin_count: 0,
+            pending_begin_stmts: Vec::new(),
+            pending_after_stmts: Vec::new(),
+            lex_warnings: Vec::new(),
+            deferred_errors: Vec::new(),
+            lexical_scalars: self.lexical_scalars.clone(),
+            lexical_hashes: self.lexical_hashes.clone(),
+            lexical_arrays: self.lexical_arrays.clone(),
+            has_non_pragma_import: false,
+            in_eval: self.in_eval,
+            pending_use_modules: Vec::new(),
+            percent_hash_lines: Vec::new(),
+            raw_sub_protos: HashMap::new(),
+            has_use_overload: false,
+            source_chars: Vec::new(),
+            token_spans: Vec::new(),
+            begin_require_resolver: self.begin_require_resolver,
+            in_use_constant_args: false,
+            suppress_fc_slash_dual: true,
+            in_active_fc_stmt_slice: false,
+            current_min_bp: 0,
+        };
+        let expr = sub_p.parse_expr(0).ok()?;
+        if !sub_p.deferred_errors.is_empty() || !sub_p.at(&TokenKind::Eof) {
+            return None;
+        }
+        Some(expr)
+    }
+
+    #[cold]
+    #[inline(never)]
     fn try_parse_active_fc_stmt_slice(
         &self,
         raw_stmt: &str,
@@ -8427,16 +9087,10 @@ impl<'a> Parser<'a> {
         if self.sub_parse_depth >= 8 {
             return Err(format!("syntax error at {} line {}, near \"/\"\n", self.current_file, line));
         }
-        let fq_fc = format!("{}::fc", self.current_package);
-        let mut act_declared = (*self.declared_subs).clone();
-        act_declared.remove("fc");
-        act_declared.remove(&fq_fc);
-        let mut act_protos = (*self.sub_protos).clone();
-        act_protos.remove("fc");
-        act_protos.remove(&fq_fc);
         let mut lex = crate::lexer::Lexer::new_with_utf8(raw_stmt, self.utf8_mode);
-        lex.seed_known_subs(&act_declared, &act_protos, &self.current_package);
+        lex.seed_known_subs(&self.declared_subs, &self.sub_protos, &self.current_package);
         lex.set_saw_feature_fc(true);
+        lex.set_force_active_fc_mode(true);
         let (mut tokens, data_section) = lex.tokenize_all()?;
         let delta = line.saturating_sub(1);
         if delta > 0 {
@@ -8448,8 +9102,8 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             data_section,
-            declared_subs: Rc::new(act_declared),
-            sub_protos: Rc::new(act_protos),
+            declared_subs: Rc::clone(&self.declared_subs),
+            sub_protos: Rc::clone(&self.sub_protos),
             lex_subs: Rc::clone(&self.lex_subs),
             current_package: self.current_package.clone(),
             current_file: self.current_file.clone(),
@@ -8507,6 +9161,7 @@ impl<'a> Parser<'a> {
             begin_require_resolver: self.begin_require_resolver,
             in_use_constant_args: false,
             suppress_fc_slash_dual: true,
+            in_active_fc_stmt_slice: true,
             current_min_bp: 0,
         };
         let act_stmt = sub_p.parse_stmt()?;
@@ -8794,6 +9449,7 @@ impl<'a> Parser<'a> {
             begin_require_resolver: self.begin_require_resolver,
             in_use_constant_args: false,
             suppress_fc_slash_dual: false,
+            in_active_fc_stmt_slice: false,
             current_min_bp: 0,
         };
         let collect_tail_sub =
@@ -9056,6 +9712,7 @@ impl<'a> Parser<'a> {
             begin_require_resolver: self.begin_require_resolver,
             in_use_constant_args: false,
             suppress_fc_slash_dual: false,
+            in_active_fc_stmt_slice: false,
             current_min_bp: 0,
         };
         let mut expr = sub_p.parse_expr(0).ok()?;
@@ -13056,6 +13713,337 @@ impl<'a> Parser<'a> {
                     line,
                 });
             }
+            if matches!(word.as_str(), "fc" | "say")
+                && self.is_declared_sub(&word)
+                && (self.at(&TokenKind::LParen) || self.starts_term())
+            {
+                let feat_on = if word == "fc" {
+                    self.feature_fc
+                } else {
+                    self.feature_say
+                };
+                let fq = format!("{}::{}", self.current_package, word);
+                let user_is_zero = self.lookup_sub_proto(&word) == Some("");
+                let user_is_unary = self
+                    .lookup_sub_proto(&word)
+                    .is_some_and(is_unary_proto_str);
+                if self.at(&TokenKind::LParen) {
+                    let args = self.parse_paren_args()?;
+                    if !feat_on {
+                        return Ok(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword(fq),
+                                    line,
+                                }),
+                                args,
+                                filehandle: None,
+                            },
+                            line,
+                        });
+                    }
+                    let act_call = Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(format!("CORE::{}", word)),
+                                line,
+                            }),
+                            args: args.clone(),
+                            filehandle: None,
+                        },
+                        line,
+                    };
+                    let ovr_call = Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(fq),
+                                line,
+                            }),
+                            args,
+                            filehandle: None,
+                        },
+                        line,
+                    };
+                    return Ok(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("\x00const_feat_call".to_owned()),
+                                line,
+                            }),
+                            args: vec![
+                                Expr {
+                                    kind: ExprKind::Str(word),
+                                    line,
+                                },
+                                act_call,
+                                ovr_call,
+                            ],
+                            filehandle: None,
+                        },
+                        line,
+                    });
+                }
+                if !feat_on {
+                    let args = if user_is_unary {
+                        vec![self.parse_expr(45)?]
+                    } else {
+                        flatten_comma(self.parse_expr(11)?)
+                    };
+                    return Ok(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(fq),
+                                line,
+                            }),
+                            args,
+                            filehandle: None,
+                        },
+                        line,
+                    });
+                }
+                let arg0 = self.parse_expr(45)?;
+                if user_is_zero {
+                    let act_expr = if word == "fc" {
+                        Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("CORE::fc".to_owned()),
+                                    line,
+                                }),
+                                args: vec![arg0],
+                                filehandle: None,
+                            },
+                            line,
+                        }
+                    } else {
+                        let mut act_args = vec![arg0];
+                        if self.eat(&TokenKind::Comma) {
+                            act_args.extend(flatten_comma(self.parse_expr(11)?));
+                        }
+                        Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("CORE::say".to_owned()),
+                                    line,
+                                }),
+                                args: act_args,
+                                filehandle: None,
+                            },
+                            line,
+                        }
+                    };
+                    let ovr_die = Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("die".to_owned()),
+                                line,
+                            }),
+                            args: vec![Expr {
+                                kind: ExprKind::Str(format!(
+                                    "syntax error at {} line {}, near \"{} \"\n",
+                                    self.current_file, line, word
+                                )),
+                                line,
+                            }],
+                            filehandle: None,
+                        },
+                        line,
+                    };
+                    return Ok(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("\x00const_feat_call".to_owned()),
+                                line,
+                            }),
+                            args: vec![
+                                Expr {
+                                    kind: ExprKind::Str(word),
+                                    line,
+                                },
+                                act_expr,
+                                ovr_die,
+                            ],
+                            filehandle: None,
+                        },
+                        line,
+                    });
+                }
+                if word == "fc" {
+                    if user_is_unary {
+                        let act_call = Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("CORE::fc".to_owned()),
+                                    line,
+                                }),
+                                args: vec![arg0.clone()],
+                                filehandle: None,
+                            },
+                            line,
+                        };
+                        let ovr_call = Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword(fq),
+                                    line,
+                                }),
+                                args: vec![arg0],
+                                filehandle: None,
+                            },
+                            line,
+                        };
+                        return Ok(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("\x00const_feat_call".to_owned()),
+                                    line,
+                                }),
+                                args: vec![
+                                    Expr {
+                                        kind: ExprKind::Str(word),
+                                        line,
+                                    },
+                                    act_call,
+                                    ovr_call,
+                                ],
+                                filehandle: None,
+                            },
+                            line,
+                        });
+                    }
+                    let rest = if self.eat(&TokenKind::Comma) {
+                        flatten_comma(self.parse_expr(11)?)
+                    } else {
+                        Vec::new()
+                    };
+                    let act_fc = Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("CORE::fc".to_owned()),
+                                line,
+                            }),
+                            args: vec![arg0.clone()],
+                            filehandle: None,
+                        },
+                        line,
+                    };
+                    let act_expr = if rest.is_empty() {
+                        act_fc
+                    } else {
+                        let mut items = Vec::with_capacity(1 + rest.len());
+                        items.push(act_fc);
+                        items.extend(rest.iter().cloned());
+                        Expr {
+                            kind: ExprKind::List(items),
+                            line,
+                        }
+                    };
+                    let mut ovr_args = Vec::with_capacity(1 + rest.len());
+                    ovr_args.push(arg0);
+                    ovr_args.extend(rest);
+                    let ovr_call = Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(fq),
+                                line,
+                            }),
+                            args: ovr_args,
+                            filehandle: None,
+                        },
+                        line,
+                    };
+                    return Ok(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("\x00const_feat_call".to_owned()),
+                                line,
+                            }),
+                            args: vec![
+                                Expr {
+                                    kind: ExprKind::Str(word),
+                                    line,
+                                },
+                                act_expr,
+                                ovr_call,
+                            ],
+                            filehandle: None,
+                        },
+                        line,
+                    });
+                }
+                let rest = if self.eat(&TokenKind::Comma) {
+                    flatten_comma(self.parse_expr(11)?)
+                } else {
+                    Vec::new()
+                };
+                let mut act_args = Vec::with_capacity(1 + rest.len());
+                act_args.push(arg0.clone());
+                act_args.extend(rest.iter().cloned());
+                let act_call = Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword("CORE::say".to_owned()),
+                            line,
+                        }),
+                        args: act_args,
+                        filehandle: None,
+                    },
+                    line,
+                };
+                let ovr_expr = if user_is_unary && !rest.is_empty() {
+                    let ovr_first = Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(fq),
+                                line,
+                            }),
+                            args: vec![arg0],
+                            filehandle: None,
+                        },
+                        line,
+                    };
+                    let mut items = Vec::with_capacity(1 + rest.len());
+                    items.push(ovr_first);
+                    items.extend(rest);
+                    Expr {
+                        kind: ExprKind::List(items),
+                        line,
+                    }
+                } else {
+                    let mut ovr_args = Vec::with_capacity(1 + rest.len());
+                    ovr_args.push(arg0);
+                    ovr_args.extend(rest);
+                    Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(fq),
+                                line,
+                            }),
+                            args: ovr_args,
+                            filehandle: None,
+                        },
+                        line,
+                    }
+                };
+                return Ok(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword("\x00const_feat_call".to_owned()),
+                            line,
+                        }),
+                        args: vec![
+                            Expr {
+                                kind: ExprKind::Str(word),
+                                line,
+                            },
+                            act_call,
+                            ovr_expr,
+                        ],
+                        filehandle: None,
+                    },
+                    line,
+                });
+            }
         }
         let mut lex_indirect_on_pkg = false;
         if !self.lex_subs.is_empty() && !word.contains("::") {
@@ -13411,7 +14399,11 @@ impl<'a> Parser<'a> {
                     }
                 }
                 // Strict 0-arg builtins or `()`-prototyped subs (never consume trailing `+ 1` etc.)
-                if word == "fc" && self.feature_fc && self.lookup_sub_proto(&word) == Some("") {
+                if word == "fc"
+                    && self.feature_fc
+                    && !self.in_active_fc_stmt_slice
+                    && self.lookup_sub_proto(&word) == Some("")
+                {
                     if let Some(dual) = self.try_parse_fc_proto0_dual(line)? {
                         return Ok(dual);
                     }
@@ -13469,6 +14461,8 @@ impl<'a> Parser<'a> {
                             self.declared_packages.contains(b.trim_end_matches("::"))
                         }) {
                             "\x00unparen_fc_pkg_expr".to_owned()
+                        } else if self.in_active_fc_stmt_slice && self.feature_fc {
+                            "CORE::fc".to_owned()
                         } else {
                             "\x00unparen_fc".to_owned()
                         }
@@ -13884,6 +14878,8 @@ impl<'a> Parser<'a> {
                             self.declared_packages.contains(b.trim_end_matches("::"))
                         }) {
                             "\x00unparen_fc_pkg_expr".to_owned()
+                        } else if self.in_active_fc_stmt_slice && self.feature_fc {
+                            "CORE::fc".to_owned()
                         } else {
                             "\x00unparen_fc".to_owned()
                         }
@@ -14558,6 +15554,17 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(w) => {
                 self.declared_subs.contains(w)
                     || self.lex_subs.contains_key(w)
+                    || (w == "x"
+                        && matches!(
+                            self.peek_at(1).kind,
+                            TokenKind::Semi
+                                | TokenKind::RParen
+                                | TokenKind::RBrace
+                                | TokenKind::RBracket
+                                | TokenKind::Comma
+                                | TokenKind::FatArrow
+                                | TokenKind::Eof
+                        ))
                     || !matches!(
                         w.as_str(),
                         "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "and"
@@ -16272,6 +17279,7 @@ impl<'a> Parser<'a> {
             begin_require_resolver: self.begin_require_resolver,
             in_use_constant_args: false,
             suppress_fc_slash_dual: false,
+            in_active_fc_stmt_slice: false,
             current_min_bp: 0,
         };
         let mut stmts = Vec::new();
@@ -16378,6 +17386,7 @@ impl<'a> Parser<'a> {
             begin_require_resolver: self.begin_require_resolver,
             in_use_constant_args: false,
             suppress_fc_slash_dual: false,
+            in_active_fc_stmt_slice: false,
             current_min_bp: 0,
         };
         let expr = parser.parse_expr(0)?;
