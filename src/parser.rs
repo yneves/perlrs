@@ -10613,7 +10613,8 @@ impl<'a> Parser<'a> {
                         | "redo" | "goto" | "map" | "grep" | "sort" | "scalar" | "ref" | "defined"
                         | "exists" | "delete" | "keys" | "values" | "each" | "q" | "qq" | "qw"
                         | "qx" | "qr" | "m" | "s" | "tr" | "y" | "package" | "use" | "no"
-                        | "require" | "print" | "printf"
+                        | "require" | "print" | "printf" | "__LINE__" | "__FILE__"
+                        | "__PACKAGE__" | "__SUB__"
                 ) || (name == "say" && self.feature_say)
                     || (name == "state" && self.feature_state)
                     || (name == "fc" && self.feature_fc_builtin())

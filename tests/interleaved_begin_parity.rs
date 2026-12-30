@@ -1291,6 +1291,10 @@ fn diff_round5_g20_to_g26_interleaved_regressions() {
             "r7_our_inside_begin_does_not_leak_scope",
             r#"use strict; BEGIN { our $OK = 1; } print "$OK\n";"#,
         ),
+        (
+            "r8_say_print_special_line_file_pkg_tokens",
+            "use feature 'say';\nuse feature 'fc';\nsay __LINE__;\nsay __PACKAGE__;\nprint __LINE__;\nprint \"\\n\";",
+        ),
     ];
 
     for (name, code) in cases {
