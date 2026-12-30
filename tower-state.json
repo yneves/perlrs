@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T02:15:39.949Z",
-  "seq": 1577,
-  "clearances": [],
+  "updatedAt": "2026-12-30T02:16:08.623Z",
+  "seq": 1578,
+  "clearances": [
+    {
+      "id": "clr-68677e69c76d",
+      "flightId": "v19-r3-amp-and-test",
+      "flightName": "v19-r3-amp-and-test",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T02:16:08.623Z",
+      "initialAcquiredAtMs": 1798596968623,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T02:21:08.623Z",
+      "expiresAtMs": 1798597268623,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
