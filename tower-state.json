@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T15:00:40.472Z",
-  "seq": 1875,
-  "clearances": [],
+  "updatedAt": "2026-12-30T15:01:02.580Z",
+  "seq": 1876,
+  "clearances": [
+    {
+      "id": "clr-89932d72e8c0",
+      "flightId": "m3-lex-parser-2",
+      "flightName": "m3-lex-parser-2",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/lexer.rs",
+        "src/parser.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T15:01:02.580Z",
+      "initialAcquiredAtMs": 1798642862580,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T15:06:02.580Z",
+      "expiresAtMs": 1798643162580,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-e56018de01",
