@@ -1,0 +1,21 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-r4-g14-g19",
+  "clearanceId": "clr-24bcd603b8d0",
+  "commitSha": "b48cead9b69ba2ab133c49606f75a15b9014bc34",
+  "treeSha": "b7022b79e91061cdfc1cbadaa3b422bcfb663eaa",
+  "zones": [
+    "src/ast.rs",
+    "src/builtins.rs",
+    "src/compiler.rs",
+    "src/parser.rs",
+    "src/vm.rs",
+    "tests/interleaved_begin_parity.rs"
+  ],
+  "mapHash": "42b88b3add8a9225950dc12d5e004cf9fa49877b1975ad33fe9b37eaeaebac27",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-30T19:52:44.382Z"
+}
