@@ -1525,6 +1525,7 @@ pub struct Vm {
     pub elem_ref_cells: HashMap<(GcId, u32, u64), (GcId, u32)>,
     pub sub_proto_cache: HashMap<(SymId, SymId), String>,
     pub sub_proto_cache_bytes: usize,
+    pub pkgs_with_subs: HashSet<SymId>,
     pub require_compile_hints: Option<Box<Vec<Option<(i64, Vec<(String, Value)>, Value)>>>>,
     pub utf8_regex_ids: Option<Box<HashSet<(GcId, u32)>>>,
     pub eval_utf8_subs: Option<Box<HashSet<usize>>>,
@@ -1814,6 +1815,7 @@ impl Vm {
             elem_ref_cells: HashMap::default(),
             sub_proto_cache: HashMap::default(),
             sub_proto_cache_bytes: 0,
+            pkgs_with_subs: HashSet::default(),
             require_compile_hints: None,
             utf8_regex_ids: None,
             eval_utf8_subs: None,
@@ -3950,7 +3952,7 @@ impl Vm {
                     !source.is_ascii(),
                     &mut host,
                 );
-                let plex = host.phase_lexicals.clone();
+                let plex = host.top_phase_lexicals();
                 let dconsts = host.defined_const_subs.clone();
                 let uconsts = host.undef_const_subs.clone();
                 let lvals = host.lvalue_subs.clone();
@@ -4790,7 +4792,7 @@ impl Vm {
                 ));
             }
         }
-        let compiled = {
+        let (compiled, eval_exited_in_begin) = {
             let eval_warn_on = warn_flag || (caller_wmask & !warn_flags::SPECIAL_BITS) != 0;
             let eval_raw_utf8 = self.pending_utf8_source_decoded;
             let (prog, phase_lexicals, defined_consts, undef_consts, ct_protos, ct_lvals, ct_kv_lvals, ct_ours) = {
@@ -4817,7 +4819,7 @@ impl Vm {
                     eval_raw_utf8,
                     &mut host,
                 );
-                let plex = host.phase_lexicals.clone();
+                let plex = host.top_phase_lexicals();
                 let dconsts = host.defined_const_subs.clone();
                 let uconsts = host.undef_const_subs.clone();
                 let lvals = host.lvalue_subs.clone();
@@ -4847,6 +4849,7 @@ impl Vm {
                     }
                 }
             };
+            let exited = prog.exited_in_begin;
             let live_h = self
                 .interner
                 .get("^H")
@@ -4885,16 +4888,20 @@ impl Vm {
             }
             compiler.seed_phase_lexicals(&phase_lexicals);
             compiler.seed_defined_const_subs(&defined_consts);
-        compiler.seed_undef_const_subs(&undef_consts);
+            compiler.seed_undef_const_subs(&undef_consts);
             compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
             compiler.seed_our_vars(&ct_ours);
             match compiler.compile_eval_program_with_env_ctx(&prog, pkg, eval_env, eval_ctx) {
-                Ok(c) => c,
+                Ok(c) => (c, exited),
                 Err(e) => {
                     return Err(Self::rewrite_core_sub_proto_err(e, &core_sub_aliases));
                 }
             }
         };
+        if eval_exited_in_begin {
+            self.install_end_blocks_only(compiled)?;
+            return Err(format!("\x00EXIT:{}", self.requested_exit.unwrap_or(0)));
+        }
         let eval_begin_lines: Vec<u32> = compiled
             .begin_ids
             .iter()
@@ -4914,7 +4921,7 @@ impl Vm {
         let (_, main_id) = match install_res {
             Ok(pair) => pair,
             Err(e) => {
-                if Self::is_fatal_budget_err(&e) {
+                if e.starts_with("\x00EXIT:") || Self::is_fatal_budget_err(&e) {
                     return Err(e);
                 }
                 return Err(Self::format_eval_begin_err(e, &eval_name, &eval_begin_lines));
@@ -8286,6 +8293,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub fn declare_perl_sub_stub(&mut self, pkg: SymId, name: SymId) {
+        self.pkgs_with_subs.insert(pkg);
         if let Some(&gid) = self.stashes.get(&(pkg, name)) {
             let existing_code = match self.heap.get(gid) {
                 Some(HeapObj::Glob(g)) => g.code,
@@ -10833,6 +10841,7 @@ impl Vm {
     }
 
     pub fn set_sub_val(&mut self, pkg: SymId, name: SymId, code: Value) {
+        self.pkgs_with_subs.insert(pkg);
         if name == SymId::DESTROY || name == SymId::AUTOLOAD {
             self.heap.has_any_destroy = true;
         }
@@ -16024,6 +16033,8 @@ impl Vm {
                         self.const_subs.remove(&(pkg, name));
                         if let Some(p) = new_proto {
                             self.sub_proto_cache.insert((pkg, name), p);
+                        } else {
+                            self.sub_proto_cache.remove(&(pkg, name));
                         }
                     }
                     self.promote_local_glob_to_slot_save(pkg, name);
@@ -37875,7 +37886,7 @@ impl Vm {
                 for gid in env_upvals {
                     self.heap.release_id(gid);
                 }
-                if Self::is_fatal_budget_err(&e) {
+                if e.starts_with("\x00EXIT:") || Self::is_fatal_budget_err(&e) {
                     return Err(e);
                 }
                 let msg = format!("{}\n", e);
@@ -38907,7 +38918,7 @@ impl Vm {
                 !source.is_ascii(),
                 &mut host,
             );
-            let plex = host.phase_lexicals.clone();
+            let plex = host.top_phase_lexicals();
             let dconsts = host.defined_const_subs.clone();
             let uconsts = host.undef_const_subs.clone();
             let lvals = host.lvalue_subs.clone();
@@ -38934,9 +38945,7 @@ impl Vm {
                 }
             }
         };
-        if prog.exited_in_begin {
-            return Ok(None);
-        }
+        let exited_in_begin = prog.exited_in_begin;
         let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
         let live_emit_dbg =
             (emit_dbg || (self.get_caret_p_bits() & 0x02) != 0) && !is_devel_dbg_mod;
@@ -38957,12 +38966,32 @@ impl Vm {
             compiler.set_initial_sub_protos(ct_protos);
         }
         match compiler.compile_program_with_warnings(&prog, pkg, warn_on) {
-            Ok(c) => Ok(Some(c)),
+            Ok(c) => {
+                if exited_in_begin {
+                    self.install_end_blocks_only(c)?;
+                    return Err(format!("\x00EXIT:{}", self.requested_exit.unwrap_or(0)));
+                }
+                Ok(Some(c))
+            }
             Err(e) => {
                 self.mark_inc_failed_for_file(file_name);
                 Err(e)
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn install_end_blocks_only(&mut self, compiled: crate::compiler::CompiledProgram) -> VmResult<()> {
+        if compiled.end_ids.is_empty() {
+            return Ok(());
+        }
+        let end_ids = compiled.end_ids;
+        let offset = self.append_compiled_subs_raw(compiled.subs)?;
+        for eid in end_ids {
+            self.end_ids.push(eid + offset);
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -39060,7 +39089,7 @@ struct VmCompileTimeHost<'a> {
     ran_begins: bool,
     eval_env: Vec<(crate::ast::VarSigil, String)>,
     unit_id: u64,
-    phase_lexicals: HashMap<(crate::ast::VarSigil, String), (SymId, SymId)>,
+    phase_lexicals: HashMap<(u32, crate::ast::VarSigil, String), (SymId, SymId)>,
     defined_const_subs: Vec<(SymId, SymId)>,
     undef_const_subs: Vec<(SymId, SymId)>,
     known_undef_subs: Vec<(SymId, SymId)>,
@@ -39085,9 +39114,10 @@ struct VmCompileTimeHost<'a> {
     cur_state: crate::ast::CompiledHintState,
     exited: bool,
     source_may_svreadonly: bool,
-    source_pkg_idents: HashMap<String, Vec<String>>,
+    source_pkgs: Vec<String>,
     source_qual_idents: Vec<(String, String)>,
     source_all_idents: HashSet<String>,
+    source_all_idents_vec: Vec<String>,
     unit_installed_subs: Vec<(SymId, SymId)>,
     start_hint_slot: usize,
     committed: bool,
@@ -39154,6 +39184,7 @@ impl<'a> VmCompileTimeHost<'a> {
             vm.restore_and_release_warning_bits(Value::UNDEF);
         }
         let mut cur_state = crate::ast::CompiledHintState::default();
+        cur_state.hints_present = true;
         cur_state.hint_slot = u32::MAX;
         if warn_on {
             cur_state.uses_warnings = true;
@@ -39190,9 +39221,10 @@ impl<'a> VmCompileTimeHost<'a> {
             cur_state,
             exited: false,
             source_may_svreadonly,
-            source_pkg_idents: HashMap::default(),
+            source_pkgs: Vec::new(),
             source_qual_idents: Vec::new(),
             source_all_idents: HashSet::default(),
+            source_all_idents_vec: Vec::new(),
             unit_installed_subs: Vec::new(),
             start_hint_slot,
             committed: false,
@@ -39202,13 +39234,40 @@ impl<'a> VmCompileTimeHost<'a> {
     }
 
     #[inline(never)]
+    fn top_phase_lexicals(&self) -> HashMap<(crate::ast::VarSigil, String), (SymId, SymId)> {
+        let mut out: HashMap<(crate::ast::VarSigil, String), (SymId, SymId)> = HashMap::default();
+        for (&(sid, sigil, ref name), &binding) in &self.phase_lexicals {
+            if sid == 0 {
+                out.insert((sigil, name.clone()), binding);
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn active_phase_lexicals(
+        &self,
+        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
+    ) -> HashMap<(crate::ast::VarSigil, String), (SymId, SymId)> {
+        let mut out: HashMap<(crate::ast::VarSigil, String), (SymId, SymId)> = HashMap::default();
+        for (sid, sigil, name) in in_scope_lexicals {
+            if let Some(&binding) = self.phase_lexicals.get(&(*sid, *sigil, name.clone())) {
+                out.insert((*sigil, name.clone()), binding);
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
     fn scan_source_idents(&mut self, source: &str, initial_pkg: &str) {
         let bytes = source.as_bytes();
         let mut idx = 0usize;
-        let mut cur_pkg = initial_pkg.to_owned();
-        let mut pending_block_pkg_prev: Option<String> = None;
-        let mut pkg_stack: Vec<String> = Vec::new();
-        let mut seen_pkg_ident: HashSet<(String, String)> = HashSet::default();
+        let mut seen_pkgs: HashSet<String> = self.source_pkgs.iter().cloned().collect();
+        for init_p in [initial_pkg, "main"] {
+            if seen_pkgs.insert(init_p.to_owned()) {
+                self.source_pkgs.push(init_p.to_owned());
+            }
+        }
         let mut seen_qual: HashSet<(String, String)> = HashSet::default();
         for (p, n) in &self.source_qual_idents {
             seen_qual.insert((p.clone(), n.clone()));
@@ -39225,21 +39284,6 @@ impl<'a> VmCompileTimeHost<'a> {
                     }
                     continue;
                 }
-                idx += 1;
-            } else if b == b'{' {
-                let push_pkg = pending_block_pkg_prev
-                    .take()
-                    .unwrap_or_else(|| cur_pkg.clone());
-                pkg_stack.push(push_pkg);
-                idx += 1;
-            } else if b == b'}' {
-                pending_block_pkg_prev = None;
-                if let Some(saved) = pkg_stack.pop() {
-                    cur_pkg = saved;
-                }
-                idx += 1;
-            } else if b == b';' {
-                pending_block_pkg_prev = None;
                 idx += 1;
             } else if b.is_ascii_alphabetic()
                 || b == b'_'
@@ -39278,9 +39322,10 @@ impl<'a> VmCompileTimeHost<'a> {
                         }
                     }
                     if j > ps {
-                        let pname = &source[ps..j];
-                        pending_block_pkg_prev = Some(cur_pkg.clone());
-                        cur_pkg = pname.to_owned();
+                        let pname = source[ps..j].trim_end_matches("::");
+                        if !pname.is_empty() && seen_pkgs.insert(pname.to_owned()) {
+                            self.source_pkgs.push(pname.to_owned());
+                        }
                         idx = j;
                         continue;
                     }
@@ -39292,16 +39337,12 @@ impl<'a> VmCompileTimeHost<'a> {
                         if seen_qual.insert(pair.clone()) {
                             self.source_qual_idents.push(pair);
                         }
-                        self.source_all_idents.insert(s_part.to_owned());
+                        if self.source_all_idents.insert(s_part.to_owned()) {
+                            self.source_all_idents_vec.push(s_part.to_owned());
+                        }
                     }
-                } else {
-                    if seen_pkg_ident.insert((cur_pkg.clone(), tok.to_owned())) {
-                        self.source_pkg_idents
-                            .entry(cur_pkg.clone())
-                            .or_default()
-                            .push(tok.to_owned());
-                    }
-                    self.source_all_idents.insert(tok.to_owned());
+                } else if self.source_all_idents.insert(tok.to_owned()) {
+                    self.source_all_idents_vec.push(tok.to_owned());
                 }
             } else {
                 idx += 1;
@@ -39358,16 +39399,18 @@ impl<'a> VmCompileTimeHost<'a> {
         for &(spkg, sname) in &self.unit_installed_subs {
             check_pair(spkg, sname);
         }
-        for (pkg_str, idents) in &self.source_pkg_idents {
-            let pkg_sym = self.vm.interner.get(pkg_str);
-            for ident in idents {
+        for pkg_str in &self.source_pkgs {
+            let Some(spkg) = self.vm.interner.get(pkg_str) else {
+                continue;
+            };
+            if spkg != SymId::MAIN && !self.vm.pkgs_with_subs.contains(&spkg) {
+                continue;
+            }
+            for ident in &self.source_all_idents_vec {
                 let Some(sname) = self.vm.interner.get(ident) else {
                     continue;
                 };
-                if let Some(spkg) = pkg_sym {
-                    check_pair(spkg, sname);
-                }
-                check_pair(SymId::MAIN, sname);
+                check_pair(spkg, sname);
             }
         }
         for (p_str, n_str) in &self.source_qual_idents {
@@ -39419,17 +39462,19 @@ impl<'a> VmCompileTimeHost<'a> {
         }
         let mut keys: Vec<(SymId, SymId, GcId)> = Vec::new();
         let mut seen_keys: HashSet<(SymId, SymId)> = HashSet::default();
-        if let Some(idents) = self.source_pkg_idents.get(pkg_name) {
-            for ident in idents {
+        let check_cur = cur_pkg == SymId::MAIN || self.vm.pkgs_with_subs.contains(&cur_pkg);
+        let check_main = cur_pkg != SymId::MAIN && self.vm.pkgs_with_subs.contains(&SymId::MAIN);
+        if check_cur || check_main {
+            for ident in &self.source_all_idents_vec {
                 let Some(sname) = self.vm.interner.get(ident) else {
                     continue;
                 };
-                if seen_keys.insert((cur_pkg, sname)) {
+                if check_cur && seen_keys.insert((cur_pkg, sname)) {
                     if let Some(&gid) = self.vm.stashes.get(&(cur_pkg, sname)) {
                         keys.push((cur_pkg, sname, gid));
                     }
                 }
-                if cur_pkg != SymId::MAIN && seen_keys.insert((SymId::MAIN, sname)) {
+                if check_main && seen_keys.insert((SymId::MAIN, sname)) {
                     if let Some(&gid) = self.vm.stashes.get(&(SymId::MAIN, sname)) {
                         keys.push((SymId::MAIN, sname, gid));
                     }
@@ -39511,6 +39556,9 @@ impl<'a> VmCompileTimeHost<'a> {
     #[inline(never)]
     fn read_live_hint_state(&mut self, current_pkg: &str) -> crate::ast::CompiledHintState {
         let mut st = self.cur_state.clone();
+        st.hints_present = true;
+        st.scoped_phase_lexicals.clear();
+        st.removed_sub_protos.clear();
         let h_bits = self
             .vm
             .interner
@@ -39648,17 +39696,23 @@ impl<'a> VmCompileTimeHost<'a> {
         }
         if (h_bits & 0x0200) != 0 {
             let mut live_subs: HashSet<(SymId, SymId)> = HashSet::default();
-            if let Some(idents) = self.source_pkg_idents.get(current_pkg) {
-                for ident in idents {
+            let check_cur =
+                cur_pkg_sym == SymId::MAIN || self.vm.pkgs_with_subs.contains(&cur_pkg_sym);
+            let check_main =
+                cur_pkg_sym != SymId::MAIN && self.vm.pkgs_with_subs.contains(&SymId::MAIN);
+            if check_cur || check_main {
+                for ident in &self.source_all_idents_vec {
                     let Some(sname) = self.vm.interner.get(ident) else {
                         continue;
                     };
-                    if let Some(&gid) = self.vm.stashes.get(&(cur_pkg_sym, sname)) {
-                        if matches!(self.vm.heap.get(gid), Some(HeapObj::Glob(g)) if g.code.is_some()) {
-                            live_subs.insert((cur_pkg_sym, sname));
+                    if check_cur {
+                        if let Some(&gid) = self.vm.stashes.get(&(cur_pkg_sym, sname)) {
+                            if matches!(self.vm.heap.get(gid), Some(HeapObj::Glob(g)) if g.code.is_some()) {
+                                live_subs.insert((cur_pkg_sym, sname));
+                            }
                         }
                     }
-                    if cur_pkg_sym != SymId::MAIN {
+                    if check_main {
                         if let Some(&gid) = self.vm.stashes.get(&(SymId::MAIN, sname)) {
                             if matches!(self.vm.heap.get(gid), Some(HeapObj::Glob(g)) if g.code.is_some()) {
                                 live_subs.insert((SymId::MAIN, sname));
@@ -39719,7 +39773,12 @@ impl<'a> VmCompileTimeHost<'a> {
         for (name, proto, is_const) in &cur_subs {
             cur_map.insert(name.clone(), (proto.clone(), *is_const));
             let changed = match self.last_known_subs.get(name) {
-                Some((old_p, old_c)) => old_p != proto || old_c != is_const,
+                Some((old_p, old_c)) => {
+                    if old_p.is_some() && proto.is_none() {
+                        state.cleared_sub_protos.push(name.clone());
+                    }
+                    old_p != proto || old_c != is_const
+                }
                 None => true,
             };
             if changed {
@@ -39745,6 +39804,16 @@ impl<'a> VmCompileTimeHost<'a> {
                 }
                 new_all_protos.insert((spkg, sname), proto);
             }
+            for &(spkg, sname) in self.last_all_protos.keys() {
+                if !new_all_protos.contains_key(&(spkg, sname)) {
+                    let fq = format!(
+                        "{}::{}",
+                        self.vm.interner.resolve(spkg),
+                        self.vm.interner.resolve(sname)
+                    );
+                    state.cleared_sub_protos.push(fq);
+                }
+            }
             self.last_all_protos = new_all_protos;
         }
         let mut removed_subs: Vec<String> = Vec::new();
@@ -39753,6 +39822,7 @@ impl<'a> VmCompileTimeHost<'a> {
                 removed_subs.push(old_name.clone());
             }
         }
+        state.removed_sub_protos = removed_subs.clone();
         let cur_pkg_prefix = format!("{}::", current_pkg);
         let cur_pkg_bare_subs: Vec<(String, Option<String>, bool)> = cur_subs
             .iter()
@@ -39792,7 +39862,7 @@ impl<'a> VmCompileTimeHost<'a> {
     fn ensure_phase_lexicals_for_stmts(
         &mut self,
         stmts: &[crate::ast::Stmt],
-        lexicals: &[(crate::ast::VarSigil, String)],
+        lexicals: &[(u32, crate::ast::VarSigil, String)],
     ) {
         if lexicals.is_empty() {
             return;
@@ -40112,17 +40182,21 @@ impl<'a> VmCompileTimeHost<'a> {
         for st in stmts {
             scan_stmt(st, &mut refs, &mut has_eval);
         }
-        for (sigil, name) in lexicals {
-            if !has_eval && !refs.contains(&(*sigil, name.clone())) {
+        let mut innermost: HashMap<(crate::ast::VarSigil, String), u32> = HashMap::default();
+        for (sid, sigil, name) in lexicals {
+            innermost.insert((*sigil, name.clone()), *sid);
+        }
+        for ((sigil, name), sid) in innermost {
+            if !has_eval && !refs.contains(&(sigil, name.clone())) {
                 continue;
             }
-            if !self.phase_lexicals.contains_key(&(*sigil, name.clone())) {
+            let key = (sid, sigil, name.clone());
+            if !self.phase_lexicals.contains_key(&key) {
                 let sym = self
                     .vm
                     .interner
-                    .intern(&format!("__perlrs_plex_ct_{}_{}", self.unit_id, name));
-                self.phase_lexicals
-                    .insert((*sigil, name.clone()), (SymId::MAIN, sym));
+                    .intern(&format!("__perlrs_plex_ct_{}_s{}_{}", self.unit_id, sid, name));
+                self.phase_lexicals.insert(key, (SymId::MAIN, sym));
             }
         }
     }
@@ -40132,7 +40206,7 @@ impl<'a> VmCompileTimeHost<'a> {
         &mut self,
         pkg: &str,
         preceding_stmts: &[crate::ast::Stmt],
-        in_scope_lexicals: &[(crate::ast::VarSigil, String)],
+        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
     ) -> Result<(), String> {
         if (self.cur_state.strict_flags & 6) == 0 || preceding_stmts.len() <= self.checked_stmt_count
         {
@@ -40142,9 +40216,10 @@ impl<'a> VmCompileTimeHost<'a> {
         let slice = &preceding_stmts[self.checked_stmt_count..];
         self.checked_stmt_count = preceding_stmts.len();
         let mut combined_env = self.eval_env.clone();
-        for item in in_scope_lexicals {
-            if !combined_env.contains(item) {
-                combined_env.push(item.clone());
+        for (_, sigil, name) in in_scope_lexicals {
+            let pair = (*sigil, name.clone());
+            if !combined_env.contains(&pair) {
+                combined_env.push(pair);
             }
         }
         let check_prog = crate::ast::Program {
@@ -40161,10 +40236,11 @@ impl<'a> VmCompileTimeHost<'a> {
         };
         let pkg_sym = self.vm.interner.intern(pkg);
         let ct_protos = self.all_vm_sub_protos();
+        let active_plex = self.active_phase_lexicals(in_scope_lexicals);
         let mut comp = Compiler::new(&mut self.vm.interner, &self.file_name);
         comp.set_initial_strict(self.cur_state.strict_flags);
         comp.set_initial_hint_state(self.cur_state.clone());
-        comp.seed_phase_lexicals(&self.phase_lexicals);
+        comp.seed_phase_lexicals(&active_plex);
         comp.seed_defined_const_subs(&self.defined_const_subs);
         comp.seed_undef_const_subs(&self.undef_const_subs);
         comp.seed_our_vars(&self.our_vars);
@@ -40201,6 +40277,7 @@ impl<'a> VmCompileTimeHost<'a> {
         &mut self,
         pkg: &str,
         stmts: Vec<crate::ast::Stmt>,
+        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
         remaining_source: &str,
         abort_line: u32,
     ) -> Result<Option<String>, String> {
@@ -40223,6 +40300,7 @@ impl<'a> VmCompileTimeHost<'a> {
             exited_in_begin: false,
         };
         let ct_protos = self.all_vm_sub_protos();
+        let active_plex = self.active_phase_lexicals(in_scope_lexicals);
         let is_devel_dbg_mod = self.file_name.contains("Devel/") && self.file_name.ends_with(".pm");
         let live_emit_dbg =
             (self.emit_dbg || (self.vm.get_caret_p_bits() & 0x02) != 0) && !is_devel_dbg_mod;
@@ -40243,7 +40321,7 @@ impl<'a> VmCompileTimeHost<'a> {
                 comp.set_initial_feature_state(true);
             }
             comp.set_initial_hint_state(self.cur_state.clone());
-            comp.seed_phase_lexicals(&self.phase_lexicals);
+            comp.seed_phase_lexicals(&active_plex);
             comp.seed_defined_const_subs(&self.defined_const_subs);
         comp.seed_undef_const_subs(&self.undef_const_subs);
             comp.seed_lvalue_subs(&self.lvalue_subs, &self.lvalue_kv_slice_subs);
@@ -40472,6 +40550,19 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         Ok(self.capture_snapshot_ex(current_pkg, None, self.exited, false))
     }
 
+    fn take_scope_phase_lexicals(
+        &mut self,
+        scope_id: u32,
+    ) -> Vec<(crate::ast::VarSigil, String, String)> {
+        let mut out = Vec::new();
+        for (&(sid, sigil, ref name), &(_, sym)) in &self.phase_lexicals {
+            if sid == scope_id {
+                out.push((sigil, name.clone(), self.vm.interner.resolve(sym).to_owned()));
+            }
+        }
+        out
+    }
+
     fn on_package_change(
         &mut self,
         new_pkg: &str,
@@ -40488,9 +40579,13 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             && !self.vm.initial_mro_c3
             && !self.cur_state.mro_c3
             && self.vm.mro_c3_pkgs.is_empty()
-            && !self.source_pkg_idents.contains_key(new_pkg)
+            && !self
+                .vm
+                .interner
+                .get(new_pkg)
+                .is_some_and(|ps| self.vm.pkgs_with_subs.contains(&ps))
         {
-            // O(1) fast path for empty packages without bare idents (prevents O(|code|^2) in dense `package P_i;` evals, SE-04).
+            // O(1) fast path for empty packages without subs (prevents O(|code|^2) in dense `package P_i;` evals, SE-04).
             return crate::ast::CompileTimeSnapshot {
                 state: self.cur_state.clone(),
                 added_subs: Vec::new(),
@@ -40559,7 +40654,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         &mut self,
         pkg: &str,
         stmt: &crate::ast::Stmt,
-        in_scope_lexicals: &[(crate::ast::VarSigil, String)],
+        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
     ) -> Result<Option<u32>, String> {
         self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(stmt), in_scope_lexicals);
         if let crate::ast::StmtKind::SubDef { name, .. } = &stmt.kind {
@@ -40620,6 +40715,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             exited_in_begin: false,
         };
         let ct_protos = self.all_vm_sub_protos();
+        let active_plex = self.active_phase_lexicals(in_scope_lexicals);
         let is_devel_dbg_mod = self.file_name.contains("Devel/") && self.file_name.ends_with(".pm");
         let live_emit_dbg =
             (self.emit_dbg || (self.vm.get_caret_p_bits() & 0x02) != 0) && !is_devel_dbg_mod;
@@ -40640,7 +40736,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 comp.set_initial_feature_state(true);
             }
             comp.set_initial_hint_state(self.cur_state.clone());
-            comp.seed_phase_lexicals(&self.phase_lexicals);
+            comp.seed_phase_lexicals(&active_plex);
             comp.seed_defined_const_subs(&self.defined_const_subs);
         comp.seed_undef_const_subs(&self.undef_const_subs);
             comp.seed_lvalue_subs(&self.lvalue_subs, &self.lvalue_kv_slice_subs);
@@ -40722,7 +40818,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         body: &[crate::ast::Stmt],
         line: u32,
         preceding_stmts: &[crate::ast::Stmt],
-        in_scope_lexicals: &[(crate::ast::VarSigil, String)],
+        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
         remaining_source: &str,
     ) -> Result<crate::ast::CompileTimeSnapshot, String> {
         self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals)?;
@@ -40734,7 +40830,13 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             },
             line,
         };
-        let filtered = self.exec_compile_time_stmts(pkg, vec![stmt], remaining_source, line)?;
+        let filtered = self.exec_compile_time_stmts(
+            pkg,
+            vec![stmt],
+            in_scope_lexicals,
+            remaining_source,
+            line,
+        )?;
         Ok(self.capture_snapshot(pkg, filtered, self.exited))
     }
 
@@ -40747,7 +40849,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         args: Option<&crate::ast::Expr>,
         line: u32,
         preceding_stmts: &[crate::ast::Stmt],
-        in_scope_lexicals: &[(crate::ast::VarSigil, String)],
+        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
         remaining_source: &str,
     ) -> Result<crate::ast::CompileTimeSnapshot, String> {
         self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals)?;
@@ -40761,7 +40863,13 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             line,
         };
         self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(&stmt), in_scope_lexicals);
-        let filtered = self.exec_compile_time_stmts(pkg, vec![stmt], remaining_source, line)?;
+        let filtered = self.exec_compile_time_stmts(
+            pkg,
+            vec![stmt],
+            in_scope_lexicals,
+            remaining_source,
+            line,
+        )?;
         Ok(self.capture_snapshot(pkg, filtered, self.exited))
     }
 }
@@ -43565,7 +43673,7 @@ impl Vm {
                     !source.is_ascii(),
                     &mut host,
                 );
-                let plex = host.phase_lexicals.clone();
+                let plex = host.top_phase_lexicals();
                 let dconsts = host.defined_const_subs.clone();
                 let uconsts = host.undef_const_subs.clone();
                 let lvals = host.lvalue_subs.clone();
@@ -43600,7 +43708,7 @@ impl Vm {
             );
             compiler.seed_phase_lexicals(&phase_lexicals);
             compiler.seed_defined_const_subs(&defined_consts);
-        compiler.seed_undef_const_subs(&undef_consts);
+            compiler.seed_undef_const_subs(&undef_consts);
             compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
             compiler.seed_our_vars(&ct_ours);
             if !ct_protos.is_empty() {
@@ -43643,6 +43751,7 @@ impl Vm {
             )
         };
         if exited_in_begin {
+            self.install_end_blocks_only(compiled)?;
             return Ok(Value::UNDEF);
         }
         for w in &compiled.compile_warnings {

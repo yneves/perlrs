@@ -473,6 +473,7 @@ pub enum SpecialConst {
 /// immediately after evaluating a `BEGIN`, `use`, `no`, or lexical scope transition.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompiledHintState {
+    pub hints_present: bool,
     pub hint_slot: u32,
     pub hint_bits: i64,
     pub warnings_mask: u32,
@@ -503,6 +504,9 @@ pub struct CompiledHintState {
     pub feature_refaliasing: bool,
     pub feature_postderef_qq: bool,
     pub added_sub_protos: Vec<(String, Option<String>)>,
+    pub cleared_sub_protos: Vec<String>,
+    pub removed_sub_protos: Vec<String>,
+    pub scoped_phase_lexicals: Vec<(VarSigil, String, String)>,
 }
 
 /// Post-evaluation snapshot returned by `CompileTimeHost` to `Parser` at statement
@@ -531,6 +535,7 @@ pub trait CompileTimeHost {
     fn initial_snapshot(&mut self, current_pkg: &str) -> CompileTimeSnapshot;
     fn on_scope_push(&mut self);
     fn on_scope_pop(&mut self, current_pkg: &str) -> Result<CompileTimeSnapshot, String>;
+    fn take_scope_phase_lexicals(&mut self, scope_id: u32) -> Vec<(VarSigil, String, String)>;
     fn on_package_change(
         &mut self,
         new_pkg: &str,
@@ -550,7 +555,7 @@ pub trait CompileTimeHost {
         &mut self,
         pkg: &str,
         stmt: &Stmt,
-        in_scope_lexicals: &[(VarSigil, String)],
+        in_scope_lexicals: &[(u32, VarSigil, String)],
     ) -> Result<Option<u32>, String>;
     fn on_begin_block(
         &mut self,
@@ -558,7 +563,7 @@ pub trait CompileTimeHost {
         body: &[Stmt],
         line: u32,
         preceding_stmts: &[Stmt],
-        in_scope_lexicals: &[(VarSigil, String)],
+        in_scope_lexicals: &[(u32, VarSigil, String)],
         remaining_source: &str,
     ) -> Result<CompileTimeSnapshot, String>;
     #[allow(clippy::too_many_arguments)]
@@ -571,7 +576,7 @@ pub trait CompileTimeHost {
         args: Option<&Expr>,
         line: u32,
         preceding_stmts: &[Stmt],
-        in_scope_lexicals: &[(VarSigil, String)],
+        in_scope_lexicals: &[(u32, VarSigil, String)],
         remaining_source: &str,
     ) -> Result<CompileTimeSnapshot, String>;
 }

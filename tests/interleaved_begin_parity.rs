@@ -522,6 +522,142 @@ print join("|", @res), "\n";"#
 }
 
 #[test]
+fn diff_round2_g1_to_g7_interleaved_regressions() {
+    let cases: Vec<(&str, &str)> = vec![
+        // G1: deferred lexer errors (`0x;`, `0b;`) under interleaved `use`
+        ("g1_incomplete_hex_lit", r#"use strict; my $x = 0x; print "X=$x\n";"#),
+        ("g1_incomplete_bin_lit", r#"use strict; my $x = 0b; print "X=$x\n";"#),
+        // G2: per-scope phase_lexicals isolation for shadowed and sibling-block `my`
+        (
+            "g2_shadowed_outer_inner_my_begin",
+            r#"my $x = 1; BEGIN { $x = 10; } { my $x = 2; BEGIN { $x = 20; } print "inner=$x\n"; } print "outer=$x\n";"#,
+        ),
+        (
+            "g2_sibling_block_my_scalar_no_leak",
+            r#"{ my $x; BEGIN { $x = 10; } print "b1=", (defined($x) ? $x : "undef"), "\n"; } { my $x; print "b2=", (defined($x) ? $x : "undef"), "\n"; }"#,
+        ),
+        (
+            "g2_sibling_block_my_hash_no_leak",
+            r#"{ my %h; BEGIN { $h{a} = 1; } print "h1=", ($h{a} // "undef"), "\n"; } { my %h; print "h2=", ($h{a} // "undef"), "\n"; }"#,
+        ),
+        (
+            "g2_rhs_sees_outer_my_before_inner_bind",
+            r#"my $x = 3; BEGIN { $x = 10; } { my $x = $x + 4; BEGIN { $x = 20; } print "in=$x\n"; } print "out=$x\n";"#,
+        ),
+        // G3: block-scoped named `sub` after `my` invoked from subsequent `BEGIN`
+        (
+            "g3_block_sub_after_my_called_from_begin",
+            r#"{ my $x = 1; sub helper_blk { return 42; } BEGIN { print helper_blk(), "\n"; } }"#,
+        ),
+        (
+            "g3_package_block_stateful_subs_called_from_begin",
+            r#"{ package Stateful; my %cfg; sub set_cfg { $cfg{$_[0]} = $_[1]; } sub get_cfg { $cfg{$_[0]} } BEGIN { set_cfg("k", "v"); } } print "CFG=", (Stateful::get_cfg("k") // "undef"), "\n";"#,
+        ),
+        // G4: typeglob redefinition of sub/constant prototype and `undef &sub`
+        (
+            "g4_redef_proto0_sub_to_scalar_proto",
+            r#"sub p () { 1 } BEGIN { no warnings "redefine", "prototype"; *p = sub ($) { "P:$_[0]" }; } print p 5, 6, "\n";"#,
+        ),
+        (
+            "g4_redef_proto0_sub_in_eval",
+            r#"eval q{ sub p () { 1 } BEGIN { no warnings "redefine", "prototype"; *p = sub ($) { "P:$_[0]" }; } print p 5, 6, "\n"; }; print "ERR=$@\n" if $@;"#,
+        ),
+        (
+            "g4_redef_constant_to_scalar_proto",
+            r#"use constant K => 10; BEGIN { no warnings "redefine", "prototype"; *K = sub ($) { "S:$_[0]" }; } print K 99, "\n";"#,
+        ),
+        (
+            "g4_redef_proto_to_unprototyped",
+            r#"sub q2 ($) { "OLD:$_[0]" } BEGIN { no warnings "redefine", "prototype"; *q2 = sub { "NEW:" . join(",", @_) }; } print q2(1, 2, 3), "\n";"#,
+        ),
+        // G5: closing brace `}` inside string or regex inside `package Foo { ... }`
+        (
+            "g5_package_block_brace_in_string",
+            r#"use strict "subs"; package MyPkg { my $s = "}"; BEGIN { *MyPkg::myfn = sub { "OK_MYPKG" }; } print myfn, "\n"; }"#,
+        ),
+        (
+            "g5_package_block_brace_in_regex_and_import",
+            r#"use strict "subs"; package MyLib; sub import { my $caller = caller; no strict "refs"; *{"${caller}::greet"} = sub ($) { "HI:$_[0]" }; } BEGIN { $INC{"MyLib.pm"} = 1; } package MyApp { my $re = qr/}/; use MyLib; print greet "world", "!", "\n"; }"#,
+        ),
+        // G6: `BEGIN { exit 0 }` preserves prior `END` blocks in main, eval, and require
+        (
+            "g6_main_begin_exit_runs_prior_ends_only",
+            r#"END { print "E1\n"; } END { print "E2\n"; } BEGIN { print "B1\n"; exit 0; } END { print "E3\n"; }"#,
+        ),
+        (
+            "g6_eval_begin_exit_propagates_and_runs_ends",
+            r#"END { print "END_OK\n"; } eval q{ END { print "EV_END\n"; } BEGIN { print "EV_EXIT\n"; exit 0; } print "NEVER\n"; }; print "AFTER_EV\n";"#,
+        ),
+        // G7: fast-path `* 010` leading-zero rejection and `* 1` parity
+        ("g7_fast_path_spaced_star_leading_zero", r#"my $x = * 010; print "OK\n";"#),
+        ("g7_fast_path_spaced_star_single_digit", r#"my $x = * 1; print "OK1\n";"#),
+    ];
+
+    for (label, code) in &cases {
+        assert_diff_matches_perl(label, code);
+    }
+
+    // G1 stderr checks: zero `\x02ERR:` sentinel leakage and deduplicated hex-float warnings after splice-relex.
+    let (_, got_err_hex, _) = run_bin(PERLRS_BIN, &["-w", "-e", r#"eval q{ use strict; my $x = 0x; };"#]);
+    assert!(
+        !got_err_hex.contains('\x02'),
+        "[g1_eval_0x_no_sentinel] raw sentinel leaked into stderr: {got_err_hex:?}"
+    );
+    let (_, got_err_ovf, got_rc_ovf) = run_bin(
+        PERLRS_BIN,
+        &[
+            "-w",
+            "-e",
+            r#"eval q{ use feature "fc"; no feature "fc"; use feature "say"; my $x = 0x1p2000; };"#,
+        ],
+    );
+    assert_eq!(got_rc_ovf, 0);
+    assert_eq!(
+        got_err_ovf.matches("Hexadecimal float: exponent overflow").count(),
+        1,
+        "[g1_splice_relex_dedup_warning] expected exactly 1 warning, got: {got_err_ovf:?}"
+    );
+
+    // G4 stderr check: `undef &qsub` must not trigger a spurious Prototype mismatch warning.
+    let (got_out_q, got_err_q, got_rc_q) = run_bin(
+        PERLRS_BIN,
+        &[
+            "-e",
+            r#"sub qsub () { 1 } BEGIN { undef &qsub; } print defined(&qsub) ? "DEF" : "UNDEF", "\n";"#,
+        ],
+    );
+    assert_eq!(got_rc_q, 0);
+    assert_eq!(got_out_q, "UNDEF\n");
+    assert!(
+        !got_err_q.contains("Prototype mismatch"),
+        "[g4_undef_sub_no_proto_warn] spurious stderr: {got_err_q:?}"
+    );
+
+    // G6 require check: `BEGIN { exit 0 }` inside a required module runs its prior `END` block and exits 0.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "perlrs_g6_req_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let mod_path = tmp_dir.join("FooExitMod.pm");
+    std::fs::write(
+        &mod_path,
+        "package FooExitMod;\nEND { print \"MOD_END\\n\"; }\nBEGIN { print \"MOD_B\\n\"; exit 0; }\n1;\n",
+    )
+    .expect("write temp module");
+    let inc_flag = format!("-I{}", tmp_dir.display());
+    let req_code = r#"END { print "MAIN_END\n"; } require FooExitMod; print "AFTER_REQ\n";"#;
+    let (got_out_r, got_err_r, got_rc_r) = run_bin(PERLRS_BIN, &[&inc_flag, "-e", req_code]);
+    let (exp_out_r, exp_err_r, exp_rc_r) = run_bin("perl", &[&inc_flag, "-e", req_code]);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(
+        got_rc_r, exp_rc_r,
+        "[g6_require_begin_exit] rc mismatch: perlrs={got_rc_r} ({got_err_r}) perl={exp_rc_r} ({exp_err_r})"
+    );
+    assert_eq!(got_out_r, exp_out_r, "[g6_require_begin_exit] stdout mismatch");
+}
+
+#[test]
 fn interleaved_begin_vm_isolation_and_linear_eval_budget() {
     // SE-03: Independent Vm instances share zero compile-time feature/stash state.
     let code_ovr = format!(

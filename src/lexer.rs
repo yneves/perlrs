@@ -213,6 +213,7 @@ pub struct Lexer {
     signatures_mode: bool,
     proto_paren_depth: usize,
     pub warnings: Vec<(u32, String)>,
+    pub warning_chars: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,7 +296,14 @@ impl Lexer {
             signatures_mode: false,
             proto_paren_depth: 0,
             warnings: Vec::new(),
+            warning_chars: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn push_warning(&mut self, line: u32, msg: String) {
+        self.warnings.push((line, msg));
+        self.warning_chars.push(self.pos + self.char_offset);
     }
 
     #[inline]
@@ -609,6 +617,7 @@ impl Lexer {
             Vec<Token>,
             Option<String>,
             Vec<(u32, String)>,
+            Vec<usize>,
             Vec<(usize, usize)>,
             Vec<(usize, usize)>,
             usize,
@@ -654,7 +663,7 @@ impl Lexer {
     pub fn tokenize_all_with_warnings_and_spans(
         self,
     ) -> Result<(Vec<Token>, Option<String>, Vec<(u32, String)>, Vec<(usize, usize)>), String> {
-        let (toks, data, warnings, spans, _, _) =
+        let (toks, data, warnings, _, spans, _, _) =
             self.tokenize_all_with_warnings_spans_and_heredocs()?;
         Ok((toks, data, warnings, spans))
     }
@@ -667,6 +676,7 @@ impl Lexer {
             Vec<Token>,
             Option<String>,
             Vec<(u32, String)>,
+            Vec<usize>,
             Vec<(usize, usize)>,
             Vec<(usize, usize)>,
             usize,
@@ -766,6 +776,7 @@ impl Lexer {
             self.tokens,
             self.data_section,
             self.warnings,
+            self.warning_chars,
             self.token_spans,
             self.collected_heredoc_ranges,
             self.next_heredoc_id,
@@ -3000,10 +3011,10 @@ impl Lexer {
                             0.0
                         } else {
                             if mantissa_overflow {
-                                self.warnings.push((
+                                self.push_warning(
                                     self.line,
                                     "Hexadecimal float: mantissa overflow".to_owned(),
-                                ));
+                                );
                             }
                             // Round to nearest even on 53-bit significand
                             if guard && (round_bit || sticky || (mant & 1) != 0) {
@@ -3016,16 +3027,16 @@ impl Lexer {
                             // Value = mant * 2^eff_exp where 2^(bits_used-1) <= mant < 2^bits_used
                             let top_exp = eff_exp + (bits_used as i64 - 1);
                             if top_exp > 1023 {
-                                self.warnings.push((
+                                self.push_warning(
                                     self.line,
                                     "Hexadecimal float: exponent overflow".to_owned(),
-                                ));
+                                );
                                 f64::INFINITY
                             } else if exp < -1022 {
-                                self.warnings.push((
+                                self.push_warning(
                                     self.line,
                                     "Hexadecimal float: exponent underflow".to_owned(),
-                                ));
+                                );
                                 if top_exp < -1075 {
                                     0.0
                                 } else {
@@ -4424,9 +4435,7 @@ impl Lexer {
             && matches!(self.peek(), Some(' ' | '\t'))
             && matches!(
                 self.peek_after_ws_at(0),
-                Some(c)
-                    if c == '*'
-                        || (self.exact_feature_mode && (c.is_ascii_digit() || c == '$'))
+                Some(c) if c == '*' || c.is_ascii_digit() || c == '$'
             )
         {
             while matches!(self.peek(), Some(' ' | '\t')) {
@@ -10163,7 +10172,7 @@ impl Lexer {
                 desc, key, line, where_str
             )
         };
-        self.warnings.push((line, format!("\x02ERR:{}", msg)));
+        self.push_warning(line, format!("\x02ERR:{}", msg));
     }
 
     #[cold]
@@ -10218,13 +10227,13 @@ impl Lexer {
         } else {
             format!("0{}{}", prefix_ch, next_ch)
         };
-        self.warnings.push((
+        self.push_warning(
             line,
             format!(
                 "\x02ERR:No digits found for {} literal at - line {}, near \"{}\"",
                 kind_name, line, near
             ),
-        ));
+        );
     }
 
     #[cold]

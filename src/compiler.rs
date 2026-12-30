@@ -77,6 +77,8 @@ struct FuncCompiler {
     locals: Vec<LocalVar>,
     our_vars: Vec<(VarSigil, String, SymId, u32, u32)>, // (sigil, name, pkg, depth, seq)
     state_vars: Vec<(VarSigil, String, SymId, SymId, u32, u32)>, // (sigil, name, val_sym, init_sym, depth, seq)
+    scoped_phase_lexicals: Vec<(VarSigil, String, SymId, SymId, u32)>, // (sigil, name, pkg, sym, depth)
+    active_scoped_phase_lexicals: Vec<(VarSigil, String, SymId, SymId, u32, u32)>, // (sigil, name, pkg, sym, depth, seq)
     closure_state_vars: Vec<(VarSigil, String, String, String, u32, u32)>, // (sigil, name, val_alias, init_alias, depth, seq)
     closure_state_binds: HashMap<usize, (String, String)>, // decl_target_ptr -> (val_alias, init_alias)
     closure_lexsub_binds: HashMap<(SymId, SymId), String>, // (lexsub_pkg, lexsub_short) -> hidden cell var name
@@ -141,6 +143,8 @@ impl FuncCompiler {
             locals: Vec::new(),
             our_vars: Vec::new(),
             state_vars: Vec::new(),
+            scoped_phase_lexicals: Vec::new(),
+            active_scoped_phase_lexicals: Vec::new(),
             closure_state_vars: Vec::new(),
             closure_state_binds: HashMap::new(),
             closure_lexsub_binds: HashMap::new(),
@@ -971,51 +975,95 @@ impl<'a> Compiler<'a> {
     }
 
     pub fn apply_compiled_hint_state(&mut self, state: &CompiledHintState) {
-        self.cur().strict_flags = state.strict_flags;
-        self.cur().strict_ever_enabled |= state.strict_ever_enabled | state.strict_flags;
-        self.cur().strict_explicit = state.strict_explicit;
-        self.cur().uses_warnings = state.uses_warnings;
-        self.cur().warnings_mask = state.warnings_mask;
-        self.cur().deprecated_warn_off = state.deprecated_warn_off;
-        self.cur().smartmatch_warn_off = state.smartmatch_warn_off;
-        self.cur().bytes_mode = state.bytes_mode;
-        if state.bytes_mode {
-            self.cur().sub.uses_bytes = true;
+        if state.hints_present {
+            self.cur().strict_flags = state.strict_flags;
+            self.cur().strict_ever_enabled |= state.strict_ever_enabled | state.strict_flags;
+            self.cur().strict_explicit = state.strict_explicit;
+            self.cur().uses_warnings = state.uses_warnings;
+            self.cur().warnings_mask = state.warnings_mask;
+            self.cur().deprecated_warn_off = state.deprecated_warn_off;
+            self.cur().smartmatch_warn_off = state.smartmatch_warn_off;
+            self.cur().bytes_mode = state.bytes_mode;
+            if state.bytes_mode {
+                self.cur().sub.uses_bytes = true;
+            }
+            self.cur().integer_mode = state.integer_mode;
+            if state.integer_mode {
+                self.cur().saw_integer_pragma = true;
+            }
+            self.cur().utf8_mode = state.utf8_mode;
+            self.cur().re_eval_mode = state.re_eval_mode;
+            self.cur().mro_c3 = state.mro_c3;
+            self.cur().bitwise_mode = state.feature_bitwise;
+            if state.feature_bitwise {
+                self.cur().saw_feature_bitwise = true;
+            }
+            self.cur().current_sub_mode = state.feature_current_sub;
+            self.cur().saw_use_feature_fc = state.feature_fc;
+            self.cur().saw_use_feature_say = state.feature_say;
+            self.cur().saw_use_feature_state = state.feature_state;
+            self.cur().saw_use_feature_refaliasing = state.feature_refaliasing;
+            self.cur().sub.uses_warnings = state.uses_warnings;
+            self.cur().sub.warnings_mask = state.warnings_mask;
+            let cur_line = self.cur().current_line;
+            let eff_wmask = if state.uses_warnings
+                || (self.cur().sub.is_eval && (state.warnings_mask & !warn_flags::SPECIAL_BITS) != 0)
+            {
+                state.warnings_mask
+            } else {
+                state.warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
+            };
+            self.cur()
+                .sub
+                .emit(Op::SetWarnings { mask: eff_wmask }, cur_line);
+            if state.hint_slot != u32::MAX {
+                self.active_hint_slot = state.hint_slot;
+                let pc = self.cur().sub.ops.len() as u32;
+                if self.cur().sub.hint_ranges.last().map(|&(_, s)| s) != Some(state.hint_slot) {
+                    self.cur().sub.hint_ranges.push((pc, state.hint_slot));
+                }
+            }
         }
-        self.cur().integer_mode = state.integer_mode;
-        if state.integer_mode {
-            self.cur().saw_integer_pragma = true;
+        if !state.scoped_phase_lexicals.is_empty() {
+            let cur_depth = self.cur().scope_depth;
+            for (sigil, name, sym_str) in &state.scoped_phase_lexicals {
+                let sym = self.interner.intern(sym_str);
+                self.cur().scoped_phase_lexicals.push((
+                    *sigil,
+                    name.clone(),
+                    SymId::MAIN,
+                    sym,
+                    cur_depth,
+                ));
+            }
         }
-        self.cur().utf8_mode = state.utf8_mode;
-        self.cur().re_eval_mode = state.re_eval_mode;
-        self.cur().mro_c3 = state.mro_c3;
-        self.cur().bitwise_mode = state.feature_bitwise;
-        if state.feature_bitwise {
-            self.cur().saw_feature_bitwise = true;
+        if !state.removed_sub_protos.is_empty() {
+            let cur_pkg = self.cur().package;
+            for rem in &state.removed_sub_protos {
+                let (spkg, short) = if let Some((p, n)) = rem.rsplit_once("::") {
+                    let pp = if p.is_empty() { "main" } else { p };
+                    (self.interner.intern(pp), n)
+                } else {
+                    (cur_pkg, rem.as_str())
+                };
+                if let Some(set) = self.known_bareword_subs.get_mut(&spkg) {
+                    set.remove(short);
+                }
+                let ssym = self.interner.intern(short);
+                self.sub_protos.remove(&(spkg, ssym));
+            }
         }
-        self.cur().current_sub_mode = state.feature_current_sub;
-        self.cur().saw_use_feature_fc = state.feature_fc;
-        self.cur().saw_use_feature_say = state.feature_say;
-        self.cur().saw_use_feature_state = state.feature_state;
-        self.cur().saw_use_feature_refaliasing = state.feature_refaliasing;
-        self.cur().sub.uses_warnings = state.uses_warnings;
-        self.cur().sub.warnings_mask = state.warnings_mask;
-        let cur_line = self.cur().current_line;
-        let eff_wmask = if state.uses_warnings
-            || (self.cur().sub.is_eval && (state.warnings_mask & !warn_flags::SPECIAL_BITS) != 0)
-        {
-            state.warnings_mask
-        } else {
-            state.warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
-        };
-        self.cur()
-            .sub
-            .emit(Op::SetWarnings { mask: eff_wmask }, cur_line);
-        if state.hint_slot != u32::MAX {
-            self.active_hint_slot = state.hint_slot;
-            let pc = self.cur().sub.ops.len() as u32;
-            if self.cur().sub.hint_ranges.last().map(|&(_, s)| s) != Some(state.hint_slot) {
-                self.cur().sub.hint_ranges.push((pc, state.hint_slot));
+        if !state.cleared_sub_protos.is_empty() {
+            let cur_pkg = self.cur().package;
+            for clr in &state.cleared_sub_protos {
+                let (spkg, short) = if let Some((p, n)) = clr.rsplit_once("::") {
+                    let pp = if p.is_empty() { "main" } else { p };
+                    (self.interner.intern(pp), n)
+                } else {
+                    (cur_pkg, clr.as_str())
+                };
+                let ssym = self.interner.intern(short);
+                self.sub_protos.remove(&(spkg, ssym));
             }
         }
         if !state.added_sub_protos.is_empty() {
@@ -2291,7 +2339,17 @@ impl<'a> Compiler<'a> {
                 .lookup_closure_state(sigil, name)
                 .map(|(va, _, _, seq)| (va.to_owned(), seq))
         };
-        let best_global = match (our_match, state_match) {
+        let scoped_plex_match = if self.cur().active_scoped_phase_lexicals.is_empty() {
+            None
+        } else {
+            self.cur()
+                .active_scoped_phase_lexicals
+                .iter()
+                .rev()
+                .find(|(s, n, _, _, _, _)| *s == sigil && n == name)
+                .map(|&(_, _, pkg, sym, _, seq)| (pkg, sym, seq))
+        };
+        let mut best_global = match (our_match, state_match) {
             (Some((opkg, _, oseq)), Some((vsym, _, sseq))) => {
                 if sseq >= oseq {
                     Some((SymId::MAIN, vsym, sseq))
@@ -2303,6 +2361,11 @@ impl<'a> Compiler<'a> {
             (None, Some((vsym, _, sseq))) => Some((SymId::MAIN, vsym, sseq)),
             (None, None) => None,
         };
+        if let Some((ppkg, psym, pseq)) = scoped_plex_match {
+            if best_global.is_none_or(|(_, _, gseq)| pseq >= gseq) {
+                best_global = Some((ppkg, psym, pseq));
+            }
+        }
         let best_nonlocal_seq = best_global
             .map(|(_, _, s)| s)
             .max(cstate_match.as_ref().map(|(_, s)| *s));
@@ -2333,14 +2396,36 @@ impl<'a> Compiler<'a> {
             (None, None) => {}
         }
 
-        // Resolve upvalue from enclosing functions (skip cold call when no enclosing locals/eval_env exist)
-        if self.stack.len() > 1
-            && self.stack[..self.stack.len() - 1]
+        // Resolve upvalue or enclosing scoped phase lexical from enclosing functions
+        if self.stack.len() > 1 {
+            for fi in (0..self.stack.len() - 1).rev() {
+                let loc_seq = self.stack[fi]
+                    .lookup_local(sigil, name)
+                    .map(|l| l.seq);
+                let plex_match = self.stack[fi]
+                    .active_scoped_phase_lexicals
+                    .iter()
+                    .rev()
+                    .find(|(s, n, _, _, _, _)| *s == sigil && n == name)
+                    .map(|&(_, _, pkg, sym, _, seq)| (pkg, sym, seq));
+                match (loc_seq, plex_match) {
+                    (Some(ls), Some((pkg, sym, ps))) if ps >= ls => {
+                        return VarResolution::Global(pkg, sym);
+                    }
+                    (None, Some((pkg, sym, _))) => {
+                        return VarResolution::Global(pkg, sym);
+                    }
+                    (Some(_), _) => break,
+                    (None, None) => {}
+                }
+            }
+            if self.stack[..self.stack.len() - 1]
                 .iter()
                 .any(|fc| !fc.locals.is_empty() || !fc.closure_state_vars.is_empty() || !fc.eval_env.is_empty())
-        {
-            if let Some(up_idx) = self.resolve_upvalue(self.stack.len() - 1, sigil, name) {
-                return VarResolution::Upvalue(up_idx);
+            {
+                if let Some(up_idx) = self.resolve_upvalue(self.stack.len() - 1, sigil, name) {
+                    return VarResolution::Upvalue(up_idx);
+                }
             }
         }
         // Top-level `my` shared with BEGIN/CHECK/INIT/END phase blocks
@@ -2654,6 +2739,20 @@ impl<'a> Compiler<'a> {
         while let Some(last) = self.cur().closure_state_vars.last() {
             if last.4 == depth {
                 self.cur().closure_state_vars.pop();
+            } else {
+                break;
+            }
+        }
+        while let Some(last) = self.cur().scoped_phase_lexicals.last() {
+            if last.4 == depth {
+                self.cur().scoped_phase_lexicals.pop();
+            } else {
+                break;
+            }
+        }
+        while let Some(last) = self.cur().active_scoped_phase_lexicals.last() {
+            if last.4 == depth {
+                self.cur().active_scoped_phase_lexicals.pop();
             } else {
                 break;
             }
@@ -12156,9 +12255,44 @@ impl<'a> Compiler<'a> {
     }
 
     fn is_top_phase_lexical(&self, sigil: VarSigil, name: &str) -> bool {
-        self.stack.len() == 1
-            && (self.stack[0].scope_depth == 0 || self.pre_snapshotted_hints)
-            && self.phase_lexicals.contains_key(&(sigil, name.to_owned()))
+        if self.stack.len() == 1 && self.stack[0].scope_depth == 0 {
+            if self.phase_lexicals.contains_key(&(sigil, name.to_owned())) {
+                return true;
+            }
+        }
+        let cur_depth = self.cur_ref().scope_depth;
+        self.cur_ref()
+            .scoped_phase_lexicals
+            .iter()
+            .any(|(s, n, _, _, d)| *d == cur_depth && *s == sigil && n == name)
+    }
+
+    fn bind_decl_phase_lexical(&mut self, sigil: VarSigil, name: &str) -> Option<(SymId, SymId)> {
+        let cur_depth = self.cur().scope_depth;
+        if let Some(&(_, _, pkg, sym, _)) = self
+            .cur()
+            .scoped_phase_lexicals
+            .iter()
+            .rev()
+            .find(|(s, n, _, _, d)| *d == cur_depth && *s == sigil && n == name)
+        {
+            let seq = self.cur().next_seq();
+            self.cur().active_scoped_phase_lexicals.push((
+                sigil,
+                name.to_owned(),
+                pkg,
+                sym,
+                cur_depth,
+                seq,
+            ));
+            return Some((pkg, sym));
+        }
+        if self.stack.len() == 1 && cur_depth == 0 {
+            if let Some(&(pkg, sym)) = self.phase_lexicals.get(&(sigil, name.to_owned())) {
+                return Some((pkg, sym));
+            }
+        }
+        None
     }
 
     fn is_block_phase_lexical(&self, sigil: VarSigil, name: &str) -> bool {
@@ -14611,9 +14745,8 @@ impl<'a> Compiler<'a> {
                         return Err(format!("Can't use global ${} in \"my\"\n", name));
                     }
                     if self.is_top_phase_lexical(sigil, &name) {
-                        let &(pkg, sym) = self
-                            .phase_lexicals
-                            .get(&(sigil, name.clone()))
+                        let (pkg, sym) = self
+                            .bind_decl_phase_lexical(sigil, &name)
                             .ok_or_else(|| {
                                 "Internal compiler error: missing phase lexical binding".to_owned()
                             })?;
@@ -20582,6 +20715,18 @@ impl<'a> Compiler<'a> {
                             self.cur().free_to(val_r);
                             return Ok(());
                         }
+                        if matches!(kind, DeclKind::My) {
+                            let val_r = self.cur().alloc_reg();
+                            self.compile_expr(rhs, Context::Scalar, val_r)?;
+                            self.compile_decl(*kind, target, dst, line)?;
+                            self.compile_assign_target(target, val_r, line)?;
+                            if ctx != Context::Void {
+                                self.cur().sub.emit(Op::Move { dst, src: val_r }, line);
+                            }
+                            self.cur().sub.emit(Op::ClearReg { reg: val_r }, line);
+                            self.cur().free_to(val_r);
+                            return Ok(());
+                        }
                         self.compile_decl(*kind, target, dst, line)?;
                         self.compile_expr(rhs, Context::Scalar, dst)?;
                         self.compile_assign_target(target, dst, line)?;
@@ -25938,6 +26083,24 @@ impl<'a> Compiler<'a> {
                         reg_or_upval: pos as u16,
                         is_upval: true,
                         global_alias: None,
+                    });
+                }
+            }
+        }
+        for fi in (0..self.stack.len()).rev() {
+            for (sigil, name, gpkg, gsym, _, _) in self.stack[fi].active_scoped_phase_lexicals.iter().rev() {
+                if seen.insert((*sigil, name.clone())) {
+                    let sig_u8 = match sigil {
+                        VarSigil::Scalar => 0u8,
+                        VarSigil::Array => 1u8,
+                        _ => 2u8,
+                    };
+                    env_descs.push(EvalLocalDesc {
+                        sigil: sig_u8,
+                        name: name.clone(),
+                        reg_or_upval: 0,
+                        is_upval: false,
+                        global_alias: Some((*gpkg, *gsym)),
                     });
                 }
             }

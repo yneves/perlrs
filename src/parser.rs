@@ -96,7 +96,9 @@ pub struct Parser<'a> {
     pending_begin_stmts: Vec<Stmt>,
     pending_after_stmts: Vec<Stmt>,
     lex_warnings: Vec<(u32, String)>,
+    lex_warning_chars: Vec<usize>,
     deferred_errors: Vec<(u32, String)>,
+    deferred_error_chars: Vec<usize>,
     lexical_scalars: HashSet<String>,
     lexical_hashes: HashSet<String>,
     lexical_arrays: HashSet<String>,
@@ -117,8 +119,10 @@ pub struct Parser<'a> {
     consumed_heredoc_ranges: Vec<(usize, usize)>,
     next_heredoc_id: usize,
     top_my_decls: Vec<(VarSigil, String)>,
-    block_my_decls: Vec<(VarSigil, String)>,
+    block_my_decls: Vec<(u32, VarSigil, String)>,
     block_local_my_counts: Vec<usize>,
+    ct_scope_stack: Vec<u32>,
+    next_ct_scope_id: u32,
     exited_in_begin: bool,
 }
 
@@ -358,7 +362,9 @@ impl<'a> Parser<'a> {
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings,
+            lex_warning_chars: Vec::new(),
             deferred_errors,
+            deferred_error_chars: Vec::new(),
             lexical_scalars: HashSet::new(),
             lexical_hashes: HashSet::new(),
             lexical_arrays: HashSet::new(),
@@ -381,6 +387,8 @@ impl<'a> Parser<'a> {
             top_my_decls: Vec::new(),
             block_my_decls: Vec::new(),
             block_local_my_counts: Vec::new(),
+            ct_scope_stack: Vec::new(),
+            next_ct_scope_id: 1,
             exited_in_begin: false,
         };
         let mut has_format = false;
@@ -613,7 +621,7 @@ impl<'a> Parser<'a> {
         }
         let eff_utf8 = utf8_mode || init_snap.state.utf8_mode;
         let eff_utf8_from_hint_h = init_snap.state.utf8_from_hint_h;
-        let (tokens, data_section, lex_warnings, token_spans, hd_ranges, next_hd_id) =
+        let (tokens, data_section, raw_lex_warnings, raw_warning_chars, token_spans, hd_ranges, next_hd_id) =
             match Lexer::tokenize_suffix_with_state(
                 src_ref,
                 0,
@@ -687,8 +695,10 @@ impl<'a> Parser<'a> {
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
-            lex_warnings,
+            lex_warnings: Vec::new(),
+            lex_warning_chars: Vec::new(),
             deferred_errors: Vec::new(),
+            deferred_error_chars: Vec::new(),
             lexical_scalars: HashSet::new(),
             lexical_hashes: HashSet::new(),
             lexical_arrays: HashSet::new(),
@@ -715,8 +725,11 @@ impl<'a> Parser<'a> {
             top_my_decls: Vec::new(),
             block_my_decls: Vec::new(),
             block_local_my_counts: Vec::new(),
+            ct_scope_stack: vec![0],
+            next_ct_scope_id: 1,
             exited_in_begin: false,
         };
+        parser.push_raw_lex_warnings(raw_lex_warnings, raw_warning_chars);
         let mut stmts = Vec::new();
         let mut parse_errors: Vec<String> = Vec::new();
         if init_snap.state.hint_slot != u32::MAX {
@@ -846,23 +859,29 @@ impl<'a> Parser<'a> {
                     host.on_top_my_decls(&new_my);
                 }
             } else if let Some(top_cnt) = self.block_local_my_counts.last_mut() {
+                let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
                 *top_cnt = top_cnt.saturating_add(new_my.len());
-                for decl in &new_my {
-                    self.block_my_decls.push(decl.clone());
+                for (sigil, name) in &new_my {
+                    self.block_my_decls.push((cur_sid, *sigil, name.clone()));
                 }
             }
         }
         let cur_pkg = self.current_package.clone();
         let line = stmt.line;
+        let build_lexicals = |top: &[(VarSigil, String)], blk: &[(u32, VarSigil, String)]| {
+            let mut out: Vec<(u32, VarSigil, String)> = Vec::with_capacity(top.len() + blk.len());
+            for (s, n) in top {
+                out.push((0, *s, n.clone()));
+            }
+            for item in blk {
+                out.push(item.clone());
+            }
+            out
+        };
         match &stmt.kind {
             StmtKind::PhaseBlock { phase, body } if phase == "BEGIN" => {
                 let remaining = self.remaining_source_for_host();
-                let mut lexicals = self.top_my_decls.clone();
-                for decl in &self.block_my_decls {
-                    if !lexicals.contains(decl) {
-                        lexicals.push(decl.clone());
-                    }
-                }
+                let lexicals = build_lexicals(&self.top_my_decls, &self.block_my_decls);
                 let check_stmts: &[Stmt] =
                     if self.block_depth == 0 && self.sub_parse_depth == 0 {
                         stmts.as_slice()
@@ -895,12 +914,7 @@ impl<'a> Parser<'a> {
                 args,
             } => {
                 let remaining = self.remaining_source_for_host();
-                let mut lexicals = self.top_my_decls.clone();
-                for decl in &self.block_my_decls {
-                    if !lexicals.contains(decl) {
-                        lexicals.push(decl.clone());
-                    }
-                }
+                let lexicals = build_lexicals(&self.top_my_decls, &self.block_my_decls);
                 let check_stmts: &[Stmt] =
                     if self.block_depth == 0 && self.sub_parse_depth == 0 {
                         stmts.as_slice()
@@ -1019,9 +1033,8 @@ impl<'a> Parser<'a> {
                 if !is_phase_sub
                     && !stmts_have_format(body)
                     && self.sub_parse_depth == 0
-                    && self.block_local_my_counts.iter().all(|&c| c == 0)
                 {
-                    let lexicals = self.top_my_decls.clone();
+                    let lexicals = build_lexicals(&self.top_my_decls, &self.block_my_decls);
                     let installed = {
                         let Some(host) = self.ct_host.as_deref_mut() else {
                             stmts.push(stmt);
@@ -1033,11 +1046,31 @@ impl<'a> Parser<'a> {
                         self.splice_relex_tail(None)?;
                     }
                     if installed.is_some() {
+                        let fq_name = if name.contains("::") {
+                            name.clone()
+                        } else {
+                            format!("{}::{}", cur_pkg, name)
+                        };
+                        let clean_proto = proto.as_deref().and_then(|p| {
+                            if p == "\x01lvalue" {
+                                None
+                            } else {
+                                Some(p.strip_prefix("\x01lvalue:").unwrap_or(p).to_owned())
+                            }
+                        });
+                        let cleared = if clean_proto.is_none() {
+                            vec![fq_name.clone()]
+                        } else {
+                            Vec::new()
+                        };
                         stmts.push(Stmt {
-                            kind: StmtKind::SubDecl {
-                                name: name.clone(),
-                                proto: proto.clone(),
-                            },
+                            kind: StmtKind::CompiledHintSync(Box::new(CompiledHintState {
+                                hints_present: false,
+                                hint_slot: u32::MAX,
+                                added_sub_protos: vec![(fq_name, clean_proto)],
+                                cleared_sub_protos: cleared,
+                                ..Default::default()
+                            })),
                             line,
                         });
                         return Ok(());
@@ -1114,6 +1147,12 @@ impl<'a> Parser<'a> {
         self.no_warn_refaliasing = s.no_warn_refaliasing;
         if snap.exited {
             self.exited_in_begin = true;
+            let resume_char = self
+                .token_spans
+                .get(self.pos)
+                .map(|&(s, _)| s)
+                .unwrap_or(self.source_chars.len());
+            self.prune_lex_diags_from(resume_char);
         }
         if !snap.removed_subs.is_empty() {
             let dsubs = Rc::make_mut(&mut self.declared_subs);
@@ -1135,10 +1174,30 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        let cur_pkg_prefix = format!("{}::", self.current_package);
         for (name, proto_opt, is_const) in &snap.added_subs {
             self.register_declared_sub(name, proto_opt.as_deref());
+            if proto_opt.is_none() {
+                let sprotos = Rc::make_mut(&mut self.sub_protos);
+                sprotos.remove(name);
+                if let Some(short) = name.strip_prefix("main::") {
+                    sprotos.remove(short);
+                }
+                if let Some(short) = name.strip_prefix(&cur_pkg_prefix) {
+                    sprotos.remove(short);
+                }
+            }
             if *is_const {
                 self.register_const_sub(name);
+            } else {
+                let csubs = Rc::make_mut(&mut self.const_subs);
+                csubs.remove(name);
+                if let Some(short) = name.strip_prefix("main::") {
+                    csubs.remove(short);
+                }
+                if let Some(short) = name.strip_prefix(&cur_pkg_prefix) {
+                    csubs.remove(short);
+                }
             }
         }
         if (snap.lexer_state_changed || snap.filtered_tail.is_some())
@@ -1148,6 +1207,45 @@ impl<'a> Parser<'a> {
             self.splice_relex_tail(snap.filtered_tail.as_deref())?;
         }
         Ok(())
+    }
+
+    fn push_raw_lex_warnings(&mut self, raw: Vec<(u32, String)>, chars: Vec<usize>) {
+        for (idx, (l, w)) in raw.into_iter().enumerate() {
+            let cpos = chars.get(idx).copied().unwrap_or(0);
+            if let Some(err_msg) = w.strip_prefix("\x02ERR:") {
+                self.deferred_errors.push((l, err_msg.to_owned()));
+                self.deferred_error_chars.push(cpos);
+            } else {
+                self.lex_warnings.push((l, w));
+                self.lex_warning_chars.push(cpos);
+            }
+        }
+    }
+
+    fn prune_lex_diags_from(&mut self, resume_char: usize) {
+        let mut keep_w = Vec::with_capacity(self.lex_warnings.len());
+        let mut keep_wc = Vec::with_capacity(self.lex_warning_chars.len());
+        for (idx, item) in self.lex_warnings.drain(..).enumerate() {
+            let cpos = self.lex_warning_chars.get(idx).copied().unwrap_or(0);
+            if cpos < resume_char {
+                keep_w.push(item);
+                keep_wc.push(cpos);
+            }
+        }
+        self.lex_warnings = keep_w;
+        self.lex_warning_chars = keep_wc;
+
+        let mut keep_e = Vec::with_capacity(self.deferred_errors.len());
+        let mut keep_ec = Vec::with_capacity(self.deferred_error_chars.len());
+        for (idx, item) in self.deferred_errors.drain(..).enumerate() {
+            let cpos = self.deferred_error_chars.get(idx).copied().unwrap_or(0);
+            if cpos < resume_char {
+                keep_e.push(item);
+                keep_ec.push(cpos);
+            }
+        }
+        self.deferred_errors = keep_e;
+        self.deferred_error_chars = keep_ec;
     }
 
     #[inline(never)]
@@ -1169,33 +1267,41 @@ impl<'a> Parser<'a> {
         } else {
             String::new()
         };
-        let (new_tokens, new_data, new_warnings, new_spans, new_hd_ranges, new_next_hd_id) =
-            Lexer::tokenize_suffix_with_state(
-                &suffix,
-                resume_char,
-                resume_line,
-                self.utf8_mode,
-                self.utf8_from_hint_h,
-                self.raw_utf8_source,
-                self.feature_fc,
-                self.feature_say,
-                self.feature_state,
-                self.feature_signatures,
-                &self.current_package,
-                &self.declared_subs,
-                &self.sub_protos,
-                &self.const_subs,
-                &self.declared_packages,
-                self.next_heredoc_id,
-                &self.consumed_heredoc_ranges,
-                self.expr_depth == 0,
-            )?;
+        let (
+            new_tokens,
+            new_data,
+            new_warnings,
+            new_warning_chars,
+            new_spans,
+            new_hd_ranges,
+            new_next_hd_id,
+        ) = Lexer::tokenize_suffix_with_state(
+            &suffix,
+            resume_char,
+            resume_line,
+            self.utf8_mode,
+            self.utf8_from_hint_h,
+            self.raw_utf8_source,
+            self.feature_fc,
+            self.feature_say,
+            self.feature_state,
+            self.feature_signatures,
+            &self.current_package,
+            &self.declared_subs,
+            &self.sub_protos,
+            &self.const_subs,
+            &self.declared_packages,
+            self.next_heredoc_id,
+            &self.consumed_heredoc_ranges,
+            self.expr_depth == 0,
+        )?;
         self.tokens.truncate(self.pos);
         self.tokens.extend(new_tokens);
         self.token_spans.truncate(self.pos);
         self.token_spans.extend(new_spans);
         self.data_section = new_data;
-        self.lex_warnings.extend(new_warnings);
+        self.prune_lex_diags_from(resume_char);
+        self.push_raw_lex_warnings(new_warnings, new_warning_chars);
         self.consumed_heredoc_ranges.extend(new_hd_ranges);
         self.next_heredoc_id = new_next_hd_id;
         Ok(())
@@ -1255,7 +1361,9 @@ impl<'a> Parser<'a> {
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
+            lex_warning_chars: Vec::new(),
             deferred_errors: Vec::new(),
+            deferred_error_chars: Vec::new(),
             lexical_scalars: HashSet::new(),
             lexical_hashes: HashSet::new(),
             lexical_arrays: HashSet::new(),
@@ -1278,6 +1386,8 @@ impl<'a> Parser<'a> {
             top_my_decls: Vec::new(),
             block_my_decls: Vec::new(),
             block_local_my_counts: Vec::new(),
+            ct_scope_stack: Vec::new(),
+            next_ct_scope_id: 1,
             exited_in_begin: false,
         };
         let expr = parser.parse_expr(0)?;
@@ -1655,12 +1765,18 @@ impl<'a> Parser<'a> {
         let saved_re_debug_parse = self.re_debug_parse;
         let saved_in_use_constant_args = self.in_use_constant_args;
         self.in_use_constant_args = false;
+        let block_start_line = self.line();
         let mut pushed_ct_scope = false;
-        let res = (|| {
+        let mut pushed_ct_scope_id = 0u32;
+        let mut res = (|| {
             self.expect_token(&TokenKind::LBrace, "'{'")?;
             if let Some(host) = self.ct_host.as_deref_mut() {
                 host.on_scope_push();
                 self.block_local_my_counts.push(0);
+                let sid = self.next_ct_scope_id;
+                self.next_ct_scope_id = self.next_ct_scope_id.saturating_add(1);
+                self.ct_scope_stack.push(sid);
+                pushed_ct_scope_id = sid;
                 pushed_ct_scope = true;
             }
             if self.at(&TokenKind::RBracket) {
@@ -1713,15 +1829,33 @@ impl<'a> Parser<'a> {
         self.re_debug_parse = saved_re_debug_parse;
         self.block_depth -= 1;
         if pushed_ct_scope {
+            self.ct_scope_stack.pop();
             if let Some(popped_cnt) = self.block_local_my_counts.pop() {
                 let new_len = self.block_my_decls.len().saturating_sub(popped_cnt);
                 self.block_my_decls.truncate(new_len);
             }
-            let pop_snap = if let Some(host) = self.ct_host.as_deref_mut() {
-                Some(host.on_scope_pop(&saved_pkg))
+            let (scoped_plex, pop_snap) = if let Some(host) = self.ct_host.as_deref_mut() {
+                let plex = host.take_scope_phase_lexicals(pushed_ct_scope_id);
+                (plex, Some(host.on_scope_pop(&saved_pkg)))
             } else {
-                None
+                (Vec::new(), None)
             };
+            if !scoped_plex.is_empty() {
+                if let Ok(ref mut stmts) = res {
+                    stmts.insert(
+                        0,
+                        Stmt {
+                            kind: StmtKind::CompiledHintSync(Box::new(CompiledHintState {
+                                hints_present: false,
+                                hint_slot: u32::MAX,
+                                scoped_phase_lexicals: scoped_plex,
+                                ..Default::default()
+                            })),
+                            line: block_start_line,
+                        },
+                    );
+                }
+            }
             if let (Ok(_), Some(snap_res)) = (&res, pop_snap) {
                 let snap = snap_res?;
                 self.apply_compile_time_snapshot(&snap)?;
@@ -10149,7 +10283,7 @@ impl<'a> Parser<'a> {
                 ) || (name == "say" && self.feature_say)
                     || (name == "state" && self.feature_state)
                     || (name == "fc" && self.feature_fc)
-                    || self.declared_subs.contains(&name)
+                    || self.is_declared_sub(&name)
                     || self.lex_subs.contains_key(&name)
                     || (name != "fc" && is_unparen_list_op(&name))
                     || (name != "fc" && is_unparen_unary_op(&name))
@@ -12149,7 +12283,9 @@ impl<'a> Parser<'a> {
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
+            lex_warning_chars: Vec::new(),
             deferred_errors: Vec::new(),
+            deferred_error_chars: Vec::new(),
             lexical_scalars: HashSet::new(),
             lexical_hashes: HashSet::new(),
             lexical_arrays: HashSet::new(),
@@ -12172,6 +12308,8 @@ impl<'a> Parser<'a> {
             top_my_decls: Vec::new(),
             block_my_decls: Vec::new(),
             block_local_my_counts: Vec::new(),
+            ct_scope_stack: Vec::new(),
+            next_ct_scope_id: 1,
             exited_in_begin: false,
         };
         let mut stmts = Vec::new();
@@ -12266,7 +12404,9 @@ impl<'a> Parser<'a> {
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
             lex_warnings: Vec::new(),
+            lex_warning_chars: Vec::new(),
             deferred_errors: Vec::new(),
+            deferred_error_chars: Vec::new(),
             lexical_scalars: HashSet::new(),
             lexical_hashes: HashSet::new(),
             lexical_arrays: HashSet::new(),
@@ -12289,6 +12429,8 @@ impl<'a> Parser<'a> {
             top_my_decls: Vec::new(),
             block_my_decls: Vec::new(),
             block_local_my_counts: Vec::new(),
+            ct_scope_stack: Vec::new(),
+            next_ct_scope_id: 1,
             exited_in_begin: false,
         };
         let expr = parser.parse_expr(0)?;
