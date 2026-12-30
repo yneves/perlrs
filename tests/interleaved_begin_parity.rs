@@ -429,6 +429,30 @@ my $b = OvBox->new(32);
 print "$a|$b|", ($a + $b), "\n";"#
                 .to_owned(),
         ),
+        // Lexical `use utf8` / `no utf8` must distinguish raw UTF-8 source bytes from \xNN / \x{...} escapes
+        (
+            "utf8_raw_vs_hex_and_wide_escapes_across_scopes",
+            r#"use strict;
+use warnings;
+my ($u, $raw, $hex, $wide);
+{
+    use utf8;
+    $u = "café";
+}
+{
+    no utf8;
+    $raw = "café";
+    $hex = "caf\xC3\xA9";
+}
+$wide = "\x{2603}\x{1F600}";
+print join("|",
+    length($u), ord(substr($u, 3, 1)),
+    length($raw), ord(substr($raw, 3, 1)), ord(substr($raw, 4, 1)),
+    length($hex), ord(substr($hex, 3, 1)), ord(substr($hex, 4, 1)),
+    length($wide), ord(substr($wide, 0, 1)), ord(substr($wide, 1, 1)),
+), "\n";"#
+                .to_owned(),
+        ),
         // Parse error after an earlier BEGIN runs BEGIN exactly once
         (
             "parse_error_after_begin_runs_once",

@@ -3947,6 +3947,7 @@ impl Vm {
                     "main",
                     false,
                     false,
+                    !source.is_ascii(),
                     &mut host,
                 );
                 let plex = host.phase_lexicals.clone();
@@ -4791,6 +4792,7 @@ impl Vm {
         }
         let compiled = {
             let eval_warn_on = warn_flag || (caller_wmask & !warn_flags::SPECIAL_BITS) != 0;
+            let eval_raw_utf8 = self.pending_utf8_source_decoded;
             let (prog, phase_lexicals, defined_consts, undef_consts, ct_protos, ct_lvals, ct_kv_lvals, ct_ours) = {
                 let mut host = VmCompileTimeHost::new(
                     self,
@@ -4812,6 +4814,7 @@ impl Vm {
                     &eval_pkg,
                     utf8_mode,
                     true,
+                    eval_raw_utf8,
                     &mut host,
                 );
                 let plex = host.phase_lexicals.clone();
@@ -4885,7 +4888,6 @@ impl Vm {
         compiler.seed_undef_const_subs(&undef_consts);
             compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
             compiler.seed_our_vars(&ct_ours);
-            compiler.set_eval_source_utf8_decoded(self.pending_utf8_source_decoded);
             match compiler.compile_eval_program_with_env_ctx(&prog, pkg, eval_env, eval_ctx) {
                 Ok(c) => c,
                 Err(e) => {
@@ -38902,6 +38904,7 @@ impl Vm {
                 &init_pkg_name,
                 false,
                 false,
+                !source.is_ascii(),
                 &mut host,
             );
             let plex = host.phase_lexicals.clone();
@@ -38950,7 +38953,6 @@ impl Vm {
         compiler.seed_undef_const_subs(&undef_consts);
         compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
         compiler.seed_our_vars(&ct_ours);
-        compiler.set_eval_source_utf8_decoded(!source.is_ascii());
         if !ct_protos.is_empty() {
             compiler.set_initial_sub_protos(ct_protos);
         }
@@ -43560,6 +43562,7 @@ impl Vm {
                     &init_pkg_name,
                     false,
                     false,
+                    !source.is_ascii(),
                     &mut host,
                 );
                 let plex = host.phase_lexicals.clone();

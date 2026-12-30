@@ -85,6 +85,7 @@ pub struct Parser<'a> {
     re_debug_parse: bool,
     utf8_mode: bool,
     utf8_from_hint_h: bool,
+    raw_utf8_source: bool,
     anon_sub_depth: u32,
     has_line_file_directive: bool,
     defined_formats: HashSet<String>,
@@ -212,6 +213,8 @@ impl<'a> Parser<'a> {
             || (src_ref.contains("constant")
                 && (src_ref.contains("say") || src_ref.contains("state")));
         let mut lexer = Lexer::new_with_utf8(src_ref, utf8_mode);
+        let raw_utf8_source = !in_eval && !src_ref.is_ascii();
+        lexer.set_raw_utf8_source(raw_utf8_source);
         if !sub_protos.is_empty() {
             let mut seed_decl: HashSet<String> = HashSet::new();
             let pkg_prefix = format!("{}::", initial_pkg);
@@ -344,6 +347,7 @@ impl<'a> Parser<'a> {
             re_debug_parse: false,
             utf8_mode,
             utf8_from_hint_h: false,
+            raw_utf8_source,
             anon_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
@@ -523,6 +527,7 @@ impl<'a> Parser<'a> {
         initial_pkg: &str,
         utf8_mode: bool,
         in_eval: bool,
+        raw_utf8_source: bool,
         host: &'a mut dyn CompileTimeHost,
     ) -> Result<Program, (String, Vec<Stmt>)> {
         let src_clean_owned: Option<String> = if source.contains('\r') {
@@ -615,6 +620,7 @@ impl<'a> Parser<'a> {
                 1,
                 eff_utf8,
                 eff_utf8_from_hint_h,
+                raw_utf8_source,
                 init_snap.state.feature_fc,
                 init_snap.state.feature_say,
                 init_snap.state.feature_state,
@@ -671,6 +677,7 @@ impl<'a> Parser<'a> {
             re_debug_parse: false,
             utf8_mode: eff_utf8,
             utf8_from_hint_h: eff_utf8_from_hint_h,
+            raw_utf8_source,
             anon_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
@@ -1169,6 +1176,7 @@ impl<'a> Parser<'a> {
                 resume_line,
                 self.utf8_mode,
                 self.utf8_from_hint_h,
+                self.raw_utf8_source,
                 self.feature_fc,
                 self.feature_say,
                 self.feature_state,
@@ -1236,6 +1244,7 @@ impl<'a> Parser<'a> {
             re_debug_parse: false,
             utf8_mode: false,
             utf8_from_hint_h: false,
+            raw_utf8_source: false,
             anon_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
@@ -12129,6 +12138,7 @@ impl<'a> Parser<'a> {
             re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
             utf8_from_hint_h: self.utf8_from_hint_h,
+            raw_utf8_source: self.raw_utf8_source,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: HashSet::new(),
@@ -12245,6 +12255,7 @@ impl<'a> Parser<'a> {
             re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
             utf8_from_hint_h: self.utf8_from_hint_h,
+            raw_utf8_source: self.raw_utf8_source,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: HashSet::new(),

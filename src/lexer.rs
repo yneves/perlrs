@@ -185,6 +185,7 @@ pub struct Lexer {
     pending_tokens: Vec<Token>,
     utf8_mode: bool,
     utf8_from_hint_h: bool,
+    raw_utf8_source: bool,
     begin_brace_start: Option<(usize, usize)>,
     begin_hex_overflow_line: Option<u32>,
     begin_charnames: BeginCharnamesState,
@@ -266,6 +267,7 @@ impl Lexer {
             pending_tokens: Vec::new(),
             utf8_mode,
             utf8_from_hint_h: false,
+            raw_utf8_source: false,
             begin_brace_start: None,
             begin_hex_overflow_line: None,
             begin_charnames: BeginCharnamesState::Default,
@@ -566,6 +568,22 @@ impl Lexer {
         }
     }
 
+    pub fn set_raw_utf8_source(&mut self, v: bool) {
+        self.raw_utf8_source = v;
+    }
+
+    #[inline]
+    fn push_str_source_char(&self, out: &mut String, ch: char) {
+        if self.raw_utf8_source && !self.utf8_mode && !ch.is_ascii() {
+            let mut buf = [0u8; 4];
+            for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                out.push(b as char);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn tokenize_suffix_with_state(
         suffix_src: &str,
@@ -573,6 +591,7 @@ impl Lexer {
         start_line: u32,
         utf8_mode: bool,
         utf8_from_hint_h: bool,
+        raw_utf8_source: bool,
         feature_fc: bool,
         feature_say: bool,
         feature_state: bool,
@@ -599,6 +618,7 @@ impl Lexer {
         let mut lex = Self::new_with_utf8(suffix_src, utf8_mode);
         lex.exact_feature_mode = true;
         lex.utf8_from_hint_h = utf8_from_hint_h;
+        lex.raw_utf8_source = raw_utf8_source;
         lex.saw_feature_fc = feature_fc;
         lex.feature_say = feature_say;
         lex.feature_state = feature_state;
@@ -1107,7 +1127,17 @@ impl Lexer {
                 // Handle single-line nested `@{[ <<E2 ]}` inside interpolating heredoc bodies
                 if hd.interpolate && line_str.contains("@{[") && line_str.contains("<<") {
                     let resolved = self.resolve_inline_heredoc_in_line(&line_str);
-                    body.push_str(&resolved);
+                    if self.raw_utf8_source && !self.utf8_mode && !resolved.is_ascii() {
+                        for b in resolved.as_bytes() {
+                            body.push(*b as char);
+                        }
+                    } else {
+                        body.push_str(&resolved);
+                    }
+                } else if self.raw_utf8_source && !self.utf8_mode && !line_str.is_ascii() {
+                    for b in line_str.as_bytes() {
+                        body.push(*b as char);
+                    }
                 } else {
                     body.push_str(&line_str);
                 }
@@ -3846,7 +3876,7 @@ impl Lexer {
         {
             self.declared_subs_lex.push(word.clone());
         }
-        if word == "utf8" {
+        if !self.exact_feature_mode && word == "utf8" {
             if self.prev_word.as_deref() == Some("use") {
                 self.utf8_mode = true;
             } else if self.prev_word.as_deref() == Some("no") {
@@ -4866,7 +4896,7 @@ impl Lexer {
                 }
                 out.push('\\');
             } else {
-                out.push(ch);
+                self.push_str_source_char(&mut out, ch);
             }
         }
         Err(format!(
@@ -4910,16 +4940,16 @@ impl Lexer {
                 if let Some(next) = self.bump() {
                     if keep_escapes {
                         if next == close || next == open {
-                            out.push(next);
+                            self.push_str_source_char(&mut out, next);
                         } else {
                             out.push('\\');
-                            out.push(next);
+                            self.push_str_source_char(&mut out, next);
                         }
                     } else if next == close || next == open || next == '\\' {
-                        out.push(next);
+                        self.push_str_source_char(&mut out, next);
                     } else {
                         out.push('\\');
-                        out.push(next);
+                        self.push_str_source_char(&mut out, next);
                     }
                     at_bol = next == '\n';
                     prev_ch = '\0';
@@ -4935,15 +4965,15 @@ impl Lexer {
             }
             if paired && ch == open {
                 depth += 1;
-                out.push(ch);
+                self.push_str_source_char(&mut out, ch);
             } else if ch == close {
                 depth -= 1;
                 if depth == 0 {
                     return Ok(out);
                 }
-                out.push(ch);
+                self.push_str_source_char(&mut out, ch);
             } else {
-                out.push(ch);
+                self.push_str_source_char(&mut out, ch);
             }
             at_bol = ch == '\n';
             prev_ch = ch;
@@ -5162,12 +5192,12 @@ impl Lexer {
                         out.push('\\');
                     } else {
                         out.push('\\');
-                        out.push(next);
+                        self.push_str_source_char(&mut out, next);
                     }
                     continue;
                 }
             }
-            out.push(ch);
+            self.push_str_source_char(&mut out, ch);
         }
         Err(format!(
             "Can't find string terminator \"\u{FFFD}\" anywhere before EOF at - line {}.",

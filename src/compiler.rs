@@ -783,7 +783,6 @@ pub struct Compiler<'a> {
     known_defined_const_subs: HashSet<(SymId, SymId)>,
     in_ternary_assign_depth: u32,
     pre_snapshotted_hints: bool,
-    eval_source_utf8_decoded: bool,
     compile_fatal_errors: Vec<String>,
     pub compile_warnings: Vec<String>,
     pub emit_debug_lines: bool,
@@ -883,7 +882,6 @@ impl<'a> Compiler<'a> {
             known_defined_const_subs: HashSet::new(),
             in_ternary_assign_depth: 0,
             pre_snapshotted_hints: false,
-            eval_source_utf8_decoded: false,
             compile_fatal_errors: Vec::new(),
             compile_warnings: Vec::new(),
             begin_require_resolver: None,
@@ -944,10 +942,6 @@ impl<'a> Compiler<'a> {
         for &(p, n) in subs {
             self.undef_const_subs.insert((p, n));
         }
-    }
-
-    pub fn set_eval_source_utf8_decoded(&mut self, v: bool) {
-        self.eval_source_utf8_decoded = v;
     }
 
     pub fn seed_lvalue_subs(
@@ -1116,18 +1110,9 @@ impl<'a> Compiler<'a> {
 
     fn add_str_const(&mut self, s: String) -> u32 {
         let is_utf8 = self.cur().utf8_mode && !self.cur().bytes_mode && !s.is_ascii();
-        let eff_s = if self.eval_source_utf8_decoded
-            && !self.cur().utf8_mode
-            && !self.cur().bytes_mode
-            && !s.is_ascii()
-        {
-            s.as_bytes().iter().map(|&b| b as char).collect()
-        } else {
-            s
-        };
         let sub_id = self.cur().sub.id;
         let slot = self.active_hint_slot;
-        let idx = self.cur().sub.add_const_str(eff_s);
+        let idx = self.cur().sub.add_const_str(s);
         if is_utf8 && self.utf8_const_seen.insert((sub_id, idx)) {
             self.utf8_const_strs.push((sub_id, idx, slot));
         }
