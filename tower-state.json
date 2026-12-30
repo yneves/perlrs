@@ -1,29 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:14:11.295Z",
-  "seq": 1766,
+  "updatedAt": "2026-12-30T12:14:14.947Z",
+  "seq": 1767,
   "clearances": [
     {
-      "id": "clr-a558c343237d",
-      "flightId": "migrate-dotfly",
-      "flightName": "migrate-dotfly",
+      "id": "clr-a7b3a6381fec",
+      "flightId": "land-migrate-dotfly",
+      "flightName": "land-migrate-dotfly",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
       "zones": [
-        ".fly",
+        ".fly/repo.map.fbw",
         "docs/architecture/overview.md",
         "docs/guides/contributing.md",
         "fbw"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-30T12:14:11.295Z",
-      "initialAcquiredAtMs": 1798632851295,
+      "acquiredAt": "2026-12-30T12:14:14.947Z",
+      "initialAcquiredAtMs": 1798632854947,
       "renewCount": 0,
+      "ownerPid": 98609,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T12:19:11.295Z",
-      "expiresAtMs": 1798633151295,
+      "expiresAt": "2026-12-30T12:19:14.947Z",
+      "expiresAtMs": 1798633154947,
       "missionId": null
     }
   ],
