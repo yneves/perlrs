@@ -2879,7 +2879,10 @@ impl Lexer {
                     let has_hex_exp = {
                         let mut k = 0usize;
                         let mut has_frac_digit = false;
-                        if self.peek_at(k) == Some('.') && self.peek_at(k + 1) != Some('.') {
+                        if self.peek_at(k) == Some('.')
+                            && self.peek_at(k + 1) != Some('.')
+                            && self.peek_at(k + 1) != Some('_')
+                        {
                             k += 1;
                             while let Some(c) = self.peek_at(k) {
                                 if c.is_ascii_hexdigit() {
@@ -3070,7 +3073,10 @@ impl Lexer {
                         };
                         return Ok(TokenKind::Float(fval));
                     }
-                    if self.peek() == Some('.') && self.peek_at(1) != Some('.') {
+                    if self.peek() == Some('.')
+                        && self.peek_at(1) != Some('.')
+                        && self.peek_at(1) != Some('_')
+                    {
                         let mut k = 1usize;
                         let mut saw_frac_hex = false;
                         while let Some(c) = self.peek_at(k) {
@@ -4269,7 +4275,10 @@ impl Lexer {
                 && tlen >= 4
                 && matches!(self.tokens[tlen - 1].kind, TokenKind::Int(0))
                 && matches!(self.tokens[tlen - 2].kind, TokenKind::Star)
-                && matches!(self.tokens[tlen - 3].kind, TokenKind::Regex(_))
+                && matches!(
+                    &self.tokens[tlen - 3].kind,
+                    TokenKind::Regex(rx) if rx.pattern.is_empty() && !rx.flags.is_empty()
+                )
                 && matches!(&self.tokens[tlen - 4].kind, TokenKind::Ident(w) if w == "fc");
             if fc_hex_tail
                 && self.chars.get(self.pos) == Some(&'.')

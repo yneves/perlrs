@@ -7808,8 +7808,23 @@ fn final_closure_v19_r5_g40_to_g43_const_tails_amp_hexfloat_state_eval() {
         ),
         (
             "g42_standalone_hex_dot_p",
-            r#"print join("|", 0x1.p_1, 0x1.p+_1, 0x1.p-_1, 0x1.p1, 0x1.p1_0);"#.to_owned(),
-            "1p_1|1|1|2|1024",
+            r#"print join("|", 0x1.p_1, 0x1.p+_1, 0x1.p-_1, 0x1.p1, 0x1.p1_0, 0x1._8p1);"#.to_owned(),
+            "1p_1|1|1|2|1024|1_8p1",
+        ),
+        (
+            "g40_undeclared_const_amp_x_tails",
+            format!(r#"use feature "fc", "say"; sub f () {{ 3 }} use constant A => fc & f(1); use constant B => fc & f . "X"; use constant C => say & f + 1; use constant D => say x 2 + 1; print join("|", A, B, C, D);"#),
+            "4\n3|3x|1|",
+        ),
+        (
+            "g40_ovr_undeclared_state_amp_x",
+            format!(r#"{OVR}use feature "state"; sub f () {{ 3 }} use constant A => state & 3; use constant B => state & f; use constant C => state x 2; print join("|", A, B, C);"#),
+            "0|0|statestate",
+        ),
+        (
+            "g43_eval_nostate_array_hash_err",
+            format!(r#"{OVR}use feature "state"; my $r1 = eval q{{state @a; 1}}; my $e1 = $@ ? "ERR" : "OK"; my $r2 = eval q{{state %h; 1}}; my $e2 = $@ ? "ERR" : "OK"; print "$e1|$e2";"#),
+            "ERR|ERR",
         ),
         // G43(1)-(3): non-init closure state shadows, overridden state(1,2), string eval state
         (
@@ -7879,6 +7894,14 @@ fn final_closure_v19_r5_g40_to_g43_const_tails_amp_hexfloat_state_eval() {
         (
             "g43_act_state_const_list_begin_err",
             r#"use feature "state"; sub state { "S:@_" } BEGIN { my @a = state (1, 2); print "@a"; }"#.to_owned(),
+        ),
+        (
+            "g40_act_undeclared_state_amp_err",
+            r#"use feature "state"; sub f () { 3 } use constant K => state & f + 1; print K;"#.to_owned(),
+        ),
+        (
+            "g42_fc_nonempty_rx_hex_tail_err",
+            r#"use feature "fc"; sub fc () { undef } $_ = "2"; print fc /2/i *0x0x0a;"#.to_owned(),
         ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
