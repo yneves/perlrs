@@ -1,9 +1,35 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T18:05:14.315Z",
-  "seq": 1980,
-  "clearances": [],
+  "updatedAt": "2026-12-30T18:25:06.232Z",
+  "seq": 1981,
+  "clearances": [
+    {
+      "id": "clr-4bdec016c639",
+      "flightId": "r3-g8-g13",
+      "flightName": "r3-g8-g13",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/ast.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T18:25:06.232Z",
+      "initialAcquiredAtMs": 1798655106232,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T18:30:06.232Z",
+      "expiresAtMs": 1798655406232,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-756124896c",
