@@ -6213,6 +6213,16 @@ fn final_closure_v19_r1_g24_to_g26_fc_blocks_state_const_strict_star1dot_hex() {
             "12|12",
         ),
         (
+            "g25_predecl_say_nofeat",
+            r#"use strict; sub say () { "MYK" } use constant say, 12; print MYK;"#.to_owned(),
+            "12",
+        ),
+        (
+            "g25_predecl_say_hash_nofeat",
+            r#"use strict; sub say () { "MYK" } use constant { say, 12 }; print MYK;"#.to_owned(),
+            "12",
+        ),
+        (
             "g26_act_0x0x0b10_no_sub_i",
             r#"use feature "fc"; sub fc () { 12 } local $_ = "a"; print fc //i *0x0x0b10;"#.to_owned(),
             "00",

@@ -13037,12 +13037,24 @@ impl<'a> Parser<'a> {
                         line,
                     });
                 }
-                if !self.is_declared_sub(&word) {
+                if self.is_declared_sub(&word) {
+                    let fq = format!("{}::{}", self.current_package, word);
                     return Ok(Expr {
-                        kind: ExprKind::Bareword(word),
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(fq),
+                                line,
+                            }),
+                            args: Vec::new(),
+                            filehandle: None,
+                        },
                         line,
                     });
                 }
+                return Ok(Expr {
+                    kind: ExprKind::Bareword(word),
+                    line,
+                });
             }
         }
         let mut lex_indirect_on_pkg = false;
