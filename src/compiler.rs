@@ -773,6 +773,7 @@ pub struct Compiler<'a> {
     initial_uses_warnings: bool,
     initial_warnings_mask: u32,
     initial_strict: u8,
+    initial_feature_state: bool,
     hint_events: Vec<crate::bytecode::CompileHintEvent>,
     next_hint_slot: u32,
     active_hint_slot: u32,
@@ -872,6 +873,7 @@ impl<'a> Compiler<'a> {
             initial_uses_warnings: false,
             initial_warnings_mask: 0,
             initial_strict: 0,
+            initial_feature_state: false,
             hint_events: vec![crate::bytecode::CompileHintEvent::Snapshot(0)],
             next_hint_slot: 1,
             active_hint_slot: 0,
@@ -942,6 +944,10 @@ impl<'a> Compiler<'a> {
 
     pub fn set_initial_strict(&mut self, strict_flags: u8) {
         self.initial_strict = strict_flags;
+    }
+
+    pub fn set_initial_feature_state(&mut self, on: bool) {
+        self.initial_feature_state = on;
     }
 
     #[cold]
@@ -1791,6 +1797,9 @@ impl<'a> Compiler<'a> {
                 self.stack[0].warnings_mask |= warn_flags::STRICT_REFS;
                 self.stack[0].sub.warnings_mask |= warn_flags::STRICT_REFS;
             }
+        }
+        if self.initial_feature_state {
+            self.stack[0].saw_use_feature_state = true;
         }
         if !self.initial_uses_warnings
             && (self.initial_warnings_mask & (warn_flags::TAINT_OFF | warn_flags::MISC_OFF)) != 0
@@ -10140,6 +10149,7 @@ impl<'a> Compiler<'a> {
         }
         let prev_fc = self.deferred_feature_checks.len();
         let prev_state_len = self.cur().state_vars.len();
+        let prev_cstate_len = self.cur().closure_state_vars.len();
         if let Some(err_msg) = deferred_err_msg {
             self.deferred_feature_checks.push((
                 cur_slot,
@@ -10238,7 +10248,7 @@ impl<'a> Compiler<'a> {
         {
             self.deferred_feature_checks.truncate(prev_fc);
         }
-        self.register_state_shadow_vars(prev_state_len, &outer_bindings);
+        self.register_state_shadow_vars(prev_state_len, prev_cstate_len, &outer_bindings);
         let end_pc = self.cur().sub.ops.len() as u32;
         self.cur().sub.patch_jump(j_done, end_pc);
         if let Some(s) = saved_opt {
@@ -13721,6 +13731,7 @@ impl<'a> Compiler<'a> {
                         let decl_pc = self.cur().sub.ops.len() as u32;
                         self.cur().sub.patch_jump(j_has_state, decl_pc);
                         let prev_state_len = self.cur().state_vars.len();
+                        let prev_cstate_len = self.cur().closure_state_vars.len();
                         let prev_saw = self.cur().saw_use_feature_state;
                         self.cur().saw_use_feature_state = false;
                         let act_res = if ctx == Context::List {
@@ -13742,7 +13753,7 @@ impl<'a> Compiler<'a> {
                         };
                         self.cur().saw_use_feature_state = prev_saw;
                         act_res?;
-                        self.register_state_shadow_vars(prev_state_len, &outer_bindings);
+                        self.register_state_shadow_vars(prev_state_len, prev_cstate_len, &outer_bindings);
                         let end_pc = self.cur().sub.ops.len() as u32;
                         self.cur().sub.patch_jump(j_done, end_pc);
                         return Ok(());
@@ -13875,10 +13886,70 @@ impl<'a> Compiler<'a> {
                         }) {
                             let cur_pkg = self.cur().package;
                             let state_sym = self.interner.intern("state");
-                            self.compile_list_args(items, line)?;
-                            self.emit_call_named_or_closure_lexsub(
-                                cur_pkg, state_sym, false, ctx, dst, line,
-                            );
+                            if self.cur().saw_use_feature_state {
+                                let cur_slot = self.active_hint_slot;
+                                let prev_strict_len = self.deferred_strict_errors.len();
+                                let j_has_state =
+                                    self.emit_state_feature_jump(cur_pkg, ctx, line);
+                                if let Some(proto) =
+                                    self.sub_protos.get(&(cur_pkg, state_sym)).cloned()
+                                {
+                                    let fq =
+                                        format!("{}::state", self.interner.resolve(cur_pkg));
+                                    if let Err(e) = self.compile_user_sub_args_with_proto(
+                                        items, &proto, &fq, line,
+                                    ) {
+                                        self.deferred_feature_checks.push((
+                                            cur_slot,
+                                            "feature_state".to_owned(),
+                                            None,
+                                            e,
+                                        ));
+                                        self.cur().sub.emit(Op::ClearList, line);
+                                    }
+                                } else {
+                                    self.compile_list_args(items, line)?;
+                                }
+                                self.drain_nostate_strict_vars(prev_strict_len);
+                                self.emit_call_named_or_closure_lexsub(
+                                    cur_pkg, state_sym, false, ctx, dst, line,
+                                );
+                                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                                let decl_pc = self.cur().sub.ops.len() as u32;
+                                self.cur().sub.patch_jump(j_has_state, decl_pc);
+                                let err_msg = format!(
+                                    "Can't declare constant item in \"state\" at {} line {}, near \")\"\n",
+                                    self.current_file, line
+                                );
+                                self.deferred_feature_checks.push((
+                                    cur_slot,
+                                    "!feature_state".to_owned(),
+                                    None,
+                                    err_msg.clone(),
+                                ));
+                                let msg_r = self.cur().alloc_reg();
+                                let sidx = self.cur().sub.add_const_str(err_msg);
+                                self.cur().sub.emit(Op::LoadStr { dst: msg_r, idx: sidx }, line);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::PushList { src: msg_r }, line);
+                                self.cur().sub.emit(
+                                    Op::CallBuiltin {
+                                        dst,
+                                        id: BuiltinId::Die as u16,
+                                        fh_reg: u16::MAX,
+                                        ctx,
+                                    },
+                                    line,
+                                );
+                                self.cur().free_to(msg_r);
+                                let end_pc = self.cur().sub.ops.len() as u32;
+                                self.cur().sub.patch_jump(j_done, end_pc);
+                            } else {
+                                self.compile_list_args(items, line)?;
+                                self.emit_call_named_or_closure_lexsub(
+                                    cur_pkg, state_sym, false, ctx, dst, line,
+                                );
+                            }
                             return Ok(());
                         }
                         if self.cur().saw_use_feature_state {
@@ -13894,7 +13965,6 @@ impl<'a> Compiler<'a> {
                                 }
                             }
                             let typed_cls = typed_pkg.as_deref().map(str::to_owned);
-                            let sid = self.cur().sub.id;
                             let j_has_state = self.emit_state_feature_jump(cur_pkg, ctx, line);
                             if let Some(cls) = typed_cls {
                                 let inv_r = self.cur().alloc_reg();
@@ -13943,6 +14013,7 @@ impl<'a> Compiler<'a> {
                             self.cur().sub.patch_jump(j_has_state, decl_pc);
                             let prev_checks = self.deferred_feature_checks.len();
                             let prev_state_len = self.cur().state_vars.len();
+                            let prev_cstate_len = self.cur().closure_state_vars.len();
                             let active_decl_res = if ctx == Context::List {
                                 self.compile_list_decl(*kind, target, line)
                             } else {
@@ -13960,24 +14031,11 @@ impl<'a> Compiler<'a> {
                                 ));
                                 self.cur().sub.emit(Op::LoadUndef { dst }, line);
                             }
-                            let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
-                                [prev_state_len..]
-                                .iter()
-                                .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                                .collect();
-                            let cur_slot = self.active_hint_slot;
-                            for (nsig, nname, val_sym) in new_states {
-                                if let Some((_, _, ob)) = outer_bindings
-                                    .iter()
-                                    .find(|(osig, oname, _)| *osig == nsig && oname == &nname)
-                                {
-                                    self.pragma_nostate_shadow_vars.push((sid, cur_slot, val_sym, *ob));
-                                    self.pragma_nostate_shadow_meta.insert(
-                                        val_sym,
-                                        (cur_slot, nsig, nname.clone(), *ob),
-                                    );
-                                }
-                            }
+                            self.register_state_shadow_vars(
+                                prev_state_len,
+                                prev_cstate_len,
+                                &outer_bindings,
+                            );
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_done, end_pc);
                             return Ok(());
@@ -14091,6 +14149,7 @@ impl<'a> Compiler<'a> {
                             self.cur().sub.patch_jump(j_has_state, decl_pc);
                             let prev_checks = self.deferred_feature_checks.len();
                             let prev_state_len = self.cur().state_vars.len();
+                            let prev_cstate_len = self.cur().closure_state_vars.len();
                             let active_decl_res = if ctx == Context::List {
                                 self.compile_list_decl(*kind, target, line)
                             } else {
@@ -14120,20 +14179,13 @@ impl<'a> Compiler<'a> {
                                     msg,
                                 ));
                             }
-                            let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
-                                [prev_state_len..]
-                                .iter()
-                                .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                                .collect();
                             if let Some(ob) = outer_binding {
-                                for (nsig, nname, val_sym) in new_states {
-                                    if nsig == *sigil && nname == *name {
-                                        self.pragma_nostate_shadow_vars
-                                            .push((sid, cur_slot, val_sym, ob));
-                                        self.pragma_nostate_shadow_meta
-                                            .insert(val_sym, (cur_slot, nsig, nname, ob));
-                                    }
-                                }
+                                let one = [(*sigil, name.clone(), ob)];
+                                self.register_state_shadow_vars(
+                                    prev_state_len,
+                                    prev_cstate_len,
+                                    &one,
+                                );
                             }
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_done, end_pc);
@@ -18213,24 +18265,18 @@ impl<'a> Compiler<'a> {
                             } else {
                                 let prev_fc = self.deferred_feature_checks.len();
                                 let prev_state_len = self.cur().state_vars.len();
+                                let prev_cstate_len = self.cur().closure_state_vars.len();
                                 let dummy = self.cur().alloc_reg();
                                 self.compile_decl(DeclKind::State, decl_target, dummy, line)?;
                                 self.cur().free_to(dummy);
                                 self.deferred_feature_checks.truncate(prev_fc);
                                 if let (Some(ob), ExprKind::Var { sigil, name }) = (outer_binding, &decl_target.kind) {
-                                    let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
-                                        [prev_state_len..]
-                                        .iter()
-                                        .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                                        .collect();
-                                    for (nsig, nname, val_sym) in new_states {
-                                        if nsig == *sigil && nname == *name {
-                                            self.pragma_nostate_shadow_vars
-                                                .push((sid, cur_slot, val_sym, ob));
-                                            self.pragma_nostate_shadow_meta
-                                                .insert(val_sym, (cur_slot, nsig, nname, ob));
-                                        }
-                                    }
+                                    let one = [(*sigil, name.clone(), ob)];
+                                    self.register_state_shadow_vars(
+                                        prev_state_len,
+                                        prev_cstate_len,
+                                        &one,
+                                    );
                                 }
                                 self.compile_unary(op, decl_target, ctx, dst, line)?;
                                 if ctx == Context::List {
@@ -18362,25 +18408,18 @@ impl<'a> Compiler<'a> {
                                 } else if *sig == VarSigil::Scalar {
                                     let prev_fc = self.deferred_feature_checks.len();
                                     let prev_state_len = self.cur().state_vars.len();
+                                    let prev_cstate_len = self.cur().closure_state_vars.len();
                                     let dummy = self.cur().alloc_reg();
                                     self.compile_decl(DeclKind::State, decl_target, dummy, line)?;
                                     self.cur().free_to(dummy);
                                     self.deferred_feature_checks.truncate(prev_fc);
                                     if let Some(ob) = outer_binding {
-                                        let new_states: Vec<(VarSigil, String, SymId)> = self
-                                            .cur()
-                                            .state_vars[prev_state_len..]
-                                            .iter()
-                                            .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                                            .collect();
-                                        for (nsig, nname, val_sym) in new_states {
-                                            if nsig == VarSigil::Scalar && nname == *name {
-                                                self.pragma_nostate_shadow_vars
-                                                    .push((sid, cur_slot, val_sym, ob));
-                                                self.pragma_nostate_shadow_meta
-                                                    .insert(val_sym, (cur_slot, nsig, nname, ob));
-                                            }
-                                        }
+                                        let one = [(VarSigil::Scalar, name.clone(), ob)];
+                                        self.register_state_shadow_vars(
+                                            prev_state_len,
+                                            prev_cstate_len,
+                                            &one,
+                                        );
                                     }
                                     self.compile_unary(op, decl_target, ctx, dst, line)?;
                                     if ctx == Context::List {
@@ -18508,28 +18547,16 @@ impl<'a> Compiler<'a> {
                                 } else {
                                     let prev_fc = self.deferred_feature_checks.len();
                                     let prev_state_len = self.cur().state_vars.len();
+                                    let prev_cstate_len = self.cur().closure_state_vars.len();
                                     let dummy = self.cur().alloc_reg();
                                     self.compile_decl(DeclKind::State, decl_target, dummy, line)?;
                                     self.cur().free_to(dummy);
                                     self.deferred_feature_checks.truncate(prev_fc);
-                                    if !outer_bindings.is_empty() {
-                                        let new_states: Vec<(VarSigil, String, SymId)> = self
-                                            .cur()
-                                            .state_vars[prev_state_len..]
-                                            .iter()
-                                            .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                                            .collect();
-                                        for (nsig, nname, val_sym) in new_states {
-                                            for &(osig, ref oname, ob) in &outer_bindings {
-                                                if nsig == osig && nname == *oname {
-                                                    self.pragma_nostate_shadow_vars
-                                                        .push((sid, cur_slot, val_sym, ob));
-                                                    self.pragma_nostate_shadow_meta
-                                                        .insert(val_sym, (cur_slot, nsig, nname.clone(), ob));
-                                                }
-                                            }
-                                        }
-                                    }
+                                    self.register_state_shadow_vars(
+                                        prev_state_len,
+                                        prev_cstate_len,
+                                        &outer_bindings,
+                                    );
                                     if items.len() == 1
                                         && !matches!(
                                             items[0].kind,
@@ -18986,24 +19013,18 @@ impl<'a> Compiler<'a> {
                             } else {
                                 let prev_fc = self.deferred_feature_checks.len();
                                 let prev_state_len = self.cur().state_vars.len();
+                                let prev_cstate_len = self.cur().closure_state_vars.len();
                                 let dummy = self.cur().alloc_reg();
                                 self.compile_decl(DeclKind::State, target, dummy, line)?;
                                 self.cur().free_to(dummy);
                                 self.deferred_feature_checks.truncate(prev_fc);
                                 if let (Some(ob), ExprKind::Var { sigil, name }) = (outer_binding, &target.kind) {
-                                    let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
-                                        [prev_state_len..]
-                                        .iter()
-                                        .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                                        .collect();
-                                    for (nsig, nname, val_sym) in new_states {
-                                        if nsig == *sigil && nname == *name {
-                                            self.pragma_nostate_shadow_vars
-                                                .push((sid, cur_slot, val_sym, ob));
-                                            self.pragma_nostate_shadow_meta
-                                                .insert(val_sym, (cur_slot, nsig, nname, ob));
-                                        }
-                                    }
+                                    let one = [(*sigil, name.clone(), ob)];
+                                    self.register_state_shadow_vars(
+                                        prev_state_len,
+                                        prev_cstate_len,
+                                        &one,
+                                    );
                                 }
                                 let vr = self.cur().alloc_reg();
                                 self.compile_unary(*post_op, target, Context::Scalar, vr, line)?;
@@ -19208,13 +19229,18 @@ impl<'a> Compiler<'a> {
                                     ));
                                 }
                                 let prev_state_len = self.cur().state_vars.len();
+                                let prev_cstate_len = self.cur().closure_state_vars.len();
                                 let active_inner = unwrap_state_declref_active(target, line);
                                 let prev_saw = self.cur().saw_use_feature_state;
                                 self.cur().saw_use_feature_state = false;
                                 let res = self.compile_unary_ref_cold(&active_inner, ctx, dst, line);
                                 self.cur().saw_use_feature_state = prev_saw;
                                 res?;
-                                self.register_state_shadow_vars(prev_state_len, &outer_bindings);
+                                self.register_state_shadow_vars(
+                                    prev_state_len,
+                                    prev_cstate_len,
+                                    &outer_bindings,
+                                );
                                 if let Some(jsd) = j_state_done {
                                     let end_pc = self.cur().sub.ops.len() as u32;
                                     self.cur().sub.patch_jump(jsd, end_pc);
@@ -19224,6 +19250,7 @@ impl<'a> Compiler<'a> {
                         }
                         let prev_fc = self.deferred_feature_checks.len();
                         let prev_state_len = self.cur().state_vars.len();
+                        let prev_cstate_len = self.cur().closure_state_vars.len();
                         if let ExprKind::List(items) = &target.kind {
                             self.compile_active_state_list_ref_cold(*kind, items, Context::Scalar, dst, line)?;
                         } else if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &target.kind {
@@ -19298,26 +19325,11 @@ impl<'a> Compiler<'a> {
                             ) {
                                 self.deferred_feature_checks.truncate(prev_fc);
                             }
-                            if !outer_bindings.is_empty() {
-                                let sid = self.cur().sub.id;
-                                let cur_slot = self.active_hint_slot;
-                                let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
-                                    [prev_state_len..]
-                                    .iter()
-                                    .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                                    .collect();
-                                for (nsig, nname, val_sym) in new_states {
-                                    if let Some((_, _, ob)) = outer_bindings
-                                        .iter()
-                                        .find(|(osig, oname, _)| *osig == nsig && oname == &nname)
-                                    {
-                                        self.pragma_nostate_shadow_vars
-                                            .push((sid, cur_slot, val_sym, *ob));
-                                        self.pragma_nostate_shadow_meta
-                                            .insert(val_sym, (cur_slot, nsig, nname, *ob));
-                                    }
-                                }
-                            }
+                            self.register_state_shadow_vars(
+                                prev_state_len,
+                                prev_cstate_len,
+                                &outer_bindings,
+                            );
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(jd, end_pc);
                         }
@@ -24733,26 +24745,49 @@ impl<'a> Compiler<'a> {
     fn register_state_shadow_vars(
         &mut self,
         prev_state_len: usize,
+        prev_cstate_len: usize,
         outer_bindings: &[(VarSigil, String, StateOuterBinding)],
     ) {
-        if outer_bindings.is_empty() || self.cur().state_vars.len() <= prev_state_len {
+        if outer_bindings.is_empty() {
             return;
         }
         let sid = self.cur().sub.id;
         let cur_slot = self.active_hint_slot;
-        let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars[prev_state_len..]
-            .iter()
-            .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-            .collect();
-        for (nsig, nname, val_sym) in new_states {
-            if let Some((_, _, ob)) = outer_bindings
+        if self.cur().state_vars.len() > prev_state_len {
+            let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars[prev_state_len..]
                 .iter()
-                .find(|(osig, oname, _)| *osig == nsig && oname == &nname)
-            {
-                self.pragma_nostate_shadow_vars
-                    .push((sid, cur_slot, val_sym, *ob));
-                self.pragma_nostate_shadow_meta
-                    .insert(val_sym, (cur_slot, nsig, nname, *ob));
+                .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
+                .collect();
+            for (nsig, nname, val_sym) in new_states {
+                if let Some((_, _, ob)) = outer_bindings
+                    .iter()
+                    .find(|(osig, oname, _)| *osig == nsig && oname == &nname)
+                {
+                    self.pragma_nostate_shadow_vars
+                        .push((sid, cur_slot, val_sym, *ob));
+                    self.pragma_nostate_shadow_meta
+                        .insert(val_sym, (cur_slot, nsig, nname, *ob));
+                }
+            }
+        }
+        if self.cur().closure_state_vars.len() > prev_cstate_len {
+            let new_cstates: Vec<(VarSigil, String, String)> = self.cur().closure_state_vars
+                [prev_cstate_len..]
+                .iter()
+                .map(|(s, n, va, _, _, _)| (*s, n.clone(), va.clone()))
+                .collect();
+            for (nsig, nname, val_alias) in new_cstates {
+                if let Some((_, _, ob)) = outer_bindings
+                    .iter()
+                    .find(|(osig, oname, _)| *osig == nsig && oname == &nname)
+                {
+                    if let Some(val_up) =
+                        self.resolve_upvalue(self.stack.len() - 1, nsig, &val_alias)
+                    {
+                        self.pragma_nostate_shadow_upvals
+                            .push((sid, cur_slot, val_up, *ob));
+                    }
+                }
             }
         }
     }
@@ -25047,24 +25082,14 @@ impl<'a> Compiler<'a> {
                 } else if *sig == VarSigil::Scalar {
                     let prev_checks = self.deferred_feature_checks.len();
                     let prev_state_len = self.cur().state_vars.len();
+                    let prev_cstate_len = self.cur().closure_state_vars.len();
                     let tmp_r = self.cur().alloc_reg();
                     self.compile_decl(DeclKind::State, target, tmp_r, line)?;
                     self.cur().free_to(tmp_r);
                     self.deferred_feature_checks.truncate(prev_checks);
-                    let new_states: Vec<(VarSigil, String, SymId)> = self.cur().state_vars
-                        [prev_state_len..]
-                        .iter()
-                        .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
-                        .collect();
                     if let Some(ob) = outer_binding {
-                        for (nsig, nname, val_sym) in new_states {
-                            if nsig == VarSigil::Scalar && nname == *name {
-                                self.pragma_nostate_shadow_vars
-                                    .push((sid, cur_slot, val_sym, ob));
-                                self.pragma_nostate_shadow_meta
-                                    .insert(val_sym, (cur_slot, nsig, nname, ob));
-                            }
-                        }
+                        let one = [(VarSigil::Scalar, name.clone(), ob)];
+                        self.register_state_shadow_vars(prev_state_len, prev_cstate_len, &one);
                     }
                     self.compile_binary(op, target, rhs, ctx, dst, line)?;
                 } else {
@@ -29007,6 +29032,7 @@ impl<'a> Compiler<'a> {
                                 self.cur().sub.emit(Op::LoadUndef { dst }, line);
                             } else {
                                 let prev_state_len = self.cur().state_vars.len();
+                                let prev_cstate_len = self.cur().closure_state_vars.len();
                                 let prev_fc = self.deferred_feature_checks.len();
                                 let prev_saw = self.cur().saw_use_feature_state;
                                 self.cur().saw_use_feature_state = false;
@@ -29033,7 +29059,11 @@ impl<'a> Compiler<'a> {
                                     ));
                                     self.cur().sub.emit(Op::LoadUndef { dst }, line);
                                 }
-                                self.register_state_shadow_vars(prev_state_len, &outer_bindings);
+                                self.register_state_shadow_vars(
+                                    prev_state_len,
+                                    prev_cstate_len,
+                                    &outer_bindings,
+                                );
                             }
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_done, end_pc);

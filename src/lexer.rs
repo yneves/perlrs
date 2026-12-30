@@ -2455,7 +2455,7 @@ impl Lexer {
                             self.tokens
                                 .get(self.tokens.len().saturating_sub(2))
                                 .map(|t| &t.kind),
-                            Some(TokenKind::Amp)
+                            Some(TokenKind::Amp | TokenKind::Slash)
                         ))
                 {
                     if self.prev_word.as_deref() == Some("require") {
@@ -3083,9 +3083,7 @@ impl Lexer {
                                 break;
                             }
                         }
-                        if (!hex.is_empty() || saw_frac_hex)
-                            && matches!(self.peek_at(k), Some('p' | 'P'))
-                        {
+                        if saw_frac_hex && matches!(self.peek_at(k), Some('p' | 'P')) {
                             for _ in 0..k {
                                 self.bump();
                             }
@@ -4262,19 +4260,55 @@ impl Lexer {
             && word.len() >= 2
             && word.as_bytes()[1].is_ascii_digit()
         {
+            let tlen = self.tokens.len();
+            let fc_hex_tail = word_start > 0
+                && matches!(self.chars.get(word_start - 1), Some('0' | '_'))
+                && self.saw_feature_fc
+                && !self.force_active_fc_mode
+                && self.const_subs.iter().any(|s| s == "fc")
+                && tlen >= 4
+                && matches!(self.tokens[tlen - 1].kind, TokenKind::Int(0))
+                && matches!(self.tokens[tlen - 2].kind, TokenKind::Star)
+                && matches!(self.tokens[tlen - 3].kind, TokenKind::Regex(_))
+                && matches!(&self.tokens[tlen - 4].kind, TokenKind::Ident(w) if w == "fc");
+            if fc_hex_tail
+                && self.chars.get(self.pos) == Some(&'.')
+                && word[1..].bytes().all(|b| b.is_ascii_hexdigit() || b == b'_')
+                && word[1..].bytes().any(|b| b.is_ascii_hexdigit())
+            {
+                let mut k = self.pos + 1;
+                while let Some(&c) = self.chars.get(k) {
+                    if c.is_ascii_hexdigit() || c == '_' {
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if matches!(self.chars.get(k), Some('p' | 'P')) {
+                    let mut ek = k + 1;
+                    if matches!(self.chars.get(ek), Some('+' | '-')) {
+                        ek += 1;
+                    }
+                    if self.chars.get(ek).is_some_and(|c| c.is_ascii_digit()) {
+                        while self
+                            .chars
+                            .get(ek)
+                            .is_some_and(|c| c.is_ascii_digit() || *c == '_')
+                        {
+                            ek += 1;
+                        }
+                        let mut full = word.to_owned();
+                        for &ch in &self.chars[self.pos..ek] {
+                            full.push(ch);
+                        }
+                        self.pos = ek;
+                        self.expect_term = false;
+                        self.prev_word = None;
+                        return Ok(Some(TokenKind::Ident(full)));
+                    }
+                }
+            }
             if !Self::is_valid_x_repeat_suffix_with_chars(&word[1..], &self.chars[self.pos..]) {
-                let fc_hex_tail = word_start > 0
-                    && matches!(self.chars.get(word_start - 1), Some('0' | '_'))
-                    && self.saw_feature_fc
-                    && !self.force_active_fc_mode
-                    && self.const_subs.iter().any(|s| s == "fc")
-                    && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Int(0)))
-                    && matches!(
-                        self.tokens
-                            .get(self.tokens.len().saturating_sub(2))
-                            .map(|t| &t.kind),
-                        Some(TokenKind::Star)
-                    );
                 if fc_hex_tail {
                     let tail = &word[1..];
                     let valid_hex_or_hexfloat = |s: &str, after: &[char]| -> bool {

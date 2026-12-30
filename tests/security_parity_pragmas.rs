@@ -7652,5 +7652,248 @@ fn final_closure_v19_r4_g36_to_g39_const_ops_slash_amp_begin_state() {
     }
 }
 
+/// PT-01, PT-02, PT-03, SE-04: use constant & / /rx/ / x tails, fc //i *1. &f/&f(2)/&$cr(2)//2/i
+/// active+overridden tails and unary sub i ($) precedence, scoped fc_hex_tail + fractional/binary
+/// hexfloat repeats + standalone 0x1.p_1, and non-init closure state shadows + active state(...)
+/// constant-item rejection + string eval caller_feature_state inheritance.
+#[test]
+fn final_closure_v19_r5_g40_to_g43_const_tails_amp_hexfloat_state_eval() {
+    const OVR: &str = r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } "#;
+
+    for (label, code, expected) in [
+        // G40(1): use constant fc/say/state & argument/call/precedence tails
+        (
+            "g40_ovr_fc_amp_3_plus_1",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 10 }} use constant K => fc & 3 + 1; print join(",", K);"#),
+            "0",
+        ),
+        (
+            "g40_ovr_say_amp_3_plus_1",
+            format!(r#"{OVR}use feature "say"; sub say () {{ 10 }} use constant K => say & 3 + 1; print join(",", K);"#),
+            "0",
+        ),
+        (
+            "g40_ovr_state_amp_3_plus_1",
+            format!(r#"{OVR}use feature "state"; sub state () {{ 10 }} use constant K => state & 3 + 1; print join(",", K);"#),
+            "0",
+        ),
+        (
+            "g40_ovr_fc_unary_amp_f_plus_1",
+            format!(r#"{OVR}use feature "fc"; sub fc ($) {{ "U:$_[0]" }} sub f {{ 3 }} use constant K => fc & f + 1; print join(",", K);"#),
+            "U:4",
+        ),
+        (
+            "g40_ovr_fc_zero_amp_f",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 10 }} sub f {{ 3 }} use constant K => fc & f; print join(",", K);"#),
+            "2",
+        ),
+        (
+            "g40_ovr_fc_zero_amp_f_plus_1",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 10 }} sub f {{ 3 }} use constant K => fc & f + 1; print join(",", K);"#),
+            "2",
+        ),
+        (
+            "g40_ovr_fc_zero_amp_f_unary_plus_1",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 10 }} sub f ($) {{ 3 + $_[0] }} use constant K => fc & f + 1; print join(",", K);"#),
+            "0",
+        ),
+        (
+            "g40_act_say_amp_f_plus_1",
+            r#"use feature "say"; sub say () { 10 } sub f { 3 } use constant K => say & f + 1; print join(",", K);"#.to_owned(),
+            "4\n1",
+        ),
+        (
+            "g40_act_fc_amp_f_call",
+            r#"use feature "fc"; sub fc () { 10 } sub f { 3 + ($_[0]//0) } use constant K => fc & f(1); print join(",", K);"#.to_owned(),
+            "4",
+        ),
+        (
+            "g40_ovr_fc_amp_f_call",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 10 }} sub f {{ 3 + ($_[0]//0) }} use constant K => fc & f(1); print join(",", K);"#),
+            "0",
+        ),
+        (
+            "g40_nofeat_fc_amp_f_call",
+            r#"sub fc { "N:@_" } sub f { 3 + ($_[0]//0) } use constant K => fc & f(1); print join(",", K);"#.to_owned(),
+            "N:4",
+        ),
+        // G40(2): use constant /rx/ tails & commas (say & fc)
+        (
+            "g40_act_say_rx_plus_1",
+            r#"use feature "say"; sub say () { 10 } use constant K => say /2/i + 1; print join(",", K);"#.to_owned(),
+            "1\n1",
+        ),
+        (
+            "g40_act_say_rx_plus_inside",
+            r#"use feature "say"; sub say () { 10 } use constant K => say /2 + 3/i; print join(",", K);"#.to_owned(),
+            "\n1",
+        ),
+        (
+            "g40_act_say_rx_comma",
+            r#"use feature "say"; sub say () { 10 } use constant K => say /2/i, 9; print join(",", K);"#.to_owned(),
+            "9\n1",
+        ),
+        (
+            "g40_ovr_say_rx_plus_1_sub_i",
+            format!(r#"{OVR}use feature "say"; sub say () {{ 10 }} sub i {{ 5 }} use constant K => say /2/i + 1; print join(",", K);"#),
+            "1",
+        ),
+        (
+            "g40_ovr_fc_rx_div_variants",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 10 }} sub i {{ 5 }} use constant A => fc /2/i; use constant B => fc /2 + 3/i; use constant C => fc /2/i == 1; print join("|", A, B, C);"#),
+            "1|5.6|1",
+        ),
+        (
+            "g40_ovr_noproto_fc_say_rx_eq",
+            format!(r#"{OVR}use feature "fc", "say"; sub fc {{ "N:@_" }} sub say {{ "M:@_" }} use constant A => fc /2/i == 1; use constant B => say /2/i == 1; print join("|", A, B);"#),
+            "N:|M:",
+        ),
+        // G40(3): use constant say x 2 + 1 / * 3
+        (
+            "g40_act_say_x_2_plus_1",
+            r#"use feature "say"; sub say () { 10 } use constant K => say x 2 + 1; print join(",", K);"#.to_owned(),
+            "",
+        ),
+        (
+            "g40_act_say_x_2_mul_3",
+            r#"use feature "say"; sub say () { 10 } use constant K => say x 2 * 3; print join(",", K);"#.to_owned(),
+            "",
+        ),
+        (
+            "g40_ovr_say_x_2_plus_1_mul_3",
+            format!(r#"{OVR}use feature "say"; sub say () {{ 10 }} use constant A => say x 2 + 1; use constant B => say x 2 * 3; print join("|", A, B);"#),
+            "1011|3030",
+        ),
+        // G41(1)-(4): fc //i *1. &f / &f(2) / &$cr(2) / /2/i active & overridden + unary sub i ($)
+        (
+            "g41_act_f_unary_ops",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub f ($) { 5 } local $_ = "2"; print join("|", (fc //i *1. &f + 1), (fc //i *1. &f - 1), (fc //i *1. &f * 2), (fc //i *1. &f % 2));"#.to_owned(),
+            "1|1|1|1",
+        ),
+        (
+            "g41_act_f_paren_tails",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub f ($) { 5 } local $_ = "2"; print join("|", (fc //i *1. &f(2) + 1), (fc //i *1. &f(2) / 2), (fc //i *1. &f(2) =~ /5/), (fc //i *1. &f(2) . "Y"));"#.to_owned(),
+            "0|0|1|0",
+        ),
+        (
+            "g41_act_noproto_f_paren_div",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub f { 5 } local $_ = "2"; print fc //i *1. &f(2) / 2;"#.to_owned(),
+            "0",
+        ),
+        (
+            "g41_act_rx_flag_match",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "2"; print join("|", (fc //i *1. /2/i !~ /1/), (fc //i *1. /2/i =~ /I/));"#.to_owned(),
+            "0.5|0.5",
+        ),
+        (
+            "g41_ovr_f_paren_cr_tails",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f () {{ 5 }} sub g ($) {{ 5 }} my $cr = sub {{ 5 }}; local $_ = "2"; print join("|", (fc //i *1. &f(2) + 1), (fc //i *1. &f(2) / 2), (fc //i *1. &f(2) =~ /5/), (fc //i *1. &$cr(2) =~ /5/), (fc //i *1. &g =~ /5/));"#),
+            "I:1|I:*main::12.5|I:*main::11|I:*main::11|I:*main::11",
+        ),
+        (
+            "g41_ovr_rx_spaceship_and_unary_i",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "2"; print fc //i *1. /2/i <=> 2;"#),
+            "I:-1",
+        ),
+        (
+            "g41_ovr_unary_i_spaceship_and_rx_match",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i ($) {{ "I:$_[0]" }} sub f {{ 5 }} my $cr = sub {{ 5 }}; local $_ = "2"; print join("|", (fc //i *1. &f <=> 2), (fc //i *1. &$cr <=> 2), (fc //i *1. /2/i <=> 2), (fc //i *1. /2/i !~ /1/), (fc //i *1. /2/i =~ /I/));"#),
+            "-1|-1|-1|I:*main::1|I:*main::1",
+        ),
+        // G42(2)-(3): fractional/binary hexfloat in fc //i *0x0x... & standalone 0x1.p_1
+        (
+            "g42_ovr_frac_bin_hexfloat_repeats",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print join("|", length(fc //i *0x0x0a.8p1), length(fc //i *0x0x0a.p1), length(fc //i *0x0x0b1p1), length(fc //i *0x0x0a.8p+1), length(fc //i *0x0x0a.8p-1));"#),
+            "170|162|2834|170|42",
+        ),
+        (
+            "g42_standalone_hex_dot_p",
+            r#"print join("|", 0x1.p_1, 0x1.p+_1, 0x1.p-_1, 0x1.p1, 0x1.p1_0);"#.to_owned(),
+            "1p_1|1|1|2|1024",
+        ),
+        // G43(1)-(3): non-init closure state shadows, overridden state(1,2), string eval state
+        (
+            "g43_ovr_noninit_closure_state_shadows",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} my $x = 10; my @a = (1, 2); my %h = (k => 9); my $f1 = sub {{ state $x; $x }}; my $f3 = sub {{ state $x; sub {{ sub {{ $x }} }} }}; my $fa = sub {{ state @a; sub {{ sub {{ "@a" }} }} }}; my $fh = sub {{ state %h; sub {{ sub {{ $h{{k}} }} }} }}; my $fm = sub {{ state $x; sub {{ $x += 5 }} }}; my $r = join("|", $f1->(), $f3->()->()->(), $fa->()->()->(), $fh->()->()->()); $fm->()->(); print "$r|$x";"#),
+            "10|10|1 2|9|15",
+        ),
+        (
+            "g43_ovr_begin_noninit_closure_state",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} BEGIN {{ my $x = 10; my $f = sub {{ state $x; sub {{ sub {{ $x }} }} }}; print $f->()->()->(); }}"#),
+            "10",
+        ),
+        (
+            "g43_ovr_state_list_main_and_begin",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} BEGIN {{ my @b = state (1, 2); print "@b|"; }} my @a = state (3, 4); print "@a";"#),
+            "S:1 2|S:3 4",
+        ),
+        (
+            "g43_ovr_string_eval_state_main_and_begin",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} BEGIN {{ my $x = 42; print eval q{{state 1}}, "|", eval q{{state $x}}, "|"; }} my $y = 99; print eval q{{state 2}}, "|", eval q{{state $y}};"#),
+            "S:1|S:42|S:2|S:99",
+        ),
+        (
+            "g43_act_string_eval_state_main_and_begin",
+            r#"use feature "state"; sub state { "S:@_" } BEGIN { print eval q{state $x = 7; $x}, "|"; } print eval q{state $y = 8; $y}, "|", (defined(eval q{state 1}) ? "OK" : "ERR");"#.to_owned(),
+            "7|8|ERR",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "failed {label}: stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "stdout mismatch for {label}");
+    }
+
+    for (label, bad) in [
+        (
+            "g41_act_noproto_f_amp_3_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub f { 5 } local $_ = "2"; print fc //i *1. &f & 3;"#.to_owned(),
+        ),
+        (
+            "g41_act_unary_f_amp_3_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub f ($) { 5 } local $_ = "2"; print fc //i *1. &f & 3;"#.to_owned(),
+        ),
+        (
+            "g42_act_1_mul_0x0x0a_err",
+            r#"use feature "fc"; sub fc () { undef } print 1 * 0x0x0a;"#.to_owned(),
+        ),
+        (
+            "g42_ovr_1_mul_0x0x0a_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} print 1 * 0x0x0a;"#),
+        ),
+        (
+            "g42_act_1_mul_0x0x0ap1_err",
+            r#"use feature "fc"; sub fc () { undef } print 1 * 0x0x0ap1;"#.to_owned(),
+        ),
+        (
+            "g42_act_1_mul_0_x0a_err",
+            r#"use feature "fc"; sub fc () { undef } print 1 * 0_x0a;"#.to_owned(),
+        ),
+        (
+            "g42_act_0_mul_0x0x0a_err",
+            r#"use feature "fc"; sub fc () { undef } print 0 * 0x0x0a;"#.to_owned(),
+        ),
+        (
+            "g43_act_state_const_list_main_err",
+            r#"use feature "state"; sub state { "S:@_" } my @a = state (1, 2); print "@a";"#.to_owned(),
+        ),
+        (
+            "g43_act_state_const_list_begin_err",
+            r#"use feature "state"; sub state { "S:@_" } BEGIN { my @a = state (1, 2); print "@a"; }"#.to_owned(),
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert!(
+            !r.stderr.contains('\0')
+                && !r.stderr.contains("fc_proto0_dual")
+                && !r.stderr.contains("fc_stmt_dual")
+                && !r.stderr.contains("const_feat_key")
+                && !r.stderr.contains("const_feat_call"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}
+
 
 

@@ -4669,7 +4669,7 @@ impl Vm {
         let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
         let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let caller_wmask = self.caller_warnings_mask(0);
-        let caller_feature_fc = self
+        let (caller_feature_fc, caller_feature_state) = self
             .interner
             .get("^H")
             .and_then(|hs| self.stashes.get(&(SymId::MAIN, hs)).copied())
@@ -4678,10 +4678,17 @@ impl Vm {
                 _ => None,
             })
             .and_then(|hid| match self.heap.get(hid) {
-                Some(HeapObj::Hash(h)) => h.get("feature_fc").copied(),
+                Some(HeapObj::Hash(h)) => Some((
+                    h.get("feature_fc")
+                        .copied()
+                        .is_some_and(|v| v.is_truthy(&self.heap)),
+                    h.get("feature_state")
+                        .copied()
+                        .is_some_and(|v| v.is_truthy(&self.heap)),
+                )),
                 _ => None,
             })
-            .is_some_and(|v| v.is_truthy(&self.heap));
+            .unwrap_or((false, false));
         let eval_pkg = self.interner.resolve(pkg).to_owned();
         let keep_fc_proto_for_no_feature =
             caller_feature_fc && code.contains("no") && code.contains("feature");
@@ -4709,6 +4716,7 @@ impl Vm {
                 &eval_pkg,
                 utf8_mode,
                 caller_feature_fc,
+                caller_feature_state,
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -4754,6 +4762,9 @@ impl Vm {
             compiler.set_initial_warnings(warn_flag || (caller_wmask & !warn_flags::SPECIAL_BITS) != 0, caller_wmask);
             if caller_strict != 0 {
                 compiler.set_initial_strict(caller_strict);
+            }
+            if caller_feature_state {
+                compiler.set_initial_feature_state(true);
             }
             if !existing_protos.is_empty() {
                 compiler.set_initial_sub_protos(existing_protos);
