@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T08:03:38.504Z",
-  "seq": 1671,
-  "clearances": [
-    {
-      "id": "clr-9418a3be485e",
-      "flightId": "land-v20-r1-g44-to-g47",
-      "flightName": "land-v20-r1-g44-to-g47",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T08:03:38.504Z",
-      "initialAcquiredAtMs": 1798617818504,
-      "renewCount": 0,
-      "ownerPid": 69209,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T08:08:38.504Z",
-      "expiresAtMs": 1798618118504,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T08:03:41.937Z",
+  "seq": 1672,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2860,6 +2836,20 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v19-r5-helium-catches landed 7b9f3ad7 touching zones [src/lexer.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-29f6e6e520",
+      "ts": "2026-12-30T08:03:41.937Z",
+      "kind": "LANDED",
+      "flightId": "land-v20-r1-g44-to-g47",
+      "headSha": "937daa29f513501c6bf692926afb4bf4a799e7ed",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v20-r1-g44-to-g47 landed 937daa29 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
