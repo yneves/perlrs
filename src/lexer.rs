@@ -191,9 +191,6 @@ pub struct Lexer {
     begin_overload_const: Option<(OverloadConstKind, bool)>,
     last_multiline_str: Option<(char, u32, u32, String)>,
     const_subs: Vec<String>,
-    in_use_constant_hash: usize,
-    use_constant_hash_expect_key: bool,
-    use_constant_hash_inner_depth: usize,
     declared_subs_lex: Vec<String>,
     declared_packages_lex: Vec<String>,
     current_package: String,
@@ -202,11 +199,6 @@ pub struct Lexer {
     saw_feature_fc: bool,
     feature_say: bool,
     feature_state: bool,
-    force_active_fc_mode: bool,
-    feature_fc_scope_stack: Vec<bool>,
-    in_use_feature: bool,
-    in_no_feature: bool,
-    no_feature_had_arg: bool,
     track_spans: bool,
     cur_tok_start: usize,
     token_spans: Vec<(usize, usize)>,
@@ -280,9 +272,6 @@ impl Lexer {
             begin_overload_const: None,
             last_multiline_str: None,
             const_subs: Vec::new(),
-            in_use_constant_hash: 0,
-            use_constant_hash_expect_key: true,
-            use_constant_hash_inner_depth: 0,
             declared_subs_lex: Vec::new(),
             declared_packages_lex: Vec::new(),
             current_package: "main".to_owned(),
@@ -291,11 +280,6 @@ impl Lexer {
             saw_feature_fc: false,
             feature_say: false,
             feature_state: false,
-            force_active_fc_mode: false,
-            feature_fc_scope_stack: Vec::new(),
-            in_use_feature: false,
-            in_no_feature: false,
-            no_feature_had_arg: false,
             track_spans: false,
             cur_tok_start: 0,
             token_spans: Vec::new(),
@@ -385,10 +369,6 @@ impl Lexer {
 
     pub fn set_saw_feature_fc(&mut self, v: bool) {
         self.saw_feature_fc = v;
-    }
-
-    pub fn set_force_active_fc_mode(&mut self, v: bool) {
-        self.force_active_fc_mode = v;
     }
 
     pub fn is_valid_x_repeat_suffix(rest: &str) -> bool {
@@ -622,7 +602,6 @@ impl Lexer {
         lex.saw_feature_fc = feature_fc;
         lex.feature_say = feature_say;
         lex.feature_state = feature_state;
-        lex.force_active_fc_mode = feature_fc;
         lex.signatures_mode = signatures_mode;
         lex.line = start_line;
         lex.char_offset = char_offset;
@@ -716,37 +695,21 @@ impl Lexer {
             {
                 let n = self.tokens.len();
                 match &tok.kind {
-                    TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace => {
-                        if !self.exact_feature_mode {
-                            if self.in_no_feature && !self.no_feature_had_arg {
-                                self.saw_feature_fc = false;
-                            }
-                            self.in_use_feature = false;
-                            self.in_no_feature = false;
-                            self.no_feature_had_arg = false;
+                    TokenKind::LBrace => {
+                        let saved_pkg = self
+                            .pending_pkg_prev
+                            .take()
+                            .unwrap_or_else(|| self.current_package.clone());
+                        self.pkg_scope_stack.push(saved_pkg);
+                    }
+                    TokenKind::RBrace => {
+                        self.pending_pkg_prev = None;
+                        if let Some(prev_pkg) = self.pkg_scope_stack.pop() {
+                            self.current_package = prev_pkg;
                         }
-                        if tok.kind == TokenKind::LBrace {
-                            if !self.exact_feature_mode {
-                                self.feature_fc_scope_stack.push(self.saw_feature_fc);
-                            }
-                            let saved_pkg = self
-                                .pending_pkg_prev
-                                .take()
-                                .unwrap_or_else(|| self.current_package.clone());
-                            self.pkg_scope_stack.push(saved_pkg);
-                        } else if tok.kind == TokenKind::RBrace {
-                            self.pending_pkg_prev = None;
-                            if !self.exact_feature_mode {
-                                if let Some(prev) = self.feature_fc_scope_stack.pop() {
-                                    self.saw_feature_fc = prev;
-                                }
-                            }
-                            if let Some(prev_pkg) = self.pkg_scope_stack.pop() {
-                                self.current_package = prev_pkg;
-                            }
-                        } else {
-                            self.pending_pkg_prev = None;
-                        }
+                    }
+                    TokenKind::Semi => {
+                        self.pending_pkg_prev = None;
                     }
                     _ => {}
                 }
@@ -762,238 +725,6 @@ impl Lexer {
                         self.pending_pkg_prev = Some(self.current_package.clone());
                         self.current_package = pkg_name.clone();
                     }
-                }
-                if !self.exact_feature_mode {
-                    let enables_fc_name = |name: &str| -> bool {
-                    matches!(
-                        name,
-                        "fc" | ":all"
-                            | ":5.16"
-                            | ":5.18"
-                            | ":5.20"
-                            | ":5.22"
-                            | ":5.24"
-                            | ":5.26"
-                            | ":5.28"
-                            | ":5.30"
-                            | ":5.32"
-                            | ":5.34"
-                            | ":5.36"
-                            | ":5.38"
-                            | ":5.40"
-                    )
-                };
-                if self.in_use_feature {
-                    match &tok.kind {
-                        TokenKind::Str(s) | TokenKind::Ident(s) if enables_fc_name(s) => {
-                            self.saw_feature_fc = true;
-                        }
-                        TokenKind::Qw(words) if words.iter().any(|w| enables_fc_name(w)) => {
-                            self.saw_feature_fc = true;
-                        }
-                        _ => {}
-                    }
-                } else if self.in_no_feature {
-                    match &tok.kind {
-                        TokenKind::Str(s) | TokenKind::Ident(s) => {
-                            self.no_feature_had_arg = true;
-                            if enables_fc_name(s) {
-                                self.saw_feature_fc = false;
-                            }
-                        }
-                        TokenKind::Qw(words) => {
-                            self.no_feature_had_arg = true;
-                            if words.iter().any(|w| enables_fc_name(w)) {
-                                self.saw_feature_fc = false;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                fn extract_const_key(kind: &TokenKind) -> Option<&str> {
-                    match kind {
-                        TokenKind::Ident(s) | TokenKind::Str(s) => Some(s.as_str()),
-                        TokenKind::InterpStr(parts) if parts.len() == 1 => match &parts[0] {
-                            RawInterpPart::Lit(s) => Some(s.as_str()),
-                            _ => None,
-                        },
-                        _ => None,
-                    }
-                }
-                if self.in_use_constant_hash > 0 {
-                    match &tok.kind {
-                        TokenKind::LBrace => {
-                            self.in_use_constant_hash += 1;
-                        }
-                        TokenKind::RBrace => {
-                            self.in_use_constant_hash -= 1;
-                            if self.in_use_constant_hash == 0 {
-                                self.use_constant_hash_expect_key = true;
-                                self.use_constant_hash_inner_depth = 0;
-                            }
-                        }
-                        TokenKind::LParen | TokenKind::LBracket
-                            if self.in_use_constant_hash == 1 =>
-                        {
-                            self.use_constant_hash_inner_depth += 1;
-                        }
-                        TokenKind::RParen | TokenKind::RBracket
-                            if self.in_use_constant_hash == 1
-                                && self.use_constant_hash_inner_depth > 0 =>
-                        {
-                            self.use_constant_hash_inner_depth -= 1;
-                        }
-                        TokenKind::Qw(ref words)
-                            if self.in_use_constant_hash == 1
-                                && self.use_constant_hash_inner_depth == 0 =>
-                        {
-                            for w in words {
-                                if self.use_constant_hash_expect_key
-                                    && !self.const_subs.iter().any(|s| s == w)
-                                {
-                                    self.const_subs.push(w.clone());
-                                }
-                                self.use_constant_hash_expect_key =
-                                    !self.use_constant_hash_expect_key;
-                            }
-                        }
-                        TokenKind::FatArrow | TokenKind::Comma
-                            if self.in_use_constant_hash == 1
-                                && self.use_constant_hash_inner_depth == 0 =>
-                        {
-                            if self.use_constant_hash_expect_key {
-                                if n >= 1 {
-                                    if let Some(cname) = extract_const_key(&self.tokens[n - 1].kind)
-                                    {
-                                        if !self.const_subs.iter().any(|s| s == cname) {
-                                            self.const_subs.push(cname.to_owned());
-                                        }
-                                    }
-                                }
-                                self.use_constant_hash_expect_key = false;
-                            } else {
-                                self.use_constant_hash_expect_key = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                } else {
-                    let is_use_version_tok = |k: &TokenKind| -> bool {
-                        matches!(k, TokenKind::Float(_) | TokenKind::Int(_) | TokenKind::VStr(_))
-                            || matches!(
-                                k,
-                                TokenKind::Ident(w)
-                                    if w.starts_with('v')
-                                        && w.len() >= 2
-                                        && w.as_bytes()[1].is_ascii_digit()
-                            )
-                    };
-                    // Match `use constant [ver] [(] [+] ({...} | cname)`.
-                    let mut cidx = n;
-                    let mut saw_plus = false;
-                    let mut saw_lparen = false;
-                    if cidx >= 1 && matches!(self.tokens[cidx - 1].kind, TokenKind::Plus) {
-                        saw_plus = true;
-                        cidx -= 1;
-                    }
-                    if cidx >= 1 && matches!(self.tokens[cidx - 1].kind, TokenKind::LParen) {
-                        saw_lparen = true;
-                        cidx -= 1;
-                    }
-                    if cidx >= 1 && matches!(self.tokens[cidx - 1].kind, TokenKind::Plus) {
-                        saw_plus = true;
-                        cidx -= 1;
-                    }
-                    if cidx >= 3
-                        && is_use_version_tok(&self.tokens[cidx - 1].kind)
-                        && matches!(&self.tokens[cidx - 2].kind, TokenKind::Ident(w) if w == "constant")
-                        && matches!(&self.tokens[cidx - 3].kind, TokenKind::Ident(w) if w == "use")
-                    {
-                        cidx -= 1;
-                    }
-                    if cidx >= 2
-                        && matches!(&self.tokens[cidx - 1].kind, TokenKind::Ident(w) if w == "constant")
-                        && matches!(&self.tokens[cidx - 2].kind, TokenKind::Ident(w) if w == "use")
-                    {
-                        if matches!(tok.kind, TokenKind::LBrace) {
-                            self.in_use_constant_hash = 1;
-                            self.use_constant_hash_expect_key = true;
-                            self.use_constant_hash_inner_depth = 0;
-                        } else if let TokenKind::Qw(ref words) = tok.kind {
-                            if let Some(cname) = words.first() {
-                                if !self.const_subs.iter().any(|s| s == cname) {
-                                    self.const_subs.push(cname.clone());
-                                }
-                            }
-                        } else if !saw_plus {
-                            if !saw_lparen || !is_use_version_tok(&tok.kind) {
-                                if let Some(cname) = extract_const_key(&tok.kind) {
-                                    if !is_use_version_tok(&tok.kind)
-                                        && !self.const_subs.iter().any(|s| s == cname)
-                                    {
-                                        self.const_subs.push(cname.to_owned());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if n >= 1
-                    && matches!(&self.tokens[n - 1].kind, TokenKind::Ident(w) if w == "use")
-                {
-                    match &tok.kind {
-                        TokenKind::Ident(w)
-                            if matches!(w.as_str(), "feature" | "experimental") =>
-                        {
-                            self.in_use_feature = true;
-                            self.in_no_feature = false;
-                        }
-                        TokenKind::Ident(w)
-                            if w.starts_with('v')
-                                && w[1..].parse::<u32>().is_ok_and(|maj| maj > 5) =>
-                        {
-                            self.saw_feature_fc = true;
-                        }
-                        TokenKind::Float(f) if *f >= 5.016 => {
-                            self.saw_feature_fc = true;
-                        }
-                        TokenKind::Float(f) if *f >= 5.0 && *f < 5.016 => {
-                            self.saw_feature_fc = false;
-                        }
-                        TokenKind::VStr(vs) => {
-                            let mut it = vs.chars();
-                            let maj = it.next().map(|c| c as u32).unwrap_or(0);
-                            let min = it.next().map(|c| c as u32).unwrap_or(0);
-                            if maj > 5 || (maj == 5 && min >= 16) {
-                                self.saw_feature_fc = true;
-                            } else if maj == 5 && min < 16 {
-                                self.saw_feature_fc = false;
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if n >= 1
-                    && matches!(&self.tokens[n - 1].kind, TokenKind::Ident(w) if w == "no")
-                {
-                    if matches!(
-                        &tok.kind,
-                        TokenKind::Ident(w) if matches!(w.as_str(), "feature" | "experimental")
-                    ) {
-                        self.in_no_feature = true;
-                        self.no_feature_had_arg = false;
-                        self.in_use_feature = false;
-                    }
-                } else if n >= 3
-                    && matches!(&self.tokens[n - 3].kind, TokenKind::Ident(w) if w == "use")
-                    && matches!(&self.tokens[n - 2].kind, TokenKind::Ident(w) if w == "v5")
-                    && matches!(self.tokens[n - 1].kind, TokenKind::Dot)
-                {
-                    match &tok.kind {
-                        TokenKind::Int(m) => self.saw_feature_fc = *m >= 16,
-                        TokenKind::Float(f) => self.saw_feature_fc = *f >= 16.0,
-                        _ => {}
-                    }
-                }
                 }
             }
             self.tokens.push(tok);
@@ -2080,82 +1811,21 @@ impl Lexer {
                     && self
                         .peek_at(1)
                         .is_some_and(|c| !c.is_ascii_whitespace() && c != '/' && c != '=');
-                let fc_amp_ident_slashslash = self.saw_feature_fc
-                    && !self.force_active_fc_mode
-                    && self.const_subs.iter().any(|s| s == "fc")
-                    && self.peek_at(1) == Some('/')
-                    && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Ident(_)))
-                    && matches!(
-                        self.tokens
-                            .get(self.tokens.len().saturating_sub(2))
-                            .map(|t| &t.kind),
-                        Some(TokenKind::Amp)
-                    );
-                if (indirect_regex
+                if indirect_regex
                     || (expect
                         && !(self.peek_at(1) == Some('/')
-                            && matches!(self.prev_word.as_deref(), Some("shift") | Some("pop") | Some("undef")))))
-                    && !fc_amp_ident_slashslash
+                            && matches!(self.prev_word.as_deref(), Some("shift") | Some("pop") | Some("undef"))))
                 {
                     // Bare regex literal `/pattern/flags`
-                    let saved_pos = self.pos;
-                    let saved_line = self.line;
-                    match self.read_regex_literal() {
-                        Ok((pattern, flags)) => {
-                            self.expect_term = false;
-                            self.prev_word = None;
-                            TokenKind::Regex(Box::new(RegexTok {
-                                pattern,
-                                interpolate: true,
-                                flags,
-                                display_pattern: None,
-                            }))
-                        }
-                        Err(_)
-                            if self.saw_feature_fc
-                                && !self.force_active_fc_mode
-                                && self.const_subs.iter().any(|s| s == "fc")
-                                && (matches!(
-                                    self.tokens.last().map(|t| &t.kind),
-                                    Some(TokenKind::Slash | TokenKind::SlashSlash)
-                                ) || (matches!(
-                                    self.tokens.last().map(|t| &t.kind),
-                                    Some(TokenKind::Ident(_))
-                                ) && matches!(
-                                    self.tokens
-                                        .get(self.tokens.len().saturating_sub(2))
-                                        .map(|t| &t.kind),
-                                    Some(TokenKind::Slash | TokenKind::Amp)
-                                ))) =>
-                        {
-                            self.pos = saved_pos;
-                            self.line = saved_line;
-                            self.bump();
-                            self.prev_word = None;
-                            self.expect_term = true;
-                            TokenKind::Slash
-                        }
-                        Err(_)
-                            if !self.force_active_fc_mode
-                                && matches!(
-                                    self.tokens.last().map(|t| &t.kind),
-                                    Some(TokenKind::Ident(w))
-                                        if (w == "fc" && !self.saw_feature_fc)
-                                            || (matches!(w.as_str(), "fc" | "say" | "state")
-                                                && self.tokens.iter().rev().take(64).any(|t| {
-                                                    matches!(&t.kind, TokenKind::Ident(k) if k == "constant")
-                                                }))
-                                ) =>
-                        {
-                            self.pos = saved_pos;
-                            self.line = saved_line;
-                            self.bump();
-                            self.prev_word = None;
-                            self.expect_term = true;
-                            TokenKind::Slash
-                        }
-                        Err(e) => return Err(e),
-                    }
+                    let (pattern, flags) = self.read_regex_literal()?;
+                    self.expect_term = false;
+                    self.prev_word = None;
+                    TokenKind::Regex(Box::new(RegexTok {
+                        pattern,
+                        interpolate: true,
+                        flags,
+                        display_pattern: None,
+                    }))
                 } else {
                     self.bump();
                     self.prev_word = None;
@@ -2720,21 +2390,7 @@ impl Lexer {
                     } else {
                         TokenKind::Shl
                     }
-                } else if expect
-                    && self.looks_like_diamond()
-                    && !(self.saw_feature_fc
-                        && !self.force_active_fc_mode
-                        && self.const_subs.iter().any(|s| s == "fc")
-                        && self.peek_at(1) == Some('=')
-                        && self.peek_at(2) == Some('>')
-                        && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Ident(_)))
-                        && matches!(
-                            self.tokens
-                                .get(self.tokens.len().saturating_sub(2))
-                                .map(|t| &t.kind),
-                            Some(TokenKind::Amp | TokenKind::Slash)
-                        ))
-                {
+                } else if expect && self.looks_like_diamond() {
                     if self.prev_word.as_deref() == Some("require") {
                         return Err(format!(
                             "<> at require-statement should be quotes at - line {}.",
@@ -3426,38 +3082,19 @@ impl Lexer {
                             c.is_ascii_alphabetic() && c != 'x' && c != 'X'
                         })
                     {
-                        let tlen = self.tokens.len();
-                        let allow_fc_star_oct = prefix_ch == 'x'
-                            && hex == "0"
-                            && matches!(self.peek(), Some('o' | 'O'))
-                            && self.saw_feature_fc
-                            && !self.force_active_fc_mode
-                            && tlen >= 3
-                            && matches!(self.tokens[tlen - 1].kind, TokenKind::Star)
-                            && matches!(
-                                &self.tokens[tlen - 2].kind,
-                                TokenKind::Regex(rx)
-                                    if rx.pattern.is_empty()
-                                        && !rx.flags.is_empty()
-                                        && self.declared_subs_lex.iter().any(|s| s == &rx.flags)
-                                        && !self.const_subs.iter().any(|s| s == &rx.flags)
-                            )
-                            && matches!(&self.tokens[tlen - 3].kind, TokenKind::Ident(w) if w == "fc");
-                        if !allow_fc_star_oct {
-                            let mut bad = String::new();
-                            while let Some(c) = self.peek() {
-                                if c.is_ascii_alphanumeric() || c == '_' {
-                                    bad.push(c);
-                                    self.bump();
-                                } else {
-                                    break;
-                                }
+                        let mut bad = String::new();
+                        while let Some(c) = self.peek() {
+                            if c.is_ascii_alphanumeric() || c == '_' {
+                                bad.push(c);
+                                self.bump();
+                            } else {
+                                break;
                             }
-                            let l = self.line;
-                            return Err(format!(
-                                "\x01LEXWARN:{l}:Bareword found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"0x{hex}{bad}\""
-                            ));
                         }
+                        let l = self.line;
+                        return Err(format!(
+                            "\x01LEXWARN:{l}:Bareword found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"0x{hex}{bad}\""
+                        ));
                     }
                     if hex.is_empty() {
                         if self.peek() == Some('.') {
@@ -3643,21 +3280,7 @@ impl Lexer {
                 break;
             }
         }
-        let allow_fc_star_dot_rhs = !had_underscore
-            && !(buf.len() > 1 && buf.starts_with('0'))
-            && self.saw_feature_fc
-            && !self.force_active_fc_mode
-            && self.tokens.len() >= 3
-            && matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::Star)
-            && matches!(
-                &self.tokens[self.tokens.len() - 2].kind,
-                TokenKind::Regex(rx)
-                    if rx.pattern.is_empty()
-                        && !rx.flags.is_empty()
-                        && self.declared_subs_lex.iter().any(|s| s == &rx.flags)
-                        && !self.const_subs.iter().any(|s| s == &rx.flags)
-            )
-            && matches!(&self.tokens[self.tokens.len() - 3].kind, TokenKind::Ident(w) if w == "fc");
+        let _ = had_underscore;
 
         // Decimal point (don't eat `..` range operator!)
         if self.peek() == Some('.') && self.peek_at(1) != Some('.') {
@@ -3758,10 +3381,6 @@ impl Lexer {
                         is_float = true;
                         buf.push('.');
                         self.bump();
-                    } else if allow_fc_star_dot_rhs {
-                        is_float = true;
-                        buf.push('.');
-                        self.bump();
                     } else {
                         self.bump(); // '.'
                         let mut bad = String::new();
@@ -3779,15 +3398,14 @@ impl Lexer {
                         ));
                     }
                 }
-            } else if !allow_fc_star_dot_rhs
-                && (matches!(self.peek_at(1), Some('p' | 'P'))
-                    || (self.peek_at(1) == Some('_') && {
-                        let mut k = 2usize;
-                        while matches!(self.peek_at(k), Some('0'..='9' | '_')) {
-                            k += 1;
-                        }
-                        matches!(self.peek_at(k), Some('p' | 'P'))
-                    }))
+            } else if matches!(self.peek_at(1), Some('p' | 'P'))
+                || (self.peek_at(1) == Some('_') && {
+                    let mut k = 2usize;
+                    while matches!(self.peek_at(k), Some('0'..='9' | '_')) {
+                        k += 1;
+                    }
+                    matches!(self.peek_at(k), Some('p' | 'P'))
+                })
             {
                 self.bump(); // '.'
                 let mut bad = String::new();
@@ -3846,36 +3464,7 @@ impl Lexer {
             }
         }
 
-        let allow_fc_star_oct_frac = !is_float
-            && !buf.is_empty()
-            && buf.bytes().all(|b| (b'0'..=b'7').contains(&b))
-            && self.saw_feature_fc
-            && !self.force_active_fc_mode
-            && self.tokens.len() >= 6
-            && matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::Dot)
-            && matches!(
-                &self.tokens[self.tokens.len() - 2].kind,
-                TokenKind::Ident(ow)
-                    if (ow.starts_with('o') || ow.starts_with('O'))
-                        && ow.len() >= 2
-                        && ow[1..].bytes().all(|b| (b'0'..=b'7').contains(&b) || b == b'_')
-                        && ow[1..].bytes().any(|b| (b'0'..=b'7').contains(&b))
-            )
-            && matches!(self.tokens[self.tokens.len() - 3].kind, TokenKind::Int(0))
-            && matches!(self.tokens[self.tokens.len() - 4].kind, TokenKind::Star)
-            && matches!(
-                &self.tokens[self.tokens.len() - 5].kind,
-                TokenKind::Regex(rx)
-                    if rx.pattern.is_empty()
-                        && !rx.flags.is_empty()
-                        && self.declared_subs_lex.iter().any(|s| s == &rx.flags)
-                        && !self.const_subs.iter().any(|s| s == &rx.flags)
-            )
-            && matches!(&self.tokens[self.tokens.len() - 6].kind, TokenKind::Ident(w) if w == "fc");
-
-        let allow_fc_star_dot_p = is_float && buf.ends_with('.') && allow_fc_star_dot_rhs;
-
-        if !allow_fc_star_oct_frac && !allow_fc_star_dot_p && matches!(self.peek(), Some('p' | 'P')) {
+        if matches!(self.peek(), Some('p' | 'P')) {
             let mut look = 1usize;
             if matches!(self.peek_at(look), Some('+' | '-')) {
                 look += 1;
@@ -3906,7 +3495,7 @@ impl Lexer {
             }
         }
 
-        if !allow_fc_star_dot_p && is_float && self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+        if is_float && self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
             let mut look = 0usize;
             let mut tail_word = String::new();
             while let Some(c) = self.peek_at(look) {
@@ -3934,8 +3523,7 @@ impl Lexer {
                 ));
             }
         }
-        if !allow_fc_star_dot_p
-            && is_float
+        if is_float
             && (matches!(
                 self.peek(),
                 Some('"' | '\'' | '$' | '@' | '(' | '[' | '{' | '`' | '\\')
@@ -4379,8 +3967,7 @@ impl Lexer {
             return Ok(TokenKind::Ident(word));
         }
 
-        let prev_is_print_fh_intro = self.exact_feature_mode
-            && expect
+        let prev_is_print_fh_intro = expect
             && !after_arrow
             && !after_sub
             && !followed_by_paren
@@ -4470,375 +4057,20 @@ impl Lexer {
                     && self.declared_subs_lex.iter().any(|s| s == &word)
                     && !self.const_subs.iter().any(|s| s == &word))
         } else {
-            (word == "say" && !self.const_subs.iter().any(|s| s == "say"))
-                || (word == "state" && !self.const_subs.iter().any(|s| s == "state"))
-                || (word == "fc"
-                    && ((self.force_active_fc_mode && self.saw_feature_fc)
-                        || !self.const_subs.iter().any(|s| s == "fc")
-                        || self.fc_slash_looks_like_regex()))
+            prev_is_print_fh_intro
+                || (word == "say" && self.feature_say)
+                || (word == "state" && self.feature_state)
+                || (word == "fc" && self.saw_feature_fc)
                 || (!after_arrow
                     && !after_sub
                     && word != "fc"
                     && word != "say"
                     && word != "state"
-                    && !(word.starts_with('x')
-                        && word.len() >= 2
-                        && word.as_bytes()[1].is_ascii_digit()
-                        && word[1..].bytes().all(|b| b.is_ascii_digit() || b == b'_')
-                        && !self.force_active_fc_mode
-                        && matches!(
-                            self.tokens.last().map(|t| &t.kind),
-                            Some(TokenKind::Ident(prev)) if matches!(prev.as_str(), "fc" | "say" | "state")
-                        ))
                     && self.declared_subs_lex.iter().any(|s| s == &word)
                     && !self.const_subs.iter().any(|s| s == &word))
         });
 
         Ok(TokenKind::Ident(word))
-    }
-
-    /// Look ahead past horizontal whitespace after `fc` (when `sub fc ()` is in `const_subs`)
-    /// to decide whether a following `/` is a regex literal (`/A/, "\n"`, `/ 2 /, "\n"`, `/A/ . "X"`,
-    /// multiline `/a\nb/x`) vs division or defined-or (`/ 2`, `/ 2 / 5`, `/ 2, $s =~ /a/`, `// +1`).
-    fn fc_slash_looks_like_regex(&self) -> bool {
-        if !self.saw_feature_fc {
-            return false;
-        }
-        let chars = &self.chars;
-        let mut i = self.pos;
-        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
-            i += 1;
-        }
-        if i >= chars.len() || chars[i] != '/' {
-            return false;
-        }
-        let slash_pos = i;
-        // `//` is always lexed as `TokenKind::SlashSlash` so `fc // +1` works both
-        // without `use feature "fc"` and under active/overridden `use feature "fc"`.
-        if chars.get(slash_pos + 1) == Some(&'/') {
-            return false;
-        }
-        i += 1;
-        let scan_limit = (slash_pos + 4096).min(chars.len());
-        let mut in_class = false;
-        let mut last_semi_pos: Option<usize> = None;
-        let mut close_pos: Option<usize> = None;
-        while i < scan_limit {
-            match chars[i] {
-                '\n' | '\r' => {
-                    if !in_class && last_semi_pos.is_some() {
-                        return false;
-                    }
-                }
-                ';' if !in_class => {
-                    last_semi_pos = Some(i);
-                }
-                '\\' => {
-                    i += 2;
-                    continue;
-                }
-                '[' if !in_class => {
-                    in_class = true;
-                }
-                ']' if in_class => {
-                    in_class = false;
-                }
-                '/' if !in_class => {
-                    close_pos = Some(i);
-                    i += 1;
-                    break;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        let Some(close_pos) = close_pos else {
-            return false;
-        };
-        // Reject when the candidate closing `/` is actually the opening `/` of a later
-        // regex on the same line (e.g. `fc / 2, $s =~ /a/` or `fc / 2; print /a/`).
-        let mut p = close_pos;
-        while p > slash_pos + 1 && matches!(chars[p - 1], ' ' | '\t' | '\n' | '\r') {
-            p -= 1;
-        }
-        if p >= slash_pos + 3
-            && chars[p - 1] == '~'
-            && matches!(chars[p - 2], '=' | '!')
-        {
-            return false;
-        }
-        if let Some(semi_pos) = last_semi_pos {
-            let mut s = semi_pos + 1;
-            while s < close_pos && matches!(chars[s], ' ' | '\t' | '\n' | '\r') {
-                s += 1;
-            }
-            if s == close_pos {
-                return false;
-            }
-            if chars[s].is_ascii_alphabetic() || chars[s] == '_' {
-                let mut kw = String::new();
-                while s < close_pos
-                    && (chars[s].is_ascii_alphanumeric() || chars[s] == '_')
-                {
-                    kw.push(chars[s]);
-                    s += 1;
-                }
-                if matches!(
-                    kw.as_str(),
-                    "print"
-                        | "say"
-                        | "return"
-                        | "my"
-                        | "our"
-                        | "local"
-                        | "state"
-                        | "if"
-                        | "unless"
-                        | "while"
-                        | "until"
-                        | "for"
-                        | "foreach"
-                        | "grep"
-                        | "map"
-                        | "split"
-                        | "fc"
-                        | "die"
-                        | "warn"
-                        | "eval"
-                        | "do"
-                ) {
-                    return false;
-                }
-            }
-            if p > semi_pos + 1 && matches!(chars[p - 1], '(' | ',' | '=' | ';') {
-                return false;
-            }
-        }
-        let flags_start = i;
-        while i < chars.len()
-            && matches!(
-                chars[i],
-                'm' | 's'
-                    | 'i'
-                    | 'x'
-                    | 'p'
-                    | 'o'
-                    | 'd'
-                    | 'u'
-                    | 'a'
-                    | 'l'
-                    | 'n'
-                    | 'g'
-                    | 'c'
-            )
-        {
-            i += 1;
-        }
-        let ate_flags = i > flags_start;
-        // Flags cannot be immediately followed by `/` or another identifier char
-        // (e.g. `fc / 2, $s =~ /a/` or `fc / 2, $s =~ /if/`).
-        if ate_flags
-            && i < chars.len()
-            && (chars[i] == '/' || chars[i].is_ascii_alphanumeric() || chars[i] == '_')
-        {
-            return false;
-        }
-        // Reject when the candidate closing `/` is actually the opening `/` of a later
-        // regex on the same line (e.g. `fc / 2, /^a/`, `/.*$/`, `/eq/`, `/==/`,
-        // `/eq b/ / 2`, `fc / 2 + /^a/`, `my $v = fc / 2; foo /^a/;`, `fc / 2, /x eq y/`),
-        // without rejecting genuine regexes ending in quantifiers/punctuation (`fc /a+/ / 2`,
-        // `join("|", fc /a+/, 10 / 2)`, `my $x = fc /a+/; my $y = 10 / 2;`).
-        let immediately_attached = close_pos + 1 < chars.len()
-            && !matches!(
-                chars[close_pos + 1],
-                ' ' | '\t' | '\n' | '\r' | ';' | ',' | ')' | ']' | '}' | '#'
-            );
-        let prev_is_ws = close_pos > slash_pos + 1 && matches!(chars[close_pos - 1], ' ' | '\t');
-        let prev_is_strong_opener = last_semi_pos.is_some()
-            || (p > slash_pos + 1
-                && matches!(
-                    chars[p - 1],
-                    ',' | ';' | '(' | '{' | '[' | '=' | '~'
-                ));
-        let prev_is_any_opener = prev_is_strong_opener
-            || (p > slash_pos + 1
-                && matches!(chars[p - 1], '+' | '-' | '*' | '%' | '&' | '|' | '?' | ':'));
-        if immediately_attached && (prev_is_ws || prev_is_any_opener) {
-            if !ate_flags {
-                // Scan forward on the same line for the matching closing `/` of a later regex
-                // (e.g. `^a/`, `.*$/`, `eq/`, `==/`, `eq b/`).
-                let mut k = close_pos + 1;
-                let mut in_cls2 = false;
-                while k < chars.len() && !matches!(chars[k], '\n' | '\r' | ';') {
-                    if chars[k] == '\\' {
-                        k += 2;
-                        continue;
-                    }
-                    if chars[k] == '[' && !in_cls2 {
-                        in_cls2 = true;
-                    } else if chars[k] == ']' && in_cls2 {
-                        in_cls2 = false;
-                    } else if chars[k] == '/' && !in_cls2 {
-                        return false;
-                    }
-                    k += 1;
-                }
-            } else {
-                // `fc / 2 + /i x/`, `fc / 2,/i x/`, `0 ? fc / 2 : /i x/`, `fc / 2 + /a eq b/`,
-                // `fc / 2 + /i + 1/`: flag-like lead char followed by whitespace and more regex
-                // text terminated by a closing `/` (as opposed to a genuine division `1 / 2` in
-                // `fc /a+/i + 1 / 2`, where `/` is followed by a division RHS term).
-                let allow_semi_in_rx = prev_is_ws
-                    || !matches!(chars[close_pos - 1], '+' | '*' | '?');
-                let mut k = i;
-                while k < chars.len() && matches!(chars[k], ' ' | '\t') {
-                    k += 1;
-                }
-                if k < chars.len()
-                    && (chars[k] != '/' || k > i)
-                    && !matches!(chars[k], '\n' | '\r')
-                    && (allow_semi_in_rx || chars[k] != ';')
-                {
-                    let mut m = k;
-                    let mut in_cls2 = false;
-                    let mut crossed_semi = false;
-                    while m < chars.len()
-                        && !matches!(chars[m], '\n' | '\r')
-                        && (allow_semi_in_rx || chars[m] != ';')
-                    {
-                        if chars[m] == '\\' {
-                            m += 2;
-                            continue;
-                        }
-                        if chars[m] == '[' && !in_cls2 {
-                            in_cls2 = true;
-                        } else if chars[m] == ']' && in_cls2 {
-                            in_cls2 = false;
-                        } else if chars[m] == ';' && !in_cls2 {
-                            crossed_semi = true;
-                        } else if chars[m] == '/' && !in_cls2 {
-                            let mut t = m + 1;
-                            while t < chars.len()
-                                && matches!(
-                                    chars[t],
-                                    'm' | 's'
-                                        | 'i'
-                                        | 'x'
-                                        | 'p'
-                                        | 'o'
-                                        | 'd'
-                                        | 'u'
-                                        | 'a'
-                                        | 'l'
-                                        | 'n'
-                                        | 'g'
-                                        | 'c'
-                                )
-                            {
-                                t += 1;
-                            }
-                            let flags_end = t;
-                            while t < chars.len() && matches!(chars[t], ' ' | '\t') {
-                                t += 1;
-                            }
-                            let m_closes_regex = if t >= chars.len() {
-                                true
-                            } else {
-                                match chars[t] {
-                                    '/' if crossed_semi && flags_end > m + 1 => false,
-                                    '\n' | '\r' | ';' | ',' | ')' | ']' | '}' | '#' | '+'
-                                    | '*' | '/' | '%' | '^' | '&' | '|' | '?' | ':' | '='
-                                    | '<' | '>' | '.' | '!' => true,
-                                    '-' => {
-                                        let looks_like_div_neg_rhs = !prev_is_ws
-                                            && m > k
-                                            && flags_end == m + 1
-                                            && matches!(
-                                                chars[k],
-                                                '+' | '-' | '*' | '%' | ',' | '&' | '|' | '?'
-                                                    | ':' | '=' | '<' | '>' | '!'
-                                            )
-                                            && chars.get(t + 1).is_some_and(|c| {
-                                                c.is_ascii_digit()
-                                                    || c.is_ascii_alphabetic()
-                                                    || matches!(c, '_' | '$' | '@' | '%' | '(')
-                                            });
-                                        !looks_like_div_neg_rhs
-                                    }
-                                    c if c.is_ascii_alphabetic() || c == '_' => {
-                                        let mut kw = String::new();
-                                        let mut u = t;
-                                        while u < chars.len()
-                                            && (chars[u].is_ascii_alphanumeric()
-                                                || chars[u] == '_')
-                                        {
-                                            kw.push(chars[u]);
-                                            u += 1;
-                                        }
-                                        matches!(
-                                            kw.as_str(),
-                                            "and" | "or" | "xor" | "if" | "unless" | "while"
-                                                | "until" | "for" | "foreach" | "when" | "eq"
-                                                | "ne" | "lt" | "gt" | "le" | "ge" | "cmp"
-                                                | "x" | "isa"
-                                        )
-                                    }
-                                    _ => false,
-                                }
-                            };
-                            if m_closes_regex {
-                                return false;
-                            }
-                            break;
-                        }
-                        m += 1;
-                    }
-                }
-            }
-        }
-        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
-            i += 1;
-        }
-        if i >= chars.len() {
-            return true;
-        }
-        match chars[i] {
-            '\n' | '\r' | ';' | ',' | ')' | ']' | '}' | ':' | '?' | '.' | '&'
-            | '|' | '=' | '<' | '>' | '+' | '-' | '*' | '%' | '^' | '#' | '/' => true,
-            '!' => matches!(chars.get(i + 1), Some('=' | '~')),
-            c if c.is_ascii_alphabetic() || c == '_' => {
-                let mut kw = String::new();
-                while i < chars.len()
-                    && (chars[i].is_ascii_alphanumeric() || chars[i] == '_')
-                {
-                    kw.push(chars[i]);
-                    i += 1;
-                }
-                matches!(
-                    kw.as_str(),
-                    "and"
-                        | "or"
-                        | "xor"
-                        | "if"
-                        | "unless"
-                        | "while"
-                        | "until"
-                        | "for"
-                        | "foreach"
-                        | "when"
-                        | "eq"
-                        | "ne"
-                        | "lt"
-                        | "le"
-                        | "gt"
-                        | "ge"
-                        | "cmp"
-                        | "x"
-                        | "isa"
-                )
-            }
-            _ => false,
-        }
     }
 
     #[cold]
@@ -4914,120 +4146,7 @@ impl Lexer {
             && word.len() >= 2
             && word.as_bytes()[1].is_ascii_digit()
         {
-            let tlen = self.tokens.len();
-            let fc_hex_tail = word_start > 0
-                && matches!(self.chars.get(word_start - 1), Some('0' | '_'))
-                && self.saw_feature_fc
-                && !self.force_active_fc_mode
-                && tlen >= 4
-                && matches!(self.tokens[tlen - 1].kind, TokenKind::Int(0))
-                && matches!(self.tokens[tlen - 2].kind, TokenKind::Star)
-                && matches!(
-                    &self.tokens[tlen - 3].kind,
-                    TokenKind::Regex(rx)
-                        if rx.pattern.is_empty()
-                            && !rx.flags.is_empty()
-                            && (self.const_subs.iter().any(|s| s == "fc")
-                                || (self.declared_subs_lex.iter().any(|s| s == &rx.flags)
-                                    && !self.const_subs.iter().any(|s| s == &rx.flags)))
-                )
-                && matches!(&self.tokens[tlen - 4].kind, TokenKind::Ident(w) if w == "fc");
-            if fc_hex_tail
-                && self.chars.get(self.pos) == Some(&'.')
-                && self.chars.get(self.pos + 1) != Some(&'_')
-                && word[1..].bytes().all(|b| b.is_ascii_hexdigit() || b == b'_')
-                && word[1..].bytes().any(|b| b.is_ascii_hexdigit())
-            {
-                let mut k = self.pos + 1;
-                while let Some(&c) = self.chars.get(k) {
-                    if c.is_ascii_hexdigit() || c == '_' {
-                        k += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let is_valid_bin_float = (word[1..].starts_with("0b") || word[1..].starts_with("0B"))
-                    && word[3..].bytes().any(|b| b == b'0' || b == b'1')
-                    && word[3..].bytes().all(|b| b == b'0' || b == b'1' || b == b'_')
-                    && self.chars[self.pos + 1..k]
-                        .iter()
-                        .all(|&c| c == '0' || c == '1' || c == '_');
-                if !is_valid_bin_float && matches!(self.chars.get(k), Some('p' | 'P')) {
-                    let mut ek = k + 1;
-                    if matches!(self.chars.get(ek), Some('+' | '-')) {
-                        ek += 1;
-                    }
-                    if self.chars.get(ek).is_some_and(|c| c.is_ascii_digit()) {
-                        while self
-                            .chars
-                            .get(ek)
-                            .is_some_and(|c| c.is_ascii_digit() || *c == '_')
-                        {
-                            ek += 1;
-                        }
-                        let mut full = word.to_owned();
-                        for &ch in &self.chars[self.pos..ek] {
-                            full.push(ch);
-                        }
-                        self.pos = ek;
-                        self.expect_term = false;
-                        self.prev_word = None;
-                        return Ok(Some(TokenKind::Ident(full)));
-                    }
-                }
-            }
             if !Self::is_valid_x_repeat_suffix_with_chars(&word[1..], &self.chars[self.pos..]) {
-                if fc_hex_tail {
-                    let tail = &word[1..];
-                    let valid_hex_or_hexfloat = |s: &str, after: &[char]| -> bool {
-                        let sb = s.as_bytes();
-                        if sb.is_empty() || !sb[0].is_ascii_hexdigit() {
-                            return false;
-                        }
-                        let mut j = 0usize;
-                        while j < sb.len() && (sb[j].is_ascii_hexdigit() || sb[j] == b'_') {
-                            j += 1;
-                        }
-                        if j == sb.len() {
-                            return true;
-                        }
-                        if matches!(sb[j], b'p' | b'P') {
-                            let exp = &s[j + 1..];
-                            let eb = exp.as_bytes();
-                            if eb.is_empty() {
-                                return matches!(after.first(), Some('+' | '-'))
-                                    && after.get(1).is_some_and(|c| c.is_ascii_digit());
-                            }
-                            if !eb[0].is_ascii_digit() {
-                                return false;
-                            }
-                            return eb.iter().all(|b| b.is_ascii_digit() || *b == b'_');
-                        }
-                        false
-                    };
-                    if valid_hex_or_hexfloat(tail, &self.chars[self.pos..]) {
-                        self.expect_term = false;
-                        self.prev_word = None;
-                        return Ok(Some(TokenKind::Ident(word.to_owned())));
-                    }
-                    if let Some(x_idx) = tail.find('x') {
-                        let hex_part = &tail[..x_idx];
-                        let after_x = &tail[x_idx + 1..];
-                        if valid_hex_or_hexfloat(hex_part, &[])
-                            && Self::is_valid_x_repeat_suffix_with_chars(
-                                after_x,
-                                &self.chars[self.pos..],
-                            )
-                        {
-                            self.pos = word_start + 1 + hex_part.len();
-                            self.expect_term = false;
-                            self.prev_word = None;
-                            return Ok(Some(TokenKind::Ident(
-                                word[..1 + hex_part.len()].to_owned(),
-                            )));
-                        }
-                    }
-                }
                 return Err(format!(
                     "Bareword found where operator expected at - line {}, near \"{}\"\n",
                     self.line,
@@ -5149,31 +4268,7 @@ impl Lexer {
                 }
             }
         }
-        let fc_regex_flag_word = self.saw_feature_fc
-            && !self.force_active_fc_mode
-            && self.const_subs.iter().any(|s| s == "fc")
-            && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Slash))
-            && self.pos > word.len()
-            && self.chars.get(self.pos - word.len() - 1) == Some(&'/')
-            && word.bytes().all(|b| {
-                matches!(
-                    b,
-                    b'm' | b's'
-                        | b'i'
-                        | b'x'
-                        | b'p'
-                        | b'o'
-                        | b'd'
-                        | b'u'
-                        | b'a'
-                        | b'l'
-                        | b'n'
-                        | b'g'
-                        | b'c'
-                )
-            });
         if is_quote_op
-            && !fc_regex_flag_word
             && !after_arrow
             && !after_sigil
             && !after_decl_kw
