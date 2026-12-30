@@ -1,34 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T04:46:26.709Z",
-  "seq": 1642,
-  "clearances": [
-    {
-      "id": "clr-373e5369c885",
-      "flightId": "land-v19-r5-g40-to-g43",
-      "flightName": "land-v19-r5-g40-to-g43",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T04:46:26.709Z",
-      "initialAcquiredAtMs": 1798605986709,
-      "renewCount": 0,
-      "ownerPid": 71546,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T04:51:26.709Z",
-      "expiresAtMs": 1798606286709,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T04:46:31.614Z",
+  "seq": 1643,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2833,6 +2808,21 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v19-r4-final3 landed a31360ca touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-4a9a508113",
+      "ts": "2026-12-30T04:46:31.614Z",
+      "kind": "LANDED",
+      "flightId": "land-v19-r5-g40-to-g43",
+      "headSha": "1884cac7e268a037a1522687c4f5699d027ad1a9",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v19-r5-g40-to-g43 landed 1884cac7 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
