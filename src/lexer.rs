@@ -130,6 +130,7 @@ pub enum TokenKind {
     LineFile(String),
     FormatDecl(Box<(String, String)>),
     ColonEq,
+    LexError(String),
     Eof,
 }
 
@@ -194,10 +195,13 @@ pub struct Lexer {
     use_constant_hash_expect_key: bool,
     use_constant_hash_inner_depth: usize,
     declared_subs_lex: Vec<String>,
+    declared_packages_lex: Vec<String>,
     current_package: String,
     pending_pkg_prev: Option<String>,
     pkg_scope_stack: Vec<String>,
     saw_feature_fc: bool,
+    feature_say: bool,
+    feature_state: bool,
     force_active_fc_mode: bool,
     feature_fc_scope_stack: Vec<bool>,
     in_use_feature: bool,
@@ -206,6 +210,10 @@ pub struct Lexer {
     track_spans: bool,
     cur_tok_start: usize,
     token_spans: Vec<(usize, usize)>,
+    exact_feature_mode: bool,
+    char_offset: usize,
+    skip_heredoc_ranges: Vec<(usize, usize)>,
+    collected_heredoc_ranges: Vec<(usize, usize)>,
     pending_bareword_diags: Vec<String>,
     in_attr_list: bool,
     expect_attr_param_body: bool,
@@ -276,10 +284,13 @@ impl Lexer {
             use_constant_hash_expect_key: true,
             use_constant_hash_inner_depth: 0,
             declared_subs_lex: Vec::new(),
+            declared_packages_lex: Vec::new(),
             current_package: "main".to_owned(),
             pending_pkg_prev: None,
             pkg_scope_stack: Vec::new(),
             saw_feature_fc: false,
+            feature_say: false,
+            feature_state: false,
             force_active_fc_mode: false,
             feature_fc_scope_stack: Vec::new(),
             in_use_feature: false,
@@ -288,6 +299,10 @@ impl Lexer {
             track_spans: false,
             cur_tok_start: 0,
             token_spans: Vec::new(),
+            exact_feature_mode: false,
+            char_offset: 0,
+            skip_heredoc_ranges: Vec::new(),
+            collected_heredoc_ranges: Vec::new(),
             pending_bareword_diags: Vec::new(),
             in_attr_list: false,
             expect_attr_param_body: false,
@@ -329,7 +344,19 @@ impl Lexer {
                                 | "__LINE__"
                                 | "__FILE__"
                                 | "__PACKAGE__"
-                        )
+                        ) && (!self.exact_feature_mode
+                            || (self.declared_subs_lex.iter().any(|s| s == w)
+                                && !self.const_subs.iter().any(|s| s == w))
+                            || (self.tokens.len() >= 2
+                                && !self.const_subs.iter().any(|s| s == w)
+                                && matches!(
+                                    &self.tokens[self.tokens.len() - 2].kind,
+                                    TokenKind::Ident(p)
+                                        if matches!(
+                                            p.as_str(),
+                                            "print" | "printf" | "CORE::say" | "exec" | "system"
+                                        ) || (p == "say" && self.feature_say)
+                                )))
                 ))
     }
 
@@ -532,6 +559,87 @@ impl Lexer {
         }
     }
 
+    pub fn set_const_subs(
+        &mut self,
+        consts: &std::collections::HashSet<String>,
+        current_pkg: &str,
+    ) {
+        for sub in consts {
+            let short = if let Some(s) = sub.strip_prefix("main::") {
+                if current_pkg == "main" {
+                    s
+                } else {
+                    sub.as_str()
+                }
+            } else if current_pkg != "main" {
+                let prefix = format!("{}::", current_pkg);
+                sub.strip_prefix(&prefix).unwrap_or(sub.as_str())
+            } else {
+                sub.as_str()
+            };
+            if !self.const_subs.iter().any(|s| s == short) {
+                self.const_subs.push(short.to_owned());
+            }
+            if !self.declared_subs_lex.iter().any(|s| s == short) {
+                self.declared_subs_lex.push(short.to_owned());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn tokenize_suffix_with_state(
+        suffix_src: &str,
+        char_offset: usize,
+        start_line: u32,
+        utf8_mode: bool,
+        utf8_from_hint_h: bool,
+        feature_fc: bool,
+        feature_say: bool,
+        feature_state: bool,
+        signatures_mode: bool,
+        current_pkg: &str,
+        declared: &std::collections::HashSet<String>,
+        protos: &std::collections::HashMap<String, String>,
+        consts: &std::collections::HashSet<String>,
+        declared_packages: &std::collections::HashSet<String>,
+        next_heredoc_id: usize,
+        skip_heredoc_ranges: &[(usize, usize)],
+        expect_term: bool,
+    ) -> Result<
+        (
+            Vec<Token>,
+            Option<String>,
+            Vec<(u32, String)>,
+            Vec<(usize, usize)>,
+            Vec<(usize, usize)>,
+            usize,
+        ),
+        String,
+    > {
+        let mut lex = Self::new_with_utf8(suffix_src, utf8_mode);
+        lex.exact_feature_mode = true;
+        lex.utf8_from_hint_h = utf8_from_hint_h;
+        lex.saw_feature_fc = feature_fc;
+        lex.feature_say = feature_say;
+        lex.feature_state = feature_state;
+        lex.force_active_fc_mode = feature_fc;
+        lex.signatures_mode = signatures_mode;
+        lex.line = start_line;
+        lex.char_offset = char_offset;
+        lex.expect_term = expect_term;
+        lex.track_spans = true;
+        lex.next_heredoc_id = next_heredoc_id;
+        lex.declared_packages_lex = declared_packages.iter().cloned().collect();
+        lex.skip_heredoc_ranges = skip_heredoc_ranges
+            .iter()
+            .copied()
+            .filter(|&(_, he)| he > char_offset)
+            .collect();
+        lex.seed_known_subs(declared, protos, current_pkg);
+        lex.set_const_subs(consts, current_pkg);
+        lex.tokenize_all_with_warnings_spans_and_heredocs()
+    }
+
     pub fn tokenize_all(self) -> Result<(Vec<Token>, Option<String>), String> {
         let (toks, data, _) = self.tokenize_all_with_warnings()?;
         Ok((toks, data))
@@ -545,12 +653,61 @@ impl Lexer {
     }
 
     pub fn tokenize_all_with_warnings_and_spans(
-        mut self,
+        self,
     ) -> Result<(Vec<Token>, Option<String>, Vec<(u32, String)>, Vec<(usize, usize)>), String> {
+        let (toks, data, warnings, spans, _, _) =
+            self.tokenize_all_with_warnings_spans_and_heredocs()?;
+        Ok((toks, data, warnings, spans))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn tokenize_all_with_warnings_spans_and_heredocs(
+        mut self,
+    ) -> Result<
+        (
+            Vec<Token>,
+            Option<String>,
+            Vec<(u32, String)>,
+            Vec<(usize, usize)>,
+            Vec<(usize, usize)>,
+            usize,
+        ),
+        String,
+    > {
         loop {
-            let tok = self.next_token()?;
+            let tok = match self.next_token() {
+                Ok(t) => t,
+                Err(e) if self.exact_feature_mode && !self.tokens.is_empty() => {
+                    let err_line = self.line;
+                    if self.track_spans {
+                        self.token_spans.push((
+                            self.cur_tok_start + self.char_offset,
+                            self.pos + self.char_offset,
+                        ));
+                    }
+                    self.tokens.push(Token {
+                        kind: TokenKind::LexError(e),
+                        line: err_line,
+                    });
+                    if self.track_spans {
+                        self.token_spans.push((
+                            self.pos + self.char_offset,
+                            self.pos + self.char_offset,
+                        ));
+                    }
+                    self.tokens.push(Token {
+                        kind: TokenKind::Eof,
+                        line: err_line,
+                    });
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
             if self.track_spans {
-                self.token_spans.push((self.cur_tok_start, self.pos));
+                self.token_spans.push((
+                    self.cur_tok_start + self.char_offset,
+                    self.pos + self.char_offset,
+                ));
             }
             let is_eof = tok.kind == TokenKind::Eof;
             if is_eof && !self.pending_heredocs.is_empty() {
@@ -560,14 +717,18 @@ impl Lexer {
                 let n = self.tokens.len();
                 match &tok.kind {
                     TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace => {
-                        if self.in_no_feature && !self.no_feature_had_arg {
-                            self.saw_feature_fc = false;
+                        if !self.exact_feature_mode {
+                            if self.in_no_feature && !self.no_feature_had_arg {
+                                self.saw_feature_fc = false;
+                            }
+                            self.in_use_feature = false;
+                            self.in_no_feature = false;
+                            self.no_feature_had_arg = false;
                         }
-                        self.in_use_feature = false;
-                        self.in_no_feature = false;
-                        self.no_feature_had_arg = false;
                         if tok.kind == TokenKind::LBrace {
-                            self.feature_fc_scope_stack.push(self.saw_feature_fc);
+                            if !self.exact_feature_mode {
+                                self.feature_fc_scope_stack.push(self.saw_feature_fc);
+                            }
                             let saved_pkg = self
                                 .pending_pkg_prev
                                 .take()
@@ -575,8 +736,10 @@ impl Lexer {
                             self.pkg_scope_stack.push(saved_pkg);
                         } else if tok.kind == TokenKind::RBrace {
                             self.pending_pkg_prev = None;
-                            if let Some(prev) = self.feature_fc_scope_stack.pop() {
-                                self.saw_feature_fc = prev;
+                            if !self.exact_feature_mode {
+                                if let Some(prev) = self.feature_fc_scope_stack.pop() {
+                                    self.saw_feature_fc = prev;
+                                }
                             }
                             if let Some(prev_pkg) = self.pkg_scope_stack.pop() {
                                 self.current_package = prev_pkg;
@@ -600,7 +763,8 @@ impl Lexer {
                         self.current_package = pkg_name.clone();
                     }
                 }
-                let enables_fc_name = |name: &str| -> bool {
+                if !self.exact_feature_mode {
+                    let enables_fc_name = |name: &str| -> bool {
                     matches!(
                         name,
                         "fc" | ":all"
@@ -830,6 +994,7 @@ impl Lexer {
                         _ => {}
                     }
                 }
+                }
             }
             self.tokens.push(tok);
             if is_eof {
@@ -846,7 +1011,14 @@ impl Lexer {
         if !self.collected_heredocs.is_empty() {
             self.patch_collected_heredocs_cold();
         }
-        Ok((self.tokens, self.data_section, self.warnings, self.token_spans))
+        Ok((
+            self.tokens,
+            self.data_section,
+            self.warnings,
+            self.token_spans,
+            self.collected_heredoc_ranges,
+            self.next_heredoc_id,
+        ))
     }
 
     #[cold]
@@ -1010,6 +1182,19 @@ impl Lexer {
                     if !self.pending_heredocs.is_empty() {
                         self.collect_heredocs()?;
                     }
+                    // Skip heredoc bodies already consumed before a splice-relex boundary
+                    if !self.skip_heredoc_ranges.is_empty() {
+                        while let Some(&(_, he)) = self.skip_heredoc_ranges.iter().find(|&&(hs, he)| {
+                            let abs = self.pos + self.char_offset;
+                            abs >= hs && abs < he
+                        }) {
+                            while self.pos + self.char_offset < he {
+                                if self.bump().is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     // Skip POD directives at column 0
                     if self.peek() == Some('=') {
                         self.skip_pod_if_at_bol();
@@ -1119,6 +1304,7 @@ impl Lexer {
     fn collect_heredocs(&mut self) -> Result<(), String> {
         let pending = std::mem::take(&mut self.pending_heredocs);
         for hd in pending {
+            let hd_range_start = self.pos + self.char_offset;
             let body_start_line = self.line;
             let mut body = String::new();
             let mut delim_indent = String::new();
@@ -1194,6 +1380,10 @@ impl Lexer {
                 } else {
                     body.push_str(&line_str);
                 }
+            }
+            let hd_range_end = self.pos + self.char_offset;
+            if hd_range_end > hd_range_start {
+                self.collected_heredoc_ranges.push((hd_range_start, hd_range_end));
             }
             if !found_delim {
                 // Blank-line terminator (`<<""` / `<<''`) accepts EOF immediately following a newline
@@ -1431,6 +1621,7 @@ impl Lexer {
         self.prev_was_indirect_var = false;
         let line = self.line;
         if let Some(fname) = self.pending_line_file.take() {
+            self.cur_tok_start = pos_before_ws;
             return Ok(Token {
                 kind: TokenKind::LineFile(fname),
                 line,
@@ -2147,11 +2338,21 @@ impl Lexer {
                 }
                 if self.peek() == Some('=') {
                     self.bump();
-                    self.expect_term = true;
-                    TokenKind::PercentEq
+                    if expect && !after_arrow && self.exact_feature_mode {
+                        self.expect_term = false;
+                        TokenKind::VarHash("=".to_owned())
+                    } else {
+                        self.expect_term = true;
+                        TokenKind::PercentEq
+                    }
                 } else if self.peek() == Some('{')
                     || self.peek() == Some('$')
                     || self.peek_after_ws_at(0) == Some('{')
+                    || (expect
+                        && !after_arrow
+                        && self.exact_feature_mode
+                        && matches!(self.peek(), Some(' ' | '\t'))
+                        && self.peek_after_ws_at(0) == Some('$'))
                     || (after_arrow && matches!(self.peek(), Some('[' | '*')))
                 {
                     self.expect_term = true;
@@ -2159,14 +2360,42 @@ impl Lexer {
                 } else if expect
                     && !after_arrow
                     && matches!(self.peek(), Some(' ' | '\t'))
-                    && self.peek_after_ws_at(0) == Some('%')
+                    && (self.peek_after_ws_at(0) == Some('%')
+                        || (self.exact_feature_mode
+                            && self
+                                .peek_after_ws_at(0)
+                                .is_some_and(|c| c.is_ascii_digit() || self.is_ident_start(c))))
                 {
                     while matches!(self.peek(), Some(' ' | '\t')) {
                         self.bump();
                     }
-                    self.bump(); // second '%'
-                    self.expect_term = false;
-                    TokenKind::VarHash("%".to_owned())
+                    if self.peek() == Some('%') {
+                        self.bump(); // second '%'
+                        self.expect_term = false;
+                        TokenKind::VarHash("%".to_owned())
+                    } else if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        let mut digits = String::new();
+                        while let Some(d) = self.peek() {
+                            if d.is_ascii_digit() {
+                                digits.push(d);
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        if digits.len() > 1 && digits.starts_with('0') {
+                            return Err(format!(
+                                "Numeric variables with more than one digit may not start with '0' at - line {}.\n",
+                                self.line
+                            ));
+                        }
+                        self.expect_term = false;
+                        TokenKind::VarHash(digits)
+                    } else {
+                        let name = self.read_var_name('%');
+                        self.expect_term = false;
+                        TokenKind::VarHash(name)
+                    }
                 } else if (expect
                     && self
                         .peek()
@@ -2345,8 +2574,13 @@ impl Lexer {
                     }
                 } else if self.peek() == Some('=') {
                     self.bump();
-                    self.expect_term = true;
-                    TokenKind::AmpEq
+                    if expect && self.exact_feature_mode {
+                        self.expect_term = false;
+                        TokenKind::VarCode("=".to_owned())
+                    } else {
+                        self.expect_term = true;
+                        TokenKind::AmpEq
+                    }
                 } else if (expect
                     && self
                         .peek()
@@ -2360,6 +2594,27 @@ impl Lexer {
                     let name = self.read_qualified_ident();
                     self.expect_term = false;
                     TokenKind::VarCode(name)
+                } else if expect && self.exact_feature_mode && {
+                    let mut k = 0usize;
+                    while matches!(self.peek_at(k), Some(' ' | '\t')) {
+                        k += 1;
+                    }
+                    self.peek_at(k).is_some_and(|c| c.is_ascii_digit())
+                } {
+                    while matches!(self.peek(), Some(' ' | '\t')) {
+                        self.bump();
+                    }
+                    let mut digits = String::new();
+                    while let Some(c) = self.peek() {
+                        if c.is_ascii_digit() {
+                            digits.push(c);
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect_term = false;
+                    TokenKind::VarCode(digits)
                 } else {
                     self.expect_term = true;
                     TokenKind::Amp
@@ -2458,6 +2713,9 @@ impl Lexer {
                     self.expect_term = true;
                     if self.peek() == Some('=') {
                         self.bump();
+                        if expect && self.exact_feature_mode {
+                            return Err(format!("syntax error at - line {}, near \"<<=\"\n", line));
+                        }
                         TokenKind::ShlEq
                     } else {
                         TokenKind::Shl
@@ -2487,6 +2745,8 @@ impl Lexer {
                     self.expect_term = false;
                     self.prev_word = None;
                     TokenKind::Diamond(inner)
+                } else if expect && self.exact_feature_mode {
+                    return Err(format!("Unterminated <> operator at - line {}.\n", line));
                 } else {
                     self.bump();
                     self.prev_word = None;
@@ -2600,6 +2860,12 @@ impl Lexer {
                 self.prev_word = None;
                 num
             }
+            c if self.utf8_from_hint_h
+                && (0x80..=0xFF).contains(&(c as u32))
+                && !self.is_valid_raw_utf8_at_cold(self.pos) =>
+            {
+                return Err(self.format_malformed_utf8_err(c as u8, line));
+            }
             c if self.is_ident_start(c) => {
                 let tok = self.lex_word_or_quotelike(expect)?;
                 tok
@@ -2669,6 +2935,18 @@ impl Lexer {
                     "Use of bare << to mean <<\"\" is forbidden at - line {}.",
                     line
                 ));
+            }
+            if self.exact_feature_mode && matches!(self.peek_at(2), Some(' ' | '\t')) {
+                let mut k = 2usize;
+                while matches!(self.peek_at(k), Some(' ' | '\t')) {
+                    k += 1;
+                }
+                if !matches!(self.peek_at(k), Some('\'' | '"' | '`' | '\\')) {
+                    return Err(format!(
+                        "Use of bare << to mean <<\"\" is forbidden at - line {}.",
+                        line
+                    ));
+                }
             }
             if self.peek_at(2) == Some('~') {
                 let mut k = 3usize;
@@ -3257,6 +3535,24 @@ impl Lexer {
                             break;
                         }
                     }
+                    if matches!(self.peek(), Some('8' | '9')) {
+                        let bad_c = self.peek().unwrap_or('8');
+                        let mut k = self.pos;
+                        while k < self.chars.len()
+                            && (self.chars[k].is_ascii_digit() || self.chars[k] == '_')
+                        {
+                            k += 1;
+                        }
+                        let is_float_lit = matches!(self.chars.get(k), Some('e' | 'E'))
+                            || (self.chars.get(k) == Some(&'.')
+                                && self.chars.get(k + 1) != Some(&'.'));
+                        if !is_float_lit {
+                            return Err(format!(
+                                "Illegal octal digit '{}' at - line {}",
+                                bad_c, self.line
+                            ));
+                        }
+                    }
                     if let Some(fval) = self.maybe_lex_radix_float(8, &oct) {
                         self.check_trailing_float_bareword(start)?;
                         return Ok(TokenKind::Float(fval));
@@ -3282,6 +3578,24 @@ impl Lexer {
                             break;
                         }
                     }
+                    if matches!(self.peek(), Some('8' | '9')) {
+                        let bad_c = self.peek().unwrap_or('8');
+                        let mut k = self.pos;
+                        while k < self.chars.len()
+                            && (self.chars[k].is_ascii_digit() || self.chars[k] == '_')
+                        {
+                            k += 1;
+                        }
+                        let is_float_lit = matches!(self.chars.get(k), Some('e' | 'E'))
+                            || (self.chars.get(k) == Some(&'.')
+                                && self.chars.get(k + 1) != Some(&'.'));
+                        if !is_float_lit {
+                            return Err(format!(
+                                "Illegal octal digit '{}' at - line {}",
+                                bad_c, self.line
+                            ));
+                        }
+                    }
                     if let Some(fval) = self.maybe_lex_radix_float(8, &oct) {
                         self.check_trailing_float_bareword(start)?;
                         return Ok(TokenKind::Float(fval));
@@ -3293,6 +3607,23 @@ impl Lexer {
                         return Ok(self.emit_u64_lit_cold(u));
                     }
                     return Ok(TokenKind::Int(0));
+                }
+                Some(c @ ('8' | '9')) => {
+                    let mut k = self.pos;
+                    while k < self.chars.len()
+                        && (self.chars[k].is_ascii_digit() || self.chars[k] == '_')
+                    {
+                        k += 1;
+                    }
+                    let is_float_lit = matches!(self.chars.get(k), Some('e' | 'E'))
+                        || (self.chars.get(k) == Some(&'.')
+                            && self.chars.get(k + 1) != Some(&'.'));
+                    if !is_float_lit {
+                        return Err(format!(
+                            "Illegal octal digit '{}' at - line {}",
+                            c, self.line
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -3940,7 +4271,20 @@ impl Lexer {
                 && !after_sub
                 && word.starts_with('x')
                 && word.len() >= 2
-                && word.as_bytes()[1].is_ascii_digit())
+                && word.as_bytes()[1].is_ascii_digit()
+                && !(self.exact_feature_mode
+                    && !self.declared_subs_lex.iter().any(|s| s == &word)
+                    && !self.const_subs.iter().any(|s| s == &word)
+                    && matches!(
+                        self.tokens.last().map(|t| &t.kind),
+                        Some(TokenKind::Ident(p))
+                            if !self.declared_subs_lex.iter().any(|s| s == p)
+                                && !self.const_subs.iter().any(|s| s == p)
+                                && !matches!(
+                                    p.as_str(),
+                                    "undef" | "__LINE__" | "__FILE__" | "__PACKAGE__" | "__SUB__"
+                                )
+                    )))
             || (word == "format" && !after_arrow && !after_sub)
             || (!after_arrow
                 && !after_sub
@@ -4035,9 +4379,65 @@ impl Lexer {
             return Ok(TokenKind::Ident(word));
         }
 
+        let prev_is_print_fh_intro = self.exact_feature_mode
+            && expect
+            && !after_arrow
+            && !after_sub
+            && !followed_by_paren
+            && !followed_by_fat_arrow
+            && !self.declared_subs_lex.iter().any(|s| s == &word)
+            && !matches!(
+                word.as_str(),
+                "if" | "unless" | "while" | "until" | "for" | "foreach" | "my" | "our" | "local"
+                    | "sub" | "do" | "eval" | "undef" | "not"
+            )
+            && match self.tokens.last().map(|t| &t.kind) {
+                Some(TokenKind::Ident(p)) => {
+                    matches!(p.as_str(), "print" | "printf" | "CORE::say")
+                        || (p == "say" && self.feature_say)
+                }
+                Some(TokenKind::LParen) => {
+                    self.tokens.len() >= 2
+                        && matches!(
+                            &self.tokens[self.tokens.len() - 2].kind,
+                            TokenKind::Ident(p)
+                                if matches!(p.as_str(), "print" | "printf" | "CORE::say")
+                                    || (p == "say" && self.feature_say)
+                        )
+                }
+                _ => false,
+            };
+
+        let prev_is_indirect_pkg_inv = self.exact_feature_mode
+            && !after_arrow
+            && !after_sub
+            && !followed_by_fat_arrow
+            && !followed_by_paren
+            && self.peek() != Some('-')
+            && !self.declared_subs_lex.iter().any(|s| s == &word)
+            && !self.const_subs.iter().any(|s| s == &word)
+            && (word.ends_with("::")
+                || self
+                    .declared_packages_lex
+                    .iter()
+                    .any(|p| p == word.trim_end_matches("::")))
+            && matches!(
+                self.tokens.last().map(|t| &t.kind),
+                Some(TokenKind::Ident(p))
+                    if !matches!(
+                        p.as_str(),
+                        "package" | "use" | "no" | "require" | "sub" | "my" | "our" | "local"
+                            | "if" | "unless" | "while" | "until" | "for" | "foreach" | "return"
+                            | "print" | "printf" | "CORE::say"
+                    ) && !(p == "fc" && self.saw_feature_fc)
+                        && !(p == "say" && self.feature_say)
+                        && !(p == "state" && self.feature_state)
+                        && !self.const_subs.iter().any(|s| s == p)
+            );
+
         self.expect_term = matches!(
             word.as_str(),
-            "return" | "print" | "printf" | "die" | "warn" | "if" | "unless" | "while"
+            "return" | "print" | "printf" | "CORE::say" | "die" | "warn" | "if" | "unless" | "while"
                 | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor" | "not" | "eq" | "ne"
                 | "lt" | "le" | "gt" | "ge" | "cmp" | "x" | "my" | "our" | "local"
                 | "use" | "no" | "require" | "eval" | "do" | "ref" | "defined" | "undef"
@@ -4059,28 +4459,40 @@ impl Lexer {
                 | "getpeername" | "shutdown" | "send" | "recv" | "socketpair"
                 | "last" | "next" | "redo" | "goto" | "CORE::dump" | "new" | "package" | "sub" | "elsif"
                 | "ok" | "is" | "isnt" | "like" | "unlike" | "cmp_ok" | "pass" | "fail" | "diag" | "note"
-        ) || (word == "say" && !self.const_subs.iter().any(|s| s == "say"))
-            || (word == "state" && !self.const_subs.iter().any(|s| s == "state"))
-            || (word == "fc"
-                && ((self.force_active_fc_mode && self.saw_feature_fc)
-                    || !self.const_subs.iter().any(|s| s == "fc")
-                    || self.fc_slash_looks_like_regex()))
-            || (!after_arrow
-                && !after_sub
-                && word != "fc"
-                && word != "say"
-                && word != "state"
-                && !(word.starts_with('x')
-                    && word.len() >= 2
-                    && word.as_bytes()[1].is_ascii_digit()
-                    && word[1..].bytes().all(|b| b.is_ascii_digit() || b == b'_')
-                    && !self.force_active_fc_mode
-                    && matches!(
-                        self.tokens.last().map(|t| &t.kind),
-                        Some(TokenKind::Ident(prev)) if matches!(prev.as_str(), "fc" | "say" | "state")
-                    ))
-                && self.declared_subs_lex.iter().any(|s| s == &word)
-                && !self.const_subs.iter().any(|s| s == &word));
+        ) || (if self.exact_feature_mode {
+            prev_is_print_fh_intro
+                || prev_is_indirect_pkg_inv
+                || (word == "say" && self.feature_say)
+                || (word == "state" && self.feature_state)
+                || (word == "fc" && self.saw_feature_fc)
+                || (!after_arrow
+                    && !after_sub
+                    && self.declared_subs_lex.iter().any(|s| s == &word)
+                    && !self.const_subs.iter().any(|s| s == &word))
+        } else {
+            (word == "say" && !self.const_subs.iter().any(|s| s == "say"))
+                || (word == "state" && !self.const_subs.iter().any(|s| s == "state"))
+                || (word == "fc"
+                    && ((self.force_active_fc_mode && self.saw_feature_fc)
+                        || !self.const_subs.iter().any(|s| s == "fc")
+                        || self.fc_slash_looks_like_regex()))
+                || (!after_arrow
+                    && !after_sub
+                    && word != "fc"
+                    && word != "say"
+                    && word != "state"
+                    && !(word.starts_with('x')
+                        && word.len() >= 2
+                        && word.as_bytes()[1].is_ascii_digit()
+                        && word[1..].bytes().all(|b| b.is_ascii_digit() || b == b'_')
+                        && !self.force_active_fc_mode
+                        && matches!(
+                            self.tokens.last().map(|t| &t.kind),
+                            Some(TokenKind::Ident(prev)) if matches!(prev.as_str(), "fc" | "say" | "state")
+                        ))
+                    && self.declared_subs_lex.iter().any(|s| s == &word)
+                    && !self.const_subs.iter().any(|s| s == &word))
+        });
 
         Ok(TokenKind::Ident(word))
     }
@@ -4880,27 +5292,65 @@ impl Lexer {
         } else if expect
             && !after_arrow
             && matches!(self.peek(), Some(' ' | '\t'))
-            && self.peek_after_ws_at(0) == Some('*')
+            && matches!(
+                self.peek_after_ws_at(0),
+                Some(c)
+                    if c == '*'
+                        || (self.exact_feature_mode && (c.is_ascii_digit() || c == '$'))
+            )
         {
             while matches!(self.peek(), Some(' ' | '\t')) {
                 self.bump();
             }
-            self.bump();
-            self.expect_term = false;
-            Ok(TokenKind::VarGlob("*".to_owned()))
+            if self.peek() == Some('*') {
+                self.bump();
+                self.expect_term = false;
+                Ok(TokenKind::VarGlob("*".to_owned()))
+            } else if self.peek() == Some('$') {
+                self.expect_term = true;
+                Ok(TokenKind::Star)
+            } else {
+                let mut digits = String::new();
+                while let Some(d) = self.peek() {
+                    if d.is_ascii_digit() {
+                        digits.push(d);
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                if digits.len() > 1 && digits.starts_with('0') {
+                    return Err(format!(
+                        "Numeric variables with more than one digit may not start with '0' at - line {}.\n",
+                        self.line
+                    ));
+                }
+                self.expect_term = false;
+                Ok(TokenKind::VarGlob(digits))
+            }
         } else if self.peek() == Some('*') {
             self.bump();
-            self.expect_term = !after_arrow;
-            if self.peek() == Some('=') {
-                self.bump();
-                Ok(TokenKind::StarStarEq)
+            if expect && !after_arrow && self.exact_feature_mode {
+                self.expect_term = false;
+                Ok(TokenKind::VarGlob("*".to_owned()))
             } else {
-                Ok(TokenKind::StarStar)
+                self.expect_term = !after_arrow;
+                if self.peek() == Some('=') {
+                    self.bump();
+                    Ok(TokenKind::StarStarEq)
+                } else {
+                    Ok(TokenKind::StarStar)
+                }
             }
         } else if self.peek() == Some('=') {
             self.bump();
-            self.expect_term = true;
-            Ok(TokenKind::StarEq)
+            if expect && !after_arrow && self.exact_feature_mode {
+                self.expect_term = false;
+                Ok(TokenKind::VarGlob("=".to_owned()))
+            } else {
+                self.expect_term = true;
+                Ok(TokenKind::StarEq)
+            }
         } else if let Some(nc) = self.peek().filter(|&c| {
             (expect
                 && (self.is_ident_start(c)

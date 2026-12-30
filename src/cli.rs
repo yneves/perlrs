@@ -2380,8 +2380,12 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
         || out.contains("Compilation failed in require")
         || out.contains("BEGIN failed--compilation aborted")
         || out.contains("UNITCHECK failed--compilation aborted")
-        || out.contains("CHECK failed--call queue aborted");
-    if !already_has_footer {
+        || out.contains("CHECK failed--call queue aborted")
+        || out.contains("Malformed UTF-8 character (fatal)");
+    if already_has_footer {
+        return out;
+    }
+    {
         let phase_sym = vm.interner.intern("^GLOBAL_PHASE");
         let phase_val = vm.get_global_scalar(SymId::MAIN, phase_sym);
         if phase_val.is_defined(&vm.heap) {
@@ -2415,6 +2419,7 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
 }
 
 fn apply_config_to_vm(vm: &mut Vm, cfg: &RunConfig) -> Result<(), String> {
+    stdlib::ensure_hooks();
     vm.main_file_name = cfg.script_path.clone().unwrap_or_else(|| "-e".to_owned());
     vm.set_sysops(cfg.sysops.clone());
     vm.budget = cfg.budget.clone();
@@ -2937,8 +2942,12 @@ fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &st
         || out.contains("UNITCHECK failed--compilation aborted")
         || out.contains("CHECK failed--call queue aborted")
         || out.contains("INIT failed--call queue aborted")
+        || out.contains("Malformed UTF-8 character (fatal)")
         || is_compile_time_croak_no_footer(&out);
-    if !already_has_footer {
+    if already_has_footer {
+        return out;
+    }
+    {
         let phase_sym = vm.interner.intern("^GLOBAL_PHASE");
         let phase_val = vm.get_global_scalar(SymId::MAIN, phase_sym);
         if phase_val.is_defined(&vm.heap) {
@@ -3346,7 +3355,11 @@ pub fn execute_cli(args: &[String]) -> i32 {
         return execute_cli_check_only(&cfg, &source, &file_name);
     }
 
-    let can_precompile = cfg.preload_mods.is_empty() && cfg.debugger.is_none();
+    let can_precompile = cfg.preload_mods.is_empty()
+        && cfg.debugger.is_none()
+        && !source.contains("BEGIN")
+        && !source.contains("use")
+        && !source.contains("no");
     let (mut vm, res, is_precompile_err) = if can_precompile {
         // Parse & compile before allocating Vm/Heap so transient lexer/AST/compiler
         // buffers are freed and reused by Vm::new() instead of stacking peak RSS.

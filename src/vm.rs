@@ -1468,6 +1468,9 @@ pub struct Vm {
     pub dbm_registered: bool,
     pub const_subs: HashSet<(SymId, SymId)>,
     pub eval_seq: u64,
+    pub compile_unit_seq: u64,
+    pre_ct_vars_at_slot: HashMap<u32, HashSet<(SymId, u8, SymId)>>,
+    pre_ct_subs_at_slot: HashMap<u32, HashSet<(SymId, SymId)>>,
     pub has_sig_handlers: bool,
     pub pending_die_obj: Option<Value>,
     pub next_method_sym: SymId,
@@ -1754,6 +1757,9 @@ impl Vm {
             dbm_registered: false,
             const_subs: HashSet::default(),
             eval_seq: 0,
+            compile_unit_seq: 0,
+            pre_ct_vars_at_slot: HashMap::default(),
+            pre_ct_subs_at_slot: HashMap::default(),
             has_sig_handlers: false,
             pending_die_obj: None,
             next_method_sym: SymId::EMPTY,
@@ -3917,7 +3923,68 @@ impl Vm {
         let warn_on = warnings
             || self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
-        let compiled = {
+        let use_interleaved =
+            source.contains("BEGIN") || source.contains("use") || source.contains("no");
+        let (compiled, exited_in_begin) = if use_interleaved {
+            let (prog, phase_lexicals, defined_consts, undef_consts, ct_protos, ct_lvals, ct_kv_lvals, ct_ours) = {
+                let mut host = VmCompileTimeHost::new(
+                    self,
+                    file_name,
+                    source,
+                    "main",
+                    warn_on,
+                    emit_dbg,
+                    true,
+                    false,
+                    Vec::new(),
+                    source.contains("SvREADONLY") || source.contains("eval"),
+                );
+                let init_protos = host.all_vm_sub_protos();
+                let prog_res = Parser::parse_source_with_host(
+                    source,
+                    &[],
+                    &[],
+                    "main",
+                    false,
+                    false,
+                    &mut host,
+                );
+                let plex = host.phase_lexicals.clone();
+                let dconsts = host.defined_const_subs.clone();
+                let uconsts = host.undef_const_subs.clone();
+                let lvals = host.lvalue_subs.clone();
+                let kv_lvals = host.lvalue_kv_slice_subs.clone();
+                let ours = host.our_vars.clone();
+                if prog_res.is_ok() {
+                    host.committed = true;
+                }
+                drop(host);
+                let prog = prog_res.map_err(|(e, _)| e)?;
+                (prog, plex, dconsts, uconsts, init_protos, lvals, kv_lvals, ours)
+            };
+            let exited = prog.exited_in_begin;
+            let live_emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
+            let mut compiler = Compiler::new(&mut self.interner, file_name);
+            compiler.emit_debug_lines = live_emit_dbg;
+            compiler.set_initial_has_svreadonly(self.has_svreadonly);
+            compiler.set_initial_pragmas(
+                self.initial_current_sub,
+                self.initial_bitwise,
+                self.initial_mro_c3,
+            );
+            compiler.seed_phase_lexicals(&phase_lexicals);
+            compiler.seed_defined_const_subs(&defined_consts);
+        compiler.seed_undef_const_subs(&undef_consts);
+            compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
+            compiler.seed_our_vars(&ct_ours);
+            if !ct_protos.is_empty() {
+                compiler.set_initial_sub_protos(ct_protos);
+            }
+            (
+                compiler.compile_program_with_warnings(&prog, SymId::MAIN, warn_on)?,
+                exited,
+            )
+        } else {
             let prog = Parser::parse_source(source)?;
             let mut compiler = Compiler::new(&mut self.interner, file_name);
             compiler.emit_debug_lines = emit_dbg;
@@ -3927,8 +3994,14 @@ impl Vm {
                 self.initial_bitwise,
                 self.initial_mro_c3,
             );
-            compiler.compile_program_with_warnings(&prog, SymId::MAIN, warn_on)?
+            (
+                compiler.compile_program_with_warnings(&prog, SymId::MAIN, warn_on)?,
+                false,
+            )
         };
+        if exited_in_begin {
+            return Ok(());
+        }
         for w in &compiled.compile_warnings {
             let _ = self.write_stderr(w.as_bytes());
         }
@@ -4266,7 +4339,16 @@ impl Vm {
             self.populate_debug_source_lines(eff_file, source, false);
         }
         let warn_on = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
-        let compiled = {
+        let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
+        let emit_dbg = (debug_flags & 0x02) != 0 && !is_devel_dbg_mod;
+        let compiled = if source.contains("BEGIN") || source.contains("use") || source.contains("no")
+        {
+            match self.compile_source_interleaved_cold(source, eff_file, file_name, pkg, warn_on, emit_dbg) {
+                Ok(Some(c)) => c,
+                Ok(None) => return Ok(Value::UNDEF),
+                Err(e) => return Err(e),
+            }
+        } else {
             let prog = match Parser::parse_source_partial(source) {
                 Ok(p) => p,
                 Err((err, partial_stmts)) => {
@@ -4278,8 +4360,7 @@ impl Vm {
                 }
             };
             let mut compiler = Compiler::new(&mut self.interner, eff_file);
-            let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
-            compiler.emit_debug_lines = (debug_flags & 0x02) != 0 && !is_devel_dbg_mod;
+            compiler.emit_debug_lines = emit_dbg;
             compiler.set_initial_has_svreadonly(self.has_svreadonly);
             compiler.set_initial_pragmas(
                 self.initial_current_sub,
@@ -4708,7 +4789,111 @@ impl Vm {
                 ));
             }
         }
-        let compiled = {
+        let use_interleaved_eval = true;
+        let compiled = if use_interleaved_eval {
+            let eval_warn_on = warn_flag || (caller_wmask & !warn_flags::SPECIAL_BITS) != 0;
+            let (prog, phase_lexicals, defined_consts, undef_consts, ct_protos, ct_lvals, ct_kv_lvals, ct_ours) = {
+                let mut host = VmCompileTimeHost::new(
+                    self,
+                    &eval_name,
+                    code,
+                    &eval_pkg,
+                    eval_warn_on,
+                    emit_dbg,
+                    false,
+                    true,
+                    eval_env.to_vec(),
+                    code.contains("SvREADONLY") || code.contains("eval"),
+                );
+                let init_protos = host.all_vm_sub_protos();
+                let prog_res = Parser::parse_source_with_host(
+                    code,
+                    &extra_subs,
+                    &eval_sub_protos,
+                    &eval_pkg,
+                    utf8_mode,
+                    true,
+                    &mut host,
+                );
+                let plex = host.phase_lexicals.clone();
+                let dconsts = host.defined_const_subs.clone();
+                let uconsts = host.undef_const_subs.clone();
+                let lvals = host.lvalue_subs.clone();
+                let kv_lvals = host.lvalue_kv_slice_subs.clone();
+                let ours = host.our_vars.clone();
+                if prog_res.is_ok() {
+                    host.committed = true;
+                }
+                drop(host);
+                match prog_res {
+                    Ok(p) => (p, plex, dconsts, uconsts, init_protos, lvals, kv_lvals, ours),
+                    Err((e, _)) => {
+                        if code.contains("sub ") {
+                            self.compile_partial_eval_subs(code, pkg, &eval_name, eval_warn_on, caller_wmask);
+                        }
+                        if let Some(rest) = e.strip_prefix("\x01LEXWARN:") {
+                            if let Some((meta, err_msg)) = rest.split_once('\x01') {
+                                if let Some((lstr, wmsg)) = meta.split_once(':') {
+                                    let _ = self.emit_runtime_warning(format!(
+                                        "{wmsg} at {eval_name} line {lstr}.\n"
+                                    ));
+                                }
+                                return Err(err_msg.replace(" at - line ", &format!(" at {eval_name} line ")));
+                            }
+                        }
+                        return Err(e.replace(" at - line ", &format!(" at {eval_name} line ")));
+                    }
+                }
+            };
+            let live_h = self
+                .interner
+                .get("^H")
+                .map(|hs| self.get_global_scalar(SymId::MAIN, hs).to_i64(&self.heap))
+                .unwrap_or(0);
+            let mut caller_strict = 0u8;
+            if (live_h & 0x0002) != 0 {
+                caller_strict |= 1;
+            }
+            if (live_h & 0x0200) != 0 {
+                caller_strict |= 2;
+            }
+            if (live_h & 0x0400) != 0 {
+                caller_strict |= 4;
+            }
+            let live_emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
+            let mut compiler = Compiler::new(&mut self.interner, &eval_name);
+            compiler.emit_debug_lines = live_emit_dbg;
+            compiler.set_initial_has_svreadonly(self.has_svreadonly);
+            compiler.set_initial_pragmas(
+                self.initial_current_sub,
+                self.initial_bitwise,
+                self.initial_mro_c3,
+            );
+            compiler.set_initial_warnings(eval_warn_on, caller_wmask);
+            if caller_strict != 0 {
+                compiler.set_initial_strict(caller_strict);
+            }
+            if caller_feature_state {
+                compiler.set_initial_feature_state(true);
+            }
+            let mut merged_protos = existing_protos;
+            merged_protos.extend(ct_protos);
+            if !merged_protos.is_empty() {
+                compiler.set_initial_sub_protos(merged_protos);
+            }
+            compiler.seed_phase_lexicals(&phase_lexicals);
+            compiler.seed_defined_const_subs(&defined_consts);
+        compiler.seed_undef_const_subs(&undef_consts);
+            compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
+            compiler.seed_our_vars(&ct_ours);
+            compiler.set_eval_source_utf8_decoded(self.pending_utf8_source_decoded);
+            match compiler.compile_eval_program_with_env_ctx(&prog, pkg, eval_env, eval_ctx) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Err(Self::rewrite_core_sub_proto_err(e, &core_sub_aliases));
+                }
+            }
+        } else {
             let prog = match Parser::parse_source_with_subs_protos_utf8(
                 code,
                 &extra_subs,
@@ -5263,6 +5448,7 @@ impl Vm {
             || !compiled.begin_ids.is_empty()
             || !compiled.deferred_strict_errors.is_empty()
             || !compiled.deferred_feature_checks.is_empty()
+            || compiled.pre_snapshotted_hints
             || compiled.num_hint_slots > 1
             || (compiled.num_hint_slots > 0 && has_live_hints)
             || (run_check_init && (!compiled.check_ids.is_empty() || !compiled.init_ids.is_empty()));
@@ -5982,7 +6168,233 @@ impl Vm {
             self.has_perl_arg_lvalue_writer = true;
         }
         let has_live_hints = !self.hint_snapshots.is_empty() || self.has_live_h_glob();
-        if num_begins > 0 || (compiled.num_hint_slots > 0 && has_live_hints) {
+        if compiled.pre_snapshotted_hints {
+            let pre_vars = std::mem::take(&mut self.pre_ct_vars_at_slot);
+            let pre_subs = std::mem::take(&mut self.pre_ct_subs_at_slot);
+            if !compiled.deferred_strict_errors.is_empty() {
+                let mut active_errs = String::new();
+                for (slot, bit, vars_check, msg) in &compiled.deferred_strict_errors {
+                    if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
+                        if vsig == b'&' {
+                            let has_sub = pre_subs
+                                .get(slot)
+                                .map_or_else(
+                                    || self.find_sub_in_pkg(vpkg, vsym).is_some(),
+                                    |s| s.contains(&(vpkg, vsym)),
+                                );
+                            if has_sub {
+                                continue;
+                            }
+                        } else {
+                            let imported = pre_vars
+                                .get(slot)
+                                .map_or_else(
+                                    || self.vars_imported.contains(&(vpkg, vsig, vsym)),
+                                    |s| s.contains(&(vpkg, vsig, vsym)),
+                                );
+                            if imported {
+                                continue;
+                            }
+                        }
+                    }
+                    let h_bits = self
+                        .hint_snapshots
+                        .get(*slot as usize)
+                        .map_or(0, |(b, _)| *b);
+                    if (h_bits & *bit) != 0 {
+                        active_errs.push_str(msg);
+                    }
+                }
+                if !active_errs.is_empty() {
+                    return Err(active_errs);
+                }
+            }
+            if !compiled.deferred_feature_checks.is_empty() {
+                for (slot, feat_key, sub_fallback, msg) in &compiled.deferred_feature_checks {
+                    let hint_active = |key: &str| -> bool {
+                        self.hint_snapshots
+                            .get(*slot as usize)
+                            .is_some_and(|(_, m)| {
+                                m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap))
+                            })
+                    };
+                    let cond_matches = |expr: &str| -> bool {
+                        expr.split('&').all(|clause| {
+                            if let Some(k) = clause.strip_prefix('+') {
+                                hint_active(k)
+                            } else if let Some(k) = clause.strip_prefix('-') {
+                                !hint_active(k)
+                            } else {
+                                hint_active(clause)
+                            }
+                        })
+                    };
+                    if let Some(raw_key) = feat_key.strip_prefix("warn:") {
+                        if cond_matches(raw_key) {
+                            self.emit_runtime_warning(msg.clone())?;
+                        }
+                        continue;
+                    }
+                    if let Some(cond_expr) = feat_key.strip_prefix("cond:") {
+                        if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
+                            let has_sub = pre_subs
+                                .get(slot)
+                                .map_or_else(
+                                    || self.find_sub_in_pkg(fpkg, fsym).is_some(),
+                                    |s| s.contains(&(fpkg, fsym)),
+                                );
+                            if has_sub {
+                                continue;
+                            }
+                        }
+                        if cond_matches(cond_expr) {
+                            return Err(msg.clone());
+                        }
+                        continue;
+                    }
+                    if let Some(raw_key) = feat_key.strip_prefix("strict_subs_active:") {
+                        let (h_bits, active) = self
+                            .hint_snapshots
+                            .get(*slot as usize)
+                            .map_or((0, false), |(b, m)| {
+                                (
+                                    *b,
+                                    m.iter().any(|(k, v)| k == raw_key && v.is_truthy(&self.heap)),
+                                )
+                            });
+                        if active && (h_bits & 0x0200) != 0 {
+                            return Err(msg.clone());
+                        }
+                        continue;
+                    }
+                    if let Some(rest) = feat_key.strip_prefix("strict_vars:") {
+                        if let Some((sig_s, raw_key)) = rest.split_once(':') {
+                            let want_active = raw_key.starts_with('!');
+                            let key = raw_key.strip_prefix('!').unwrap_or(raw_key);
+                            let (h_bits, active) = self
+                                .hint_snapshots
+                                .get(*slot as usize)
+                                .map_or((0, false), |(b, m)| {
+                                    (
+                                        *b,
+                                        m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap)),
+                                    )
+                                });
+                            if active == want_active && (h_bits & 0x0400) != 0 {
+                                let imported = if let (Some(&(vpkg, vsym)), Some(&sig_byte)) =
+                                    (sub_fallback.as_ref(), sig_s.as_bytes().first())
+                                {
+                                    pre_vars.get(slot).map_or_else(
+                                        || self.vars_imported.contains(&(vpkg, sig_byte, vsym)),
+                                        |s| s.contains(&(vpkg, sig_byte, vsym)),
+                                    )
+                                } else {
+                                    false
+                                };
+                                if !imported {
+                                    return Err(msg.clone());
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(raw_key) = feat_key.strip_prefix("!feature_or_sub:") {
+                        let active = hint_active(raw_key);
+                        let sub_def = sub_fallback.as_ref().is_some_and(|&(fpkg, fsym)| {
+                            pre_subs.get(slot).map_or_else(
+                                || self.find_sub_in_pkg(fpkg, fsym).is_some(),
+                                |s| s.contains(&(fpkg, fsym)),
+                            )
+                        });
+                        if active || sub_def {
+                            return Err(msg.clone());
+                        }
+                        continue;
+                    }
+                    if let Some(raw_key) = feat_key.strip_prefix("!no_feature_with_sub:") {
+                        let active = hint_active(raw_key);
+                        let sub_def = sub_fallback.as_ref().is_some_and(|&(fpkg, fsym)| {
+                            pre_subs.get(slot).map_or_else(
+                                || self.find_sub_in_pkg(fpkg, fsym).is_some(),
+                                |s| s.contains(&(fpkg, fsym)),
+                            )
+                        });
+                        if !active && sub_def {
+                            return Err(msg.clone());
+                        }
+                        continue;
+                    }
+                    if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
+                        let has_sub = pre_subs
+                            .get(slot)
+                            .map_or_else(
+                                || self.find_sub_in_pkg(fpkg, fsym).is_some(),
+                                |s| s.contains(&(fpkg, fsym)),
+                            );
+                        if has_sub {
+                            continue;
+                        }
+                    }
+                    if let Some(strict_key) = feat_key.strip_prefix("strict_subs:") {
+                        let (h_bits, active) = self
+                            .hint_snapshots
+                            .get(*slot as usize)
+                            .map_or((0, false), |(b, m)| {
+                                (
+                                    *b,
+                                    m.iter().any(|(k, v)| k == strict_key && v.is_truthy(&self.heap)),
+                                )
+                            });
+                        if !active && (h_bits & 0x0200) != 0 {
+                            return Err(msg.clone());
+                        }
+                        continue;
+                    }
+                    let (invert, raw_key) = match feat_key.strip_prefix('!') {
+                        Some(k) => (true, k),
+                        None => (false, feat_key.as_str()),
+                    };
+                    let active = hint_active(raw_key);
+                    if if invert { active } else { !active } {
+                        return Err(msg.clone());
+                    }
+                }
+            }
+            for (sub_id, str_idx, hint_slot) in utf8_const_strs {
+                let h_bits = self
+                    .hint_snapshots
+                    .get(hint_slot as usize)
+                    .map_or(0, |(b, _)| *b);
+                let fidx = (sub_id + offset) as usize;
+                let s = self.sub_at(fidx).const_strs[str_idx as usize].clone();
+                if (h_bits & 0x0080_0000) != 0 {
+                    let old = self.subs[fidx].const_str_vals[str_idx as usize];
+                    let id = self.heap.alloc(HeapObj::Str(s));
+                    self.heap.retain_id(id);
+                    let v = Value::from_heap(id);
+                    self.subs[fidx].const_str_vals[str_idx as usize] = v;
+                    if old.is_heap() {
+                        self.heap.release(old);
+                    }
+                    crate::stdlib::mark_utf8_str_val(self, v);
+                } else if utf8_source_decoded {
+                    let raw: String = s.as_bytes().iter().map(|&b| b as char).collect();
+                    let old = self.subs[fidx].const_str_vals[str_idx as usize];
+                    let v = if let Some(ss) = Value::from_small_str(&raw) {
+                        ss
+                    } else {
+                        let id = self.heap.alloc(HeapObj::Str(raw.clone()));
+                        self.heap.retain_id(id);
+                        Value::from_heap(id)
+                    };
+                    self.subs[fidx].const_strs[str_idx as usize] = raw;
+                    self.subs[fidx].const_str_vals[str_idx as usize] = v;
+                    if old.is_heap() {
+                        self.heap.release(old);
+                    }
+                }
+            }
+        } else if num_begins > 0 || (compiled.num_hint_slots > 0 && has_live_hints) {
             let slot_add_bytes = (compiled.num_hint_slots as usize)
                 .saturating_mul(std::mem::size_of::<(i64, Vec<(String, Value)>)>());
             self.check_heap_budget_add(slot_add_bytes)?;
@@ -11909,6 +12321,8 @@ impl Vm {
                 has_format: false,
                 has_tie_or_overload: false,
                 needs_phase_lexical_scan: true,
+                pre_snapshotted_hints: false,
+                exited_in_begin: false,
             };
             let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
             let mut bcomp = Compiler::new(&mut self.interner, file_name);
@@ -38925,6 +39339,1525 @@ impl Vm {
         Some(self.run_source_in_file_ctx(&filtered, eff_file, pkg, ctx))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn compile_source_interleaved_cold(
+        &mut self,
+        source: &str,
+        eff_file: &str,
+        file_name: &str,
+        pkg: SymId,
+        warn_on: bool,
+        emit_dbg: bool,
+    ) -> VmResult<Option<crate::compiler::CompiledProgram>> {
+        let init_pkg_name = self.interner.resolve(pkg).to_owned();
+        let (prog, phase_lexicals, defined_consts, undef_consts, ct_protos, ct_lvals, ct_kv_lvals, ct_ours) = {
+            let mut host = VmCompileTimeHost::new(
+                self,
+                eff_file,
+                source,
+                &init_pkg_name,
+                warn_on,
+                emit_dbg,
+                true,
+                false,
+                Vec::new(),
+                source.contains("SvREADONLY") || source.contains("eval"),
+            );
+            let init_protos = host.all_vm_sub_protos();
+            let prog_res = Parser::parse_source_with_host(
+                source,
+                &[],
+                &[],
+                &init_pkg_name,
+                false,
+                false,
+                &mut host,
+            );
+            let plex = host.phase_lexicals.clone();
+            let dconsts = host.defined_const_subs.clone();
+            let uconsts = host.undef_const_subs.clone();
+            let lvals = host.lvalue_subs.clone();
+            let kv_lvals = host.lvalue_kv_slice_subs.clone();
+            let ours = host.our_vars.clone();
+            if prog_res.is_ok() {
+                host.committed = true;
+            }
+            drop(host);
+            match prog_res {
+                Ok(p) => (p, plex, dconsts, uconsts, init_protos, lvals, kv_lvals, ours),
+                Err((err, _)) => {
+                    let res = self.handle_parse_error_with_begins(
+                        err,
+                        Vec::new(),
+                        eff_file,
+                        pkg,
+                        warn_on,
+                    );
+                    if res.is_err() {
+                        self.mark_inc_failed_for_file(file_name);
+                    }
+                    return res.map(|_| None);
+                }
+            }
+        };
+        if prog.exited_in_begin {
+            return Ok(None);
+        }
+        let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
+        let live_emit_dbg =
+            (emit_dbg || (self.get_caret_p_bits() & 0x02) != 0) && !is_devel_dbg_mod;
+        let mut compiler = Compiler::new(&mut self.interner, eff_file);
+        compiler.emit_debug_lines = live_emit_dbg;
+        compiler.set_initial_has_svreadonly(self.has_svreadonly);
+        compiler.set_initial_pragmas(
+            self.initial_current_sub,
+            self.initial_bitwise,
+            self.initial_mro_c3,
+        );
+        compiler.seed_phase_lexicals(&phase_lexicals);
+        compiler.seed_defined_const_subs(&defined_consts);
+        compiler.seed_undef_const_subs(&undef_consts);
+        compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
+        compiler.seed_our_vars(&ct_ours);
+        compiler.set_eval_source_utf8_decoded(!source.is_ascii());
+        if !ct_protos.is_empty() {
+            compiler.set_initial_sub_protos(ct_protos);
+        }
+        match compiler.compile_program_with_warnings(&prog, pkg, warn_on) {
+            Ok(c) => Ok(Some(c)),
+            Err(e) => {
+                self.mark_inc_failed_for_file(file_name);
+                Err(e)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn is_const_sub_defined_value(&self, spkg: SymId, sname: SymId) -> bool {
+        if !self.const_subs.contains(&(spkg, sname)) {
+            return false;
+        }
+        let Some(&gid) = self.stashes.get(&(spkg, sname)) else {
+            return false;
+        };
+        let Some(HeapObj::Glob(g)) = self.heap.get(gid) else {
+            return false;
+        };
+        let Some(cv) = g.code else {
+            return false;
+        };
+        let Some(cid) = cv.as_heap() else {
+            return false;
+        };
+        let Some(HeapObj::Closure { func_id, .. }) = self.heap.get(cid) else {
+            return false;
+        };
+        let fid = *func_id;
+        if fid == u32::MAX {
+            return false;
+        }
+        if (fid & 0x8000_0000) != 0 {
+            let nidx = (fid & 0x7FFF_FFFF) as usize;
+            return match self.native_entries.get(nidx) {
+                Some(SubEntry::Constant(v)) => v.is_defined(&self.heap),
+                _ => false,
+            };
+        }
+        let Some(sub) = self.subs.get(fid as usize) else {
+            return false;
+        };
+        sub.ops.iter().any(|op| match *op {
+            Op::LoadStr { .. } => true,
+            Op::LoadConst { idx, .. } => sub
+                .const_vals
+                .get(idx as usize)
+                .is_some_and(|v| v.is_defined(&self.heap)),
+            _ => false,
+        })
+    }
+
+    #[inline(never)]
+    fn append_compiled_subs_raw(
+        &mut self,
+        subs: Vec<CompiledSub>,
+    ) -> VmResult<u32> {
+        let offset = self.subs.len() as u32;
+        for mut sub in subs {
+            sub.id += offset;
+            for p in &mut sub.sub_protos {
+                *p += offset;
+            }
+            if let Some(ref mut rcs) = sub.re_code_subs {
+                for list in rcs.iter_mut() {
+                    for desc in list.iter_mut() {
+                        desc.func_id += offset;
+                    }
+                }
+            }
+            sub.const_str_vals.reserve(sub.const_strs.len());
+            for s in &sub.const_strs {
+                let v = if let Some(ss) = Value::from_small_str(s) {
+                    ss
+                } else {
+                    let id = self.heap.alloc(HeapObj::Str(s.clone()));
+                    self.heap.retain_id(id);
+                    Value::from_heap(id)
+                };
+                sub.const_str_vals.push(v);
+            }
+            let sub_bytes = Self::compiled_sub_estimated_bytes(&sub);
+            self.check_heap_budget_add(sub_bytes)?;
+            self.subs_estimated_bytes = self.subs_estimated_bytes.saturating_add(sub_bytes);
+            self.subs.push(sub);
+        }
+        Ok(offset)
+    }
+}
+
+struct VmCompileTimeHost<'a> {
+    vm: &'a mut Vm,
+    file_name: String,
+    warn_on: bool,
+    emit_dbg: bool,
+    is_main: bool,
+    in_eval: bool,
+    ran_begins: bool,
+    eval_env: Vec<(crate::ast::VarSigil, String)>,
+    unit_id: u64,
+    phase_lexicals: HashMap<(crate::ast::VarSigil, String), (SymId, SymId)>,
+    defined_const_subs: Vec<(SymId, SymId)>,
+    undef_const_subs: Vec<(SymId, SymId)>,
+    known_undef_subs: Vec<(SymId, SymId)>,
+    lvalue_subs: Vec<(SymId, SymId)>,
+    lvalue_kv_slice_subs: Vec<(SymId, SymId, bool)>,
+    our_vars: Vec<(SymId, crate::ast::VarSigil, String)>,
+    scope_stack: Vec<((i64, Vec<(String, Value)>), Value, crate::ast::CompiledHintState)>,
+    saved_outer_hints: Option<((i64, Vec<(String, Value)>), Value)>,
+    last_lexer_state: Option<(
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        Vec<(String, Option<String>, bool)>,
+        Vec<(String, Option<String>, bool)>,
+    )>,
+    last_known_subs: HashMap<String, (Option<String>, bool)>,
+    last_all_protos: HashMap<(SymId, SymId), String>,
+    checked_stmt_count: usize,
+    cur_state: crate::ast::CompiledHintState,
+    exited: bool,
+    source_may_svreadonly: bool,
+    source_pkg_idents: HashMap<String, Vec<String>>,
+    source_qual_idents: Vec<(String, String)>,
+    source_all_idents: HashSet<String>,
+    unit_installed_subs: Vec<(SymId, SymId)>,
+    start_hint_slot: usize,
+    committed: bool,
+}
+
+impl<'a> Drop for VmCompileTimeHost<'a> {
+    fn drop(&mut self) {
+        while let Some((h, wb, _)) = self.scope_stack.pop() {
+            self.vm.release_hint_snapshot(h);
+            self.vm.heap.release(wb);
+        }
+        if !self.committed && self.vm.hint_snapshots.len() > self.start_hint_slot {
+            while self.vm.hint_snapshots.len() > self.start_hint_slot {
+                let slot = (self.vm.hint_snapshots.len() - 1) as u32;
+                self.vm.pre_ct_vars_at_slot.remove(&slot);
+                self.vm.pre_ct_subs_at_slot.remove(&slot);
+                if let Some(snap) = self.vm.hint_snapshots.pop() {
+                    self.vm.release_hint_snapshot(snap);
+                }
+            }
+        }
+        if let Some((outer_h, outer_wb)) = self.saved_outer_hints.take() {
+            if self.is_main {
+                self.vm.release_hint_snapshot(outer_h);
+                self.vm.heap.release(outer_wb);
+                if self.vm.has_live_h_glob() {
+                    self.vm.clear_live_hints_only();
+                }
+                self.vm.restore_and_release_warning_bits(Value::UNDEF);
+            } else {
+                self.vm.restore_and_release_live_hints(outer_h);
+                self.vm.restore_and_release_warning_bits(outer_wb);
+            }
+        }
+    }
+}
+
+impl<'a> VmCompileTimeHost<'a> {
+    #[inline(never)]
+    fn new(
+        vm: &'a mut Vm,
+        file_name: &str,
+        source: &str,
+        initial_pkg: &str,
+        warn_on: bool,
+        emit_dbg: bool,
+        is_main: bool,
+        in_eval: bool,
+        eval_env: Vec<(crate::ast::VarSigil, String)>,
+        source_may_svreadonly: bool,
+    ) -> Self {
+        vm.compile_unit_seq = vm.compile_unit_seq.wrapping_add(1);
+        let unit_id = vm.compile_unit_seq;
+        let saved_h = if vm.has_live_h_glob() {
+            vm.snapshot_live_hints()
+        } else {
+            (0, Vec::new())
+        };
+        let saved_wb = vm.snapshot_live_warning_bits();
+        if is_main {
+            if vm.has_live_h_glob() {
+                vm.clear_live_hints_only();
+            }
+            vm.restore_and_release_warning_bits(Value::UNDEF);
+        }
+        let mut cur_state = crate::ast::CompiledHintState::default();
+        cur_state.hint_slot = u32::MAX;
+        if warn_on {
+            cur_state.uses_warnings = true;
+            cur_state.warnings_mask = warn_flags::ALL;
+        }
+        cur_state.feature_current_sub = vm.initial_current_sub;
+        cur_state.feature_bitwise = vm.initial_bitwise;
+        cur_state.mro_c3 = vm.initial_mro_c3;
+        let start_hint_slot = vm.hint_snapshots.len();
+        let mut host = Self {
+            vm,
+            file_name: file_name.to_owned(),
+            warn_on,
+            emit_dbg,
+            is_main,
+            in_eval,
+            ran_begins: false,
+            eval_env,
+            unit_id,
+            phase_lexicals: HashMap::default(),
+            defined_const_subs: Vec::new(),
+            undef_const_subs: Vec::new(),
+            known_undef_subs: Vec::new(),
+            lvalue_subs: Vec::new(),
+            lvalue_kv_slice_subs: Vec::new(),
+            our_vars: Vec::new(),
+            scope_stack: Vec::new(),
+            saved_outer_hints: Some((saved_h, saved_wb)),
+            last_lexer_state: None,
+            last_known_subs: HashMap::default(),
+            last_all_protos: HashMap::default(),
+            checked_stmt_count: 0,
+            cur_state,
+            exited: false,
+            source_may_svreadonly,
+            source_pkg_idents: HashMap::default(),
+            source_qual_idents: Vec::new(),
+            source_all_idents: HashSet::default(),
+            unit_installed_subs: Vec::new(),
+            start_hint_slot,
+            committed: false,
+        };
+        host.scan_source_idents(source, initial_pkg);
+        host
+    }
+
+    #[inline(never)]
+    fn scan_source_idents(&mut self, source: &str, initial_pkg: &str) {
+        let bytes = source.as_bytes();
+        let mut idx = 0usize;
+        let mut cur_pkg = initial_pkg.to_owned();
+        let mut pending_block_pkg_prev: Option<String> = None;
+        let mut pkg_stack: Vec<String> = Vec::new();
+        let mut seen_pkg_ident: HashSet<(String, String)> = HashSet::default();
+        let mut seen_qual: HashSet<(String, String)> = HashSet::default();
+        for (p, n) in &self.source_qual_idents {
+            seen_qual.insert((p.clone(), n.clone()));
+        }
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b == b'#' {
+                let prev = if idx == 0 { b'\n' } else { bytes[idx - 1] };
+                if prev.is_ascii_whitespace()
+                    || matches!(prev, b';' | b'{' | b'}' | b'(' | b')' | b',')
+                {
+                    while idx < bytes.len() && bytes[idx] != b'\n' {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                idx += 1;
+            } else if b == b'{' {
+                let push_pkg = pending_block_pkg_prev
+                    .take()
+                    .unwrap_or_else(|| cur_pkg.clone());
+                pkg_stack.push(push_pkg);
+                idx += 1;
+            } else if b == b'}' {
+                pending_block_pkg_prev = None;
+                if let Some(saved) = pkg_stack.pop() {
+                    cur_pkg = saved;
+                }
+                idx += 1;
+            } else if b == b';' {
+                pending_block_pkg_prev = None;
+                idx += 1;
+            } else if b.is_ascii_alphabetic()
+                || b == b'_'
+                || b >= 0x80
+                || (b == b':' && idx + 1 < bytes.len() && bytes[idx + 1] == b':')
+            {
+                let start = idx;
+                while idx < bytes.len() {
+                    let c = bytes[idx];
+                    if c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 {
+                        idx += 1;
+                    } else if c == b':' && idx + 1 < bytes.len() && bytes[idx + 1] == b':' {
+                        idx += 2;
+                    } else {
+                        break;
+                    }
+                }
+                let tok = &source[start..idx];
+                let prev_ok_for_pkg = start == 0
+                    || bytes[start - 1].is_ascii_whitespace()
+                    || matches!(bytes[start - 1], b';' | b'{' | b'}');
+                if tok == "package" && prev_ok_for_pkg {
+                    let mut j = idx;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let ps = j;
+                    while j < bytes.len() {
+                        let c = bytes[j];
+                        if c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 {
+                            j += 1;
+                        } else if c == b':' && j + 1 < bytes.len() && bytes[j + 1] == b':' {
+                            j += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    if j > ps {
+                        let pname = &source[ps..j];
+                        pending_block_pkg_prev = Some(cur_pkg.clone());
+                        cur_pkg = pname.to_owned();
+                        idx = j;
+                        continue;
+                    }
+                }
+                if let Some((p_part, s_part)) = tok.rsplit_once("::") {
+                    if !s_part.is_empty() {
+                        let norm_p = if p_part.is_empty() { "main" } else { p_part };
+                        let pair = (norm_p.to_owned(), s_part.to_owned());
+                        if seen_qual.insert(pair.clone()) {
+                            self.source_qual_idents.push(pair);
+                        }
+                        self.source_all_idents.insert(s_part.to_owned());
+                    }
+                } else {
+                    if seen_pkg_ident.insert((cur_pkg.clone(), tok.to_owned())) {
+                        self.source_pkg_idents
+                            .entry(cur_pkg.clone())
+                            .or_default()
+                            .push(tok.to_owned());
+                    }
+                    self.source_all_idents.insert(tok.to_owned());
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn lookup_proto_for_pair(&self, spkg: SymId, sname: SymId) -> Option<String> {
+        if let Some(proto) = self.vm.sub_proto_cache.get(&(spkg, sname)) {
+            return Some(proto.clone());
+        }
+        if self.vm.const_subs.contains(&(spkg, sname)) {
+            return Some(String::new());
+        }
+        let gid = *self.vm.stashes.get(&(spkg, sname))?;
+        let Some(HeapObj::Glob(g)) = self.vm.heap.get(gid) else {
+            return None;
+        };
+        let cv = g.code?;
+        let cid = cv.as_heap()?;
+        let Some(HeapObj::Closure { func_id, .. }) = self.vm.heap.get(cid) else {
+            return None;
+        };
+        if *func_id != u32::MAX && (*func_id & 0x8000_0000) == 0 {
+            self.vm
+                .subs
+                .get(*func_id as usize)
+                .and_then(|s| s.proto.clone())
+        } else {
+            None
+        }
+    }
+
+    #[inline(never)]
+    fn all_vm_sub_protos(&self) -> Vec<(SymId, SymId, String)> {
+        let mut out: Vec<(SymId, SymId, String)> = Vec::new();
+        let mut seen: HashSet<(SymId, SymId)> = HashSet::default();
+        if self.vm.const_subs.len() <= 64 {
+            for &(cpkg, cname) in &self.vm.const_subs {
+                if seen.insert((cpkg, cname)) {
+                    out.push((cpkg, cname, String::new()));
+                }
+            }
+        }
+        let mut check_pair = |spkg: SymId, sname: SymId| {
+            if !seen.insert((spkg, sname)) {
+                return;
+            }
+            if let Some(proto) = self.lookup_proto_for_pair(spkg, sname) {
+                out.push((spkg, sname, proto));
+            }
+        };
+        for &(spkg, sname) in &self.unit_installed_subs {
+            check_pair(spkg, sname);
+        }
+        for (pkg_str, idents) in &self.source_pkg_idents {
+            let pkg_sym = self.vm.interner.get(pkg_str);
+            for ident in idents {
+                let Some(sname) = self.vm.interner.get(ident) else {
+                    continue;
+                };
+                if let Some(spkg) = pkg_sym {
+                    check_pair(spkg, sname);
+                }
+                check_pair(SymId::MAIN, sname);
+            }
+        }
+        for (p_str, n_str) in &self.source_qual_idents {
+            if let (Some(spkg), Some(sname)) =
+                (self.vm.interner.get(p_str), self.vm.interner.get(n_str))
+            {
+                check_pair(spkg, sname);
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn collect_pkg_subs(
+        &mut self,
+        pkg_name: &str,
+        refresh_consts: bool,
+    ) -> Vec<(String, Option<String>, bool)> {
+        let cur_pkg = self.vm.interner.intern(pkg_name);
+        let mut out: Vec<(String, Option<String>, bool)> = Vec::new();
+        if refresh_consts {
+            self.defined_const_subs.clear();
+            self.undef_const_subs.clear();
+            for &u in &self.known_undef_subs {
+                self.undef_const_subs.push(u);
+            }
+            if !self.vm.const_subs.is_empty() {
+                let all_consts: Vec<(SymId, SymId)> = if self.vm.const_subs.len() <= 64 {
+                    self.vm.const_subs.iter().copied().collect()
+                } else {
+                    self.vm
+                        .const_subs
+                        .iter()
+                        .copied()
+                        .filter(|&(_, cname)| {
+                            self.source_all_idents
+                                .contains(self.vm.interner.resolve(cname))
+                        })
+                        .collect()
+                };
+                for (spkg, sname) in all_consts {
+                    if self.vm.is_const_sub_defined_value(spkg, sname) {
+                        self.defined_const_subs.push((spkg, sname));
+                    } else {
+                        self.undef_const_subs.push((spkg, sname));
+                    }
+                }
+            }
+        }
+        let mut keys: Vec<(SymId, SymId, GcId)> = Vec::new();
+        let mut seen_keys: HashSet<(SymId, SymId)> = HashSet::default();
+        if let Some(idents) = self.source_pkg_idents.get(pkg_name) {
+            for ident in idents {
+                let Some(sname) = self.vm.interner.get(ident) else {
+                    continue;
+                };
+                if seen_keys.insert((cur_pkg, sname)) {
+                    if let Some(&gid) = self.vm.stashes.get(&(cur_pkg, sname)) {
+                        keys.push((cur_pkg, sname, gid));
+                    }
+                }
+                if cur_pkg != SymId::MAIN && seen_keys.insert((SymId::MAIN, sname)) {
+                    if let Some(&gid) = self.vm.stashes.get(&(SymId::MAIN, sname)) {
+                        keys.push((SymId::MAIN, sname, gid));
+                    }
+                }
+            }
+        }
+        for &(spkg, sname) in &self.unit_installed_subs {
+            if (spkg == cur_pkg || spkg == SymId::MAIN) && seen_keys.insert((spkg, sname)) {
+                if let Some(&gid) = self.vm.stashes.get(&(spkg, sname)) {
+                    keys.push((spkg, sname, gid));
+                }
+            }
+        }
+        for (spkg, sname, gid) in keys {
+            let Some(HeapObj::Glob(g)) = self.vm.heap.get(gid) else {
+                continue;
+            };
+            let Some(cv) = g.code else {
+                continue;
+            };
+            let sname_str = self.vm.interner.resolve(sname).to_owned();
+            if sname_str.is_empty() || sname_str.starts_with("__perlrs_") {
+                continue;
+            }
+            let proto = self
+                .vm
+                .sub_proto_cache
+                .get(&(spkg, sname))
+                .cloned()
+                .or_else(|| {
+                    cv.as_heap()
+                        .and_then(|cid| match self.vm.heap.get(cid) {
+                            Some(HeapObj::Closure { func_id, .. })
+                                if *func_id != u32::MAX && (*func_id & 0x8000_0000) == 0 =>
+                            {
+                                self.vm
+                                    .subs
+                                    .get(*func_id as usize)
+                                    .and_then(|s| s.proto.clone())
+                            }
+                            _ => None,
+                        })
+                });
+            let is_const = self.vm.const_subs.contains(&(spkg, sname));
+            if !is_const && proto.as_deref() == Some("") {
+                let is_undef_sub = cv.as_heap().is_some_and(|cid| {
+                    matches!(
+                        self.vm.heap.get(cid),
+                        Some(HeapObj::Closure { func_id, .. })
+                            if *func_id != u32::MAX
+                                && (*func_id & 0x8000_0000) == 0
+                                && self.vm.subs.get(*func_id as usize).is_some_and(|s| {
+                                    s.ops.len() <= 3
+                                        && s.ops.iter().any(|o| matches!(o, Op::LoadUndef { .. }))
+                                        && s.ops.iter().all(|o| {
+                                            matches!(
+                                                o,
+                                                Op::LoadUndef { .. }
+                                                    | Op::Return { .. }
+                                                    | Op::ClearList
+                                                    | Op::PushList { .. }
+                                            )
+                                        })
+                                })
+                    )
+                });
+                if is_undef_sub && !self.undef_const_subs.contains(&(spkg, sname)) {
+                    self.undef_const_subs.push((spkg, sname));
+                }
+            }
+            let key = format!("{}::{}", self.vm.interner.resolve(spkg), sname_str);
+            out.push((key, proto, is_const));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.dedup_by(|a, b| a.0 == b.0);
+        out
+    }
+
+    #[inline(never)]
+    fn read_live_hint_state(&mut self, current_pkg: &str) -> crate::ast::CompiledHintState {
+        let mut st = self.cur_state.clone();
+        let h_bits = self
+            .vm
+            .interner
+            .get("^H")
+            .map(|hs| self.vm.get_global_scalar(SymId::MAIN, hs).to_i64(&self.vm.heap))
+            .unwrap_or(0);
+        st.hint_bits = h_bits;
+        let mut strict_flags = 0u8;
+        if (h_bits & 0x0002) != 0 {
+            strict_flags |= 1;
+        }
+        if (h_bits & 0x0200) != 0 {
+            strict_flags |= 2;
+        }
+        if (h_bits & 0x0400) != 0 {
+            strict_flags |= 4;
+        }
+        st.strict_flags = strict_flags;
+        st.strict_ever_enabled |= strict_flags;
+        st.bytes_mode = (h_bits & 0x0008) != 0;
+        st.integer_mode = (h_bits & 0x0001) != 0;
+        st.utf8_mode = (h_bits & 0x0080_0000) != 0;
+        st.utf8_from_hint_h = st.utf8_mode && !self.vm.has_inc("utf8.pm");
+
+        let hh_flag = |vm: &Vm, key: &str| -> bool {
+            vm.interner
+                .get("^H")
+                .and_then(|hs| vm.stashes.get(&(SymId::MAIN, hs)).copied())
+                .and_then(|gid| match vm.heap.get(gid) {
+                    Some(HeapObj::Glob(g)) => g.hash,
+                    _ => None,
+                })
+                .and_then(|hid| match vm.heap.get(hid) {
+                    Some(HeapObj::Hash(h)) => h.get(key).copied(),
+                    _ => None,
+                })
+                .is_some_and(|v| v.is_truthy(&vm.heap))
+        };
+        st.feature_fc = hh_flag(self.vm, "feature_fc");
+        st.feature_say = hh_flag(self.vm, "feature_say");
+        st.feature_state = hh_flag(self.vm, "feature_state");
+        st.feature_bitwise = hh_flag(self.vm, "feature_bitwise") || self.vm.initial_bitwise;
+        st.feature_unicode_strings = hh_flag(self.vm, "feature_unicode_strings");
+        st.feature_current_sub =
+            hh_flag(self.vm, "feature_current_sub") || self.vm.initial_current_sub;
+        st.feature_evalbytes = hh_flag(self.vm, "feature_evalbytes");
+        st.feature_try = hh_flag(self.vm, "feature_try");
+        st.feature_signatures = hh_flag(self.vm, "feature_signatures");
+        st.feature_declared_refs = hh_flag(self.vm, "feature_declared_refs");
+        st.feature_refaliasing = hh_flag(self.vm, "feature_refaliasing");
+        st.feature_postderef_qq = hh_flag(self.vm, "feature_postderef_qq");
+        st.re_eval_mode = (h_bits & 0x0020_0000) != 0 || hh_flag(self.vm, "re/eval");
+        let cur_pkg_sym = self.vm.interner.intern(current_pkg);
+        st.mro_c3 = self.vm.mro_c3_pkgs.contains(&cur_pkg_sym) || self.vm.initial_mro_c3;
+
+        let wb_sym = self.vm.interner.intern("^WARNING_BITS");
+        let wb_val = self.vm.get_global_scalar(SymId::MAIN, wb_sym);
+        let wb_defined = wb_val.is_defined(&self.vm.heap);
+        if wb_defined {
+            let wb_s = wb_val.to_perl_string(&self.vm.heap, &self.vm.interner);
+            let mut wb_bytes = [0u8; 19];
+            for (idx, ch) in wb_s.chars().take(19).enumerate() {
+                wb_bytes[idx] = ch as u8;
+            }
+            st.no_warn_refaliasing = (wb_bytes[17] & 0x10) == 0;
+            st.no_warn_declared_refs = (wb_bytes[18] & 0x04) == 0;
+            let live_mask = self.vm.decode_live_warning_bits_mask();
+            let mut eff_mask = live_mask;
+            if (live_mask & warn_flags::REDEFINE) == 0 {
+                eff_mask |= warn_flags::REDEFINE_OFF;
+            }
+            if (live_mask & warn_flags::PROTOTYPE) == 0 {
+                eff_mask |= warn_flags::PROTOTYPE_OFF;
+            }
+            if (live_mask & warn_flags::TAINT) == 0 {
+                eff_mask |= warn_flags::TAINT_OFF;
+            }
+            if (live_mask & warn_flags::MISC) == 0 {
+                eff_mask |= warn_flags::MISC_OFF;
+            }
+            if (live_mask & warn_flags::UTF8) == 0 {
+                eff_mask |= warn_flags::UTF8_OFF;
+            }
+            if st.feature_unicode_strings {
+                eff_mask |= warn_flags::UNICODE_STRINGS;
+            }
+            if (strict_flags & 1) != 0 {
+                eff_mask |= warn_flags::STRICT_REFS;
+            }
+            if (h_bits & 0x0004) != 0 {
+                eff_mask |= warn_flags::LOCALE;
+            }
+            st.warnings_mask = eff_mask;
+            st.uses_warnings = (live_mask & !warn_flags::SPECIAL_BITS) != 0;
+        } else {
+            let mut eff_mask = if self.warn_on {
+                warn_flags::ALL
+            } else {
+                0
+            };
+            if st.feature_unicode_strings {
+                eff_mask |= warn_flags::UNICODE_STRINGS;
+            }
+            if (strict_flags & 1) != 0 {
+                eff_mask |= warn_flags::STRICT_REFS;
+            }
+            if (h_bits & 0x0004) != 0 {
+                eff_mask |= warn_flags::LOCALE;
+            }
+            st.warnings_mask = eff_mask;
+            st.uses_warnings = self.warn_on;
+        }
+
+        let snap = if self.vm.has_live_h_glob() {
+            self.vm.snapshot_live_hints()
+        } else {
+            (0, Vec::new())
+        };
+        let slot = self.vm.hint_snapshots.len() as u32;
+        self.vm.hint_snapshots.push((0, Vec::new()));
+        self.vm.set_hint_snapshot(slot as usize, snap);
+        if (h_bits & 0x0400) != 0 && !self.vm.vars_imported.is_empty() {
+            self.vm
+                .pre_ct_vars_at_slot
+                .insert(slot, self.vm.vars_imported.clone());
+        }
+        if (h_bits & 0x0200) != 0 {
+            let mut live_subs: HashSet<(SymId, SymId)> = HashSet::default();
+            if let Some(idents) = self.source_pkg_idents.get(current_pkg) {
+                for ident in idents {
+                    let Some(sname) = self.vm.interner.get(ident) else {
+                        continue;
+                    };
+                    if let Some(&gid) = self.vm.stashes.get(&(cur_pkg_sym, sname)) {
+                        if matches!(self.vm.heap.get(gid), Some(HeapObj::Glob(g)) if g.code.is_some()) {
+                            live_subs.insert((cur_pkg_sym, sname));
+                        }
+                    }
+                    if cur_pkg_sym != SymId::MAIN {
+                        if let Some(&gid) = self.vm.stashes.get(&(SymId::MAIN, sname)) {
+                            if matches!(self.vm.heap.get(gid), Some(HeapObj::Glob(g)) if g.code.is_some()) {
+                                live_subs.insert((SymId::MAIN, sname));
+                            }
+                        }
+                    }
+                }
+            }
+            for (p_str, n_str) in &self.source_qual_idents {
+                if let (Some(spkg), Some(sname)) =
+                    (self.vm.interner.get(p_str), self.vm.interner.get(n_str))
+                {
+                    if let Some(&gid) = self.vm.stashes.get(&(spkg, sname)) {
+                        if matches!(self.vm.heap.get(gid), Some(HeapObj::Glob(g)) if g.code.is_some()) {
+                            live_subs.insert((spkg, sname));
+                        }
+                    }
+                }
+            }
+            for &(spkg, sname) in &self.unit_installed_subs {
+                if let Some(&gid) = self.vm.stashes.get(&(spkg, sname)) {
+                    if matches!(self.vm.heap.get(gid), Some(HeapObj::Glob(g)) if g.code.is_some()) {
+                        live_subs.insert((spkg, sname));
+                    }
+                }
+            }
+            self.vm.pre_ct_subs_at_slot.insert(slot, live_subs);
+        }
+        st.hint_slot = slot;
+        st
+    }
+
+    #[inline(never)]
+    fn capture_snapshot(
+        &mut self,
+        current_pkg: &str,
+        filtered_tail: Option<String>,
+        exited: bool,
+    ) -> crate::ast::CompileTimeSnapshot {
+        self.capture_snapshot_ex(current_pkg, filtered_tail, exited, true)
+    }
+
+    #[inline(never)]
+    fn capture_snapshot_ex(
+        &mut self,
+        current_pkg: &str,
+        filtered_tail: Option<String>,
+        exited: bool,
+        refresh_global_protos: bool,
+    ) -> crate::ast::CompileTimeSnapshot {
+        if let Some(ref tail) = filtered_tail {
+            self.scan_source_idents(tail, current_pkg);
+        }
+        let mut state = self.read_live_hint_state(current_pkg);
+        let cur_subs = self.collect_pkg_subs(current_pkg, refresh_global_protos);
+        let mut cur_map: HashMap<String, (Option<String>, bool)> = HashMap::default();
+        let mut added_subs: Vec<(String, Option<String>, bool)> = Vec::new();
+        for (name, proto, is_const) in &cur_subs {
+            cur_map.insert(name.clone(), (proto.clone(), *is_const));
+            let changed = match self.last_known_subs.get(name) {
+                Some((old_p, old_c)) => old_p != proto || old_c != is_const,
+                None => true,
+            };
+            if changed {
+                added_subs.push((name.clone(), proto.clone(), *is_const));
+            }
+        }
+        state.added_sub_protos = added_subs
+            .iter()
+            .map(|(n, p, _)| (n.clone(), p.clone()))
+            .collect();
+        if refresh_global_protos {
+            let all_protos = self.all_vm_sub_protos();
+            let mut new_all_protos: HashMap<(SymId, SymId), String> = HashMap::default();
+            for (spkg, sname, proto) in all_protos {
+                let changed = self.last_all_protos.get(&(spkg, sname)) != Some(&proto);
+                if changed {
+                    let fq = format!(
+                        "{}::{}",
+                        self.vm.interner.resolve(spkg),
+                        self.vm.interner.resolve(sname)
+                    );
+                    state.added_sub_protos.push((fq, Some(proto.clone())));
+                }
+                new_all_protos.insert((spkg, sname), proto);
+            }
+            self.last_all_protos = new_all_protos;
+        }
+        let mut removed_subs: Vec<String> = Vec::new();
+        for old_name in self.last_known_subs.keys() {
+            if !cur_map.contains_key(old_name) {
+                removed_subs.push(old_name.clone());
+            }
+        }
+        let cur_pkg_prefix = format!("{}::", current_pkg);
+        let cur_pkg_bare_subs: Vec<(String, Option<String>, bool)> = cur_subs
+            .iter()
+            .filter_map(|(k, p, c)| {
+                k.strip_prefix(&cur_pkg_prefix)
+                    .map(|bare| (bare.to_owned(), p.clone(), *c))
+            })
+            .collect();
+        let new_lex_key = (
+            state.feature_fc,
+            state.feature_say,
+            state.feature_state,
+            state.feature_signatures,
+            state.utf8_mode,
+            cur_pkg_bare_subs,
+            cur_subs,
+        );
+        let lexer_state_changed = match &self.last_lexer_state {
+            Some(prev) => *prev != new_lex_key,
+            None => false,
+        };
+        self.last_lexer_state = Some(new_lex_key);
+        self.last_known_subs = cur_map;
+        self.cur_state = state.clone();
+        crate::ast::CompileTimeSnapshot {
+            state,
+            added_subs,
+            removed_subs,
+            lexer_state_changed,
+            filtered_tail,
+            exited,
+        }
+    }
+
+    #[inline(never)]
+    fn ensure_phase_lexicals(&mut self, lexicals: &[(crate::ast::VarSigil, String)]) {
+        for (sigil, name) in lexicals {
+            if !self.phase_lexicals.contains_key(&(*sigil, name.clone())) {
+                let sym = self
+                    .vm
+                    .interner
+                    .intern(&format!("__perlrs_plex_ct_{}_{}", self.unit_id, name));
+                self.phase_lexicals
+                    .insert((*sigil, name.clone()), (SymId::MAIN, sym));
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn validate_preceding_strict(
+        &mut self,
+        pkg: &str,
+        preceding_stmts: &[crate::ast::Stmt],
+        in_scope_lexicals: &[(crate::ast::VarSigil, String)],
+    ) -> Result<(), String> {
+        if (self.cur_state.strict_flags & 6) == 0 || preceding_stmts.len() <= self.checked_stmt_count
+        {
+            self.checked_stmt_count = preceding_stmts.len();
+            return Ok(());
+        }
+        let slice = &preceding_stmts[self.checked_stmt_count..];
+        self.checked_stmt_count = preceding_stmts.len();
+        let mut combined_env = self.eval_env.clone();
+        for item in in_scope_lexicals {
+            if !combined_env.contains(item) {
+                combined_env.push(item.clone());
+            }
+        }
+        let check_prog = crate::ast::Program {
+            stmts: slice.to_vec(),
+            data_section: None,
+            typed_my_classes: Vec::new(),
+            typed_field_checks: Vec::new(),
+            lex_warnings: Vec::new(),
+            has_format: false,
+            has_tie_or_overload: false,
+            needs_phase_lexical_scan: false,
+            pre_snapshotted_hints: true,
+            exited_in_begin: false,
+        };
+        let pkg_sym = self.vm.interner.intern(pkg);
+        let ct_protos = self.all_vm_sub_protos();
+        let mut comp = Compiler::new(&mut self.vm.interner, &self.file_name);
+        comp.set_initial_strict(self.cur_state.strict_flags);
+        comp.set_initial_hint_state(self.cur_state.clone());
+        comp.seed_phase_lexicals(&self.phase_lexicals);
+        comp.seed_defined_const_subs(&self.defined_const_subs);
+        comp.seed_undef_const_subs(&self.undef_const_subs);
+        comp.seed_our_vars(&self.our_vars);
+        if !ct_protos.is_empty() {
+            comp.set_initial_sub_protos(ct_protos);
+        }
+        if let Ok(c) =
+            comp.compile_eval_program_with_env_ctx(&check_prog, pkg_sym, &combined_env, Context::Void)
+        {
+            let mut errs = String::new();
+            for (_slot, bit, vars_check, msg) in &c.deferred_strict_errors {
+                if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
+                    if vsig == b'&' {
+                        if self.vm.find_sub_in_pkg(vpkg, vsym).is_some() {
+                            continue;
+                        }
+                    } else if self.vm.vars_imported.contains(&(vpkg, vsig, vsym)) {
+                        continue;
+                    }
+                }
+                if (self.cur_state.hint_bits & *bit) != 0 {
+                    errs.push_str(msg);
+                }
+            }
+            if !errs.is_empty() {
+                return Err(errs);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn exec_compile_time_stmts(
+        &mut self,
+        pkg: &str,
+        stmts: Vec<crate::ast::Stmt>,
+        remaining_source: &str,
+        abort_line: u32,
+    ) -> Result<Option<String>, String> {
+        let use_filter_stream =
+            !remaining_source.is_empty() && self.vm.has_inc("Filter/Util/Call.pm");
+        if use_filter_stream {
+            crate::stdlib::filter_util_push_stream(self.vm, remaining_source.to_owned());
+        }
+        let pkg_sym = self.vm.interner.intern(pkg);
+        let prog = crate::ast::Program {
+            stmts,
+            data_section: None,
+            typed_my_classes: Vec::new(),
+            typed_field_checks: Vec::new(),
+            lex_warnings: Vec::new(),
+            has_format: false,
+            has_tie_or_overload: false,
+            needs_phase_lexical_scan: false,
+            pre_snapshotted_hints: true,
+            exited_in_begin: false,
+        };
+        let ct_protos = self.all_vm_sub_protos();
+        let is_devel_dbg_mod = self.file_name.contains("Devel/") && self.file_name.ends_with(".pm");
+        let live_emit_dbg =
+            (self.emit_dbg || (self.vm.get_caret_p_bits() & 0x02) != 0) && !is_devel_dbg_mod;
+        let compiled_res = {
+            let mut comp = Compiler::new(&mut self.vm.interner, &self.file_name);
+            comp.emit_debug_lines = live_emit_dbg;
+            comp.set_initial_has_svreadonly(self.vm.has_svreadonly || self.source_may_svreadonly);
+            comp.set_initial_pragmas(
+                self.cur_state.feature_current_sub,
+                self.cur_state.feature_bitwise,
+                self.cur_state.mro_c3,
+            );
+            comp.set_initial_warnings(self.cur_state.uses_warnings, self.cur_state.warnings_mask);
+            if self.cur_state.strict_flags != 0 {
+                comp.set_initial_strict(self.cur_state.strict_flags);
+            }
+            if self.cur_state.feature_state {
+                comp.set_initial_feature_state(true);
+            }
+            comp.set_initial_hint_state(self.cur_state.clone());
+            comp.seed_phase_lexicals(&self.phase_lexicals);
+            comp.seed_defined_const_subs(&self.defined_const_subs);
+        comp.seed_undef_const_subs(&self.undef_const_subs);
+            comp.seed_lvalue_subs(&self.lvalue_subs, &self.lvalue_kv_slice_subs);
+            comp.seed_our_vars(&self.our_vars);
+            if !ct_protos.is_empty() {
+                comp.set_initial_sub_protos(ct_protos);
+            }
+            if self.in_eval {
+                comp.compile_eval_program_with_env_ctx(&prog, pkg_sym, &self.eval_env, Context::Void)
+            } else {
+                comp.compile_program_with_warnings(&prog, pkg_sym, self.cur_state.uses_warnings)
+            }
+        };
+        let compiled = match compiled_res {
+            Ok(c) => c,
+            Err(e) => {
+                if use_filter_stream {
+                    crate::stdlib::filter_util_pop_stream(self.vm);
+                }
+                return Err(e);
+            }
+        };
+        for w in &compiled.compile_warnings {
+            if let Err(e) = self.vm.emit_runtime_warning(w.clone()) {
+                if use_filter_stream {
+                    crate::stdlib::filter_util_pop_stream(self.vm);
+                }
+                return Err(e);
+            }
+        }
+        if !compiled.deferred_strict_errors.is_empty() {
+            let mut errs = String::new();
+            for (_slot, bit, vars_check, msg) in &compiled.deferred_strict_errors {
+                if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
+                    if vsig == b'&' {
+                        if self.vm.find_sub_in_pkg(vpkg, vsym).is_some() {
+                            continue;
+                        }
+                    } else if self.vm.vars_imported.contains(&(vpkg, vsig, vsym)) {
+                        continue;
+                    }
+                }
+                if (self.cur_state.hint_bits & *bit) != 0 {
+                    errs.push_str(msg);
+                }
+            }
+            if !errs.is_empty() {
+                if use_filter_stream {
+                    crate::stdlib::filter_util_pop_stream(self.vm);
+                }
+                return Err(errs);
+            }
+        }
+        if !compiled.subs.is_empty() {
+            self.vm.has_arg_lvalue_writer = true;
+            self.vm.has_perl_arg_lvalue_writer = true;
+        }
+        if compiled.has_svreadonly {
+            self.vm.has_svreadonly = true;
+            self.vm.has_arg_lvalue_writer = true;
+            self.vm.has_perl_arg_lvalue_writer = true;
+        }
+        let offset = match self.vm.append_compiled_subs_raw(compiled.subs) {
+            Ok(off) => off,
+            Err(e) => {
+                if use_filter_stream {
+                    crate::stdlib::filter_util_pop_stream(self.vm);
+                }
+                return Err(e);
+            }
+        };
+        for &(spkg, sname, fid, _, sline) in &compiled.named_subs {
+            let sks = self.vm.interner.resolve(sname).to_owned();
+            if let Err(e) = self.vm.check_stash_write_allowed(spkg, &sks) {
+                if use_filter_stream {
+                    crate::stdlib::filter_util_pop_stream(self.vm);
+                }
+                return Err(e);
+            }
+            if fid == u32::MAX {
+                self.vm.declare_perl_sub_stub(spkg, sname);
+            } else {
+                self.vm.set_perl_sub_at(spkg, sname, fid + offset, sline);
+            }
+        }
+        for &eid in &compiled.end_ids {
+            self.vm.end_ids.push(eid + offset);
+        }
+        if self.is_main && !self.ran_begins && !compiled.begin_ids.is_empty() {
+            self.vm.set_global_phase("START");
+            self.ran_begins = true;
+        }
+        for bid in compiled.begin_ids {
+            let begin_fid = bid + offset;
+            let begin_upvals: Vec<GcId> = if !self.vm.sub_at(begin_fid as usize).upvalues.is_empty()
+            {
+                if self
+                    .vm
+                    .rare_state
+                    .as_deref()
+                    .is_some_and(|r| !r.eval_begin_upvals.is_empty())
+                {
+                    self.vm.subs[begin_fid as usize]
+                        .upvalues
+                        .iter()
+                        .filter_map(|d| {
+                            let uid = self
+                                .vm
+                                .rare_state
+                                .as_deref()
+                                .and_then(|r| r.eval_begin_upvals.get(d.index as usize).copied())?;
+                            self.vm.heap.retain_id(uid);
+                            Some(uid)
+                        })
+                        .collect()
+                } else {
+                    let count = self.vm.sub_at(begin_fid as usize).upvalues.len();
+                    (0..count)
+                        .map(|_| self.vm.heap.alloc(HeapObj::ScalarCell(Value::UNDEF)))
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            };
+            let saved_cg_done = self.vm.cg_require_done_mod.take();
+            let res = self
+                .vm
+                .exec_func(begin_fid, Vec::new(), begin_upvals, Context::Void);
+            self.vm.cg_require_done_mod = saved_cg_done;
+            match res {
+                Ok(_) => {}
+                Err(e) if e.starts_with("\x00EXIT:") => {
+                    if let Some(code_str) = e.strip_prefix("\x00EXIT:") {
+                        if let Ok(code) = code_str.parse::<i32>() {
+                            self.vm.requested_exit = Some(code);
+                        }
+                    }
+                    self.exited = true;
+                    if use_filter_stream {
+                        crate::stdlib::filter_util_pop_stream(self.vm);
+                    }
+                    return Ok(None);
+                }
+                Err(e) => {
+                    if use_filter_stream {
+                        crate::stdlib::filter_util_pop_stream(self.vm);
+                    }
+                    let bline = if abort_line != 0 {
+                        abort_line
+                    } else {
+                        self.vm
+                            .sub_at(begin_fid as usize)
+                            .lines
+                            .last()
+                            .copied()
+                            .unwrap_or(1)
+                    };
+                    let mut msg = e;
+                    if !msg.contains("BEGIN failed--compilation aborted")
+                        && !Vm::is_fatal_budget_err(&msg)
+                    {
+                        if !msg.ends_with('\n') {
+                            msg.push('\n');
+                        }
+                        msg.push_str(&format!(
+                            "BEGIN failed--compilation aborted at {} line {}.\n",
+                            self.file_name, bline
+                        ));
+                    }
+                    return Err(msg);
+                }
+            }
+        }
+        let filtered_tail = if use_filter_stream {
+            let res = if crate::stdlib::filter_util_has_active_filters(self.vm) {
+                Some(crate::stdlib::filter_util_drain_filtered(self.vm))
+            } else {
+                None
+            };
+            crate::stdlib::filter_util_pop_stream(self.vm);
+            match res {
+                Some(Ok(s)) => Some(s),
+                Some(Err(e)) => return Err(e),
+                None => None,
+            }
+        } else {
+            None
+        };
+        Ok(filtered_tail)
+    }
+}
+
+impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
+    fn initial_snapshot(&mut self, current_pkg: &str) -> crate::ast::CompileTimeSnapshot {
+        self.capture_snapshot(current_pkg, None, false)
+    }
+
+    fn on_scope_push(&mut self) {
+        let h = if self.vm.has_live_h_glob() {
+            self.vm.snapshot_live_hints()
+        } else {
+            (0, Vec::new())
+        };
+        let wb = self.vm.snapshot_live_warning_bits();
+        self.scope_stack.push((h, wb, self.cur_state.clone()));
+    }
+
+    fn on_scope_pop(&mut self, current_pkg: &str) -> Result<crate::ast::CompileTimeSnapshot, String> {
+        if let Some((saved_h, saved_wb, saved_st)) = self.scope_stack.pop() {
+            if saved_h.0 != 0 || !saved_h.1.is_empty() || self.vm.has_live_h_glob() {
+                self.vm.restore_and_release_live_hints(saved_h);
+            }
+            self.vm.restore_and_release_warning_bits(saved_wb);
+            self.cur_state = saved_st;
+        }
+        Ok(self.capture_snapshot_ex(current_pkg, None, self.exited, false))
+    }
+
+    fn on_package_change(&mut self, new_pkg: &str) -> crate::ast::CompileTimeSnapshot {
+        self.capture_snapshot_ex(new_pkg, None, self.exited, false)
+    }
+
+    fn on_top_my_decls(&mut self, _decls: &[(crate::ast::VarSigil, String)]) {}
+
+    fn on_our_decls(&mut self, pkg: &str, decls: &[(crate::ast::VarSigil, String)]) {
+        let pkg_sym = self.vm.interner.intern(pkg);
+        for (sigil, name) in decls {
+            let entry = (pkg_sym, *sigil, name.clone());
+            if !self.our_vars.contains(&entry) {
+                self.our_vars.push(entry);
+            }
+        }
+    }
+
+    fn on_typed_my(&mut self, cls: &str, line: u32) -> Result<(), String> {
+        let empty_counts = HashMap::new();
+        self.vm.validate_typed_my_classes_at(
+            &[(cls.to_owned(), "main".to_owned(), line, 0)],
+            Some(0),
+            SymId::MAIN,
+            &empty_counts,
+        )
+    }
+
+    fn on_sub_decl(
+        &mut self,
+        pkg: &str,
+        name: &str,
+        proto: Option<&str>,
+        _line: u32,
+    ) -> Result<(), String> {
+        let (spkg, sname) = if let Some((p, n)) = name.rsplit_once("::") {
+            let pp = if p.is_empty() { "main" } else { p };
+            (self.vm.interner.intern(pp), self.vm.interner.intern(n))
+        } else {
+            (self.vm.interner.intern(pkg), self.vm.interner.intern(name))
+        };
+        let sks = self.vm.interner.resolve(sname).to_owned();
+        self.vm.check_stash_write_allowed(spkg, &sks)?;
+        if self.vm.find_sub_in_pkg(spkg, sname).is_none() {
+            self.vm.declare_perl_sub_stub(spkg, sname);
+        }
+        if !self.unit_installed_subs.contains(&(spkg, sname)) {
+            self.unit_installed_subs.push((spkg, sname));
+        }
+        if let Some(p) = proto {
+            let clean = p.strip_prefix("\x01lvalue:").unwrap_or(p);
+            if clean != "\x01lvalue" {
+                self.vm.set_sub_proto_cache(spkg, sname, clean.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn on_sub_def(
+        &mut self,
+        pkg: &str,
+        stmt: &crate::ast::Stmt,
+        in_scope_lexicals: &[(crate::ast::VarSigil, String)],
+    ) -> Result<Option<u32>, String> {
+        self.ensure_phase_lexicals(in_scope_lexicals);
+        if let crate::ast::StmtKind::SubDef { name, .. } = &stmt.kind {
+            let (spkg, sname) = if let Some((pp, nn)) = name.rsplit_once("::") {
+                (
+                    self.vm.interner.intern(if pp.is_empty() { "main" } else { pp }),
+                    self.vm.interner.intern(nn),
+                )
+            } else {
+                (self.vm.interner.intern(pkg), self.vm.interner.intern(name))
+            };
+            if !self.unit_installed_subs.contains(&(spkg, sname)) {
+                self.unit_installed_subs.push((spkg, sname));
+            }
+        }
+        if let crate::ast::StmtKind::SubDef { name, proto: Some(p), body } = &stmt.kind {
+            if p.is_empty() && body.len() == 1 {
+                let returns_undef = matches!(
+                    &body[0].kind,
+                    crate::ast::StmtKind::Expr(e)
+                        if matches!(e.kind, crate::ast::ExprKind::Undef)
+                            || matches!(
+                                &e.kind,
+                                crate::ast::ExprKind::Call { callee, args, filehandle: None }
+                                    if args.is_empty()
+                                        && matches!(&callee.kind, crate::ast::ExprKind::Bareword(w) if w == "undef")
+                            )
+                );
+                if returns_undef {
+                    let (spkg, sname) = if let Some((pp, nn)) = name.rsplit_once("::") {
+                        (
+                            self.vm.interner.intern(if pp.is_empty() { "main" } else { pp }),
+                            self.vm.interner.intern(nn),
+                        )
+                    } else {
+                        (self.vm.interner.intern(pkg), self.vm.interner.intern(name))
+                    };
+                    if !self.known_undef_subs.contains(&(spkg, sname)) {
+                        self.known_undef_subs.push((spkg, sname));
+                    }
+                    if !self.undef_const_subs.contains(&(spkg, sname)) {
+                        self.undef_const_subs.push((spkg, sname));
+                    }
+                }
+            }
+        }
+        let pkg_sym = self.vm.interner.intern(pkg);
+        let prog = crate::ast::Program {
+            stmts: vec![stmt.clone()],
+            data_section: None,
+            typed_my_classes: Vec::new(),
+            typed_field_checks: Vec::new(),
+            lex_warnings: Vec::new(),
+            has_format: false,
+            has_tie_or_overload: false,
+            needs_phase_lexical_scan: false,
+            pre_snapshotted_hints: true,
+            exited_in_begin: false,
+        };
+        let ct_protos = self.all_vm_sub_protos();
+        let is_devel_dbg_mod = self.file_name.contains("Devel/") && self.file_name.ends_with(".pm");
+        let live_emit_dbg =
+            (self.emit_dbg || (self.vm.get_caret_p_bits() & 0x02) != 0) && !is_devel_dbg_mod;
+        let compiled = {
+            let mut comp = Compiler::new(&mut self.vm.interner, &self.file_name);
+            comp.emit_debug_lines = live_emit_dbg;
+            comp.set_initial_has_svreadonly(self.vm.has_svreadonly || self.source_may_svreadonly);
+            comp.set_initial_pragmas(
+                self.cur_state.feature_current_sub,
+                self.cur_state.feature_bitwise,
+                self.cur_state.mro_c3,
+            );
+            comp.set_initial_warnings(self.cur_state.uses_warnings, self.cur_state.warnings_mask);
+            if self.cur_state.strict_flags != 0 {
+                comp.set_initial_strict(self.cur_state.strict_flags);
+            }
+            if self.cur_state.feature_state {
+                comp.set_initial_feature_state(true);
+            }
+            comp.set_initial_hint_state(self.cur_state.clone());
+            comp.seed_phase_lexicals(&self.phase_lexicals);
+            comp.seed_defined_const_subs(&self.defined_const_subs);
+        comp.seed_undef_const_subs(&self.undef_const_subs);
+            comp.seed_lvalue_subs(&self.lvalue_subs, &self.lvalue_kv_slice_subs);
+            comp.seed_our_vars(&self.our_vars);
+            if !ct_protos.is_empty() {
+                comp.set_initial_sub_protos(ct_protos);
+            }
+            if self.in_eval {
+                comp.compile_eval_program_with_env_ctx(&prog, pkg_sym, &self.eval_env, Context::Void)?
+            } else {
+                comp.compile_program_with_warnings(&prog, pkg_sym, self.cur_state.uses_warnings)?
+            }
+        };
+        for w in &compiled.compile_warnings {
+            self.vm.emit_runtime_warning(w.clone())?;
+        }
+        if !compiled.deferred_strict_errors.is_empty() {
+            let mut active_errs = String::new();
+            for (slot, bit, vars_check, msg) in &compiled.deferred_strict_errors {
+                if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
+                    if vsig == b'&' {
+                        if self.vm.find_sub_in_pkg(vpkg, vsym).is_some() {
+                            continue;
+                        }
+                    } else if self.vm.vars_imported.contains(&(vpkg, vsig, vsym)) {
+                        continue;
+                    }
+                }
+                let h_bits = self
+                    .vm
+                    .hint_snapshots
+                    .get(*slot as usize)
+                    .map_or(self.cur_state.hint_bits, |(b, _)| *b);
+                if (h_bits & *bit) != 0 {
+                    active_errs.push_str(msg);
+                }
+            }
+            if !active_errs.is_empty() {
+                return Err(active_errs);
+            }
+        }
+        if !compiled.subs.is_empty() {
+            self.vm.has_arg_lvalue_writer = true;
+            self.vm.has_perl_arg_lvalue_writer = true;
+        }
+        if compiled.has_svreadonly {
+            self.vm.has_svreadonly = true;
+            self.vm.has_arg_lvalue_writer = true;
+            self.vm.has_perl_arg_lvalue_writer = true;
+        }
+        for lv in compiled.lvalue_subs_out {
+            if !self.lvalue_subs.contains(&lv) {
+                self.lvalue_subs.push(lv);
+            }
+        }
+        for klv in compiled.lvalue_kv_slice_subs_out {
+            if !self.lvalue_kv_slice_subs.contains(&klv) {
+                self.lvalue_kv_slice_subs.push(klv);
+            }
+        }
+        let offset = self.vm.append_compiled_subs_raw(compiled.subs)?;
+        let mut installed_fid = None;
+        for &(spkg, sname, fid, _, sline) in &compiled.named_subs {
+            let sks = self.vm.interner.resolve(sname).to_owned();
+            self.vm.check_stash_write_allowed(spkg, &sks)?;
+            if fid == u32::MAX {
+                self.vm.declare_perl_sub_stub(spkg, sname);
+            } else {
+                self.vm.set_perl_sub_at(spkg, sname, fid + offset, sline);
+                installed_fid = Some(fid + offset);
+            }
+        }
+        Ok(installed_fid)
+    }
+
+    fn on_begin_block(
+        &mut self,
+        pkg: &str,
+        body: &[crate::ast::Stmt],
+        line: u32,
+        preceding_stmts: &[crate::ast::Stmt],
+        in_scope_lexicals: &[(crate::ast::VarSigil, String)],
+        remaining_source: &str,
+    ) -> Result<crate::ast::CompileTimeSnapshot, String> {
+        self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals)?;
+        self.ensure_phase_lexicals(in_scope_lexicals);
+        let stmt = crate::ast::Stmt {
+            kind: crate::ast::StmtKind::PhaseBlock {
+                phase: "BEGIN".to_owned(),
+                body: body.to_vec(),
+            },
+            line,
+        };
+        let filtered = self.exec_compile_time_stmts(pkg, vec![stmt], remaining_source, line)?;
+        Ok(self.capture_snapshot(pkg, filtered, self.exited))
+    }
+
+    fn on_use_stmt(
+        &mut self,
+        pkg: &str,
+        negated: bool,
+        module: &str,
+        version: Option<&str>,
+        args: Option<&crate::ast::Expr>,
+        line: u32,
+        preceding_stmts: &[crate::ast::Stmt],
+        in_scope_lexicals: &[(crate::ast::VarSigil, String)],
+        remaining_source: &str,
+    ) -> Result<crate::ast::CompileTimeSnapshot, String> {
+        self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals)?;
+        let stmt = crate::ast::Stmt {
+            kind: crate::ast::StmtKind::Use {
+                negated,
+                module: module.to_owned(),
+                version: version.map(str::to_owned),
+                args: args.cloned().map(Box::new),
+            },
+            line,
+        };
+        let filtered = self.exec_compile_time_stmts(pkg, vec![stmt], remaining_source, line)?;
+        Ok(self.capture_snapshot(pkg, filtered, self.exited))
+    }
+}
+
+impl Vm {
+
     #[inline(never)]
     fn adjust_array_indices_after_shift(&mut self, aid: GcId, delta: isize) {
         if delta == 0 {
@@ -41692,7 +43625,81 @@ impl Vm {
         }
         let warn_on = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let extra_subs = self.collect_known_subs_for_source(source, pkg);
-        let compiled = {
+        let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
+        let emit_dbg = (debug_flags & 0x02) != 0 && !is_devel_dbg_mod;
+        let use_interleaved =
+            source.contains("BEGIN") || source.contains("use") || source.contains("no");
+        let (compiled, exited_in_begin) = if use_interleaved {
+            let init_pkg_name = self.interner.resolve(pkg).to_owned();
+            let (prog, phase_lexicals, defined_consts, undef_consts, ct_protos, ct_lvals, ct_kv_lvals, ct_ours) = {
+                let mut host = VmCompileTimeHost::new(
+                    self,
+                    eff_file,
+                    source,
+                    &init_pkg_name,
+                    warn_on,
+                    emit_dbg,
+                    true,
+                    false,
+                    Vec::new(),
+                    source.contains("SvREADONLY") || source.contains("eval"),
+                );
+                let init_protos = host.all_vm_sub_protos();
+                let prog_res = Parser::parse_source_with_host(
+                    source,
+                    &extra_subs,
+                    &[],
+                    &init_pkg_name,
+                    false,
+                    false,
+                    &mut host,
+                );
+                let plex = host.phase_lexicals.clone();
+                let dconsts = host.defined_const_subs.clone();
+                let uconsts = host.undef_const_subs.clone();
+                let lvals = host.lvalue_subs.clone();
+                let kv_lvals = host.lvalue_kv_slice_subs.clone();
+                let ours = host.our_vars.clone();
+                if prog_res.is_ok() {
+                    host.committed = true;
+                }
+                drop(host);
+                match prog_res {
+                    Ok(p) => (p, plex, dconsts, uconsts, init_protos, lvals, kv_lvals, ours),
+                    Err((err, _partial_stmts)) => {
+                        return self.handle_parse_error_with_begins(
+                            err,
+                            Vec::new(),
+                            eff_file,
+                            pkg,
+                            warn_on,
+                        );
+                    }
+                }
+            };
+            let exited = prog.exited_in_begin;
+            let live_emit_dbg = ((self.get_caret_p_bits() & 0x02) != 0) && !is_devel_dbg_mod;
+            let mut compiler = Compiler::new(&mut self.interner, eff_file);
+            compiler.emit_debug_lines = live_emit_dbg;
+            compiler.set_initial_has_svreadonly(self.has_svreadonly);
+            compiler.set_initial_pragmas(
+                self.initial_current_sub,
+                self.initial_bitwise,
+                self.initial_mro_c3,
+            );
+            compiler.seed_phase_lexicals(&phase_lexicals);
+            compiler.seed_defined_const_subs(&defined_consts);
+        compiler.seed_undef_const_subs(&undef_consts);
+            compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
+            compiler.seed_our_vars(&ct_ours);
+            if !ct_protos.is_empty() {
+                compiler.set_initial_sub_protos(ct_protos);
+            }
+            (
+                compiler.compile_program_with_warnings(&prog, pkg, warn_on)?,
+                exited,
+            )
+        } else {
             let prog = if !extra_subs.is_empty() {
                 match Parser::parse_source_with_subs(source, &extra_subs) {
                     Ok(p) => p,
@@ -41712,16 +43719,21 @@ impl Vm {
                 }
             };
             let mut compiler = Compiler::new(&mut self.interner, eff_file);
-            let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
-            compiler.emit_debug_lines = (debug_flags & 0x02) != 0 && !is_devel_dbg_mod;
+            compiler.emit_debug_lines = emit_dbg;
             compiler.set_initial_has_svreadonly(self.has_svreadonly);
             compiler.set_initial_pragmas(
                 self.initial_current_sub,
                 self.initial_bitwise,
                 self.initial_mro_c3,
             );
-            compiler.compile_program_with_warnings(&prog, pkg, warn_on)?
+            (
+                compiler.compile_program_with_warnings(&prog, pkg, warn_on)?,
+                false,
+            )
         };
+        if exited_in_begin {
+            return Ok(Value::UNDEF);
+        }
         for w in &compiled.compile_warnings {
             let _ = self.write_stderr(w.as_bytes());
         }
@@ -43565,6 +45577,8 @@ impl Vm {
             has_format: false,
             has_tie_or_overload: false,
             needs_phase_lexical_scan: false,
+            pre_snapshotted_hints: false,
+            exited_in_begin: false,
         };
         let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
         let mut compiler = Compiler::new(&mut self.interner, eval_name);
@@ -51867,6 +53881,9 @@ mod re_eval_lane4_tests {
             pragma_nostate_shadow_vars: Vec::new(),
             pragma_nostate_shadow_upvals: Vec::new(),
             begin_pre_warn_masks: Vec::new(),
+            pre_snapshotted_hints: false,
+            lvalue_subs_out: Vec::new(),
+            lvalue_kv_slice_subs_out: Vec::new(),
         };
         let (off, _) = vm
             .install_compiled_program(prog, SymId::MAIN, "-e", None, false, false)

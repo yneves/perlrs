@@ -84,6 +84,7 @@ pub struct Parser<'a> {
     re_default_charset: Option<&'static str>,
     re_debug_parse: bool,
     utf8_mode: bool,
+    utf8_from_hint_h: bool,
     anon_sub_depth: u32,
     has_line_file_directive: bool,
     defined_formats: HashSet<String>,
@@ -112,6 +113,13 @@ pub struct Parser<'a> {
     suppress_fc_slash_dual: bool,
     in_active_fc_stmt_slice: bool,
     current_min_bp: u8,
+    ct_host: Option<&'a mut dyn CompileTimeHost>,
+    exact_compile_time: bool,
+    consumed_heredoc_ranges: Vec<(usize, usize)>,
+    next_heredoc_id: usize,
+    top_my_decls: Vec<(VarSigil, String)>,
+    block_local_my_counts: Vec<usize>,
+    exited_in_begin: bool,
 }
 
 impl Parser<'static> {
@@ -359,6 +367,7 @@ impl<'a> Parser<'a> {
             re_default_charset: None,
             re_debug_parse: false,
             utf8_mode,
+            utf8_from_hint_h: false,
             anon_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
@@ -387,6 +396,13 @@ impl<'a> Parser<'a> {
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
+            ct_host: None,
+            exact_compile_time: false,
+            consumed_heredoc_ranges: Vec::new(),
+            next_heredoc_id: 0,
+            top_my_decls: Vec::new(),
+            block_local_my_counts: Vec::new(),
+            exited_in_begin: false,
         };
         let mut has_format = false;
         let mut has_tie_or_overload = false;
@@ -519,7 +535,546 @@ impl<'a> Parser<'a> {
             has_format,
             has_tie_or_overload,
             needs_phase_lexical_scan,
+            pre_snapshotted_hints: false,
+            exited_in_begin: false,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_source_with_host(
+        source: &str,
+        extra_subs: &[String],
+        extra_protos: &[(String, String)],
+        initial_pkg: &str,
+        utf8_mode: bool,
+        in_eval: bool,
+        host: &'a mut dyn CompileTimeHost,
+    ) -> Result<Program, (String, Vec<Stmt>)> {
+        let src_clean_owned: Option<String> = if source.contains('\r') {
+            Some(source.replace("\r\n", "\n"))
+        } else {
+            None
+        };
+        let src_ref = src_clean_owned.as_deref().unwrap_or(source);
+        let init_snap = host.initial_snapshot(initial_pkg);
+        let mut sub_protos = HashMap::new();
+        for (name, proto) in extra_protos {
+            sub_protos.insert(name.clone(), proto.clone());
+        }
+        let mut declared_subs = HashSet::new();
+        let mut const_subs = HashSet::new();
+        for s in extra_subs {
+            declared_subs.insert(s.clone());
+            if !s.contains("::") {
+                declared_subs.insert(format!("main::{}", s));
+            } else if let Some(short) = s.strip_prefix("main::") {
+                declared_subs.insert(short.to_owned());
+            } else if let Some(short) = s.strip_prefix("::") {
+                declared_subs.insert(short.to_owned());
+                declared_subs.insert(format!("main::{}", short));
+            }
+        }
+        for (name, proto_opt, is_const) in &init_snap.added_subs {
+            declared_subs.insert(name.clone());
+            if let Some(short) = name.strip_prefix("main::") {
+                declared_subs.insert(short.to_owned());
+            }
+            if let Some(p) = proto_opt {
+                sub_protos.insert(name.clone(), p.clone());
+                if let Some(short) = name.strip_prefix("main::") {
+                    sub_protos.insert(short.to_owned(), p.clone());
+                }
+            }
+            if *is_const {
+                const_subs.insert(name.clone());
+                if let Some(short) = name.strip_prefix("main::") {
+                    const_subs.insert(short.to_owned());
+                }
+            }
+        }
+        let eff_utf8 = utf8_mode || init_snap.state.utf8_mode;
+        let eff_utf8_from_hint_h = init_snap.state.utf8_from_hint_h;
+        let (tokens, data_section, lex_warnings, token_spans, hd_ranges, next_hd_id) =
+            match Lexer::tokenize_suffix_with_state(
+                src_ref,
+                0,
+                1,
+                eff_utf8,
+                eff_utf8_from_hint_h,
+                init_snap.state.feature_fc,
+                init_snap.state.feature_say,
+                init_snap.state.feature_state,
+                init_snap.state.feature_signatures,
+                initial_pkg,
+                &declared_subs,
+                &sub_protos,
+                &const_subs,
+                &HashSet::new(),
+                0,
+                &[],
+                true,
+            ) {
+                Ok(t) => t,
+                Err(e) => return Err((e, Vec::new())),
+            };
+        let mut parser = Self {
+            tokens,
+            pos: 0,
+            data_section,
+            declared_subs: Rc::new(declared_subs),
+            sub_protos: Rc::new(sub_protos),
+            const_subs: Rc::new(const_subs),
+            lex_subs: Rc::new(HashMap::new()),
+            current_package: initial_pkg.to_owned(),
+            current_file: "-".to_owned(),
+            expr_depth: 0,
+            stmt_depth: 0,
+            block_depth: 0,
+            sub_parse_depth: 0,
+            declared_ref_nodes: Rc::new(Cell::new(0)),
+            brace_deref_depth: 0,
+            tmp_counter: 0,
+            feature_evalbytes: init_snap.state.feature_evalbytes,
+            feature_fc: init_snap.state.feature_fc,
+            feature_state: init_snap.state.feature_state,
+            feature_say: init_snap.state.feature_say,
+            feature_try: init_snap.state.feature_try,
+            feature_signatures: init_snap.state.feature_signatures,
+            feature_declared_refs: init_snap.state.feature_declared_refs,
+            feature_refaliasing: init_snap.state.feature_refaliasing,
+            feature_postderef_qq: init_snap.state.feature_postderef_qq,
+            feature_bitwise: init_snap.state.feature_bitwise,
+            feature_unicode_strings: init_snap.state.feature_unicode_strings,
+            no_warn_declared_refs: init_snap.state.no_warn_declared_refs,
+            no_warn_refaliasing: init_snap.state.no_warn_refaliasing,
+            no_warn_illegalproto: false,
+            no_warn_smartmatch: init_snap.state.smartmatch_warn_off,
+            warn_redefine_on: false,
+            no_warn_redefine: false,
+            warn_closure_on: false,
+            in_locale: false,
+            re_default_charset: None,
+            re_debug_parse: false,
+            utf8_mode: eff_utf8,
+            utf8_from_hint_h: eff_utf8_from_hint_h,
+            anon_sub_depth: 0,
+            has_line_file_directive: false,
+            defined_formats: HashSet::new(),
+            declared_packages: Rc::new(HashSet::new()),
+            typed_my_classes: Vec::new(),
+            typed_var_types: HashMap::new(),
+            begin_count: 0,
+            pending_begin_stmts: Vec::new(),
+            pending_after_stmts: Vec::new(),
+            lex_warnings,
+            deferred_errors: Vec::new(),
+            lexical_scalars: HashSet::new(),
+            lexical_hashes: HashSet::new(),
+            lexical_arrays: HashSet::new(),
+            has_non_pragma_import: false,
+            in_eval,
+            pending_use_modules: Vec::new(),
+            percent_hash_lines: Vec::new(),
+            raw_sub_protos: if src_ref.contains("sub") && src_ref.contains('(') {
+                collect_raw_sub_protos(src_ref)
+            } else {
+                HashMap::new()
+            },
+            has_use_overload: false,
+            source_chars: src_ref.chars().collect(),
+            token_spans,
+            begin_require_resolver: None,
+            in_use_constant_args: false,
+            has_dynamic_const_use: false,
+            suppress_fc_slash_dual: true,
+            in_active_fc_stmt_slice: false,
+            current_min_bp: 0,
+            ct_host: Some(host),
+            exact_compile_time: true,
+            consumed_heredoc_ranges: hd_ranges,
+            next_heredoc_id: next_hd_id,
+            top_my_decls: Vec::new(),
+            block_local_my_counts: Vec::new(),
+            exited_in_begin: false,
+        };
+        let mut stmts = Vec::new();
+        let mut parse_errors: Vec<String> = Vec::new();
+        if init_snap.state.hint_slot != u32::MAX {
+            stmts.push(Stmt {
+                kind: StmtKind::CompiledHintSync(Box::new(init_snap.state)),
+                line: 1,
+            });
+        }
+        while !parser.at(&TokenKind::Eof) && !parser.exited_in_begin {
+            if parser.eat(&TokenKind::Semi) {
+                continue;
+            }
+            if parser.at(&TokenKind::RBrace) {
+                parser.handle_unmatched_rbrace_cold();
+                continue;
+            }
+            match parser.parse_stmt() {
+                Ok(stmt) => {
+                    if parse_errors.is_empty() {
+                        if !parser.pending_begin_stmts.is_empty() {
+                            let pending = std::mem::take(&mut parser.pending_begin_stmts);
+                            for ps in pending {
+                                if let Err(e) = parser.post_stmt_compile_time_hook(&mut stmts, ps) {
+                                    return Err((e, stmts));
+                                }
+                            }
+                        }
+                        if let Err(e) = parser.post_stmt_compile_time_hook(&mut stmts, stmt) {
+                            return Err((e, stmts));
+                        }
+                        if !parser.pending_after_stmts.is_empty() {
+                            let pending = std::mem::take(&mut parser.pending_after_stmts);
+                            for ps in pending {
+                                if let Err(e) = parser.post_stmt_compile_time_hook(&mut stmts, ps) {
+                                    return Err((e, stmts));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if !parser.in_eval {
+                        return Err((e, stmts));
+                    }
+                    parse_errors.push(e);
+                    if parse_errors.len() >= 10 {
+                        parse_errors.push(format!("{} has too many errors.", parser.current_file));
+                        break;
+                    }
+                    let mut advanced = false;
+                    while !parser.at(&TokenKind::Eof) {
+                        if parser.eat(&TokenKind::Semi) {
+                            advanced = true;
+                            break;
+                        }
+                        parser.bump();
+                        advanced = true;
+                    }
+                    if !advanced {
+                        break;
+                    }
+                }
+            }
+        }
+        if !parse_errors.is_empty() {
+            return Err((parse_errors.join("\n"), stmts));
+        }
+        if !parser.deferred_errors.is_empty() {
+            return Err((parser.format_deferred_errors_cold(), stmts));
+        }
+        let has_format = !parser.defined_formats.is_empty();
+        let has_tie_or_overload = parser.has_use_overload || src_ref.contains("tie");
+        let typed_field_checks = if parser.typed_var_types.is_empty() {
+            Vec::new()
+        } else {
+            collect_typed_field_checks(&stmts, &parser.typed_var_types)
+        };
+        if !typed_field_checks.is_empty() && src_ref.contains("%FIELDS") {
+            prepend_fields_vivify_begins_cold(&mut stmts);
+        }
+        if src_ref.contains("^H") || src_ref.contains("overload::constant") {
+            apply_overload_constants_cold(&mut stmts);
+        }
+        let exited_in_begin = parser.exited_in_begin;
+        Ok(Program {
+            stmts,
+            data_section: parser.data_section,
+            typed_my_classes: parser.typed_my_classes,
+            typed_field_checks,
+            lex_warnings: parser.lex_warnings,
+            has_format,
+            has_tie_or_overload,
+            needs_phase_lexical_scan: true,
+            pre_snapshotted_hints: true,
+            exited_in_begin,
+        })
+    }
+
+    #[inline(never)]
+    fn post_stmt_compile_time_hook(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        stmt: Stmt,
+    ) -> Result<(), String> {
+        if self.ct_host.is_none() {
+            stmts.push(stmt);
+            return Ok(());
+        }
+        let mut new_my: Vec<(VarSigil, String)> = Vec::new();
+        let mut new_our: Vec<(VarSigil, String)> = Vec::new();
+        collect_stmt_my_decls_parser(&stmt, &mut new_my);
+        collect_stmt_our_decls_parser(&stmt, &mut new_our);
+        if !new_our.is_empty() {
+            let cur_pkg_our = self.current_package.clone();
+            if let Some(host) = self.ct_host.as_deref_mut() {
+                host.on_our_decls(&cur_pkg_our, &new_our);
+            }
+        }
+        if !new_my.is_empty() {
+            if self.block_depth == 0 && self.sub_parse_depth == 0 {
+                for decl in &new_my {
+                    if !self.top_my_decls.contains(decl) {
+                        self.top_my_decls.push(decl.clone());
+                    }
+                }
+                if let Some(host) = self.ct_host.as_deref_mut() {
+                    host.on_top_my_decls(&new_my);
+                }
+            } else if let Some(top_cnt) = self.block_local_my_counts.last_mut() {
+                *top_cnt = top_cnt.saturating_add(new_my.len());
+            }
+        }
+        let cur_pkg = self.current_package.clone();
+        let line = stmt.line;
+        match &stmt.kind {
+            StmtKind::PhaseBlock { phase, body } if phase == "BEGIN" => {
+                let remaining = self.remaining_source_for_host();
+                let lexicals = self.top_my_decls.clone();
+                let abort_line = self
+                    .tokens
+                    .get(self.pos.saturating_sub(1))
+                    .map(|t| t.line)
+                    .unwrap_or(line);
+                let snap = {
+                    let Some(host) = self.ct_host.as_deref_mut() else {
+                        stmts.push(stmt);
+                        return Ok(());
+                    };
+                    host.on_begin_block(&cur_pkg, body, abort_line, stmts, &lexicals, &remaining)?
+                };
+                self.apply_compile_time_snapshot(&snap)?;
+                stmts.push(Stmt {
+                    kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
+                    line,
+                });
+                Ok(())
+            }
+            StmtKind::Use {
+                negated,
+                module,
+                version,
+                args,
+            } => {
+                let remaining = self.remaining_source_for_host();
+                let lexicals = self.top_my_decls.clone();
+                let snap = {
+                    let Some(host) = self.ct_host.as_deref_mut() else {
+                        stmts.push(stmt);
+                        return Ok(());
+                    };
+                    host.on_use_stmt(
+                        &cur_pkg,
+                        *negated,
+                        module,
+                        version.as_deref(),
+                        args.as_deref(),
+                        line,
+                        stmts,
+                        &lexicals,
+                        &remaining,
+                    )?
+                };
+                self.apply_compile_time_snapshot(&snap)?;
+                stmts.push(Stmt {
+                    kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
+                    line,
+                });
+                Ok(())
+            }
+            StmtKind::SubDecl { name, proto } => {
+                if let Some(host) = self.ct_host.as_deref_mut() {
+                    host.on_sub_decl(&cur_pkg, name, proto.as_deref(), line)?;
+                }
+                if !self.at(&TokenKind::Eof) {
+                    self.splice_relex_tail(None)?;
+                }
+                stmts.push(stmt);
+                Ok(())
+            }
+            StmtKind::SubDef { name, proto, .. } => {
+                if self.sub_parse_depth == 0
+                    && self.block_local_my_counts.iter().all(|&c| c == 0)
+                {
+                    let lexicals = self.top_my_decls.clone();
+                    let installed = {
+                        let Some(host) = self.ct_host.as_deref_mut() else {
+                            stmts.push(stmt);
+                            return Ok(());
+                        };
+                        host.on_sub_def(&cur_pkg, &stmt, &lexicals)?
+                    };
+                    if !self.at(&TokenKind::Eof) {
+                        self.splice_relex_tail(None)?;
+                    }
+                    if installed.is_some() {
+                        stmts.push(Stmt {
+                            kind: StmtKind::SubDecl {
+                                name: name.clone(),
+                                proto: proto.clone(),
+                            },
+                            line,
+                        });
+                        return Ok(());
+                    }
+                } else if let Some(host) = self.ct_host.as_deref_mut() {
+                    host.on_sub_decl(&cur_pkg, name, proto.as_deref(), line)?;
+                    if !self.at(&TokenKind::Eof) {
+                        self.splice_relex_tail(None)?;
+                    }
+                }
+                stmts.push(stmt);
+                Ok(())
+            }
+            StmtKind::Package {
+                name,
+                block: None,
+                ..
+            } => {
+                let snap = {
+                    let Some(host) = self.ct_host.as_deref_mut() else {
+                        stmts.push(stmt);
+                        return Ok(());
+                    };
+                    host.on_package_change(name)
+                };
+                self.apply_compile_time_snapshot(&snap)?;
+                stmts.push(stmt);
+                Ok(())
+            }
+            _ => {
+                stmts.push(stmt);
+                Ok(())
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn remaining_source_for_host(&self) -> String {
+        if self.at(&TokenKind::Eof) {
+            return String::new();
+        }
+        let resume_char = self
+            .token_spans
+            .get(self.pos)
+            .map(|&(s, _)| s)
+            .unwrap_or(self.source_chars.len());
+        if resume_char >= self.source_chars.len() {
+            String::new()
+        } else {
+            self.source_chars[resume_char..].iter().collect()
+        }
+    }
+
+    #[inline(never)]
+    fn apply_compile_time_snapshot(&mut self, snap: &CompileTimeSnapshot) -> Result<(), String> {
+        let s = &snap.state;
+        self.feature_fc = s.feature_fc;
+        self.feature_say = s.feature_say;
+        self.feature_state = s.feature_state;
+        self.feature_bitwise = s.feature_bitwise;
+        self.feature_unicode_strings = s.feature_unicode_strings;
+        self.feature_evalbytes = s.feature_evalbytes;
+        self.feature_try = s.feature_try;
+        self.feature_signatures = s.feature_signatures;
+        self.feature_declared_refs = s.feature_declared_refs;
+        self.feature_refaliasing = s.feature_refaliasing;
+        self.feature_postderef_qq = s.feature_postderef_qq;
+        self.utf8_mode = s.utf8_mode;
+        self.utf8_from_hint_h = s.utf8_from_hint_h;
+        self.no_warn_smartmatch = s.smartmatch_warn_off;
+        self.no_warn_declared_refs = s.no_warn_declared_refs;
+        self.no_warn_refaliasing = s.no_warn_refaliasing;
+        if snap.exited {
+            self.exited_in_begin = true;
+        }
+        if !snap.removed_subs.is_empty() {
+            let dsubs = Rc::make_mut(&mut self.declared_subs);
+            let sprotos = Rc::make_mut(&mut self.sub_protos);
+            let csubs = Rc::make_mut(&mut self.const_subs);
+            for rem in &snap.removed_subs {
+                dsubs.remove(rem);
+                sprotos.remove(rem);
+                csubs.remove(rem);
+                if let Some(short) = rem.strip_prefix("main::") {
+                    dsubs.remove(short);
+                    sprotos.remove(short);
+                    csubs.remove(short);
+                } else if !rem.contains("::") {
+                    let fq = format!("{}::{}", self.current_package, rem);
+                    dsubs.remove(&fq);
+                    sprotos.remove(&fq);
+                    csubs.remove(&fq);
+                }
+            }
+        }
+        for (name, proto_opt, is_const) in &snap.added_subs {
+            self.register_declared_sub(name, proto_opt.as_deref());
+            if *is_const {
+                self.register_const_sub(name);
+            }
+        }
+        if (snap.lexer_state_changed || snap.filtered_tail.is_some())
+            && !snap.exited
+            && !self.at(&TokenKind::Eof)
+        {
+            self.splice_relex_tail(snap.filtered_tail.as_deref())?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn splice_relex_tail(&mut self, filtered_tail: Option<&str>) -> Result<(), String> {
+        let resume_char = self
+            .token_spans
+            .get(self.pos)
+            .map(|&(s, _)| s)
+            .unwrap_or(self.source_chars.len());
+        let resume_line = self.tokens.get(self.pos).map(|t| t.line).unwrap_or(1);
+        if let Some(tail) = filtered_tail {
+            self.source_chars.truncate(resume_char);
+            self.source_chars.extend(tail.chars());
+            self.consumed_heredoc_ranges
+                .retain(|&(_, he)| he <= resume_char);
+        }
+        let suffix: String = if resume_char <= self.source_chars.len() {
+            self.source_chars[resume_char..].iter().collect()
+        } else {
+            String::new()
+        };
+        let (new_tokens, new_data, new_warnings, new_spans, new_hd_ranges, new_next_hd_id) =
+            Lexer::tokenize_suffix_with_state(
+                &suffix,
+                resume_char,
+                resume_line,
+                self.utf8_mode,
+                self.utf8_from_hint_h,
+                self.feature_fc,
+                self.feature_say,
+                self.feature_state,
+                self.feature_signatures,
+                &self.current_package,
+                &self.declared_subs,
+                &self.sub_protos,
+                &self.const_subs,
+                &self.declared_packages,
+                self.next_heredoc_id,
+                &self.consumed_heredoc_ranges,
+                self.expr_depth == 0,
+            )?;
+        self.tokens.truncate(self.pos);
+        self.tokens.extend(new_tokens);
+        self.token_spans.truncate(self.pos);
+        self.token_spans.extend(new_spans);
+        self.data_section = new_data;
+        self.lex_warnings.extend(new_warnings);
+        self.consumed_heredoc_ranges.extend(new_hd_ranges);
+        self.next_heredoc_id = new_next_hd_id;
+        Ok(())
     }
 
     #[inline(never)]
@@ -564,6 +1119,7 @@ impl<'a> Parser<'a> {
             re_default_charset: None,
             re_debug_parse: false,
             utf8_mode: false,
+            utf8_from_hint_h: false,
             anon_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
@@ -592,6 +1148,13 @@ impl<'a> Parser<'a> {
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
+            ct_host: None,
+            exact_compile_time: false,
+            consumed_heredoc_ranges: Vec::new(),
+            next_heredoc_id: 0,
+            top_my_decls: Vec::new(),
+            block_local_my_counts: Vec::new(),
+            exited_in_begin: false,
         };
         let expr = parser.parse_expr(0)?;
         if !parser.deferred_errors.is_empty() {
@@ -739,7 +1302,7 @@ impl<'a> Parser<'a> {
 
     fn parse_stmts(&mut self, stop_at_rbrace: bool) -> Result<Vec<Stmt>, String> {
         let mut stmts = Vec::new();
-        while !self.at(&TokenKind::Eof) {
+        while !self.at(&TokenKind::Eof) && !self.exited_in_begin {
             if stop_at_rbrace && self.at(&TokenKind::RBrace) {
                 break;
             }
@@ -748,11 +1311,17 @@ impl<'a> Parser<'a> {
             }
             let stmt = self.parse_stmt()?;
             if !self.pending_begin_stmts.is_empty() {
-                stmts.append(&mut self.pending_begin_stmts);
+                let pending = std::mem::take(&mut self.pending_begin_stmts);
+                for ps in pending {
+                    self.post_stmt_compile_time_hook(&mut stmts, ps)?;
+                }
             }
-            stmts.push(stmt);
+            self.post_stmt_compile_time_hook(&mut stmts, stmt)?;
             if !self.pending_after_stmts.is_empty() {
-                stmts.append(&mut self.pending_after_stmts);
+                let pending = std::mem::take(&mut self.pending_after_stmts);
+                for ps in pending {
+                    self.post_stmt_compile_time_hook(&mut stmts, ps)?;
+                }
             }
         }
         Ok(stmts)
@@ -962,17 +1531,27 @@ impl<'a> Parser<'a> {
         let saved_re_debug_parse = self.re_debug_parse;
         let saved_in_use_constant_args = self.in_use_constant_args;
         self.in_use_constant_args = false;
+        let mut pushed_ct_scope = false;
         let res = (|| {
             self.expect_token(&TokenKind::LBrace, "'{'")?;
+            if let Some(host) = self.ct_host.as_deref_mut() {
+                host.on_scope_push();
+                self.block_local_my_counts.push(0);
+                pushed_ct_scope = true;
+            }
             if self.at(&TokenKind::RBracket) {
                 return Err(self.err_at_near("syntax error", self.line(), "{]"));
             }
             let stmts = self.parse_stmts(true)?;
+            if self.exited_in_begin {
+                return Ok(stmts);
+            }
             if self.at(&TokenKind::Eof) {
                 return Err(self.missing_right_bracket_eof_err());
             }
             self.expect_token(&TokenKind::RBrace, "'}'")?;
-            if stmts.len() > 1
+            if !self.exact_compile_time
+                && stmts.len() > 1
                 && stmts[1..].iter().any(|s| matches!(s.kind, StmtKind::SubDef { .. }))
                 && !stmts.iter().any(|s| matches!(s.kind, StmtKind::Package { .. }))
             {
@@ -981,7 +1560,7 @@ impl<'a> Parser<'a> {
                 Ok(stmts)
             }
         })();
-        self.current_package = saved_pkg;
+        self.current_package = saved_pkg.clone();
         if let Some(s) = saved_lex_subs {
             self.lex_subs = s;
         } else if !self.lex_subs.is_empty() {
@@ -1010,6 +1589,22 @@ impl<'a> Parser<'a> {
         self.re_default_charset = saved_re_default_charset;
         self.re_debug_parse = saved_re_debug_parse;
         self.block_depth -= 1;
+        if pushed_ct_scope {
+            self.block_local_my_counts.pop();
+            let pop_snap = if let Some(host) = self.ct_host.as_deref_mut() {
+                Some(host.on_scope_pop(&saved_pkg))
+            } else {
+                None
+            };
+            if let (Ok(_), Some(snap_res)) = (&res, pop_snap) {
+                let snap = snap_res?;
+                self.apply_compile_time_snapshot(&snap)?;
+                self.pending_after_stmts.push(Stmt {
+                    kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
+                    line: self.line(),
+                });
+            }
+        }
         res
     }
 
@@ -1182,8 +1777,12 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) => s,
             _ => unreachable!(),
         };
+        let prev_after_len = self.pending_after_stmts.len();
         let mut body = self.parse_block()?;
-        if phase == "BEGIN" {
+        if phase == "BEGIN" && self.exact_compile_time {
+            self.pending_after_stmts.truncate(prev_after_len);
+        }
+        if phase == "BEGIN" && !self.exact_compile_time {
             self.postprocess_begin_block_cold(&mut body);
         }
         if phase == "BEGIN" || phase == "UNITCHECK" {
@@ -1899,6 +2498,9 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         let line = self.line();
+        if let TokenKind::LexError(ref e) = self.peek().kind {
+            return Err(e.clone());
+        }
         if let TokenKind::LineFile(fname) = self.peek().kind.clone() {
             self.bump();
             self.current_file = fname.clone();
@@ -2058,6 +2660,7 @@ impl<'a> Parser<'a> {
 
         // Expression statement (possibly with trailing modifier: `expr if cond;`)
         if self.feature_fc
+            && !self.exact_compile_time
             && self.sub_parse_depth == 0
             && !self.suppress_fc_slash_dual
             && self.lookup_sub_proto("fc") == Some("")
@@ -2280,12 +2883,16 @@ impl<'a> Parser<'a> {
                     self.bump();
                     let norm_cls = class_name.trim_end_matches("::").to_owned();
                     if !self.declared_packages.contains(&norm_cls) {
-                        self.typed_my_classes.push((
-                            class_name,
-                            self.current_package.clone(),
-                            line,
-                            self.begin_count,
-                        ));
+                        if let Some(host) = self.ct_host.as_deref_mut() {
+                            host.on_typed_my(&norm_cls, line)?;
+                        } else {
+                            self.typed_my_classes.push((
+                                class_name,
+                                self.current_package.clone(),
+                                line,
+                                self.begin_count,
+                            ));
+                        }
                     }
                 }
             }
@@ -3182,8 +3789,16 @@ impl<'a> Parser<'a> {
         }
         let block = if self.at(&TokenKind::LBrace) {
             let saved_pkg = std::mem::replace(&mut self.current_package, name.clone());
+            if let Some(host) = self.ct_host.as_deref_mut() {
+                let snap = host.on_package_change(&name);
+                let _ = self.apply_compile_time_snapshot(&snap);
+            }
             let b = self.parse_block();
-            self.current_package = saved_pkg;
+            self.current_package = saved_pkg.clone();
+            if let Some(host) = self.ct_host.as_deref_mut() {
+                let snap = host.on_package_change(&saved_pkg);
+                let _ = self.apply_compile_time_snapshot(&snap);
+            }
             Some(b?)
         } else {
             self.eat(&TokenKind::Semi);
@@ -3431,6 +4046,17 @@ impl<'a> Parser<'a> {
         }
         if !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
             self.eat(&TokenKind::Semi);
+        }
+        if self.exact_compile_time {
+            return Ok(Stmt {
+                kind: StmtKind::Use {
+                    negated,
+                    module,
+                    version,
+                    args: args.map(Box::new),
+                },
+                line,
+            });
         }
         let eff_args = args.as_ref().map(|raw_expr| match &raw_expr.kind {
             ExprKind::Call { callee, args: cargs, .. }
@@ -4172,6 +4798,35 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
+            // Reject `print(...) [0]` / `fc () [0]` syntax error (`G27(1)`)
+            if self.at(&TokenKind::LBracket)
+                && self.pos > 0
+                && matches!(self.tokens[self.pos - 1].kind, TokenKind::RParen)
+                && matches!(
+                    &lhs.kind,
+                    ExprKind::Call { callee, .. }
+                        if matches!(
+                            &callee.kind,
+                            ExprKind::Bareword(w)
+                                if matches!(
+                                    w.as_str(),
+                                    "print"
+                                        | "say"
+                                        | "printf"
+                                        | "fc"
+                                        | "CORE::print"
+                                        | "CORE::say"
+                                        | "CORE::printf"
+                                        | "CORE::fc"
+                                )
+                        )
+                )
+            {
+                return Err(format!(
+                    "syntax error at {} line {}, near \") [\"\n",
+                    self.current_file, line
+                ));
+            }
             // Subscripting: `$a[i]`, `$h{k}`, `@a[1,2]`, `@h{a,b}`, `%h{@k}`, `%a[@i]`, `(expr)[idx]`
             if self.at(&TokenKind::LBracket)
                 && (matches!(
@@ -4188,19 +4843,25 @@ impl<'a> Parser<'a> {
                 ) || matches!(
                     &lhs.kind,
                     ExprKind::Call { callee, .. }
-                        if !matches!(
-                            &callee.kind,
-                            ExprKind::Bareword(w)
-                                if matches!(
-                                    w.as_str(),
-                                    "print"
-                                        | "say"
-                                        | "printf"
-                                        | "CORE::print"
-                                        | "CORE::say"
-                                        | "CORE::printf"
-                                )
-                        )
+                        if if self.exact_compile_time {
+                            !matches!(callee.kind, ExprKind::Bareword(_))
+                        } else {
+                            !matches!(
+                                &callee.kind,
+                                ExprKind::Bareword(w)
+                                    if matches!(
+                                        w.as_str(),
+                                        "print"
+                                            | "say"
+                                            | "printf"
+                                            | "fc"
+                                            | "CORE::print"
+                                            | "CORE::say"
+                                            | "CORE::printf"
+                                            | "CORE::fc"
+                                    )
+                            )
+                        }
                 ))
             {
                 self.bump_expr_depth()?;
@@ -5162,6 +5823,9 @@ impl<'a> Parser<'a> {
     #[cold]
     #[inline(never)]
     fn try_parse_undecl_fc_dori_dual(&mut self, line: u32) -> Result<Option<Expr>, String> {
+        if self.exact_compile_time {
+            return Ok(None);
+        }
         let TokenKind::Regex(rx) = self.peek().kind.clone() else {
             return Ok(None);
         };
@@ -5588,6 +6252,9 @@ impl<'a> Parser<'a> {
     #[cold]
     #[inline(never)]
     fn try_parse_fc_proto0_dual(&mut self, line: u32) -> Result<Option<Expr>, String> {
+        if self.exact_compile_time {
+            return Ok(None);
+        }
         let fq_fc = format!("{}::fc", self.current_package);
         let make_ovr_fc = || Expr {
             kind: ExprKind::Call {
@@ -11408,6 +12075,7 @@ impl<'a> Parser<'a> {
         stop_at_semi: bool,
     ) -> Result<Expr, String> {
         if !(self.feature_fc
+            && !self.exact_compile_time
             && self.sub_parse_depth == 0
             && !self.suppress_fc_slash_dual
             && self.lookup_sub_proto("fc") == Some("")
@@ -11597,6 +12265,7 @@ impl<'a> Parser<'a> {
             re_default_charset: self.re_default_charset,
             re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
+            utf8_from_hint_h: self.utf8_from_hint_h,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
@@ -11625,6 +12294,13 @@ impl<'a> Parser<'a> {
             suppress_fc_slash_dual: true,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
+            ct_host: None,
+            exact_compile_time: self.exact_compile_time,
+            consumed_heredoc_ranges: Vec::new(),
+            next_heredoc_id: 0,
+            top_my_decls: Vec::new(),
+            block_local_my_counts: Vec::new(),
+            exited_in_begin: false,
         };
         let expr = sub_p.parse_expr(0).ok()?;
         if !sub_p.deferred_errors.is_empty() || !sub_p.at(&TokenKind::Eof) {
@@ -11693,6 +12369,7 @@ impl<'a> Parser<'a> {
             re_default_charset: self.re_default_charset,
             re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
+            utf8_from_hint_h: self.utf8_from_hint_h,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
@@ -11721,6 +12398,13 @@ impl<'a> Parser<'a> {
             suppress_fc_slash_dual: true,
             in_active_fc_stmt_slice: true,
             current_min_bp: 0,
+            ct_host: None,
+            exact_compile_time: self.exact_compile_time,
+            consumed_heredoc_ranges: Vec::new(),
+            next_heredoc_id: 0,
+            top_my_decls: Vec::new(),
+            block_local_my_counts: Vec::new(),
+            exited_in_begin: false,
         };
         let act_stmt = sub_p.parse_stmt()?;
         if !sub_p.deferred_errors.is_empty() {
@@ -11983,6 +12667,7 @@ impl<'a> Parser<'a> {
             re_default_charset: self.re_default_charset,
             re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
+            utf8_from_hint_h: self.utf8_from_hint_h,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
@@ -12011,6 +12696,13 @@ impl<'a> Parser<'a> {
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
+            ct_host: None,
+            exact_compile_time: false,
+            consumed_heredoc_ranges: Vec::new(),
+            next_heredoc_id: 0,
+            top_my_decls: Vec::new(),
+            block_local_my_counts: Vec::new(),
+            exited_in_begin: false,
         };
         let collect_tail_sub =
             |parser: &mut Self| -> Result<Vec<(BinOp, u8, u8, Expr)>, String> {
@@ -12248,6 +12940,7 @@ impl<'a> Parser<'a> {
             re_default_charset: self.re_default_charset,
             re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
+            utf8_from_hint_h: self.utf8_from_hint_h,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
@@ -12276,6 +12969,13 @@ impl<'a> Parser<'a> {
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
+            ct_host: None,
+            exact_compile_time: false,
+            consumed_heredoc_ranges: Vec::new(),
+            next_heredoc_id: 0,
+            top_my_decls: Vec::new(),
+            block_local_my_counts: Vec::new(),
+            exited_in_begin: false,
         };
         let mut expr = sub_p.parse_expr(0).ok()?;
         if !matches!(sub_p.peek().kind, TokenKind::Eof) {
@@ -13585,6 +14285,12 @@ impl<'a> Parser<'a> {
                 ) {
                     self.bump();
                     let operand = self.parse_deref_operand()?;
+                    if self.exact_compile_time && self.at(&TokenKind::LBracket) {
+                        return Err(format!(
+                            "syntax error at {} line {}, near \"[\"\n",
+                            self.current_file, line
+                        ));
+                    }
                     Ok(Expr {
                         kind: ExprKind::Deref {
                             sigil: VarSigil::Glob,
@@ -13723,6 +14429,16 @@ impl<'a> Parser<'a> {
                         kind: ExprKind::Var {
                             sigil: VarSigil::Hash,
                             name,
+                        },
+                        line,
+                    });
+                }
+                if let TokenKind::Int(n) = self.peek().kind {
+                    self.bump();
+                    return Ok(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Hash,
+                            name: n.to_string(),
                         },
                         line,
                     });
@@ -14107,6 +14823,7 @@ impl<'a> Parser<'a> {
             return Err(vcs_err);
         }
         match self.peek().kind.clone() {
+            TokenKind::LexError(e) => Err(e),
             TokenKind::Int(i) => {
                 self.bump();
                 Ok(Expr {
@@ -14801,17 +15518,26 @@ impl<'a> Parser<'a> {
                     self.bump();
                     typed_decl_cls = Some(norm_cls.clone());
                     if !self.declared_packages.contains(&norm_cls) {
-                        self.typed_my_classes.push((
-                            class_name,
-                            self.current_package.clone(),
-                            line,
-                            self.begin_count,
-                        ));
+                        if let Some(host) = self.ct_host.as_deref_mut() {
+                            host.on_typed_my(&norm_cls, line)?;
+                        } else {
+                            self.typed_my_classes.push((
+                                class_name,
+                                self.current_package.clone(),
+                                line,
+                                self.begin_count,
+                            ));
+                        }
                     }
-                } else if kind != DeclKind::State
+                } else if (kind != DeclKind::State || (self.exact_compile_time && self.feature_state))
                     && matches!(
                         self.peek_at(1).kind,
-                        TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+                        TokenKind::Eq
+                            | TokenKind::Semi
+                            | TokenKind::RBrace
+                            | TokenKind::RParen
+                            | TokenKind::Comma
+                            | TokenKind::Eof
                     )
                 {
                     if !self.declared_packages.contains(&norm_cls) {
@@ -14830,7 +15556,27 @@ impl<'a> Parser<'a> {
                 return Err(self.expr_depth_overflow_err());
             }
         }
+        if kind == DeclKind::State
+            && self.exact_compile_time
+            && self.feature_state
+            && !matches!(
+                self.peek().kind,
+                TokenKind::VarScalar(_)
+                    | TokenKind::VarArray(_)
+                    | TokenKind::VarHash(_)
+                    | TokenKind::LParen
+                    | TokenKind::Dollar
+                    | TokenKind::At
+                    | TokenKind::Percent
+            )
+        {
+            return Err(format!(
+                "syntax error at {} line {}, near \"state\"\n",
+                self.current_file, line
+            ));
+        }
         let state_bare_zero = kind == DeclKind::State
+            && !self.exact_compile_time
             && ref_count == 0
             && typed_decl_cls.is_none()
             && self.lookup_sub_proto("state") == Some("")
@@ -14870,6 +15616,7 @@ impl<'a> Parser<'a> {
                     )
             );
         let state_bare_optional_or_list = kind == DeclKind::State
+            && !self.exact_compile_time
             && ref_count == 0
             && typed_decl_cls.is_none()
             && self.is_declared_sub("state")
@@ -15413,11 +16160,13 @@ impl<'a> Parser<'a> {
             _ => false,
         };
         let is_decl_ref = ref_count > 0 || list_has_ref;
-        let defer_state_no_declrefs = kind == DeclKind::State
+        let defer_state_no_declrefs = !self.exact_compile_time
+            && kind == DeclKind::State
             && is_decl_ref
             && !self.feature_declared_refs
             && typed_decl_cls.is_none();
-        let defer_state_declref_dual = kind == DeclKind::State
+        let defer_state_declref_dual = !self.exact_compile_time
+            && kind == DeclKind::State
             && is_decl_ref
             && (self.feature_declared_refs || typed_decl_cls.is_some());
         let mut defer_state_bad_var_err: Option<String> = None;
@@ -15428,7 +16177,8 @@ impl<'a> Parser<'a> {
             if let Err(err_msg) =
                 validate_decl_var_names(kind, &target, &self.current_file, line, self.in_eval)
             {
-                if kind == DeclKind::State
+                if !self.exact_compile_time
+                    && kind == DeclKind::State
                     && typed_decl_cls.is_none()
                     && self.is_declared_sub("state")
                 {
@@ -15450,7 +16200,11 @@ impl<'a> Parser<'a> {
             if !self.feature_declared_refs && typed_decl_cls.is_none() {
                 return Err(self.err_at_line("The experimental declared_refs feature is not enabled", line));
             }
-            if !self.no_warn_declared_refs && !defer_state_declref_dual {
+            if self.feature_declared_refs
+                && !self.no_warn_declared_refs
+                && !defer_state_declref_dual
+                && typed_decl_cls.is_none()
+            {
                 self.push_experimental_warning("Declaring references is experimental", line);
             }
             if ref_count > 0 && self.at(&TokenKind::StarStar) {
@@ -16226,14 +16980,16 @@ impl<'a> Parser<'a> {
                     self.current_file, line
                 ));
             }
-            if matches!(
-                self.peek().kind,
-                TokenKind::Comma
-                    | TokenKind::Semi
-                    | TokenKind::RBrace
-                    | TokenKind::RParen
-                    | TokenKind::Eof
-            ) && matches!(word.as_str(), "fc" | "state" | "say")
+            if !self.exact_compile_time
+                && matches!(
+                    self.peek().kind,
+                    TokenKind::Comma
+                        | TokenKind::Semi
+                        | TokenKind::RBrace
+                        | TokenKind::RParen
+                        | TokenKind::Eof
+                )
+                && matches!(word.as_str(), "fc" | "state" | "say")
             {
                 let feat_on = match word.as_str() {
                     "fc" => self.feature_fc,
@@ -16368,7 +17124,8 @@ impl<'a> Parser<'a> {
                     line,
                 });
             }
-            if matches!(word.as_str(), "fc" | "say" | "state")
+            if !self.exact_compile_time
+                && matches!(word.as_str(), "fc" | "say" | "state")
                 && self.is_declared_sub(&word)
                 && !(word == "state"
                     && self.feature_state
@@ -18363,7 +19120,8 @@ impl<'a> Parser<'a> {
                 };
                 return Ok(make_const_dual(word, act_call, ovr_expr));
             }
-            if matches!(word.as_str(), "fc" | "say" | "state")
+            if !self.exact_compile_time
+                && matches!(word.as_str(), "fc" | "say" | "state")
                 && !self.is_declared_sub(&word)
                 && !(word == "state"
                     && self.feature_state
@@ -20012,7 +20770,8 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if matches!(word.as_str(), "fc" | "say" | "state")
+        if !self.exact_compile_time
+            && matches!(word.as_str(), "fc" | "say" | "state")
             && !self.is_declared_sub(&word)
             && !self.lex_subs.contains_key(&word)
             && matches!(
@@ -20661,9 +21420,11 @@ impl<'a> Parser<'a> {
                 line,
             }),
             "my" | "our" | "local" => self.parse_word_decl(&word, line),
-            "state" if !self.in_eval || self.feature_state => self.parse_word_decl(&word, line),
+            "state" if self.feature_state || (!self.in_eval && !self.exact_compile_time) => {
+                self.parse_word_decl(&word, line)
+            }
             "state"
-                if self.in_eval
+                if (self.in_eval || self.exact_compile_time)
                     && !self.feature_state
                     && !self.is_declared_sub("state")
                     && matches!(
@@ -20712,7 +21473,9 @@ impl<'a> Parser<'a> {
                 self.parse_word_kw_cold("break", line)
             }
             "sort" => self.parse_word_sort_cold(line),
-            "print" | "say" | "CORE::say" | "printf" => {
+            "print" | "say" | "CORE::say" | "printf"
+                if word != "say" || self.feature_say || !self.exact_compile_time =>
+            {
                 let is_print_like = matches!(word.as_str(), "print" | "printf" | "CORE::say")
                     || (word == "say" && self.feature_say);
                 let fc_arg_off = if self.at(&TokenKind::LParen) { 2 } else { 1 };
@@ -20737,6 +21500,7 @@ impl<'a> Parser<'a> {
                     })
                 };
                 if is_print_like
+                    && !self.exact_compile_time
                     && has_prior_fc_fh
                     && self.feature_fc
                     && matches!(
@@ -21217,6 +21981,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if is_print_like
+                    && !self.exact_compile_time
                     && has_prior_fc_fh
                     && !self.feature_fc
                     && matches!(
@@ -21564,7 +22329,11 @@ impl<'a> Parser<'a> {
                         self.expect_token(&TokenKind::RParen, "')'")?;
                         args
                     }
-                } else if self.starts_list_arg() {
+                } else if self.starts_list_arg()
+                    || (self.exact_compile_time
+                        && matches!(&self.peek().kind, TokenKind::Ident(w) if w == "x")
+                        && self.peek_at_starts_print_arg(1))
+                {
                     let skip_printf_unopened_var_fh = word == "printf"
                         && matches!(&self.peek().kind, TokenKind::Ident(fh) if fh.as_bytes().first().is_some_and(|b| !b.is_ascii_uppercase()))
                         && matches!(self.peek_at(1).kind, TokenKind::VarScalar(_))
@@ -21632,6 +22401,25 @@ impl<'a> Parser<'a> {
                         }
                     }
                     if word == "say"
+                        && self.exact_compile_time
+                        && self.feature_say
+                        && filehandle.is_none()
+                        && self.at(&TokenKind::LBrace)
+                    {
+                        if let Some((block_expr, _hash_expr)) = self.try_parse_indirect_block_expr(line)
+                        {
+                            if self.starts_list_arg() {
+                                filehandle = Some(Box::new(block_expr));
+                            } else {
+                                return Err(format!(
+                                    "syntax error at {} line {}, near \"}};\"\n",
+                                    self.current_file, line
+                                ));
+                            }
+                        }
+                    }
+                    if word == "say"
+                        && !self.exact_compile_time
                         && filehandle.is_none()
                         && !self.is_declared_sub("say")
                         && self.at(&TokenKind::LBrace)
@@ -21671,7 +22459,25 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
-                    if self.starts_list_arg() {
+                    if filehandle.is_some()
+                        && self.at(&TokenKind::LParen)
+                        && matches!(self.peek_at(1).kind, TokenKind::RParen)
+                        && matches!(
+                            self.peek_at(2).kind,
+                            TokenKind::Semi | TokenKind::RBrace | TokenKind::RParen | TokenKind::Eof
+                        )
+                    {
+                        self.bump();
+                        self.bump();
+                        vec![Expr {
+                            kind: ExprKind::List(Vec::new()),
+                            line,
+                        }]
+                    } else if self.starts_list_arg()
+                        || (self.exact_compile_time
+                            && filehandle.is_some()
+                            && matches!(&self.peek().kind, TokenKind::Ident(w) if w == "x"))
+                    {
                         flatten_comma(self.parse_expr(11)?)
                     } else {
                         Vec::new()
@@ -21679,7 +22485,49 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
-                let callee_word = if word == "say" && !self.is_declared_sub("say") {
+                let mut args = args;
+                if self.exact_compile_time
+                    && filehandle.is_none()
+                    && args.len() == 1
+                    && matches!(word.as_str(), "print" | "printf" | "say" | "CORE::say")
+                {
+                    if let ExprKind::Binary { op: BinOp::Or | BinOp::DefOr, lhs, .. } = &args[0].kind
+                    {
+                        if matches!(
+                            &lhs.kind,
+                            ExprKind::Bareword(b)
+                                if !b.is_empty()
+                                    && b != "0"
+                                    && !self.is_declared_sub(b)
+                                    && !self.is_const_sub(b)
+                        ) {
+                            filehandle = Some(lhs.clone());
+                            args.clear();
+                        }
+                    }
+                }
+                let callee_word = if word == "say" && self.exact_compile_time {
+                    if !has_paren
+                        && self.feature_say
+                        && filehandle.is_none()
+                        && args.len() >= 2
+                        && matches!(
+                            &args[0].kind,
+                            ExprKind::Bareword(w)
+                                if !self.is_declared_sub(w)
+                                    && !self.is_const_sub(w)
+                                    && !w.contains("::")
+                                    && !is_zero_arg_builtin(w)
+                                    && !is_bare_zero_arg_builtin(w)
+                        )
+                    {
+                        return Err(format!(
+                            "No comma allowed after filehandle at {} line {}.\n",
+                            self.current_file, line
+                        ));
+                    }
+                    "say".to_owned()
+                } else if word == "say" && !self.is_declared_sub("say") {
                     if !has_paren && args.is_empty() && filehandle.is_none() {
                         "\x00bare_say".to_owned()
                     } else if !has_paren && filehandle.is_none() && args.len() == 1 {
@@ -21740,6 +22588,105 @@ impl<'a> Parser<'a> {
                 })
             }
             _ => {
+                // Indirect object on known package or explicit `Pkg::`:
+                // `method Pkg:: args` or `method Pkg args` (even when `sub method` exists in current pkg,
+                // as long as `Pkg` is not a declared sub/const in current pkg and `method` is not proto `()`).
+                if self.exact_compile_time
+                    && !(word == "fc" && self.feature_fc)
+                    && !(word == "say" && self.feature_say)
+                    && !(word == "state" && self.feature_state)
+                    && !word.contains("::")
+                    && self.lookup_sub_proto(&word) != Some("")
+                    && !matches!(
+                        word.as_str(),
+                        "if" | "unless" | "while" | "until" | "for" | "foreach" | "when"
+                            | "and" | "or" | "xor" | "eq" | "ne" | "lt" | "le" | "gt"
+                            | "ge" | "cmp" | "x" | "isa" | "else" | "elsif" | "continue"
+                            | "default" | "not" | "return" | "last" | "next" | "redo"
+                            | "goto" | "my" | "our" | "local" | "sub" | "do" | "eval"
+                            | "require" | "use" | "no" | "package" | "undef" | "defined"
+                            | "ref" | "scalar" | "keys" | "values" | "each" | "exists"
+                            | "delete" | "push" | "pop" | "shift" | "unshift" | "splice"
+                            | "join" | "split" | "map" | "grep" | "sort" | "reverse"
+                            | "length" | "substr" | "index" | "rindex" | "lc" | "uc"
+                            | "lcfirst" | "ucfirst" | "chr" | "ord" | "hex" | "oct"
+                            | "int" | "abs" | "sqrt" | "sin" | "cos" | "exp" | "log"
+                            | "sprintf" | "pack" | "unpack" | "vec" | "pos" | "quotemeta"
+                            | "chomp" | "chop" | "die" | "warn" | "exit" | "bless"
+                            | "tie" | "untie" | "tied" | "open" | "close" | "read"
+                            | "print" | "printf" | "stat" | "lstat" | "caller"
+                            | "wantarray" | "prototype" | "lock" | "share" | "is_shared"
+                    )
+                    && matches!(
+                        &self.peek().kind,
+                        TokenKind::Ident(cls)
+                            if ((cls.ends_with("::") && cls.len() > 2)
+                                || (self.declared_packages.contains(cls.as_str())
+                                    && !self.is_declared_sub(cls)
+                                    && !self.is_const_sub(cls)
+                                    && !self.lex_subs.contains_key(cls)))
+                            && !matches!(self.peek_at(1).kind, TokenKind::FatArrow | TokenKind::Arrow)
+                    )
+                {
+                    if let TokenKind::Ident(cls) = self.bump().kind {
+                        let pkg_name = cls.trim_end_matches("::").to_owned();
+                        let args = if !cls.ends_with("::")
+                            && self.at(&TokenKind::LParen)
+                            && matches!(self.peek_at(1).kind, TokenKind::RParen)
+                            && !matches!(
+                                self.peek_at(2).kind,
+                                TokenKind::Comma | TokenKind::FatArrow
+                            )
+                        {
+                            self.bump();
+                            self.bump();
+                            Vec::new()
+                        } else if !cls.ends_with("::") && self.at(&TokenKind::LParen) {
+                            self.parse_paren_args()?
+                        } else if cls.ends_with("::") && self.at(&TokenKind::LParen) {
+                            flatten_comma(self.parse_expr(11)?)
+                        } else if matches!(
+                            self.peek().kind,
+                            TokenKind::StarStar
+                                | TokenKind::Slash
+                                | TokenKind::SlashSlash
+                                | TokenKind::Lt
+                                | TokenKind::Le
+                                | TokenKind::Shl
+                                | TokenKind::Amp
+                                | TokenKind::PlusEq
+                                | TokenKind::MinusEq
+                                | TokenKind::SlashSlashEq
+                        ) || matches!(&self.peek().kind, TokenKind::Ident(w) if w == "x")
+                        {
+                            return Err(format!(
+                                "syntax error at {} line {}, near \"{} {}\"\n",
+                                self.current_file, line, word, cls
+                            ));
+                        } else if self.starts_list_arg()
+                            && !matches!(
+                                self.peek().kind,
+                                TokenKind::DotDot | TokenKind::DotDotDot
+                            )
+                        {
+                            flatten_comma(self.parse_expr(11)?)
+                        } else {
+                            Vec::new()
+                        };
+                        return Ok(Expr {
+                            kind: ExprKind::MethodCall {
+                                invocant: Box::new(Expr {
+                                    kind: ExprKind::Str(pkg_name),
+                                    line,
+                                }),
+                                method: MethodName::Static(word),
+                                args,
+                                super_call: false,
+                            },
+                            line,
+                        });
+                    }
+                }
                 // Block-first syntax (`any`, `all`, `none`, `first`, `reduce`, `async`, `(&@)`-proto),
                 // unparenthesized `system {$prog}` / `exec {$prog}`, or `new Class(@args)`
                 if matches!(
@@ -21794,7 +22741,10 @@ impl<'a> Parser<'a> {
                             line,
                         });
                     }
-                    if needs_builtin_arg_check(&word, &args) && !self.is_declared_sub(&word) {
+                    if needs_builtin_arg_check(&word, &args)
+                        && (!self.is_declared_sub(&word)
+                            || (word == "fc" && self.exact_compile_time && self.feature_fc))
+                    {
                         if let Some(err) =
                             self.check_builtin_call_args_cold(&word, &args, line)
                         {
@@ -21812,6 +22762,13 @@ impl<'a> Parser<'a> {
                     }
                     let callee_name = if word == "fc" && !self.feature_fc {
                         format!("{}::fc", self.current_package)
+                    } else if self.exact_compile_time
+                        && ((word == "say" && !self.feature_say)
+                            || (word == "state" && !self.feature_state))
+                    {
+                        format!("{}::{}", self.current_package, word)
+                    } else if word == "fc" && self.exact_compile_time && self.feature_fc {
+                        "fc".to_owned()
                     } else if word == "CORE::dump" {
                         "dump".to_owned()
                     } else {
@@ -21867,12 +22824,61 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if word == "fc"
+                    && !self.exact_compile_time
                     && !self.in_active_fc_stmt_slice
                     && !self.is_declared_sub(&word)
                 {
                     if let Some(dual) = self.try_parse_undecl_fc_dori_dual(line)? {
                         return Ok(dual);
                     }
+                }
+                if self.exact_compile_time
+                    && word == "fc"
+                    && self.feature_fc
+                    && (matches!(self.peek().kind, TokenKind::StarStar | TokenKind::Shl)
+                        || (matches!(self.peek().kind, TokenKind::Amp)
+                            && !matches!(
+                                self.peek_at(1).kind,
+                                TokenKind::Ident(_)
+                                    | TokenKind::VarScalar(_)
+                                    | TokenKind::LBrace
+                                    | TokenKind::Dollar
+                            ))
+                        || matches!(&self.peek().kind, TokenKind::Ident(w) if w == "x")
+                        || (matches!(&self.peek().kind, TokenKind::Ident(cls) if cls.ends_with("::") && cls.len() > 2)
+                            && matches!(
+                                self.peek_at(1).kind,
+                                TokenKind::Plus
+                                    | TokenKind::Minus
+                                    | TokenKind::Int(_)
+                                    | TokenKind::Float(_)
+                                    | TokenKind::Str(_)
+                                    | TokenKind::InterpStr(_)
+                                    | TokenKind::LParen
+                            )))
+                {
+                    return Err(format!(
+                        "syntax error at {} line {}, near \"fc\"\n",
+                        self.current_file, line
+                    ));
+                }
+                if self.exact_compile_time
+                    && self.is_declared_sub(&word)
+                    && self.lookup_sub_proto(&word) != Some("")
+                    && !is_zero_arg_builtin(&word)
+                    && !(word == "fc" && self.feature_fc)
+                    && !(word == "say" && self.feature_say)
+                    && !(word == "state" && self.feature_state)
+                    && ((matches!(self.peek().kind, TokenKind::Star)
+                        && matches!(self.peek_at(1).kind, TokenKind::LParen))
+                        || matches!(self.peek().kind, TokenKind::StarStar)
+                        || (matches!(&self.peek().kind, TokenKind::Ident(w) if w == "x")
+                            && self.peek_at_starts_print_arg(1)))
+                {
+                    return Err(format!(
+                        "syntax error at {} line {}, near \"{}\"\n",
+                        self.current_file, line, word
+                    ));
                 }
                 if is_zero_arg_builtin(&word)
                     || (self.lookup_sub_proto(&word) == Some("")
@@ -21887,6 +22893,13 @@ impl<'a> Parser<'a> {
                     let callee_name =
                         if word == "fc" && !self.feature_fc && self.is_declared_sub("fc") {
                             format!("{}::fc", self.current_package)
+                        } else if self.exact_compile_time
+                            && ((word == "say" && !self.feature_say && self.is_declared_sub("say"))
+                                || (word == "state"
+                                    && !self.feature_state
+                                    && self.is_declared_sub("state")))
+                        {
+                            format!("{}::{}", self.current_package, word)
                         } else {
                             word
                         };
@@ -21934,6 +22947,13 @@ impl<'a> Parser<'a> {
                         }
                     } else if word == "fc" && !self.feature_fc && self.is_declared_sub("fc") {
                         format!("{}::fc", self.current_package)
+                    } else if self.exact_compile_time
+                        && ((word == "say" && !self.feature_say && self.is_declared_sub("say"))
+                            || (word == "state"
+                                && !self.feature_state
+                                && self.is_declared_sub("state")))
+                    {
+                        format!("{}::{}", self.current_package, word)
                     } else {
                         word
                     };
@@ -21974,7 +22994,22 @@ impl<'a> Parser<'a> {
                     && self.starts_list_arg()
                 {
                     let mut args = flatten_comma(self.parse_expr(11)?);
-                    if needs_builtin_arg_check(&word, &args) && !self.is_declared_sub(&word) {
+                    if self.exact_compile_time
+                        && matches!(word.as_str(), "fc" | "say" | "state")
+                        && matches!(
+                            self.peek().kind,
+                            TokenKind::Str(_) | TokenKind::InterpStr(_)
+                        )
+                    {
+                        return Err(format!(
+                            "String found where operator expected at {} line {}, near \"{}\"\n",
+                            self.current_file, line, word
+                        ));
+                    }
+                    if needs_builtin_arg_check(&word, &args)
+                        && (!self.is_declared_sub(&word)
+                            || (word == "fc" && self.exact_compile_time && self.feature_fc))
+                    {
                         if let Some(err) =
                             self.check_builtin_call_args_cold(&word, &args, line)
                         {
@@ -21992,6 +23027,13 @@ impl<'a> Parser<'a> {
                     }
                     let callee_name = if word == "fc" && !self.feature_fc {
                         format!("{}::fc", self.current_package)
+                    } else if self.exact_compile_time
+                        && ((word == "say" && !self.feature_say)
+                            || (word == "state" && !self.feature_state))
+                    {
+                        format!("{}::{}", self.current_package, word)
+                    } else if word == "fc" && self.exact_compile_time && self.feature_fc {
+                        "fc".to_owned()
                     } else if word == "CORE::dump" {
                         "dump".to_owned()
                     } else {
@@ -22012,10 +23054,58 @@ impl<'a> Parser<'a> {
                 if is_unparen_unary_op(&word)
                     && !(word == "fc" && !self.feature_fc)
                     && !(word == "fc"
+                        && !self.exact_compile_time
                         && self.lookup_sub_proto("fc") == Some("")
                         && matches!(self.peek().kind, TokenKind::PlusPlus | TokenKind::MinusMinus))
                     && self.starts_term()
                 {
+                    if word == "fc" && self.exact_compile_time && self.feature_fc {
+                        if let TokenKind::Ident(xw) = &self.peek().kind {
+                            if self.is_declared_sub(xw) && self.lookup_sub_proto(xw) != Some("") {
+                                let is_bad_x2_tail = matches!(
+                                    &self.peek_at(1).kind,
+                                    TokenKind::Shl | TokenKind::Slash
+                                ) || matches!(
+                                    &self.peek_at(1).kind,
+                                    TokenKind::Ident(w) if w == "x"
+                                ) || (matches!(self.peek_at(1).kind, TokenKind::Amp)
+                                    && matches!(self.peek_at(2).kind, TokenKind::Int(_)));
+                                if is_bad_x2_tail {
+                                    return Err(format!(
+                                        "syntax error at {} line {}, near \"{}\"\n",
+                                        self.current_file, line, xw
+                                    ));
+                                }
+                            }
+                        }
+                        let arg = self.parse_expr(45)?;
+                        if matches!(
+                            self.peek().kind,
+                            TokenKind::Str(_)
+                                | TokenKind::InterpStr(_)
+                                | TokenKind::Int(_)
+                                | TokenKind::Float(_)
+                                | TokenKind::VarScalar(_)
+                                | TokenKind::VarArray(_)
+                                | TokenKind::VarHash(_)
+                        ) {
+                            return Err(format!(
+                                "syntax error at {} line {}, near \"fc\"\n",
+                                self.current_file, line
+                            ));
+                        }
+                        return Ok(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword("fc".to_owned()),
+                                    line,
+                                }),
+                                args: vec![arg],
+                                filehandle: None,
+                            },
+                            line,
+                        });
+                    }
                     if word == "fc" && self.at(&TokenKind::LBrace) {
                         if let Some((block_expr, hash_expr)) = self.try_parse_indirect_block_expr(line)
                         {
@@ -22374,8 +23464,12 @@ impl<'a> Parser<'a> {
                         self.at(&TokenKind::Eof),
                     ));
                 }
-                if word == "fc"
-                    && self.lookup_sub_proto("fc") != Some("")
+                if (word == "fc"
+                    || (self.exact_compile_time
+                        && self.is_declared_sub(&word)
+                        && !(word == "say" && self.feature_say)
+                        && !(word == "state" && self.feature_state)))
+                    && self.lookup_sub_proto(&word) != Some("")
                     && matches!(self.peek().kind, TokenKind::PlusEq | TokenKind::MinusEq)
                 {
                     let op_s = if matches!(self.peek().kind, TokenKind::PlusEq) {
@@ -22395,6 +23489,15 @@ impl<'a> Parser<'a> {
                 {
                     let callee_name = if word == "fc" && !self.feature_fc {
                         format!("{}::fc", self.current_package)
+                    } else if self.exact_compile_time
+                        && ((word == "say" && !self.feature_say && self.is_declared_sub("say"))
+                            || (word == "state"
+                                && !self.feature_state
+                                && self.is_declared_sub("state")))
+                    {
+                        format!("{}::{}", self.current_package, word)
+                    } else if word == "fc" && self.feature_fc && self.exact_compile_time {
+                        "fc".to_owned()
                     } else if word == "fc" && self.feature_fc && !self.is_declared_sub("fc") {
                         "\x00bare_fc".to_owned()
                     } else if word == "CORE::dump" {
@@ -22417,6 +23520,31 @@ impl<'a> Parser<'a> {
                 // Generalized indirect object syntax: `method { block } args` or `method Class (args)` / `method $obj (args)`
                 if let Some(res) = self.try_parse_indirect_obj_cold(&word, line) {
                     return res;
+                }
+                if (word == "say"
+                    && self.exact_compile_time
+                    && !self.feature_say
+                    && !self.is_declared_sub("say")
+                    || word == "fc"
+                        && self.exact_compile_time
+                        && !self.feature_fc
+                        && !self.is_declared_sub("fc"))
+                    && matches!(
+                        self.peek().kind,
+                        TokenKind::Str(_)
+                            | TokenKind::InterpStr(_)
+                            | TokenKind::Int(_)
+                            | TokenKind::Float(_)
+                            | TokenKind::VarArray(_)
+                            | TokenKind::VarHash(_)
+                            | TokenKind::Qw(_)
+                            | TokenKind::Qx(_)
+                    )
+                {
+                    return Err(format!(
+                        "String found where operator expected at {} line {}, near \"{}\"\n",
+                        self.current_file, line, word
+                    ));
                 }
                 if word.len() > 2 && word.ends_with("::") {
                     return Ok(Expr {
@@ -22509,7 +23637,10 @@ impl<'a> Parser<'a> {
             return None;
         }
         // `method { block } args` (e.g. `new {}`, `SUPER::m{@a}`)
-        if (!word.contains("::") || word.starts_with("SUPER::")) && self.at(&TokenKind::LBrace) {
+        if (!word.contains("::") || word.starts_with("SUPER::"))
+            && !(self.exact_compile_time && self.is_declared_sub(word))
+            && self.at(&TokenKind::LBrace)
+        {
             return Some((|| {
                 let block = self.parse_block()?;
                 let trailing_args = if self.at(&TokenKind::LParen) {
@@ -22539,17 +23670,49 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if trailing_args.is_empty()
+                    && self.exact_compile_time
                     && matches!(
-                        block.last().map(|s| &s.kind),
-                        Some(StmtKind::Labeled { .. } | StmtKind::Empty)
+                        self.peek().kind,
+                        TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::SlashSlashEq
                     )
                 {
+                    return Err(format!(
+                        "syntax error at {} line {}, near \"}}\"\n",
+                        self.current_file, line
+                    ));
+                }
+                if trailing_args.is_empty()
+                    && (matches!(
+                        block.last().map(|s| &s.kind),
+                        Some(StmtKind::Labeled { .. } | StmtKind::Empty)
+                    ) || (self.exact_compile_time
+                        && matches!(
+                            block.last().map(|s| &s.kind),
+                            Some(StmtKind::Expr(e))
+                                if matches!(e.kind, ExprKind::Var { sigil: VarSigil::Scalar, .. })
+                        )))
+                {
+                    let inv_expr = if block.len() == 1 {
+                        match block.into_iter().next() {
+                            Some(Stmt { kind: StmtKind::Expr(e), .. }) => e,
+                            Some(other) => Expr {
+                                kind: ExprKind::DoBlock(vec![other]),
+                                line,
+                            },
+                            None => Expr {
+                                kind: ExprKind::Str(String::new()),
+                                line,
+                            },
+                        }
+                    } else {
+                        Expr {
+                            kind: ExprKind::DoBlock(block),
+                            line,
+                        }
+                    };
                     return Ok(Expr {
                         kind: ExprKind::MethodCall {
-                            invocant: Box::new(Expr {
-                                kind: ExprKind::DoBlock(block),
-                                line,
-                            }),
+                            invocant: Box::new(inv_expr),
                             method: MethodName::Static(method_name),
                             args: Vec::new(),
                             super_call,
@@ -22688,7 +23851,7 @@ impl<'a> Parser<'a> {
             })());
         }
         // `method Class (args)` / `method $obj (args)`
-        if !word.contains("::") {
+        if !word.contains("::") && !(self.exact_compile_time && self.is_declared_sub(word)) {
             let indirect_inv = match self.peek().kind.clone() {
                 TokenKind::Ident(cls)
                     if !matches!(
@@ -22725,10 +23888,23 @@ impl<'a> Parser<'a> {
                 _ => None,
             };
             if let Some(invocant) = indirect_inv {
+                let is_var_inv = matches!(invocant.kind, ExprKind::Var { .. });
                 return Some((|| {
                     let args = if self.at(&TokenKind::LParen) {
                         self.parse_paren_args()?
-                    } else if self.starts_list_arg() {
+                    } else if self.starts_list_arg()
+                        && (!is_var_inv
+                            || !matches!(
+                                self.peek().kind,
+                                TokenKind::Plus
+                                    | TokenKind::Minus
+                                    | TokenKind::Star
+                                    | TokenKind::Slash
+                                    | TokenKind::Percent
+                                    | TokenKind::Amp
+                                    | TokenKind::Dot
+                            ))
+                    {
                         flatten_comma(self.parse_expr(11)?)
                     } else {
                         Vec::new()
@@ -22780,7 +23956,11 @@ impl<'a> Parser<'a> {
                 let at_end = matches!(
                     self.peek_at(1).kind,
                     TokenKind::Semi | TokenKind::RParen | TokenKind::RBrace | TokenKind::Eof
-                );
+                ) || (self.exact_compile_time
+                    && matches!(
+                        &self.peek_at(1).kind,
+                        TokenKind::Ident(w) if matches!(w.as_str(), "and" | "or" | "xor")
+                    ));
                 let is_non_fh_word = matches!(
                     name.as_str(),
                     "not" | "and" | "or" | "xor" | "if" | "unless" | "while" | "until" | "for"
@@ -22801,10 +23981,11 @@ impl<'a> Parser<'a> {
                     || (name != "fc" && is_bare_zero_arg_builtin(&name));
                 let next_is_indirect_invocant = !is_std_fh
                     && matches!(&self.peek_at(1).kind, TokenKind::Ident(next_w)
-                        if !matches!(
+                        if (!matches!(
                             self.peek_at(2).kind,
                             TokenKind::LParen | TokenKind::Arrow | TokenKind::FatArrow
-                        )
+                        ) || (matches!(self.peek_at(2).kind, TokenKind::LParen)
+                            && self.declared_packages.contains(next_w.trim_end_matches("::"))))
                         && !self.is_declared_sub(next_w)
                         && !self.lex_subs.contains_key(next_w)
                         && !is_unparen_list_op(next_w)
@@ -22818,7 +23999,9 @@ impl<'a> Parser<'a> {
                                 | "scalar" | "ref" | "defined" | "exists" | "delete" | "keys"
                                 | "values" | "each" | "q" | "qq" | "qw" | "qx" | "qr"
                                 | "__LINE__" | "__FILE__" | "__PACKAGE__" | "__SUB__"
+                                | "and" | "or" | "xor"
                         )
+                        && !(self.exact_compile_time && next_w == "x")
                     );
                 if self.is_const_sub(&name)
                     && !(name == "say" && self.feature_say)
@@ -22842,8 +24025,8 @@ impl<'a> Parser<'a> {
                 }
                 if ((is_std_fh
                     || (name == "x"
-                        && at_end
-                        && !self.has_dynamic_const_use
+                        && (at_end || (self.exact_compile_time && self.peek_at_starts_print_arg(1)))
+                        && (!self.has_dynamic_const_use || self.exact_compile_time)
                         && !self.declared_subs.contains("x")
                         && !self.lex_subs.contains_key("x")))
                     && (self.peek_at_starts_print_arg(1) || at_end))
@@ -22858,7 +24041,24 @@ impl<'a> Parser<'a> {
                                 .get(self.pos)
                                 .zip(self.token_spans.get(self.pos + 1))
                                 .is_some_and(|(a, b)| a.1 < b.0))
-                        && self.peek_at_starts_print_arg(1))
+                        && (self.peek_at_starts_print_arg(1)
+                            || (self.exact_compile_time
+                                && !self.is_const_sub(&name)
+                                && (matches!(
+                                    self.peek_at(1).kind,
+                                    TokenKind::Plus | TokenKind::Minus | TokenKind::SlashSlash
+                                ) || matches!(&self.peek_at(1).kind, TokenKind::Ident(w) if w == "x")
+                                    || (matches!(
+                                        self.peek_at(1).kind,
+                                        TokenKind::Star | TokenKind::Percent
+                                    ) && matches!(
+                                        self.peek_at(2).kind,
+                                        TokenKind::VarScalar(_) | TokenKind::LBrace
+                                    ))))
+                            || (at_end
+                                && !name.contains("::")
+                                && !self.is_const_sub(&name)
+                                && (self.exact_compile_time || !self.declared_packages.contains(&name)))))
                 {
                     self.bump();
                     return Some(Expr {
@@ -22988,10 +24188,12 @@ impl<'a> Parser<'a> {
                 | TokenKind::VarArray(_)
                 | TokenKind::VarHash(_)
                 | TokenKind::VarCode(_)
+                | TokenKind::VarGlob(_)
                 | TokenKind::Regex(_)
                 | TokenKind::Qw(_)
                 | TokenKind::Qx(_)
                 | TokenKind::LParen
+                | TokenKind::LBrace
                 | TokenKind::Ident(_)
         ) && !matches!(
             &self.peek_at(off).kind,
@@ -23113,7 +24315,7 @@ impl<'a> Parser<'a> {
     }
 
     fn starts_list_arg(&self) -> bool {
-        self.starts_term()
+        self.starts_term() && !matches!(self.peek().kind, TokenKind::DotDotDot)
     }
 
     #[cold]
@@ -24759,6 +25961,7 @@ impl<'a> Parser<'a> {
             re_default_charset: self.re_default_charset,
             re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
+            utf8_from_hint_h: self.utf8_from_hint_h,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: HashSet::new(),
@@ -24787,6 +25990,13 @@ impl<'a> Parser<'a> {
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
+            ct_host: None,
+            exact_compile_time: false,
+            consumed_heredoc_ranges: Vec::new(),
+            next_heredoc_id: 0,
+            top_my_decls: Vec::new(),
+            block_local_my_counts: Vec::new(),
+            exited_in_begin: false,
         };
         let mut stmts = Vec::new();
         while !parser.at(&TokenKind::Eof) {
@@ -24868,6 +26078,7 @@ impl<'a> Parser<'a> {
             re_default_charset: self.re_default_charset,
             re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
+            utf8_from_hint_h: self.utf8_from_hint_h,
             anon_sub_depth: self.anon_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: HashSet::new(),
@@ -24896,6 +26107,13 @@ impl<'a> Parser<'a> {
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
+            ct_host: None,
+            exact_compile_time: false,
+            consumed_heredoc_ranges: Vec::new(),
+            next_heredoc_id: 0,
+            top_my_decls: Vec::new(),
+            block_local_my_counts: Vec::new(),
+            exited_in_begin: false,
         };
         let expr = parser.parse_expr(0)?;
         if !parser.deferred_errors.is_empty() {
@@ -27165,6 +28383,15 @@ impl<'a> Parser<'a> {
                 ));
             }
         }
+        if let TokenKind::LexError(ref e) = self.peek().kind {
+            return Some(e.clone());
+        }
+        if self.exact_compile_time && !matches!(self.peek().kind, TokenKind::LineFile(_)) {
+            return Some(format!(
+                "syntax error at {} line {}, near \"{}\"{}",
+                file, tok_line, prev_repr, suffix
+            ));
+        }
         None
     }
 
@@ -28467,6 +29694,12 @@ impl<'a> Parser<'a> {
         args: &mut [Expr],
         line: u32,
     ) -> Result<(), String> {
+        if matches!(word, "print" | "printf")
+            || (word == "say" && self.feature_say)
+            || (word == "fc" && self.feature_fc)
+        {
+            return Ok(());
+        }
         let Some(proto) = self.lookup_sub_proto(word) else {
             return Ok(());
         };
@@ -31151,6 +32384,156 @@ fn record_lexical_hashes(e: &Expr, out: &mut HashSet<String>) {
 
 #[cold]
 #[inline(never)]
+fn collect_stmt_our_decls_parser(stmt: &Stmt, out: &mut Vec<(VarSigil, String)>) {
+    fn visit_expr(e: &Expr, out: &mut Vec<(VarSigil, String)>) {
+        match &e.kind {
+            ExprKind::Decl {
+                kind: DeclKind::Our,
+                target,
+                ..
+            } => collect_target(target, out),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                visit_expr(lhs, out);
+                visit_expr(rhs, out);
+            }
+            ExprKind::Unary { operand, .. } => visit_expr(operand, out),
+            ExprKind::List(items) | ExprKind::ArrayRef(items) => {
+                for it in items {
+                    visit_expr(it, out);
+                }
+            }
+            ExprKind::HashRef(items) => {
+                for it in items {
+                    visit_expr(it, out);
+                }
+            }
+            ExprKind::Call { callee, filehandle, args } => {
+                visit_expr(callee, out);
+                if let Some(fh) = filehandle {
+                    visit_expr(fh, out);
+                }
+                for a in args {
+                    visit_expr(a, out);
+                }
+            }
+            ExprKind::MethodCall { invocant, args, .. } => {
+                visit_expr(invocant, out);
+                for a in args {
+                    visit_expr(a, out);
+                }
+            }
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                visit_expr(cond, out);
+                visit_expr(then_expr, out);
+                visit_expr(else_expr, out);
+            }
+            ExprKind::Index { target, index, .. } => {
+                visit_expr(target, out);
+                visit_expr(index, out);
+            }
+            ExprKind::Slice { target, indices, .. } => {
+                visit_expr(target, out);
+                visit_expr(indices, out);
+            }
+            _ => {}
+        }
+    }
+    fn collect_target(t: &Expr, out: &mut Vec<(VarSigil, String)>) {
+        match &t.kind {
+            ExprKind::Var { sigil, name } => out.push((*sigil, name.clone())),
+            ExprKind::List(items) => {
+                for it in items {
+                    collect_target(it, out);
+                }
+            }
+            ExprKind::Decl { target, .. } => collect_target(target, out),
+            _ => {}
+        }
+    }
+    match &stmt.kind {
+        StmtKind::Expr(e) => visit_expr(e, out),
+        StmtKind::Labeled { stmt, .. } | StmtKind::Modifier { stmt, .. } => {
+            collect_stmt_our_decls_parser(stmt, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_stmt_my_decls_parser(stmt: &Stmt, out: &mut Vec<(VarSigil, String)>) {
+    fn visit_expr(e: &Expr, out: &mut Vec<(VarSigil, String)>) {
+        match &e.kind {
+            ExprKind::Decl {
+                kind: DeclKind::My | DeclKind::State,
+                target,
+                ..
+            } => collect_target(target, out),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                visit_expr(lhs, out);
+                visit_expr(rhs, out);
+            }
+            ExprKind::Unary { operand, .. } => visit_expr(operand, out),
+            ExprKind::List(items) | ExprKind::ArrayRef(items) => {
+                for it in items {
+                    visit_expr(it, out);
+                }
+            }
+            ExprKind::HashRef(items) => {
+                for it in items {
+                    visit_expr(it, out);
+                }
+            }
+            ExprKind::Call { callee, filehandle, args } => {
+                visit_expr(callee, out);
+                if let Some(fh) = filehandle {
+                    visit_expr(fh, out);
+                }
+                for a in args {
+                    visit_expr(a, out);
+                }
+            }
+            ExprKind::MethodCall { invocant, args, .. } => {
+                visit_expr(invocant, out);
+                for a in args {
+                    visit_expr(a, out);
+                }
+            }
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                visit_expr(cond, out);
+                visit_expr(then_expr, out);
+                visit_expr(else_expr, out);
+            }
+            ExprKind::Index { target, index, .. } => {
+                visit_expr(target, out);
+                visit_expr(index, out);
+            }
+            ExprKind::Slice { target, indices, .. } => {
+                visit_expr(target, out);
+                visit_expr(indices, out);
+            }
+            _ => {}
+        }
+    }
+    fn collect_target(t: &Expr, out: &mut Vec<(VarSigil, String)>) {
+        match &t.kind {
+            ExprKind::Var { sigil, name } => out.push((*sigil, name.clone())),
+            ExprKind::List(items) => {
+                for it in items {
+                    collect_target(it, out);
+                }
+            }
+            ExprKind::Decl { target, .. } => collect_target(target, out),
+            _ => {}
+        }
+    }
+    match &stmt.kind {
+        StmtKind::Expr(e) => visit_expr(e, out),
+        StmtKind::Labeled { stmt, .. } | StmtKind::Modifier { stmt, .. } => {
+            collect_stmt_my_decls_parser(stmt, out);
+        }
+        _ => {}
+    }
+}
+
 fn is_const_sub_expr(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(_)
@@ -32642,6 +34025,9 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                             re_eval_active = next_state;
                         }
                     }
+                }
+                StmtKind::CompiledHintSync(s) => {
+                    re_eval_active = s.re_eval_mode;
                 }
                 StmtKind::Package { block: None, .. }
                 | StmtKind::SubDecl { .. }

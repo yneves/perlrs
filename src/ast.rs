@@ -182,6 +182,8 @@ pub struct Program {
     pub has_format: bool,
     pub has_tie_or_overload: bool,
     pub needs_phase_lexical_scan: bool,
+    pub pre_snapshotted_hints: bool,
+    pub exited_in_begin: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +195,7 @@ pub struct Stmt {
 #[derive(Clone, Debug)]
 pub enum StmtKind {
     Empty,
+    CompiledHintSync(Box<CompiledHintState>),
     SetFile(String),
     Expr(Expr),
     Block(Vec<Stmt>),
@@ -464,4 +467,107 @@ pub enum SpecialConst {
     Package,
     Sub,
     Class,
+}
+
+/// Exact live compile-time lexical pragma/hint state captured by `CompileTimeHost`
+/// immediately after evaluating a `BEGIN`, `use`, `no`, or lexical scope transition.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompiledHintState {
+    pub hint_slot: u32,
+    pub hint_bits: i64,
+    pub warnings_mask: u32,
+    pub uses_warnings: bool,
+    pub deprecated_warn_off: bool,
+    pub smartmatch_warn_off: bool,
+    pub no_warn_declared_refs: bool,
+    pub no_warn_refaliasing: bool,
+    pub strict_flags: u8,
+    pub strict_ever_enabled: u8,
+    pub strict_explicit: u8,
+    pub bytes_mode: bool,
+    pub integer_mode: bool,
+    pub utf8_mode: bool,
+    pub utf8_from_hint_h: bool,
+    pub re_eval_mode: bool,
+    pub mro_c3: bool,
+    pub feature_fc: bool,
+    pub feature_say: bool,
+    pub feature_state: bool,
+    pub feature_bitwise: bool,
+    pub feature_unicode_strings: bool,
+    pub feature_current_sub: bool,
+    pub feature_evalbytes: bool,
+    pub feature_try: bool,
+    pub feature_signatures: bool,
+    pub feature_declared_refs: bool,
+    pub feature_refaliasing: bool,
+    pub feature_postderef_qq: bool,
+    pub added_sub_protos: Vec<(String, Option<String>)>,
+}
+
+/// Post-evaluation snapshot returned by `CompileTimeHost` to `Parser` at statement
+/// and block boundaries (`PT-01`, `SE-01`, `SE-03`).
+#[derive(Clone, Debug, Default)]
+pub struct CompileTimeSnapshot {
+    pub state: CompiledHintState,
+    /// Subs currently defined/imported in the active package (and qualified names):
+    /// `(name, prototype, is_const_sub)`.
+    pub added_subs: Vec<(String, Option<String>, bool)>,
+    /// Subs removed/undefined from the active package since the prior snapshot.
+    pub removed_subs: Vec<String>,
+    /// True when any lexer-affecting flag or sub/constant prototype changed,
+    /// requiring statement-boundary suffix splice-relexing.
+    pub lexer_state_changed: bool,
+    /// Replacement remaining source produced by `Filter::Util::Call`, if any.
+    pub filtered_tail: Option<String>,
+    /// True when a `BEGIN` block called `exit` and compilation must stop cleanly.
+    pub exited: bool,
+}
+
+/// Safe callback boundary allowing `perlrs-frontend` (`#![forbid(unsafe_code)]`)
+/// to execute `BEGIN`/`use`/`no` interleaved against the live `Vm` in `perlrs-vm`
+/// without inverting the crate DAG (`SE-01`, `SE-03`).
+pub trait CompileTimeHost {
+    fn initial_snapshot(&mut self, current_pkg: &str) -> CompileTimeSnapshot;
+    fn on_scope_push(&mut self);
+    fn on_scope_pop(&mut self, current_pkg: &str) -> Result<CompileTimeSnapshot, String>;
+    fn on_package_change(&mut self, new_pkg: &str) -> CompileTimeSnapshot;
+    fn on_top_my_decls(&mut self, decls: &[(VarSigil, String)]);
+    fn on_our_decls(&mut self, pkg: &str, decls: &[(VarSigil, String)]);
+    fn on_typed_my(&mut self, cls: &str, line: u32) -> Result<(), String>;
+    fn on_sub_decl(
+        &mut self,
+        pkg: &str,
+        name: &str,
+        proto: Option<&str>,
+        line: u32,
+    ) -> Result<(), String>;
+    fn on_sub_def(
+        &mut self,
+        pkg: &str,
+        stmt: &Stmt,
+        in_scope_lexicals: &[(VarSigil, String)],
+    ) -> Result<Option<u32>, String>;
+    fn on_begin_block(
+        &mut self,
+        pkg: &str,
+        body: &[Stmt],
+        line: u32,
+        preceding_stmts: &[Stmt],
+        in_scope_lexicals: &[(VarSigil, String)],
+        remaining_source: &str,
+    ) -> Result<CompileTimeSnapshot, String>;
+    #[allow(clippy::too_many_arguments)]
+    fn on_use_stmt(
+        &mut self,
+        pkg: &str,
+        negated: bool,
+        module: &str,
+        version: Option<&str>,
+        args: Option<&Expr>,
+        line: u32,
+        preceding_stmts: &[Stmt],
+        in_scope_lexicals: &[(VarSigil, String)],
+        remaining_source: &str,
+    ) -> Result<CompileTimeSnapshot, String>;
 }
