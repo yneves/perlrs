@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T17:52:44.177Z",
-  "seq": 1976,
-  "clearances": [],
+  "updatedAt": "2026-12-30T18:03:52.048Z",
+  "seq": 1977,
+  "clearances": [
+    {
+      "id": "clr-bf5ed040f016",
+      "flightId": "r2-eval-shadow-fix",
+      "flightName": "r2-eval-shadow-fix",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T18:03:52.048Z",
+      "initialAcquiredAtMs": 1798653832048,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T18:08:52.048Z",
+      "expiresAtMs": 1798654132048,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-0ea947e5b6",
