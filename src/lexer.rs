@@ -3154,12 +3154,15 @@ impl Lexer {
                             && matches!(self.peek(), Some('o' | 'O'))
                             && self.saw_feature_fc
                             && !self.force_active_fc_mode
-                            && self.const_subs.iter().any(|s| s == "fc")
                             && tlen >= 3
                             && matches!(self.tokens[tlen - 1].kind, TokenKind::Star)
                             && matches!(
                                 &self.tokens[tlen - 2].kind,
-                                TokenKind::Regex(rx) if rx.pattern.is_empty() && !rx.flags.is_empty()
+                                TokenKind::Regex(rx)
+                                    if rx.pattern.is_empty()
+                                        && !rx.flags.is_empty()
+                                        && self.declared_subs_lex.iter().any(|s| s == &rx.flags)
+                                        && !self.const_subs.iter().any(|s| s == &rx.flags)
                             )
                             && matches!(&self.tokens[tlen - 3].kind, TokenKind::Ident(w) if w == "fc");
                         if !allow_fc_star_oct {
@@ -3373,6 +3376,56 @@ impl Lexer {
                     }
                     return Ok(TokenKind::VStr(vs));
                 }
+            } else if matches!(self.peek_at(1), Some('e' | 'E')) {
+                let mut wk = 1usize;
+                let mut e_word = String::new();
+                while let Some(c) = self.peek_at(wk) {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        e_word.push(c);
+                        wk += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if e_word == "eq" {
+                    // Classic Perl trailing-dot float before string-equality operator: `1.eq "1"` == `1.0 eq "1"`
+                    is_float = true;
+                    buf.push('.');
+                    self.bump();
+                } else {
+                    let mut elook = 2usize;
+                    if matches!(self.peek_at(elook), Some('+' | '-')) {
+                        elook += 1;
+                    }
+                    while self.peek_at(elook) == Some('_') {
+                        elook += 1;
+                    }
+                    if self
+                        .peek_at(elook)
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)
+                    {
+                        // Classic Perl trailing-dot float with exponent: `1.e1`, `1.E1`, `1.e+1`, `1.e-1`, `1.e_1`, `1_.e1`
+                        is_float = true;
+                        buf.push('.');
+                        self.bump();
+                    } else {
+                        self.bump(); // '.'
+                        let mut bad = String::new();
+                        while let Some(c) = self.peek() {
+                            if c.is_ascii_alphanumeric() || c == '_' {
+                                bad.push(c);
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        let l = self.line;
+                        return Err(format!(
+                            "Bareword found where operator expected at - line {l}, near \"{buf}.{bad}\"\n\t(Missing operator before {bad}?)\nsyntax error at - line {l}, near \"{buf}.{bad}\"\nExecution of - aborted due to compilation errors."
+                        ));
+                    }
+                }
             } else if matches!(self.peek_at(1), Some('p' | 'P'))
                 || (self.peek_at(1) == Some('_') && {
                     let mut k = 2usize;
@@ -3450,7 +3503,6 @@ impl Lexer {
             && buf.bytes().all(|b| (b'0'..=b'7').contains(&b))
             && self.saw_feature_fc
             && !self.force_active_fc_mode
-            && self.const_subs.iter().any(|s| s == "fc")
             && self.tokens.len() >= 6
             && matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::Dot)
             && matches!(
@@ -3465,7 +3517,11 @@ impl Lexer {
             && matches!(self.tokens[self.tokens.len() - 4].kind, TokenKind::Star)
             && matches!(
                 &self.tokens[self.tokens.len() - 5].kind,
-                TokenKind::Regex(rx) if rx.pattern.is_empty() && !rx.flags.is_empty()
+                TokenKind::Regex(rx)
+                    if rx.pattern.is_empty()
+                        && !rx.flags.is_empty()
+                        && self.declared_subs_lex.iter().any(|s| s == &rx.flags)
+                        && !self.const_subs.iter().any(|s| s == &rx.flags)
             )
             && matches!(&self.tokens[self.tokens.len() - 6].kind, TokenKind::Ident(w) if w == "fc");
 
@@ -3981,6 +4037,15 @@ impl Lexer {
                 && word != "fc"
                 && word != "say"
                 && word != "state"
+                && !(word.starts_with('x')
+                    && word.len() >= 2
+                    && word.as_bytes()[1].is_ascii_digit()
+                    && word[1..].bytes().all(|b| b.is_ascii_digit() || b == b'_')
+                    && !self.force_active_fc_mode
+                    && matches!(
+                        self.tokens.last().map(|t| &t.kind),
+                        Some(TokenKind::Ident(prev)) if matches!(prev.as_str(), "fc" | "say" | "state")
+                    ))
                 && self.declared_subs_lex.iter().any(|s| s == &word)
                 && !self.const_subs.iter().any(|s| s == &word));
 
@@ -4409,13 +4474,17 @@ impl Lexer {
                 && matches!(self.chars.get(word_start - 1), Some('0' | '_'))
                 && self.saw_feature_fc
                 && !self.force_active_fc_mode
-                && self.const_subs.iter().any(|s| s == "fc")
                 && tlen >= 4
                 && matches!(self.tokens[tlen - 1].kind, TokenKind::Int(0))
                 && matches!(self.tokens[tlen - 2].kind, TokenKind::Star)
                 && matches!(
                     &self.tokens[tlen - 3].kind,
-                    TokenKind::Regex(rx) if rx.pattern.is_empty() && !rx.flags.is_empty()
+                    TokenKind::Regex(rx)
+                        if rx.pattern.is_empty()
+                            && !rx.flags.is_empty()
+                            && (self.const_subs.iter().any(|s| s == "fc")
+                                || (self.declared_subs_lex.iter().any(|s| s == &rx.flags)
+                                    && !self.const_subs.iter().any(|s| s == &rx.flags)))
                 )
                 && matches!(&self.tokens[tlen - 4].kind, TokenKind::Ident(w) if w == "fc");
             if fc_hex_tail
@@ -4432,7 +4501,13 @@ impl Lexer {
                         break;
                     }
                 }
-                if matches!(self.chars.get(k), Some('p' | 'P')) {
+                let is_valid_bin_float = (word[1..].starts_with("0b") || word[1..].starts_with("0B"))
+                    && word[3..].bytes().any(|b| b == b'0' || b == b'1')
+                    && word[3..].bytes().all(|b| b == b'0' || b == b'1' || b == b'_')
+                    && self.chars[self.pos + 1..k]
+                        .iter()
+                        .all(|&c| c == '0' || c == '1' || c == '_');
+                if !is_valid_bin_float && matches!(self.chars.get(k), Some('p' | 'P')) {
                     let mut ek = k + 1;
                     if matches!(self.chars.get(ek), Some('+' | '-')) {
                         ek += 1;

@@ -93,7 +93,7 @@ struct FuncCompiler {
     peak_reg: Reg,
     loops: Vec<LoopCtx>,
     given_stack: Vec<(Context, Reg)>,
-    eval_returns: Vec<(u32, Vec<(usize, Reg)>)>,
+    eval_returns: Vec<(u32, Context, Vec<(usize, Reg)>)>,
     eval_loop_exits: Vec<Vec<(usize, usize, u8, Vec<Reg>, u32)>>,
     package: SymId,
     bytes_mode: bool,
@@ -1843,10 +1843,9 @@ impl<'a> Compiler<'a> {
             self.push_begin_with_hints(ufid);
         }
         let from_list = eval_ctx == Context::List
-            && matches!(
-                prog.stmts.last().map(|s| &s.kind),
-                Some(StmtKind::Expr(e))
-                    if matches!(
+            && match prog.stmts.last().map(|s| &s.kind) {
+                Some(StmtKind::Expr(e)) => {
+                    matches!(
                         &e.kind,
                         ExprKind::List(_)
                             | ExprKind::Binary { op: BinOp::Comma | BinOp::Range | BinOp::Range3, .. }
@@ -1877,8 +1876,17 @@ impl<'a> Compiler<'a> {
                             op: BinOp::And | BinOp::LowAnd | BinOp::Or | BinOp::LowOr | BinOp::DefOr,
                             ..
                         } if expr_is_list_capable(e)
+                    ) || matches!(
+                        &e.kind,
+                        ExprKind::DoBlock(stmts) | ExprKind::EvalBlock(stmts)
+                            if stmts_is_list_capable(stmts)
                     )
-            );
+                }
+                Some(StmtKind::If { .. } | StmtKind::Unless { .. } | StmtKind::Block(_)) => {
+                    stmts_is_list_capable(&prog.stmts)
+                }
+                _ => false,
+            };
         self.cur().sub.emit(
             Op::Return {
                 src: dst,
@@ -4383,9 +4391,8 @@ impl<'a> Compiler<'a> {
                                     }
                                 }
                                 if cats.iter().any(|c| c == "state" || c == ":5.10" || c == ":5.12" || c == ":5.14" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
-                                    if !*negated {
-                                        self.cur().saw_use_feature_state = true;
-                                    } else {
+                                    self.cur().saw_use_feature_state = true;
+                                    if *negated {
                                         self.cur().version_feature_state = false;
                                     }
                                 }
@@ -4414,6 +4421,10 @@ impl<'a> Compiler<'a> {
                                 }
                             } else if *negated {
                                 self.cur().saw_use_feature_fc = false;
+                                if self.cur().version_feature_state || self.cur().saw_use_feature_state {
+                                    self.cur().saw_use_feature_state = true;
+                                }
+                                self.cur().version_feature_state = false;
                                 self.cur().saw_use_feature_refaliasing = false;
                                 if self.cur().bitwise_mode {
                                     self.cur().saw_feature_bitwise = true;
@@ -5447,7 +5458,9 @@ impl<'a> Compiler<'a> {
                 || matches!(st.kind, StmtKind::Given { .. })
                 || matches!(
                     &st.kind,
-                    StmtKind::Expr(e) if matches!(e.kind, ExprKind::DoBlock(_))
+                    StmtKind::Expr(e)
+                        if matches!(e.kind, ExprKind::DoBlock(_) | ExprKind::EvalBlock(_))
+                            || is_list_assign_expr(e)
                 );
             if is_context_sensitive {
                 Some((i, st))
@@ -5643,6 +5656,9 @@ impl<'a> Compiler<'a> {
         for (ec, eb) in elsifs {
             let er = self.cur().alloc_reg();
             self.compile_expr(ec, Context::Scalar, er)?;
+            if else_block.is_none() && ctx != Context::Void {
+                self.cur().sub.emit(Op::Move { dst, src: er }, ec.line);
+            }
             let eskip = self.cur().sub.emit(Op::JumpIfFalse { cond: er, target: 0 }, ec.line);
             self.cur().free_to(er);
             if ctx == Context::List && !eb.is_empty() && !stmts_is_list_capable(eb) {
@@ -5665,6 +5681,9 @@ impl<'a> Compiler<'a> {
             } else {
                 self.compile_block_stmts_inner(eb, ctx, dst, true, None, true)?;
             }
+        } else if ctx == Context::List {
+            self.cur().sub.emit(Op::ClearList, line);
+            self.cur().sub.emit(Op::PushList { src: dst }, line);
         }
         let end = self.cur().sub.ops.len() as u32;
         for j in end_jumps {
@@ -11734,7 +11753,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), String> {
         let catch_jmp = self.cur().sub.emit(Op::PushTry { catch_target: 0, dst }, line);
         let eval_depth = self.cur().scope_depth;
-        self.cur().eval_returns.push((eval_depth, Vec::new()));
+        self.cur().eval_returns.push((eval_depth, ctx, Vec::new()));
         self.cur().eval_loop_exits.push(Vec::new());
         if ctx == Context::Void {
             self.push_scope();
@@ -11765,7 +11784,7 @@ impl<'a> Compiler<'a> {
             self.compile_block_stmts(stmts, ctx, dst, true)?;
         }
         self.cur().sub.emit(Op::PopTry, line);
-        let (_, ret_jmps) = self
+        let (_, _, ret_jmps) = self
             .cur()
             .eval_returns
             .pop()
@@ -16059,17 +16078,30 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         line: u32,
     ) -> Result<(), String> {
-        if let Some(eval_depth) = self.cur().eval_returns.last().map(|e| e.0) {
+        if let Some((eval_depth, eval_ctx)) = self.cur().eval_returns.last().map(|e| (e.0, e.1)) {
             if let Some(v) = val {
-                self.compile_expr(v, Context::Scalar, dst)?;
+                if eval_ctx == Context::List {
+                    if is_list_assign_expr(v) || Self::is_list_return_expr(v) {
+                        self.compile_list_args(&[v.clone()], line)?;
+                    } else {
+                        self.compile_expr(v, Context::Scalar, dst)?;
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::PushList { src: dst }, line);
+                    }
+                } else {
+                    self.compile_expr(v, eval_ctx, dst)?;
+                }
             } else {
                 self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                if eval_ctx == Context::List {
+                    self.cur().sub.emit(Op::ClearList, line);
+                }
             }
             self.emit_scope_clears_down_to(eval_depth, line);
             self.cur().sub.emit(Op::PopTry, line);
             let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
             if let Some(entry) = self.cur().eval_returns.last_mut() {
-                entry.1.push((j, dst));
+                entry.2.push((j, dst));
             }
             return Ok(());
         }
@@ -16083,6 +16115,7 @@ impl<'a> Compiler<'a> {
                     | ExprKind::Deref { sigil: VarSigil::Array | VarSigil::Hash, .. }
                     | ExprKind::DoBlock(_)
             ) || expr_has_do_block(v)
+                || is_list_assign_expr(v)
                 || (self.cur().saw_use_feature_fc && extract_fc_pkg_xterm_outer(v).is_some())
                 || (self.cur().saw_use_feature_state
                     && (extract_typed_state_pkg_outer(v).is_some()
@@ -21016,7 +21049,7 @@ impl<'a> Compiler<'a> {
     fn emit_loop_ctl_cold(&mut self, kind: u8, label: Option<&str>, line: u32) {
         if let Ok(target_idx) = self.find_loop(label) {
             let scope_depth = self.cur().loops[target_idx].scope_depth;
-            if let Some(&(eval_depth, _)) = self.cur().eval_returns.last() {
+            if let Some(&(eval_depth, _, _)) = self.cur().eval_returns.last() {
                 if scope_depth <= eval_depth {
                     // Never emit outer-scope `Op::ClearReg` inside an `eval { ... }` try-range:
                     // `vm::unwind_eval_regs` scans the try-range for `ClearReg` ops on exception!
@@ -21027,7 +21060,7 @@ impl<'a> Compiler<'a> {
                         .eval_returns
                         .iter()
                         .rev()
-                        .take_while(|&&(ed, _)| ed >= scope_depth)
+                        .take_while(|&&(ed, _, _)| ed >= scope_depth)
                         .count();
                     for _ in 0..try_pops {
                         self.cur().sub.emit(Op::PopTry, line);
@@ -46208,6 +46241,15 @@ fn is_lvalue_pos(e: &Expr) -> bool {
 }
 
 #[inline(never)]
+fn is_list_assign_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Binary { op: BinOp::Assign, lhs, .. } => is_list_like_lvalue(lhs),
+        ExprKind::List(items) if items.len() == 1 => is_list_assign_expr(&items[0]),
+        _ => false,
+    }
+}
+
+#[inline(never)]
 fn expr_tail_has_container_expr(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Var { sigil: VarSigil::Array | VarSigil::Hash, .. }
@@ -46216,6 +46258,8 @@ fn expr_tail_has_container_expr(e: &Expr) -> bool {
         | ExprKind::List(_)
         | ExprKind::Binary { op: BinOp::Comma | BinOp::Range | BinOp::Range3, .. }
         | ExprKind::Qw(_) => true,
+        ExprKind::Binary { op: BinOp::Assign, lhs, .. } => is_list_like_lvalue(lhs),
+        ExprKind::Decl { target, .. } => matches!(target.kind, ExprKind::List(_)),
         ExprKind::Ternary { then_expr, else_expr, .. } => {
             expr_tail_has_container_expr(then_expr) || expr_tail_has_container_expr(else_expr)
         }
@@ -48195,6 +48239,7 @@ fn expr_is_list_capable(e: &Expr) -> bool {
         | ExprKind::DoFile(_)
         | ExprKind::EvalBlock(_)
         | ExprKind::EvalStr(_) | ExprKind::EvalBytes(_) => true,
+        ExprKind::Return(Some(v)) => expr_is_list_capable(v),
         ExprKind::Binary { op: BinOp::Repeat, lhs, .. } => is_list_repeat_lhs(lhs),
         ExprKind::Binary { op: BinOp::Assign, lhs, .. } => matches!(
             &lhs.kind,
