@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T11:41:05.757Z",
-  "seq": 1759,
-  "clearances": [],
+  "updatedAt": "2026-12-30T11:45:57.895Z",
+  "seq": 1760,
+  "clearances": [
+    {
+      "id": "clr-ba11c9118442",
+      "flightId": "fix-v20r5-helium-catches",
+      "flightName": "fix-v20r5-helium-catches",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/lexer.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T11:45:57.895Z",
+      "initialAcquiredAtMs": 1798631157895,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T11:50:57.895Z",
+      "expiresAtMs": 1798631457895,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-b503233047",
