@@ -39266,6 +39266,11 @@ impl Vm {
                 };
                 sub.const_str_vals.push(v);
             }
+            sub.detect_leaf_method();
+            if sub_may_write_arg_lvalue(&sub) {
+                self.has_arg_lvalue_writer = true;
+                self.has_perl_arg_lvalue_writer = true;
+            }
             let sub_bytes = Self::compiled_sub_estimated_bytes(&sub);
             self.check_heap_budget_add(sub_bytes)?;
             self.subs_estimated_bytes = self.subs_estimated_bytes.saturating_add(sub_bytes);
@@ -40717,10 +40722,6 @@ impl<'a> VmCompileTimeHost<'a> {
                 return Err(e);
             }
         }
-        if !compiled.subs.is_empty() {
-            self.vm.has_arg_lvalue_writer = true;
-            self.vm.has_perl_arg_lvalue_writer = true;
-        }
         if compiled.has_svreadonly {
             self.vm.has_svreadonly = true;
             self.vm.has_arg_lvalue_writer = true;
@@ -41200,10 +41201,6 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 &empty_vars,
                 fb_slot,
             )?;
-        }
-        if !compiled.subs.is_empty() {
-            self.vm.has_arg_lvalue_writer = true;
-            self.vm.has_perl_arg_lvalue_writer = true;
         }
         if compiled.has_svreadonly {
             self.vm.has_svreadonly = true;

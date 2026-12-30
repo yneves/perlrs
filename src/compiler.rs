@@ -1022,6 +1022,14 @@ impl<'a> Compiler<'a> {
 
     pub fn apply_compiled_hint_state(&mut self, state: &CompiledHintState) {
         if state.hints_present {
+            let prev_eff_wmask = if self.cur().uses_warnings
+                || (self.cur().sub.is_eval
+                    && (self.cur().warnings_mask & !warn_flags::SPECIAL_BITS) != 0)
+            {
+                self.cur().warnings_mask
+            } else {
+                self.cur().warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
+            };
             self.cur().strict_flags = state.strict_flags;
             self.cur().strict_ever_enabled |= state.strict_ever_enabled | state.strict_flags;
             self.cur().strict_explicit = state.strict_explicit;
@@ -1049,8 +1057,11 @@ impl<'a> Compiler<'a> {
             self.cur().saw_use_feature_say = state.feature_say;
             self.cur().saw_use_feature_state = state.feature_state;
             self.cur().saw_use_feature_refaliasing = state.feature_refaliasing;
-            self.cur().sub.uses_warnings = state.uses_warnings;
-            self.cur().sub.warnings_mask = state.warnings_mask;
+            let at_sub_start = self.cur().sub.ops.is_empty();
+            if at_sub_start {
+                self.cur().sub.uses_warnings = state.uses_warnings;
+                self.cur().sub.warnings_mask = state.warnings_mask;
+            }
             let cur_line = self.cur().current_line;
             let eff_wmask = if state.uses_warnings
                 || (self.cur().sub.is_eval && (state.warnings_mask & !warn_flags::SPECIAL_BITS) != 0)
@@ -1059,9 +1070,16 @@ impl<'a> Compiler<'a> {
             } else {
                 state.warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
             };
-            self.cur()
-                .sub
-                .emit(Op::SetWarnings { mask: eff_wmask }, cur_line);
+            let needs_start_set_warnings = at_sub_start
+                && !state.uses_warnings
+                && ((eff_wmask & WARN_IMPRECISION_OFF) != 0
+                    || (self.cur().sub.is_eval
+                        && (eff_wmask & !warn_flags::SPECIAL_BITS) != 0));
+            if eff_wmask != prev_eff_wmask || needs_start_set_warnings {
+                self.cur()
+                    .sub
+                    .emit(Op::SetWarnings { mask: eff_wmask }, cur_line);
+            }
             if state.hint_slot != u32::MAX {
                 self.active_hint_slot = state.hint_slot;
                 let pc = self.cur().sub.ops.len() as u32;
@@ -2136,6 +2154,7 @@ impl<'a> Compiler<'a> {
         if self.initial_feature_state {
             self.stack[0].saw_use_feature_state = true;
         }
+        self.stack[0].sub.is_eval = true;
         if let Some(st) = self.initial_hint_state.clone() {
             self.apply_compiled_hint_state(&st);
         }
@@ -2149,7 +2168,6 @@ impl<'a> Compiler<'a> {
         {
             self.stack[0].smartmatch_warn_off = true;
         }
-        self.stack[0].sub.is_eval = true;
         self.stack[0].eval_env = eval_env.to_vec();
         if prog.stmts.iter().any(stmt_mentions_svreadonly) {
             self.program_has_svreadonly = true;
