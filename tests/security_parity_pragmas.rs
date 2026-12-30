@@ -7098,6 +7098,13 @@ fn final_closure_v19_r3_g32_to_g35_const_ops_slash_amp_xrep() {
             "2",
         ),
         (
+            "g32_preflight_ovr_say_dor",
+            format!(
+                r#"{OVR}use feature "say"; sub say () {{ 10 }} use constant K => say // 5; print K;"#
+            ),
+            "10",
+        ),
+        (
             "g33_preflight_act_ss_amp3",
             r#"use feature "fc"; sub fc () { undef } sub i { "" } print scalar(fc //i *1. // & 3);"#.to_owned(),
             "1",
@@ -7171,6 +7178,10 @@ fn final_closure_v19_r3_g32_to_g35_const_ops_slash_amp_xrep() {
         (
             "g32_preflight_act_fc_dor_err",
             r#"use feature "fc"; sub fc () { 10 } use constant K => fc // 5; print K;"#.to_owned(),
+        ),
+        (
+            "g32_preflight_act_say_dor_err",
+            r#"use feature "say"; sub say () { 10 } use constant K => say // 5; print K;"#.to_owned(),
         ),
         (
             "g32_preflight_v516_fc_dor_err",

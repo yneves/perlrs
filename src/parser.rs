@@ -14562,7 +14562,7 @@ impl<'a> Parser<'a> {
                 if !self.starts_term() {
                     let act_expr = if word == "state"
                         || self.at(&TokenKind::StarStar)
-                        || (word == "fc" && self.at(&TokenKind::SlashSlash))
+                        || self.at(&TokenKind::SlashSlash)
                     {
                         make_die(format!(
                             "syntax error at {} line {}, near \"{}\"\n",
