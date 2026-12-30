@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T02:31:07.613Z",
-  "seq": 1598,
-  "clearances": [
-    {
-      "id": "clr-21014bf2e056",
-      "flightId": "v19-r3-sync-dedup",
-      "flightName": "v19-r3-sync-dedup",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T02:31:07.613Z",
-      "initialAcquiredAtMs": 1798597867613,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T02:36:07.613Z",
-      "expiresAtMs": 1798598167613,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T02:31:30.504Z",
+  "seq": 1599,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
