@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T13:42:14.579Z",
-  "seq": 1818,
+  "updatedAt": "2026-12-30T13:42:43.059Z",
+  "seq": 1819,
   "clearances": [
     {
       "id": "clr-c9a716145609",
@@ -23,25 +23,6 @@
       "ownerHost": "host-664a173f0b81",
       "expiresAt": "2026-12-30T13:47:11.435Z",
       "expiresAtMs": 1798638431435,
-      "missionId": null
-    },
-    {
-      "id": "clr-e88bb7b227e2",
-      "flightId": "fix-ci-budgets",
-      "flightName": "fix-ci-budgets",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "tests/security_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T13:42:14.579Z",
-      "initialAcquiredAtMs": 1798638134579,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T13:47:14.579Z",
-      "expiresAtMs": 1798638434579,
       "missionId": null
     }
   ],
