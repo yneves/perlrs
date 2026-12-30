@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T03:25:32.983Z",
-  "seq": 1615,
-  "clearances": [],
+  "updatedAt": "2026-12-30T03:25:47.948Z",
+  "seq": 1616,
+  "clearances": [
+    {
+      "id": "clr-471321bb24ca",
+      "flightId": "v19-r4-comp-fix",
+      "flightName": "v19-r4-comp-fix",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T03:25:47.948Z",
+      "initialAcquiredAtMs": 1798601147948,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T03:30:47.948Z",
+      "expiresAtMs": 1798601447948,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
