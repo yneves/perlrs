@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T00:37:46.329Z",
-  "seq": 1547,
-  "clearances": [
-    {
-      "id": "clr-0c6436795412",
-      "flightId": "land-v19-r1-preflight-polish",
-      "flightName": "land-v19-r1-preflight-polish",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T00:37:46.329Z",
-      "initialAcquiredAtMs": 1798591066329,
-      "renewCount": 0,
-      "ownerPid": 9374,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T00:42:46.329Z",
-      "expiresAtMs": 1798591366329,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T00:37:49.788Z",
+  "seq": 1548,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2644,6 +2620,20 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v19-r1-g24-to-g26 landed e7457753 touching zones [src/compiler.rs, src/parser.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-21a7bf8fb5",
+      "ts": "2026-12-30T00:37:49.788Z",
+      "kind": "LANDED",
+      "flightId": "land-v19-r1-preflight-polish",
+      "headSha": "b288d6656f89affc34e762eca07d00de6e17b161",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v19-r1-preflight-polish landed b288d665 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
