@@ -7427,6 +7427,51 @@ fn final_closure_v19_r4_g36_to_g39_const_ops_slash_amp_begin_state() {
             r#"BEGIN { use feature "state"; my $r = (state $x = 7); print $r; }"#.to_owned(),
             "7",
         ),
+        (
+            "g39_begin_ovr_inner_use_state",
+            format!(r#"{OVR}sub state {{ "S:@_" }} BEGIN {{ use feature "state"; my $r = (state $x = 7); print $r; }}"#),
+            "S:7",
+        ),
+        (
+            "g39_begin_ovr_outer_inner_use_state",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} BEGIN {{ use feature "state"; my $r = (state $x = 7); print $r; }}"#),
+            "S:7",
+        ),
+        (
+            "g39_begin_ovr_use_fc",
+            format!(r#"{OVR}sub fc {{ "FC:@_" }} BEGIN {{ use feature "fc"; print fc "A"; }}"#),
+            "FC:A",
+        ),
+        (
+            "g39_begin_ovr_outer_fc",
+            format!(r#"{OVR}use feature "fc"; sub fc {{ "FC:@_" }} BEGIN {{ print fc "A"; }}"#),
+            "FC:A",
+        ),
+        (
+            "g39_begin_ovr_use_say",
+            format!(r#"{OVR}sub say {{ "SAY:@_" }} BEGIN {{ use feature "say"; print say "A"; }}"#),
+            "SAY:A",
+        ),
+        (
+            "g39_begin_ovr_helper_fc",
+            format!(r#"{OVR}use feature "fc"; sub fc {{ "FC:@_" }} sub helper {{ print fc "A"; }} BEGIN {{ helper(); }}"#),
+            "FC:A",
+        ),
+        (
+            "g39_begin_ovr_anon_fc",
+            format!(r#"{OVR}use feature "fc"; sub fc {{ "FC:@_" }} BEGIN {{ my $f = sub {{ print fc "A"; }}; $f->(); }}"#),
+            "FC:A",
+        ),
+        (
+            "g39_begin_ovr_integer",
+            r#"BEGIN { $INC{"integer.pm"} = 1; *integer::import = sub {}; } BEGIN { use integer; print 5 / 2; }"#.to_owned(),
+            "2.5",
+        ),
+        (
+            "g39_begin_ovr_bytes",
+            r#"BEGIN { $INC{"bytes.pm"} = 1; *bytes::import = sub {}; } BEGIN { use bytes; print length("\x{100}"); }"#.to_owned(),
+            "1",
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
         assert_eq!(

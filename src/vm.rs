@@ -5306,6 +5306,498 @@ impl Vm {
     }
 
     #[cold]
+    fn rewrite_nostate_shadow_ops(
+        sub: &mut CompiledSub,
+        val_sym: SymId,
+        outer_binding: crate::compiler::StateOuterBinding,
+    ) {
+        for i in 0..sub.ops.len() {
+            match sub.ops[i] {
+                Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name }
+                    if pkg == SymId::MAIN && name == val_sym =>
+                {
+                    sub.ops[i] = match outer_binding {
+                        crate::compiler::StateOuterBinding::Local(reg, false) => {
+                            Op::Move { dst, src: reg }
+                        }
+                        crate::compiler::StateOuterBinding::Local(reg, true) => {
+                            Op::LoadCell { dst, cell: reg }
+                        }
+                        crate::compiler::StateOuterBinding::Upvalue(idx) => {
+                            Op::LoadUpval { dst, idx }
+                        }
+                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
+                            Op::LoadGlobal {
+                                dst,
+                                sigil: GlobalSigil::Scalar,
+                                pkg: opkg,
+                                name: osym,
+                            }
+                        }
+                    };
+                }
+                Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg, name, src }
+                    if pkg == SymId::MAIN && name == val_sym =>
+                {
+                    sub.ops[i] = match outer_binding {
+                        crate::compiler::StateOuterBinding::Local(reg, false) => {
+                            Op::Move { dst: reg, src }
+                        }
+                        crate::compiler::StateOuterBinding::Local(reg, true) => {
+                            Op::StoreCell { cell: reg, src }
+                        }
+                        crate::compiler::StateOuterBinding::Upvalue(idx) => {
+                            Op::StoreUpval { idx, src }
+                        }
+                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
+                            Op::StoreGlobal {
+                                sigil: GlobalSigil::Scalar,
+                                pkg: opkg,
+                                name: osym,
+                                src,
+                            }
+                        }
+                    };
+                }
+                Op::GetGlobalContainer { dst, sigil, pkg, name }
+                    if pkg == SymId::MAIN && name == val_sym =>
+                {
+                    sub.ops[i] = match outer_binding {
+                        crate::compiler::StateOuterBinding::Local(reg, is_cell) => {
+                            if !is_cell
+                                && sigil == GlobalSigil::Scalar
+                                && i + 1 < sub.ops.len()
+                                && matches!(
+                                    sub.ops[i + 1],
+                                    Op::PushLvalueElem { target, key, .. }
+                                        if target == dst && key == u16::MAX
+                                )
+                            {
+                                sub.ops[i + 1] = Op::PushList { src: dst };
+                            }
+                            Op::Move { dst, src: reg }
+                        }
+                        crate::compiler::StateOuterBinding::Upvalue(idx) => {
+                            Op::GetUpvalContainer { dst, idx }
+                        }
+                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
+                            Op::GetGlobalContainer {
+                                dst,
+                                sigil,
+                                pkg: opkg,
+                                name: osym,
+                            }
+                        }
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn patch_sub_pragma_ops(
+        sub: &mut CompiledSub,
+        hint_snapshots: &[(i64, Vec<(String, Value)>)],
+        heap: &Heap,
+        interner: &mut Interner,
+        warn_noop_restore_masks: &HashMap<u32, u32>,
+        bitwise_noop_slots: &HashSet<u32>,
+        subs_defined_at_slot: &HashSet<(u32, SymId, SymId)>,
+        pragma_bytes_pcs: &std::collections::HashSet<(u32, u32)>,
+        pragma_nobytes_pcs: &std::collections::HashSet<(u32, u32)>,
+        pragma_noint_pcs: &std::collections::HashSet<(u32, u32)>,
+        pragma_nobitwise_pcs: &std::collections::HashSet<(u32, u32)>,
+        pragma_nofc_pcs: &std::collections::HashSet<(u32, u32)>,
+        pragma_fc_pcs: &std::collections::HashMap<(u32, u32), SymId>,
+        pragma_say_pcs: &std::collections::HashMap<(u32, u32), SymId>,
+        pragma_bare_feat_pcs: &std::collections::HashMap<(u32, u32), (u32, SymId, SymId)>,
+        pragma_nostate_pcs: &std::collections::HashMap<(u32, u32), (SymId, Context)>,
+        pragma_nostate_sub_jumps: &std::collections::HashMap<(u32, u32), (u32, SymId)>,
+        fc_sym_hint: SymId,
+        say_sym_hint: SymId,
+        state_sym_hint: SymId,
+    ) {
+        const HINT_WARN_BITS: u32 = crate::bytecode::warn_flags::UNICODE_STRINGS
+            | crate::bytecode::warn_flags::LOCALE
+            | crate::bytecode::warn_flags::STRICT_REFS;
+        if sub.hint_ranges.is_empty() {
+            return;
+        }
+        if let Some(&(_, init_slot)) = sub.hint_ranges.first() {
+            let init_h = hint_snapshots
+                .get(init_slot as usize)
+                .map_or(0, |(b, _)| *b);
+            if (init_h & 0x0002) != 0 {
+                sub.warnings_mask |= crate::bytecode::warn_flags::STRICT_REFS;
+            } else if (sub.warnings_mask & crate::bytecode::warn_flags::STRICT_REFS) != 0 {
+                sub.warnings_mask &= !crate::bytecode::warn_flags::STRICT_REFS;
+            }
+            if let Some(&restore_mask) = warn_noop_restore_masks.get(&init_slot) {
+                sub.warnings_mask = (sub.warnings_mask & HINT_WARN_BITS) | restore_mask;
+                sub.uses_warnings =
+                    (restore_mask & !crate::bytecode::warn_flags::SPECIAL_BITS) != 0;
+            }
+        }
+        for (pc, op) in sub.ops.iter_mut().enumerate() {
+            let pc_u32 = pc as u32;
+            let slot = sub
+                .hint_ranges
+                .iter()
+                .rev()
+                .find(|&&(hpc, _)| hpc <= pc_u32)
+                .map(|&(_, s)| s);
+            let Some(s) = slot else {
+                continue;
+            };
+            let (h_bits, has_bw, has_fc, has_say, has_state) = hint_snapshots
+                .get(s as usize)
+                .map_or((0, false, false, false, false), |(b, m)| {
+                    let bw = m.iter().any(|(k, v)| k == "feature_bitwise" && v.is_truthy(heap));
+                    let fc = m.iter().any(|(k, v)| k == "feature_fc" && v.is_truthy(heap));
+                    let say = m.iter().any(|(k, v)| k == "feature_say" && v.is_truthy(heap));
+                    let st = m.iter().any(|(k, v)| k == "feature_state" && v.is_truthy(heap));
+                    (*b, bw, fc, say, st)
+                });
+            let no_int = (h_bits & 0x0001) == 0;
+            let no_bytes = (h_bits & 0x0008) == 0;
+            match op {
+                Op::SetWarnings { mask } => {
+                    if (h_bits & 0x0002) != 0 {
+                        *mask |= crate::bytecode::warn_flags::STRICT_REFS;
+                    } else if (*mask & crate::bytecode::warn_flags::STRICT_REFS) != 0 {
+                        *mask &= !crate::bytecode::warn_flags::STRICT_REFS;
+                    }
+                    if (*mask & crate::bytecode::warn_flags::LOCALE) != 0
+                        && (h_bits & 0x0004) == 0
+                    {
+                        *mask &= !crate::bytecode::warn_flags::LOCALE;
+                    }
+                    if let Some(&restore_mask) = warn_noop_restore_masks.get(&s) {
+                        *mask = (*mask & HINT_WARN_BITS) | restore_mask;
+                        if (restore_mask & !crate::bytecode::warn_flags::SPECIAL_BITS) != 0 {
+                            sub.uses_warnings = true;
+                        }
+                    }
+                }
+                Op::CallNamed { dst, ctx, .. }
+                    if has_fc && pragma_nofc_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::CallBuiltin {
+                        dst: *dst,
+                        id: BuiltinId::Fc as u16,
+                        fh_reg: u16::MAX,
+                        ctx: *ctx,
+                    };
+                }
+                Op::CallBuiltin { dst, id, fh_reg, ctx }
+                    if !has_fc
+                        && *id == BuiltinId::Fc as u16
+                        && *fh_reg == u16::MAX
+                        && pragma_fc_pcs.contains_key(&(sub.id, pc_u32)) =>
+                {
+                    let fpkg = pragma_fc_pcs[&(sub.id, pc_u32)];
+                    *op = Op::CallNamed {
+                        dst: *dst,
+                        pkg: fpkg,
+                        name: fc_sym_hint,
+                        ctx: *ctx,
+                    };
+                }
+                Op::CallBuiltin { dst, id, fh_reg, ctx }
+                    if !has_say
+                        && *id == BuiltinId::Say as u16
+                        && pragma_say_pcs.contains_key(&(sub.id, pc_u32)) =>
+                {
+                    if *fh_reg != u16::MAX {
+                        *op = Op::CallMethod {
+                            dst: *dst,
+                            invocant: *fh_reg,
+                            method: say_sym_hint,
+                            super_call: false,
+                            ctx: *ctx,
+                        };
+                    } else {
+                        let spkg = pragma_say_pcs[&(sub.id, pc_u32)];
+                        *op = Op::CallNamed {
+                            dst: *dst,
+                            pkg: spkg,
+                            name: say_sym_hint,
+                            ctx: *ctx,
+                        };
+                    }
+                }
+                Op::Jump { .. }
+                    if pragma_bare_feat_pcs.contains_key(&(sub.id, pc_u32)) =>
+                {
+                    let (bslot, bpkg, bsym) = pragma_bare_feat_pcs[&(sub.id, pc_u32)];
+                    let feat_active = if bsym == say_sym_hint {
+                        has_say
+                    } else if bsym == fc_sym_hint {
+                        has_fc
+                    } else {
+                        false
+                    };
+                    if !feat_active
+                        && (bpkg == SymId(u32::MAX)
+                            || !subs_defined_at_slot.contains(&(bslot, bpkg, bsym)))
+                    {
+                        *op = Op::Nop;
+                    }
+                }
+                Op::LoadUndef { dst }
+                    if !has_state && pragma_nostate_pcs.contains_key(&(sub.id, pc_u32)) =>
+                {
+                    let (spkg, sctx) = pragma_nostate_pcs[&(sub.id, pc_u32)];
+                    *op = Op::CallNamed {
+                        dst: *dst,
+                        pkg: spkg,
+                        name: state_sym_hint,
+                        ctx: sctx,
+                    };
+                }
+                Op::Jump { .. }
+                    if !has_state && pragma_nostate_pcs.contains_key(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::Nop;
+                }
+                Op::Jump { .. }
+                    if !has_state && pragma_nostate_sub_jumps.contains_key(&(sub.id, pc_u32)) =>
+                {
+                    let (sslot, spkg) = pragma_nostate_sub_jumps[&(sub.id, pc_u32)];
+                    if subs_defined_at_slot.contains(&(sslot, spkg, state_sym_hint)) {
+                        *op = Op::Nop;
+                    }
+                }
+                Op::BitOrNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
+                    *op = Op::BitOr { dst: *dst, a: *a, b: *b };
+                }
+                Op::BitAndNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
+                    *op = Op::BitAnd { dst: *dst, a: *a, b: *b };
+                }
+                Op::BitXorNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
+                    *op = Op::BitXor { dst: *dst, a: *a, b: *b };
+                }
+                Op::BitNotNum { dst, src } if bitwise_noop_slots.contains(&s) => {
+                    *op = Op::BitNot { dst: *dst, src: *src };
+                }
+                Op::BitOr { dst, a, b }
+                    if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::BitOrNum { dst: *dst, a: *a, b: *b };
+                }
+                Op::BitAnd { dst, a, b }
+                    if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::BitAndNum { dst: *dst, a: *a, b: *b };
+                }
+                Op::BitXor { dst, a, b }
+                    if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::BitXorNum { dst: *dst, a: *a, b: *b };
+                }
+                Op::BitNot { dst, src }
+                    if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::BitNotNum { dst: *dst, src: *src };
+                }
+                Op::AddInt { dst, a, b } if no_int => {
+                    *op = Op::Add { dst: *dst, a: *a, b: *b };
+                }
+                Op::SubInt { dst, a, b } if no_int => {
+                    *op = Op::Sub { dst: *dst, a: *a, b: *b };
+                }
+                Op::MulInt { dst, a, b } if no_int => {
+                    *op = Op::Mul { dst: *dst, a: *a, b: *b };
+                }
+                Op::DivInt { dst, a, b } if no_int => {
+                    *op = Op::Div { dst: *dst, a: *a, b: *b };
+                }
+                Op::ModInt { dst, a, b } if no_int => {
+                    *op = Op::Mod { dst: *dst, a: *a, b: *b };
+                }
+                Op::IntCmp { dst, a, b, kind } if no_int => {
+                    *op = match *kind {
+                        0 => Op::NumEq { dst: *dst, a: *a, b: *b },
+                        1 => Op::NumNe { dst: *dst, a: *a, b: *b },
+                        2 => Op::NumLt { dst: *dst, a: *a, b: *b },
+                        3 => Op::NumLe { dst: *dst, a: *a, b: *b },
+                        4 => Op::NumGt { dst: *dst, a: *a, b: *b },
+                        5 => Op::NumGe { dst: *dst, a: *a, b: *b },
+                        _ => Op::NumCmp { dst: *dst, a: *a, b: *b },
+                    };
+                }
+                Op::BitAndInt { dst, a, b } if no_int => {
+                    *op = Op::BitAnd { dst: *dst, a: *a, b: *b };
+                }
+                Op::BitOrInt { dst, a, b } if no_int => {
+                    *op = Op::BitOr { dst: *dst, a: *a, b: *b };
+                }
+                Op::BitXorInt { dst, a, b } if no_int => {
+                    *op = Op::BitXor { dst: *dst, a: *a, b: *b };
+                }
+                Op::NegInt { dst, src } if no_int => {
+                    *op = Op::Neg { dst: *dst, src: *src };
+                }
+                Op::BitNotInt { dst, src } if no_int => {
+                    *op = Op::BitNot { dst: *dst, src: *src };
+                }
+                Op::Add { dst, a, b } | Op::AddNoWarnLhs { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::AddInt { dst: *dst, a: *a, b: *b };
+                }
+                Op::Sub { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::SubInt { dst: *dst, a: *a, b: *b };
+                }
+                Op::Mul { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::MulInt { dst: *dst, a: *a, b: *b };
+                }
+                Op::Div { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::DivInt { dst: *dst, a: *a, b: *b };
+                }
+                Op::Mod { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::ModInt { dst: *dst, a: *a, b: *b };
+                }
+                Op::Neg { dst, src }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::NegInt { dst: *dst, src: *src };
+                }
+                Op::BitNot { dst, src } | Op::BitNotNum { dst, src }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::BitNotInt { dst: *dst, src: *src };
+                }
+                Op::BitAnd { dst, a, b } | Op::BitAndNum { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::BitAndInt { dst: *dst, a: *a, b: *b };
+                }
+                Op::BitOr { dst, a, b } | Op::BitOrNum { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::BitOrInt { dst: *dst, a: *a, b: *b };
+                }
+                Op::BitXor { dst, a, b } | Op::BitXorNum { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::BitXorInt { dst: *dst, a: *a, b: *b };
+                }
+                Op::NumEq { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 0 };
+                }
+                Op::NumNe { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 1 };
+                }
+                Op::NumLt { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 2 };
+                }
+                Op::NumLe { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 3 };
+                }
+                Op::NumGt { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 4 };
+                }
+                Op::NumGe { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 5 };
+                }
+                Op::NumCmp { dst, a, b }
+                    if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 6 };
+                }
+                Op::ConcatBytes { dst, a, b } if no_bytes => {
+                    *op = Op::Concat { dst: *dst, a: *a, b: *b };
+                }
+                Op::StrEqBytes { dst, a, b } if no_bytes => {
+                    *op = Op::StrEq { dst: *dst, a: *a, b: *b };
+                }
+                Op::Concat { dst, a, b }
+                    if !no_bytes && pragma_nobytes_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::ConcatBytes { dst: *dst, a: *a, b: *b };
+                }
+                Op::StrEq { dst, a, b }
+                    if !no_bytes && pragma_nobytes_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    *op = Op::StrEqBytes { dst: *dst, a: *a, b: *b };
+                }
+                Op::CallBuiltin { dst, id, fh_reg, ctx }
+                    if !no_bytes
+                        && *fh_reg == u16::MAX
+                        && pragma_nobytes_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    let bname = match crate::bytecode::BuiltinId::from_u16(*id) {
+                        Some(crate::bytecode::BuiltinId::Length) => Some("length"),
+                        Some(crate::bytecode::BuiltinId::Substr) => Some("substr"),
+                        Some(crate::bytecode::BuiltinId::Index) => Some("index"),
+                        Some(crate::bytecode::BuiltinId::Rindex) => Some("rindex"),
+                        Some(crate::bytecode::BuiltinId::Chr) => Some("chr"),
+                        Some(crate::bytecode::BuiltinId::Ord) => Some("ord"),
+                        _ => None,
+                    };
+                    if let Some(bn) = bname {
+                        let name = interner.intern(bn);
+                        *op = Op::CallNamed {
+                            dst: *dst,
+                            name,
+                            pkg: SymId::BYTES,
+                            ctx: *ctx,
+                        };
+                    }
+                }
+                Op::CallNamed { dst, name, pkg, ctx }
+                    if sub.uses_bytes
+                        && *pkg == SymId::BYTES
+                        && no_bytes
+                        && pragma_bytes_pcs.contains(&(sub.id, pc_u32)) =>
+                {
+                    let bid_opt = match interner.resolve(*name) {
+                        "length" => Some(crate::bytecode::BuiltinId::Length),
+                        "substr" => Some(crate::bytecode::BuiltinId::Substr),
+                        "index" => Some(crate::bytecode::BuiltinId::Index),
+                        "rindex" => Some(crate::bytecode::BuiltinId::Rindex),
+                        "chr" => Some(crate::bytecode::BuiltinId::Chr),
+                        "ord" => Some(crate::bytecode::BuiltinId::Ord),
+                        _ => None,
+                    };
+                    if let Some(bid) = bid_opt {
+                        *op = Op::CallBuiltin {
+                            dst: *dst,
+                            id: bid as u16,
+                            fh_reg: u16::MAX,
+                            ctx: *ctx,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cold]
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_boot,regular,pure_instructions")]
     #[inline(never)]
     fn install_compiled_program_cold(
@@ -5440,6 +5932,65 @@ impl Vm {
                 vars_imported_at_slot.insert(0, self.vars_imported.clone());
             }
             let feature_sym_hint = self.interner.intern("feature");
+            let fc_sym_hint = self.interner.intern("fc");
+            let say_sym_hint = self.interner.intern("say");
+            let state_sym_hint = self.interner.intern("state");
+            let compiled_end = self.subs.len();
+            let pragma_bytes_pcs: std::collections::HashSet<(u32, u32)> = compiled
+                .pragma_bytes_call_pcs
+                .iter()
+                .map(|&(sid, pc)| (sid + offset, pc))
+                .collect();
+            let pragma_nobytes_pcs: std::collections::HashSet<(u32, u32)> = compiled
+                .pragma_nobytes_op_pcs
+                .iter()
+                .map(|&(sid, pc)| (sid + offset, pc))
+                .collect();
+            let pragma_noint_pcs: std::collections::HashSet<(u32, u32)> = compiled
+                .pragma_noint_op_pcs
+                .iter()
+                .map(|&(sid, pc)| (sid + offset, pc))
+                .collect();
+            let pragma_nobitwise_pcs: std::collections::HashSet<(u32, u32)> = compiled
+                .pragma_nobitwise_op_pcs
+                .iter()
+                .map(|&(sid, pc)| (sid + offset, pc))
+                .collect();
+            let pragma_nofc_pcs: std::collections::HashSet<(u32, u32)> = compiled
+                .pragma_nofc_call_pcs
+                .iter()
+                .map(|&(sid, pc)| (sid + offset, pc))
+                .collect();
+            let pragma_fc_pcs: std::collections::HashMap<(u32, u32), SymId> = compiled
+                .pragma_fc_call_pcs
+                .iter()
+                .map(|&(sid, pc, p)| ((sid + offset, pc), p))
+                .collect();
+            let pragma_say_pcs: std::collections::HashMap<(u32, u32), SymId> = compiled
+                .pragma_say_call_pcs
+                .iter()
+                .map(|&(sid, pc, p)| ((sid + offset, pc), p))
+                .collect();
+            let pragma_bare_feat_pcs: std::collections::HashMap<(u32, u32), (u32, SymId, SymId)> =
+                compiled
+                    .pragma_bare_feat_pcs
+                    .iter()
+                    .map(|&(sid, pc, slot, p, sym)| ((sid + offset, pc), (slot, p, sym)))
+                    .collect();
+            let pragma_nostate_pcs: std::collections::HashMap<(u32, u32), (SymId, Context)> = compiled
+                .pragma_nostate_call_pcs
+                .iter()
+                .map(|&(sid, pc, p, c)| ((sid + offset, pc), (p, c)))
+                .collect();
+            let pragma_nostate_sub_jumps: std::collections::HashMap<(u32, u32), (u32, SymId)> =
+                compiled
+                    .pragma_nostate_sub_jump_pcs
+                    .iter()
+                    .map(|&(sid, pc, slot, p)| ((sid + offset, pc), (slot, p)))
+                    .collect();
+            let mut captured_slots: HashSet<u32> = HashSet::default();
+            let mut patched_fids: HashSet<usize> = HashSet::default();
+            let mut patched_shadow_idxs: HashSet<usize> = HashSet::default();
             let hint_events = compiled.hint_events;
             for (ev_idx, ev) in hint_events.iter().cloned().enumerate() {
                 match ev {
@@ -5547,6 +6098,7 @@ impl Vm {
                         if noop_bitwise_stack.last().copied().unwrap_or(false) {
                             bitwise_noop_slots.insert(hint_base + slot);
                         }
+                        captured_slots.insert(hint_base + slot);
                     }
                     crate::bytecode::CompileHintEvent::RunBegin(i) => {
                         if is_main && !ran_begins {
@@ -5718,6 +6270,66 @@ impl Vm {
                             let prev_wimp_seq = self.warnings_import_seq;
                             let prev_wunimp_seq = self.warnings_unimport_seq;
                             let saved_cg_done = self.cg_require_done_mod.take();
+                            for (sh_idx, &(sid, slot, val_sym, outer_binding)) in
+                                compiled.pragma_nostate_shadow_vars.iter().enumerate()
+                            {
+                                let fidx = (sid + offset) as usize;
+                                if fidx <= offset as usize
+                                    || fidx >= compiled_end
+                                    || patched_shadow_idxs.contains(&sh_idx)
+                                    || !captured_slots.contains(&(hint_base + slot))
+                                {
+                                    continue;
+                                }
+                                patched_shadow_idxs.insert(sh_idx);
+                                let has_state = self
+                                    .hint_snapshots
+                                    .get((hint_base + slot) as usize)
+                                    .is_some_and(|(_, m)| {
+                                        m.iter().any(|(k, v)| k == "feature_state" && v.is_truthy(&self.heap))
+                                    });
+                                if !has_state {
+                                    if let Some(sub) = self.subs.get_mut(fidx) {
+                                        Self::rewrite_nostate_shadow_ops(sub, val_sym, outer_binding);
+                                    }
+                                }
+                            }
+                            for fidx in (offset as usize + 1)..compiled_end {
+                                if patched_fids.contains(&fidx) {
+                                    continue;
+                                }
+                                let ready = {
+                                    let sub = &self.subs[fidx];
+                                    !sub.hint_ranges.is_empty()
+                                        && sub.hint_ranges.iter().all(|&(_, s)| captured_slots.contains(&s))
+                                };
+                                if !ready {
+                                    continue;
+                                }
+                                patched_fids.insert(fidx);
+                                Self::patch_sub_pragma_ops(
+                                    &mut self.subs[fidx],
+                                    &self.hint_snapshots,
+                                    &self.heap,
+                                    &mut self.interner,
+                                    &warn_noop_restore_masks,
+                                    &bitwise_noop_slots,
+                                    &subs_defined_at_slot,
+                                    &pragma_bytes_pcs,
+                                    &pragma_nobytes_pcs,
+                                    &pragma_noint_pcs,
+                                    &pragma_nobitwise_pcs,
+                                    &pragma_nofc_pcs,
+                                    &pragma_fc_pcs,
+                                    &pragma_say_pcs,
+                                    &pragma_bare_feat_pcs,
+                                    &pragma_nostate_pcs,
+                                    &pragma_nostate_sub_jumps,
+                                    fc_sym_hint,
+                                    say_sym_hint,
+                                    state_sym_hint,
+                                );
+                            }
                             let bres = self.exec_func(begin_fid, Vec::new(), begin_upvals, Context::Void);
                             self.cg_require_done_mod = saved_cg_done;
                             let after_wb = self.get_global_scalar(SymId::MAIN, wb_sym);
@@ -6122,59 +6734,12 @@ impl Vm {
                     }
                 }
             }
-            let pragma_bytes_pcs: std::collections::HashSet<(u32, u32)> = compiled
-                .pragma_bytes_call_pcs
-                .iter()
-                .map(|&(sid, pc)| (sid + offset, pc))
-                .collect();
-            let pragma_nobytes_pcs: std::collections::HashSet<(u32, u32)> = compiled
-                .pragma_nobytes_op_pcs
-                .iter()
-                .map(|&(sid, pc)| (sid + offset, pc))
-                .collect();
-            let pragma_noint_pcs: std::collections::HashSet<(u32, u32)> = compiled
-                .pragma_noint_op_pcs
-                .iter()
-                .map(|&(sid, pc)| (sid + offset, pc))
-                .collect();
-            let pragma_nobitwise_pcs: std::collections::HashSet<(u32, u32)> = compiled
-                .pragma_nobitwise_op_pcs
-                .iter()
-                .map(|&(sid, pc)| (sid + offset, pc))
-                .collect();
-            let pragma_nofc_pcs: std::collections::HashSet<(u32, u32)> = compiled
-                .pragma_nofc_call_pcs
-                .iter()
-                .map(|&(sid, pc)| (sid + offset, pc))
-                .collect();
-            let pragma_fc_pcs: std::collections::HashMap<(u32, u32), SymId> = compiled
-                .pragma_fc_call_pcs
-                .iter()
-                .map(|&(sid, pc, p)| ((sid + offset, pc), p))
-                .collect();
-            let pragma_say_pcs: std::collections::HashMap<(u32, u32), SymId> = compiled
-                .pragma_say_call_pcs
-                .iter()
-                .map(|&(sid, pc, p)| ((sid + offset, pc), p))
-                .collect();
-            let pragma_bare_feat_pcs: std::collections::HashMap<(u32, u32), (u32, SymId, SymId)> =
-                compiled
-                    .pragma_bare_feat_pcs
-                    .iter()
-                    .map(|&(sid, pc, slot, p, sym)| ((sid + offset, pc), (slot, p, sym)))
-                    .collect();
-            let pragma_nostate_pcs: std::collections::HashMap<(u32, u32), (SymId, Context)> = compiled
-                .pragma_nostate_call_pcs
-                .iter()
-                .map(|&(sid, pc, p, c)| ((sid + offset, pc), (p, c)))
-                .collect();
-            let pragma_nostate_sub_jumps: std::collections::HashMap<(u32, u32), (u32, SymId)> =
-                compiled
-                    .pragma_nostate_sub_jump_pcs
-                    .iter()
-                    .map(|&(sid, pc, slot, p)| ((sid + offset, pc), (slot, p)))
-                    .collect();
-            for &(sid, slot, val_sym, outer_binding) in &compiled.pragma_nostate_shadow_vars {
+            for (sh_idx, &(sid, slot, val_sym, outer_binding)) in
+                compiled.pragma_nostate_shadow_vars.iter().enumerate()
+            {
+                if patched_shadow_idxs.contains(&sh_idx) {
+                    continue;
+                }
                 let has_state = self
                     .hint_snapshots
                     .get((hint_base + slot) as usize)
@@ -6183,471 +6748,36 @@ impl Vm {
                     });
                 if !has_state {
                     if let Some(sub) = self.subs.get_mut((sid + offset) as usize) {
-                        for i in 0..sub.ops.len() {
-                            match sub.ops[i] {
-                                Op::LoadGlobal { dst, sigil: GlobalSigil::Scalar, pkg, name }
-                                    if pkg == SymId::MAIN && name == val_sym =>
-                                {
-                                    sub.ops[i] = match outer_binding {
-                                        crate::compiler::StateOuterBinding::Local(reg, false) => {
-                                            Op::Move { dst, src: reg }
-                                        }
-                                        crate::compiler::StateOuterBinding::Local(reg, true) => {
-                                            Op::LoadCell { dst, cell: reg }
-                                        }
-                                        crate::compiler::StateOuterBinding::Upvalue(idx) => {
-                                            Op::LoadUpval { dst, idx }
-                                        }
-                                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
-                                            Op::LoadGlobal {
-                                                dst,
-                                                sigil: GlobalSigil::Scalar,
-                                                pkg: opkg,
-                                                name: osym,
-                                            }
-                                        }
-                                    };
-                                }
-                                Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg, name, src }
-                                    if pkg == SymId::MAIN && name == val_sym =>
-                                {
-                                    sub.ops[i] = match outer_binding {
-                                        crate::compiler::StateOuterBinding::Local(reg, false) => {
-                                            Op::Move { dst: reg, src }
-                                        }
-                                        crate::compiler::StateOuterBinding::Local(reg, true) => {
-                                            Op::StoreCell { cell: reg, src }
-                                        }
-                                        crate::compiler::StateOuterBinding::Upvalue(idx) => {
-                                            Op::StoreUpval { idx, src }
-                                        }
-                                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
-                                            Op::StoreGlobal {
-                                                sigil: GlobalSigil::Scalar,
-                                                pkg: opkg,
-                                                name: osym,
-                                                src,
-                                            }
-                                        }
-                                    };
-                                }
-                                Op::GetGlobalContainer { dst, sigil, pkg, name }
-                                    if pkg == SymId::MAIN && name == val_sym =>
-                                {
-                                    sub.ops[i] = match outer_binding {
-                                        crate::compiler::StateOuterBinding::Local(reg, is_cell) => {
-                                            if !is_cell
-                                                && sigil == GlobalSigil::Scalar
-                                                && i + 1 < sub.ops.len()
-                                                && matches!(
-                                                    sub.ops[i + 1],
-                                                    Op::PushLvalueElem { target, key, .. }
-                                                        if target == dst && key == u16::MAX
-                                                )
-                                            {
-                                                sub.ops[i + 1] = Op::PushList { src: dst };
-                                            }
-                                            Op::Move { dst, src: reg }
-                                        }
-                                        crate::compiler::StateOuterBinding::Upvalue(idx) => {
-                                            Op::GetUpvalContainer { dst, idx }
-                                        }
-                                        crate::compiler::StateOuterBinding::Global(opkg, osym) => {
-                                            Op::GetGlobalContainer {
-                                                dst,
-                                                sigil,
-                                                pkg: opkg,
-                                                name: osym,
-                                            }
-                                        }
-                                    };
-                                }
-                                _ => {}
-                            }
-                        }
+                        Self::rewrite_nostate_shadow_ops(sub, val_sym, outer_binding);
                     }
                 }
             }
-            let fc_sym_hint = self.interner.intern("fc");
-            let say_sym_hint = self.interner.intern("say");
-            let state_sym_hint = self.interner.intern("state");
-            const HINT_WARN_BITS: u32 = crate::bytecode::warn_flags::UNICODE_STRINGS
-                | crate::bytecode::warn_flags::LOCALE
-                | crate::bytecode::warn_flags::STRICT_REFS;
-            for sub in &mut self.subs[offset as usize..] {
-                if sub.hint_ranges.is_empty() {
+            for fidx in (offset as usize)..compiled_end {
+                if patched_fids.contains(&fidx) {
                     continue;
                 }
-                if let Some(&(_, init_slot)) = sub.hint_ranges.first() {
-                    let init_h = self
-                        .hint_snapshots
-                        .get(init_slot as usize)
-                        .map_or(0, |(b, _)| *b);
-                    if (init_h & 0x0002) != 0 {
-                        sub.warnings_mask |= crate::bytecode::warn_flags::STRICT_REFS;
-                    } else if (sub.warnings_mask & crate::bytecode::warn_flags::STRICT_REFS) != 0 {
-                        sub.warnings_mask &= !crate::bytecode::warn_flags::STRICT_REFS;
-                    }
-                    if let Some(&restore_mask) = warn_noop_restore_masks.get(&init_slot) {
-                        sub.warnings_mask = (sub.warnings_mask & HINT_WARN_BITS) | restore_mask;
-                        sub.uses_warnings =
-                            (restore_mask & !crate::bytecode::warn_flags::SPECIAL_BITS) != 0;
-                    }
-                }
-                for (pc, op) in sub.ops.iter_mut().enumerate() {
-                    let pc_u32 = pc as u32;
-                    let slot = sub
-                        .hint_ranges
-                        .iter()
-                        .rev()
-                        .find(|&&(hpc, _)| hpc <= pc_u32)
-                        .map(|&(_, s)| s);
-                    let Some(s) = slot else {
-                        continue;
-                    };
-                    let (h_bits, has_bw, has_fc, has_say, has_state) =
-                        self.hint_snapshots.get(s as usize).map_or((0, false, false, false, false), |(b, m)| {
-                            let bw = m.iter().any(|(k, v)| k == "feature_bitwise" && v.is_truthy(&self.heap));
-                            let fc = m.iter().any(|(k, v)| k == "feature_fc" && v.is_truthy(&self.heap));
-                            let say = m.iter().any(|(k, v)| k == "feature_say" && v.is_truthy(&self.heap));
-                            let st = m.iter().any(|(k, v)| k == "feature_state" && v.is_truthy(&self.heap));
-                            (*b, bw, fc, say, st)
-                        });
-                    let no_int = (h_bits & 0x0001) == 0;
-                    let no_bytes = (h_bits & 0x0008) == 0;
-                    match op {
-                        Op::SetWarnings { mask } => {
-                            if (h_bits & 0x0002) != 0 {
-                                *mask |= crate::bytecode::warn_flags::STRICT_REFS;
-                            } else if (*mask & crate::bytecode::warn_flags::STRICT_REFS) != 0 {
-                                *mask &= !crate::bytecode::warn_flags::STRICT_REFS;
-                            }
-                            if (*mask & crate::bytecode::warn_flags::LOCALE) != 0
-                                && (h_bits & 0x0004) == 0
-                            {
-                                *mask &= !crate::bytecode::warn_flags::LOCALE;
-                            }
-                            if let Some(&restore_mask) = warn_noop_restore_masks.get(&s) {
-                                *mask = (*mask & HINT_WARN_BITS) | restore_mask;
-                                if (restore_mask & !crate::bytecode::warn_flags::SPECIAL_BITS) != 0 {
-                                    sub.uses_warnings = true;
-                                }
-                            }
-                        }
-                        Op::CallNamed { dst, ctx, .. }
-                            if has_fc && pragma_nofc_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::CallBuiltin {
-                                dst: *dst,
-                                id: BuiltinId::Fc as u16,
-                                fh_reg: u16::MAX,
-                                ctx: *ctx,
-                            };
-                        }
-                        Op::CallBuiltin { dst, id, fh_reg, ctx }
-                            if !has_fc
-                                && *id == BuiltinId::Fc as u16
-                                && *fh_reg == u16::MAX
-                                && pragma_fc_pcs.contains_key(&(sub.id, pc_u32)) =>
-                        {
-                            let fpkg = pragma_fc_pcs[&(sub.id, pc_u32)];
-                            *op = Op::CallNamed {
-                                dst: *dst,
-                                pkg: fpkg,
-                                name: fc_sym_hint,
-                                ctx: *ctx,
-                            };
-                        }
-                        Op::CallBuiltin { dst, id, fh_reg, ctx }
-                            if !has_say
-                                && *id == BuiltinId::Say as u16
-                                && pragma_say_pcs.contains_key(&(sub.id, pc_u32)) =>
-                        {
-                            if *fh_reg != u16::MAX {
-                                *op = Op::CallMethod {
-                                    dst: *dst,
-                                    invocant: *fh_reg,
-                                    method: say_sym_hint,
-                                    super_call: false,
-                                    ctx: *ctx,
-                                };
-                            } else {
-                                let spkg = pragma_say_pcs[&(sub.id, pc_u32)];
-                                *op = Op::CallNamed {
-                                    dst: *dst,
-                                    pkg: spkg,
-                                    name: say_sym_hint,
-                                    ctx: *ctx,
-                                };
-                            }
-                        }
-                        Op::Jump { .. }
-                            if pragma_bare_feat_pcs.contains_key(&(sub.id, pc_u32)) =>
-                        {
-                            let (bslot, bpkg, bsym) = pragma_bare_feat_pcs[&(sub.id, pc_u32)];
-                            let feat_active = if bsym == say_sym_hint {
-                                has_say
-                            } else if bsym == fc_sym_hint {
-                                has_fc
-                            } else {
-                                false
-                            };
-                            if !feat_active
-                                && (bpkg == SymId(u32::MAX)
-                                    || !subs_defined_at_slot.contains(&(bslot, bpkg, bsym)))
-                            {
-                                *op = Op::Nop;
-                            }
-                        }
-                        Op::LoadUndef { dst }
-                            if !has_state && pragma_nostate_pcs.contains_key(&(sub.id, pc_u32)) =>
-                        {
-                            let (spkg, sctx) = pragma_nostate_pcs[&(sub.id, pc_u32)];
-                            *op = Op::CallNamed {
-                                dst: *dst,
-                                pkg: spkg,
-                                name: state_sym_hint,
-                                ctx: sctx,
-                            };
-                        }
-                        Op::Jump { .. }
-                            if !has_state && pragma_nostate_pcs.contains_key(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::Nop;
-                        }
-                        Op::Jump { .. }
-                            if !has_state && pragma_nostate_sub_jumps.contains_key(&(sub.id, pc_u32)) =>
-                        {
-                            let (sslot, spkg) = pragma_nostate_sub_jumps[&(sub.id, pc_u32)];
-                            if subs_defined_at_slot.contains(&(sslot, spkg, state_sym_hint)) {
-                                *op = Op::Nop;
-                            }
-                        }
-                        Op::BitOrNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
-                            *op = Op::BitOr { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::BitAndNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
-                            *op = Op::BitAnd { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::BitXorNum { dst, a, b } if bitwise_noop_slots.contains(&s) => {
-                            *op = Op::BitXor { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::BitNotNum { dst, src } if bitwise_noop_slots.contains(&s) => {
-                            *op = Op::BitNot { dst: *dst, src: *src };
-                        }
-                        Op::BitOr { dst, a, b }
-                            if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::BitOrNum { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::BitAnd { dst, a, b }
-                            if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::BitAndNum { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::BitXor { dst, a, b }
-                            if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::BitXorNum { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::BitNot { dst, src }
-                            if has_bw && no_int && pragma_nobitwise_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::BitNotNum { dst: *dst, src: *src };
-                        }
-                        Op::AddInt { dst, a, b } if no_int => {
-                            *op = Op::Add { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::SubInt { dst, a, b } if no_int => {
-                            *op = Op::Sub { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::MulInt { dst, a, b } if no_int => {
-                            *op = Op::Mul { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::DivInt { dst, a, b } if no_int => {
-                            *op = Op::Div { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::ModInt { dst, a, b } if no_int => {
-                            *op = Op::Mod { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::IntCmp { dst, a, b, kind } if no_int => {
-                            *op = match *kind {
-                                0 => Op::NumEq { dst: *dst, a: *a, b: *b },
-                                1 => Op::NumNe { dst: *dst, a: *a, b: *b },
-                                2 => Op::NumLt { dst: *dst, a: *a, b: *b },
-                                3 => Op::NumLe { dst: *dst, a: *a, b: *b },
-                                4 => Op::NumGt { dst: *dst, a: *a, b: *b },
-                                5 => Op::NumGe { dst: *dst, a: *a, b: *b },
-                                _ => Op::NumCmp { dst: *dst, a: *a, b: *b },
-                            };
-                        }
-                        Op::BitAndInt { dst, a, b } if no_int => {
-                            *op = Op::BitAnd { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::BitOrInt { dst, a, b } if no_int => {
-                            *op = Op::BitOr { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::BitXorInt { dst, a, b } if no_int => {
-                            *op = Op::BitXor { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::NegInt { dst, src } if no_int => {
-                            *op = Op::Neg { dst: *dst, src: *src };
-                        }
-                        Op::BitNotInt { dst, src } if no_int => {
-                            *op = Op::BitNot { dst: *dst, src: *src };
-                        }
-                        Op::Add { dst, a, b } | Op::AddNoWarnLhs { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::AddInt { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::Sub { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::SubInt { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::Mul { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::MulInt { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::Div { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::DivInt { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::Mod { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::ModInt { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::Neg { dst, src }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::NegInt { dst: *dst, src: *src };
-                        }
-                        Op::BitNot { dst, src } | Op::BitNotNum { dst, src }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::BitNotInt { dst: *dst, src: *src };
-                        }
-                        Op::BitAnd { dst, a, b } | Op::BitAndNum { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::BitAndInt { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::BitOr { dst, a, b } | Op::BitOrNum { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::BitOrInt { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::BitXor { dst, a, b } | Op::BitXorNum { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::BitXorInt { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::NumEq { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 0 };
-                        }
-                        Op::NumNe { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 1 };
-                        }
-                        Op::NumLt { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 2 };
-                        }
-                        Op::NumLe { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 3 };
-                        }
-                        Op::NumGt { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 4 };
-                        }
-                        Op::NumGe { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 5 };
-                        }
-                        Op::NumCmp { dst, a, b }
-                            if !no_int && pragma_noint_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::IntCmp { dst: *dst, a: *a, b: *b, kind: 6 };
-                        }
-                        Op::ConcatBytes { dst, a, b } if no_bytes => {
-                            *op = Op::Concat { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::StrEqBytes { dst, a, b } if no_bytes => {
-                            *op = Op::StrEq { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::Concat { dst, a, b }
-                            if !no_bytes && pragma_nobytes_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::ConcatBytes { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::StrEq { dst, a, b }
-                            if !no_bytes && pragma_nobytes_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            *op = Op::StrEqBytes { dst: *dst, a: *a, b: *b };
-                        }
-                        Op::CallBuiltin { dst, id, fh_reg, ctx }
-                            if !no_bytes
-                                && *fh_reg == u16::MAX
-                                && pragma_nobytes_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            let bname = match crate::bytecode::BuiltinId::from_u16(*id) {
-                                Some(crate::bytecode::BuiltinId::Length) => Some("length"),
-                                Some(crate::bytecode::BuiltinId::Substr) => Some("substr"),
-                                Some(crate::bytecode::BuiltinId::Index) => Some("index"),
-                                Some(crate::bytecode::BuiltinId::Rindex) => Some("rindex"),
-                                Some(crate::bytecode::BuiltinId::Chr) => Some("chr"),
-                                Some(crate::bytecode::BuiltinId::Ord) => Some("ord"),
-                                _ => None,
-                            };
-                            if let Some(bn) = bname {
-                                let name = self.interner.intern(bn);
-                                *op = Op::CallNamed {
-                                    dst: *dst,
-                                    name,
-                                    pkg: SymId::BYTES,
-                                    ctx: *ctx,
-                                };
-                            }
-                        }
-                        Op::CallNamed { dst, name, pkg, ctx }
-                            if sub.uses_bytes
-                                && *pkg == SymId::BYTES
-                                && no_bytes
-                                && pragma_bytes_pcs.contains(&(sub.id, pc_u32)) =>
-                        {
-                            let bid_opt = match self.interner.resolve(*name) {
-                                "length" => Some(crate::bytecode::BuiltinId::Length),
-                                "substr" => Some(crate::bytecode::BuiltinId::Substr),
-                                "index" => Some(crate::bytecode::BuiltinId::Index),
-                                "rindex" => Some(crate::bytecode::BuiltinId::Rindex),
-                                "chr" => Some(crate::bytecode::BuiltinId::Chr),
-                                "ord" => Some(crate::bytecode::BuiltinId::Ord),
-                                _ => None,
-                            };
-                            if let Some(bid) = bid_opt {
-                                *op = Op::CallBuiltin {
-                                    dst: *dst,
-                                    id: bid as u16,
-                                    fh_reg: u16::MAX,
-                                    ctx: *ctx,
-                                };
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                Self::patch_sub_pragma_ops(
+                    &mut self.subs[fidx],
+                    &self.hint_snapshots,
+                    &self.heap,
+                    &mut self.interner,
+                    &warn_noop_restore_masks,
+                    &bitwise_noop_slots,
+                    &subs_defined_at_slot,
+                    &pragma_bytes_pcs,
+                    &pragma_nobytes_pcs,
+                    &pragma_noint_pcs,
+                    &pragma_nobitwise_pcs,
+                    &pragma_nofc_pcs,
+                    &pragma_fc_pcs,
+                    &pragma_say_pcs,
+                    &pragma_bare_feat_pcs,
+                    &pragma_nostate_pcs,
+                    &pragma_nostate_sub_jumps,
+                    fc_sym_hint,
+                    say_sym_hint,
+                    state_sym_hint,
+                );
             }
         } else {
             for (sub_id, str_idx, _hint_slot) in utf8_const_strs {

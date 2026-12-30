@@ -100,7 +100,6 @@ struct FuncCompiler {
     saw_integer_pragma: bool,
     saw_use_feature_say: bool,
     saw_use_feature_state: bool,
-    saw_inner_use_feature_state: bool,
     saw_use_feature_fc: bool,
     saw_use_feature_refaliasing: bool,
     saw_feature_fc_ever: bool,
@@ -165,7 +164,6 @@ impl FuncCompiler {
             saw_integer_pragma: false,
             saw_use_feature_say: false,
             saw_use_feature_state: false,
-            saw_inner_use_feature_state: false,
             saw_use_feature_fc: false,
             saw_use_feature_refaliasing: false,
             saw_feature_fc_ever: false,
@@ -4292,7 +4290,6 @@ impl<'a> Compiler<'a> {
                                 if cats.iter().any(|c| c == "state" || c == ":5.10" || c == ":5.12" || c == ":5.14" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
                                     if !*negated {
                                         self.cur().saw_use_feature_state = true;
-                                        self.cur().saw_inner_use_feature_state = true;
                                     }
                                 }
                                 if cats.iter().any(|c| c == "fc" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
@@ -24617,39 +24614,11 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_state_feature_jump(&mut self, cur_pkg: SymId, ctx: Context, line: u32) -> usize {
-        let begin_sym = self.interner.intern("BEGIN");
-        if self.cur().sub.name == begin_sym && !self.cur().saw_inner_use_feature_state {
-            let h_sym = self.interner.intern("^H");
-            let hh_r = self.cur().alloc_reg();
-            let vr = self.cur().alloc_reg();
-            self.cur().sub.emit(
-                Op::GetGlobalContainer {
-                    dst: hh_r,
-                    sigil: GlobalSigil::Hash,
-                    pkg: SymId::MAIN,
-                    name: h_sym,
-                },
-                line,
-            );
-            let fk_idx = self.cur().sub.add_const_str("feature_state".to_owned());
-            self.cur().sub.emit(
-                Op::HashGetConst {
-                    dst: vr,
-                    target: hh_r,
-                    key_idx: fk_idx,
-                },
-                line,
-            );
-            let j = self.cur().sub.emit(Op::JumpIfTrue { cond: vr, target: 0 }, line);
-            self.cur().free_to(hh_r);
-            j
-        } else {
-            let sid = self.cur().sub.id;
-            let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-            self.pragma_nostate_call_pcs
-                .push((sid, j as u32, cur_pkg, ctx));
-            j
-        }
+        let sid = self.cur().sub.id;
+        let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+        self.pragma_nostate_call_pcs
+            .push((sid, j as u32, cur_pkg, ctx));
+        j
     }
 
     fn resolve_state_outer_binding(
@@ -27971,8 +27940,7 @@ impl<'a> Compiler<'a> {
                             let typed_cls = state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned);
                             let sid = self.cur().sub.id;
                             let begin_sym = self.interner.intern("BEGIN");
-                            let _is_begin_sub = self.cur().sub.name == begin_sym
-                                && !self.cur().saw_inner_use_feature_state;
+                            let _is_begin_sub = self.cur().sub.name == begin_sym;
                             let j_has_state = self.emit_state_feature_jump(cur_pkg, ctx, line);
                             let mut j_sub_done = None;
                             let mut begin_sync_patch: Option<(usize, Reg)> = None;
