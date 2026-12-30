@@ -241,7 +241,7 @@ impl<'a> Parser<'a> {
             }
             lexer.seed_known_subs(&seed_decl, &sub_protos, initial_pkg);
         }
-        if track_fc_spans {
+        if track_fc_spans || src_ref.contains("print") || src_ref.contains("say") {
             lexer.enable_spans();
         }
         if caller_feature_fc {
@@ -22420,7 +22420,6 @@ impl<'a> Parser<'a> {
                     || (!is_non_fh_word
                         && !next_is_indirect_invocant
                         && !name.contains("::")
-                        && !self.declared_packages.contains(name.as_str())
                         && (!matches!(self.peek_at(1).kind, TokenKind::LParen)
                             || self
                                 .token_spans

@@ -9042,6 +9042,16 @@ fn final_closure_v20_r4_g15_to_g20() {
             r#"my $b=""; open(fc, ">", \$b); my $x="AB"; printf fc $x; print "BUF=[$b]";"#.to_owned(),
             "BUF=[AB]",
         ),
+        (
+            "g16_say_obj_sp_paren",
+            format!(r#"{OVR}*say = sub {{ print "SUB:@_\n" }}; use feature "say"; package Obj; sub say {{ print "OBJ:@_\n" }} package main; say Obj ("hi", "yo");"#),
+            "OBJ:Obj hi yo\n",
+        ),
+        (
+            "g16_print_pkg_fh_sp_paren",
+            r#"package Foo; package main; open(my $fh, ">", \my $buf); *Foo = $fh; print Foo ("hi"); print "BUF=$buf";"#.to_owned(),
+            "BUF=hi",
+        ),
         // G17: overridden fc //i *1.e+1 & *0x0o10.4p1
         (
             "g17_ovr_const_1ep1",
