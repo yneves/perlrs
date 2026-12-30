@@ -1,45 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T18:55:17.161Z",
-  "seq": 1996,
-  "clearances": [
-    {
-      "id": "clr-93ed838fc6e5",
-      "flightId": "land-r3-subdecl",
-      "flightName": "land-r3-subdecl",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T18:55:17.161Z",
-      "initialAcquiredAtMs": 1798656917161,
-      "renewCount": 0,
-      "ownerPid": 14375,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T19:00:17.161Z",
-      "expiresAtMs": 1798657217161,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T18:55:20.106Z",
+  "seq": 1997,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-7c8c613fc3",
-      "ts": "2026-12-27T14:29:56.317Z",
-      "kind": "LANDED",
-      "flightId": "sec-02",
-      "headSha": "246b114a62085bf1c4fc281bdf19804afdb8dedd",
-      "zones": [
-        "src/bytecode.rs",
-        "src/value.rs"
-      ],
-      "summary": "Flight sec-02 landed 246b114a touching zones [src/bytecode.rs, src/value.rs]"
-    },
     {
       "id": "ntm-3e0a8ed162",
       "ts": "2026-12-27T14:30:08.846Z",
@@ -2891,6 +2856,19 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r3-g8-g13 landed df68a43b touching zones [src/ast.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-62928e1d88",
+      "ts": "2026-12-30T18:55:20.106Z",
+      "kind": "LANDED",
+      "flightId": "land-r3-subdecl",
+      "headSha": "c06228f50552faa81bd613eb9d5f71358bc2bd68",
+      "zones": [
+        "src/compiler.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r3-subdecl landed c06228f5 touching zones [src/compiler.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
