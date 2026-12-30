@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T22:41:08.522Z",
-  "seq": 2051,
-  "clearances": [],
+  "updatedAt": "2026-12-30T22:41:42.617Z",
+  "seq": 2052,
+  "clearances": [
+    {
+      "id": "clr-6d2f4148290b",
+      "flightId": "land-r5-say-line-fh",
+      "flightName": "land-r5-say-line-fh",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/parser.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T22:41:42.617Z",
+      "initialAcquiredAtMs": 1798670502617,
+      "renewCount": 0,
+      "ownerPid": 87284,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T22:46:42.617Z",
+      "expiresAtMs": 1798670802617,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-dfb1510b13",
