@@ -1356,7 +1356,7 @@ pub fn call_builtin(
                         out.push('\n');
                     }
                     let ok = vm.write_to_handle_checked(None, out.as_bytes())?;
-                    return Ok(if ok { Value::ONE } else { vm.heap.alloc_str_val("") });
+                    return Ok(if ok { Value::ONE } else { Value::UNDEF });
                 }
             }
             builtin_print_slow(vm, add_nl, &args, fh_val)
@@ -1532,11 +1532,11 @@ fn builtin_print_slow(
     let fwd_fh = if let Some(f) = fh_val {
         let Some(io_id) = resolve_io_id_ext(vm, f) else {
             set_os_errno(vm, 9); // EBADF
-            return Ok(vm.heap.alloc_str_val(""));
+            return Ok(Value::UNDEF);
         };
         if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed)) {
             set_os_errno(vm, 9); // EBADF
-            return Ok(vm.heap.alloc_str_val(""));
+            return Ok(Value::UNDEF);
         }
         Some(Value::from_heap(io_id))
     } else {
@@ -1546,7 +1546,7 @@ fn builtin_print_slow(
     if ok {
         Ok(Value::ONE)
     } else {
-        Ok(vm.heap.alloc_str_val(""))
+        Ok(Value::UNDEF)
     }
 }
 

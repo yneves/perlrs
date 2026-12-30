@@ -8155,6 +8155,58 @@ fn final_closure_v20_r1_g44_to_g47_const_match_bareword_i0_hexfloat_state_undef(
             r#"use feature "state"; sub state { "S:" . scalar(@_) } BEGIN { my $x = 1; my @a = state ($x, undef); print scalar(@a); }"#.to_owned(),
             "2",
         ),
+        // Helium 937daa29 catches: hashref list-context match, say unopened fh undef,
+        // undeclared overridden fc //i *..., and no-feature state (undef)
+        (
+            "g44_hashref_fc_match_undef",
+            r#"$_ = "a"; use feature "fc"; use strict "subs"; use constant { C => fc =~ /a/ }; print "<", (defined C ? C : "U"), ">";"#.to_owned(),
+            "<U>",
+        ),
+        (
+            "g44_hashref_ovr_fc_match_undef",
+            format!(r#"$_ = "a"; {OVR}use feature "fc"; no strict "subs"; use constant {{ C => fc =~ /a/ }}; print "<", (defined C ? C : "U"), ">";"#),
+            "<U>",
+        ),
+        (
+            "g44_hashref_say_match_undef",
+            r#"$_ = "a"; use feature "say"; use strict "subs"; use constant { C => say =~ /a/ }; print "<", (defined C ? C : "U"), ">";"#.to_owned(),
+            "\n<U>",
+        ),
+        (
+            "g44_const_say_x_2_undef",
+            r#"use feature "say"; use strict "subs"; use constant C => say x 2; print "<", (defined C ? C : "U"), ">";"#.to_owned(),
+            "<U>",
+        ),
+        (
+            "g44_const_say_x2_undef",
+            r#"use feature "say"; use strict "subs"; use constant C => say x2; print "<", (defined C ? C : "U"), ">";"#.to_owned(),
+            "<U>",
+        ),
+        (
+            "g45_undecl_ovr_fc_dori_i0_add",
+            format!(r#"{OVR}use feature "fc"; sub i () {{ 3 }} $_ = "a1"; my $x = fc //i *1. + 2; print "<$x>";"#),
+            "<fc>",
+        ),
+        (
+            "g45_undecl_act_fc_dori_i0_add",
+            r#"use feature "fc"; sub i () { 3 } $_ = "a1"; my $x = fc //i *1. + 2; print "<$x>";"#.to_owned(),
+            "<3>",
+        ),
+        (
+            "g46_undecl_ovr_fc_dori_0x0b1_p1",
+            format!(r#"{OVR}use feature "fc"; my $x = fc //i *0x0b1.p1; print "<$x>";"#),
+            "<fc>",
+        ),
+        (
+            "g46_undecl_act_fc_dori_0x0b1_p1",
+            r#"use feature "fc"; my $x = fc //i *0x0b1.p1; print "<$x>";"#.to_owned(),
+            "<354>",
+        ),
+        (
+            "g46_undecl_ovr_fc_dori_0x1_p1",
+            format!(r#"{OVR}use feature "fc"; my $x = fc //i *0x1.p1; print "<$x>";"#),
+            "<fc>",
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
         assert_eq!(r.exit_code, 0, "failed {label}: stderr={}", r.stderr);
@@ -8221,6 +8273,22 @@ fn final_closure_v20_r1_g44_to_g47_const_match_bareword_i0_hexfloat_state_undef(
         (
             "g47_ovr_begin_undef_state_assign_err",
             format!(r#"{OVR}use feature "state"; sub state {{ "S:" . scalar(@_) }} BEGIN {{ state (undef) = (10); print "ok\n"; }}"#),
+        ),
+        (
+            "g47_nofeat_state_undef_err",
+            r#"state (undef); print "ok\n";"#.to_owned(),
+        ),
+        (
+            "g47_nofeat_state_undef_assign_err",
+            r#"state (undef) = (10); print "ok\n";"#.to_owned(),
+        ),
+        (
+            "g47_nofeat_begin_state_undef_assign_err",
+            r#"BEGIN { state (undef) = (10); print "ok\n"; }"#.to_owned(),
+        ),
+        (
+            "g46_undecl_ovr_strict_fc_dori_0x0b1_p1_err",
+            format!(r#"{OVR}use strict "subs"; use feature "fc"; my $x = fc //i *0x0b1.p1; print "<$x>";"#),
         ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));

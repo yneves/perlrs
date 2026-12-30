@@ -10917,6 +10917,8 @@ impl<'a> Compiler<'a> {
                             target.kind,
                             ExprKind::List(ref items)
                                 if items.is_empty()
+                                    || (!self.cur().saw_use_feature_state
+                                        && items.iter().all(|it| matches!(it.kind, ExprKind::Undef)))
                                     || items.iter().any(|it| !matches!(
                                         it.kind,
                                         ExprKind::Var { .. }
@@ -13889,14 +13891,17 @@ impl<'a> Compiler<'a> {
                             self.pragma_nostate_call_pcs.push((sid, pc, cur_pkg, ctx));
                             return Ok(());
                         }
-                        if items.iter().any(|it| {
-                            !matches!(
-                                it.kind,
-                                ExprKind::Var { .. }
-                                    | ExprKind::Undef
-                                    | ExprKind::Unary { op: UnOp::Ref, .. }
-                            )
-                        }) {
+                        if (!self.cur().saw_use_feature_state
+                            && items.iter().all(|it| matches!(it.kind, ExprKind::Undef)))
+                            || items.iter().any(|it| {
+                                !matches!(
+                                    it.kind,
+                                    ExprKind::Var { .. }
+                                        | ExprKind::Undef
+                                        | ExprKind::Unary { op: UnOp::Ref, .. }
+                                )
+                            })
+                        {
                             let cur_pkg = self.cur().package;
                             let state_sym = self.interner.intern("state");
                             if self.cur().saw_use_feature_state {
@@ -15165,7 +15170,42 @@ impl<'a> Compiler<'a> {
                     if matches!(&callee.kind, ExprKind::Bareword(b) if b == "\x00const_feat_call")
             )
         });
-        if !has_const_feat_call && items.len() == 2 {
+        fn is_guaranteed_single_scalar_hash_val(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Str(_)
+                | ExprKind::Undef
+                | ExprKind::Bareword(_)
+                | ExprKind::ArrayRef(_)
+                | ExprKind::HashRef(_)
+                | ExprKind::AnonSub { .. }
+                | ExprKind::SpecialConst(_) => true,
+                ExprKind::Var {
+                    sigil: VarSigil::Scalar,
+                    ..
+                } => true,
+                ExprKind::Unary { operand, .. } => {
+                    is_guaranteed_single_scalar_hash_val(operand)
+                }
+                ExprKind::Binary { op, lhs, rhs }
+                    if !matches!(
+                        op,
+                        BinOp::Comma | BinOp::Range | BinOp::Range3 | BinOp::Assign
+                    ) =>
+                {
+                    is_guaranteed_single_scalar_hash_val(lhs)
+                        && is_guaranteed_single_scalar_hash_val(rhs)
+                }
+                _ => false,
+            }
+        }
+        let all_scalar_vals = items
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .all(is_guaranteed_single_scalar_hash_val);
+        if !has_const_feat_call && all_scalar_vals && items.len() == 2 {
             if let ExprKind::Str(k) = &items[0].kind {
                 if k.len() <= 6 {
                     let key_idx = self.cur().sub.add_const_str(k.clone());
@@ -15177,7 +15217,7 @@ impl<'a> Compiler<'a> {
                     return Ok(());
                 }
             }
-        } else if !has_const_feat_call && items.len() == 4 {
+        } else if !has_const_feat_call && all_scalar_vals && items.len() == 4 {
             if let (ExprKind::Str(k1), ExprKind::Str(k2)) = (&items[0].kind, &items[2].kind) {
                 if k1.len() <= 6 && k2.len() <= 6 {
                     let k1_idx_u32 = self.cur().sub.add_const_str(k1.clone());
@@ -15197,6 +15237,7 @@ impl<'a> Compiler<'a> {
             }
         }
         if !has_const_feat_call
+            && all_scalar_vals
             && items.len() >= 4
             && items.len() % 2 == 0
             && items.iter().step_by(2).all(|k| {
@@ -29267,6 +29308,32 @@ impl<'a> Compiler<'a> {
                             "syntax error at {} line {}, near \"state\"\n",
                             self.current_file, line
                         ));
+                    } else if !self.cur().saw_use_feature_state
+                        && matches!(
+                            &target.kind,
+                            ExprKind::List(items)
+                                if !items.is_empty()
+                                    && items.iter().all(|it| matches!(it.kind, ExprKind::Undef))
+                        )
+                    {
+                        if let ExprKind::List(items) = &target.kind {
+                            let cur_pkg = self.cur().package;
+                            let lv_call = Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword(format!(
+                                            "{}::state",
+                                            self.interner.resolve(cur_pkg)
+                                        )),
+                                        line,
+                                    }),
+                                    args: items.clone(),
+                                    filehandle: None,
+                                },
+                                line,
+                            };
+                            return self.compile_assign(&lv_call, rhs, ctx, dst, line);
+                        }
                     }
                     if self.compile_state_assign(target, rhs, ctx, dst, line)? {
                         return Ok(());
