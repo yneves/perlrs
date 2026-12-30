@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T09:12:30.760Z",
-  "seq": 1708,
-  "clearances": [
-    {
-      "id": "clr-267d89649156",
-      "flightId": "land-v20-r2-g1-to-g8",
-      "flightName": "land-v20-r2-g1-to-g8",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T09:12:30.760Z",
-      "initialAcquiredAtMs": 1798621950760,
-      "renewCount": 0,
-      "ownerPid": 49950,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T09:17:30.760Z",
-      "expiresAtMs": 1798622250760,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T09:12:36.158Z",
+  "seq": 1709,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-a9d47d6a90",
-      "ts": "2026-12-27T04:14:43.006Z",
-      "kind": "LANDED",
-      "flightId": "land-r8b-vmhot",
-      "headSha": "a1126c92668dda24dd25b9502e99acb70a8c49d2",
-      "zones": [
-        "src/vm_hot.rs"
-      ],
-      "summary": "Flight land-r8b-vmhot landed a1126c92 touching zones [src/vm_hot.rs]"
-    },
     {
       "id": "ntm-baf5a15c56",
       "ts": "2026-12-27T04:22:38.913Z",
@@ -2902,6 +2865,22 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v20-r1-ovr-strict landed ee53a0c5 touching zones [src/compiler.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-fcfe0fc242",
+      "ts": "2026-12-30T09:12:36.158Z",
+      "kind": "LANDED",
+      "flightId": "land-v20-r2-g1-to-g8",
+      "headSha": "9500d88494451df16d65a47638164c09360b79ce",
+      "zones": [
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v20-r2-g1-to-g8 landed 9500d884 touching zones [src/builtins.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
