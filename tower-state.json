@@ -1,13 +1,13 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T16:27:48.430Z",
-  "seq": 1958,
+  "updatedAt": "2026-12-30T16:27:51.829Z",
+  "seq": 1959,
   "clearances": [
     {
-      "id": "clr-3df42d74c0c0",
-      "flightId": "fix-m5-ov-g33",
-      "flightName": "fix-m5-ov-g33",
+      "id": "clr-bf0b71a015e4",
+      "flightId": "land-m5-ov-g33",
+      "flightName": "land-m5-ov-g33",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
@@ -17,12 +17,13 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-30T16:27:48.430Z",
-      "initialAcquiredAtMs": 1798648068430,
+      "acquiredAt": "2026-12-30T16:27:51.829Z",
+      "initialAcquiredAtMs": 1798648071829,
       "renewCount": 0,
+      "ownerPid": 57344,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T16:32:48.430Z",
-      "expiresAtMs": 1798648368430,
+      "expiresAt": "2026-12-30T16:32:51.829Z",
+      "expiresAtMs": 1798648371829,
       "missionId": null
     }
   ],
