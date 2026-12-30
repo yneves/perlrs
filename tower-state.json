@@ -1,46 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T20:23:23.429Z",
-  "seq": 2019,
-  "clearances": [
-    {
-      "id": "clr-7daa42f0da08",
-      "flightId": "land-r4-perf-jit-leaf",
-      "flightName": "land-r4-perf-jit-leaf",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T20:23:23.429Z",
-      "initialAcquiredAtMs": 1798662203429,
-      "renewCount": 0,
-      "ownerPid": 73429,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T20:28:23.429Z",
-      "expiresAtMs": 1798662503429,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T20:23:26.353Z",
+  "seq": 2020,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-f5bac608d6",
-      "ts": "2026-12-27T14:30:26.828Z",
-      "kind": "LANDED",
-      "flightId": "sec-01",
-      "headSha": "e40b1b611bb1d8044bcff6d6abb6b80f4433862d",
-      "zones": [
-        "crates/perlrs-compiler/src/lib.rs",
-        "crates/perlrs-frontend/src/lib.rs",
-        "src/lexer.rs",
-        "src/main.rs"
-      ],
-      "summary": "Flight sec-01 landed e40b1b61 touching zones [crates/perlrs-compiler/src/lib.rs, crates/perlrs-frontend/src/lib.rs, src/lexer.rs, src/main.rs]"
-    },
     {
       "id": "ntm-fe76ef8eae",
       "ts": "2026-12-27T14:33:24.664Z",
@@ -2895,6 +2859,18 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r4-g14-g19 landed b48cead9 touching zones [src/ast.rs, src/builtins.rs, src/compiler.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-8e2693836b",
+      "ts": "2026-12-30T20:23:26.353Z",
+      "kind": "LANDED",
+      "flightId": "land-r4-perf-jit-leaf",
+      "headSha": "0e3f28f0fc6662c564f5a0f3c376cac8953cb3d4",
+      "zones": [
+        "src/compiler.rs",
+        "src/vm.rs"
+      ],
+      "summary": "Flight land-r4-perf-jit-leaf landed 0e3f28f0 touching zones [src/compiler.rs, src/vm.rs]"
     }
   ],
   "waiters": []
