@@ -1,0 +1,20 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-r5-overridden-builtins",
+  "clearanceId": "clr-1795c337de8f",
+  "commitSha": "cd68bf38e23ac55a2c3f92b98364a660f3804057",
+  "treeSha": "0751ac1945e21659c80432f586e5938eccbea0ff",
+  "zones": [
+    "src/ast.rs",
+    "src/lexer.rs",
+    "src/parser.rs",
+    "src/vm.rs",
+    "tests/interleaved_begin_parity.rs"
+  ],
+  "mapHash": "42b88b3add8a9225950dc12d5e004cf9fa49877b1975ad33fe9b37eaeaebac27",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-30T22:11:57.969Z"
+}
