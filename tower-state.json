@@ -1,9 +1,35 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T16:13:31.116Z",
-  "seq": 1944,
-  "clearances": [],
+  "updatedAt": "2026-12-30T16:14:29.339Z",
+  "seq": 1945,
+  "clearances": [
+    {
+      "id": "clr-1f53bf6bf853",
+      "flightId": "land-m5-parity-fixes",
+      "flightName": "land-m5-parity-fixes",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/ast.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T16:14:29.339Z",
+      "initialAcquiredAtMs": 1798647269339,
+      "renewCount": 0,
+      "ownerPid": 76412,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T16:19:29.339Z",
+      "expiresAtMs": 1798647569339,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-cbe5d87bcc",
