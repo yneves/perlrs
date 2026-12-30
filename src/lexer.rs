@@ -3449,13 +3449,7 @@ impl Lexer {
                 return Err(format!(
                     "Bareword found where operator expected at - line {l}, near \"{buf}.{bad}\"\n\t(Missing operator before {bad}?)\nsyntax error at - line {l}, near \"{buf}.{bad}\"\nExecution of - aborted due to compilation errors."
                 ));
-            } else if matches!(
-                self.peek_at(1),
-                Some(';') | Some(',') | Some(')') | Some(']') | Some('}') | Some(' ') | Some('\t')
-                    | Some('\n') | Some('\r') | Some('+') | Some('-') | Some('*') | Some('/')
-                    | Some('=') | Some('<') | Some('>') | Some('!') | Some('?') | Some(':')
-                    | Some('&') | Some('|') | None
-            ) {
+            } else {
                 // Classic Perl trailing dot float literal: `1.` == `1.0`
                 is_float = true;
                 buf.push('.');
@@ -3583,6 +3577,18 @@ impl Lexer {
                     "Bareword found where operator expected at - line {l}, near \"{buf}{tail_word}\"\n\t(Missing operator before {tail_word}?)\nsyntax error at - line {l}, near \"{buf}{tail_word}\"\nExecution of - aborted due to compilation errors."
                 ));
             }
+        }
+        if is_float
+            && matches!(
+                self.peek(),
+                Some('"' | '\'' | '$' | '@' | '(' | '[' | '{' | '`')
+            )
+        {
+            let ch = self.peek().unwrap_or('(');
+            let l = self.line;
+            return Err(format!(
+                "syntax error at - line {l}, near \"{buf}{ch}\"\nExecution of - aborted due to compilation errors."
+            ));
         }
 
         if !is_float && self.prev_word.as_deref() == Some("require") {

@@ -27666,19 +27666,20 @@ impl Vm {
                         ) if *target == dst
                     )
                 };
-                if v.is_undef() && next_is_glob_assign {
+                if v.is_undef() {
                     let cur_fid = self.frame_at(fidx).func_id as usize;
                     let cur_ip = self.frame_at(fidx).ip.saturating_sub(1);
                     let ops = &self.subs[cur_fid].ops;
-                    let skip_undef_err = ops[cur_ip.saturating_sub(6)..cur_ip.min(ops.len())].iter().any(|o| {
-                        matches!(
-                            o,
-                            Op::SaveLocalGlobal { .. }
-                                | Op::SaveLocalElem { .. }
-                                | Op::PushLocalMark
-                                | Op::Deref { sigil: GlobalSigil::Scalar, .. }
-                        )
-                    });
+                    let skip_undef_err = next_is_glob_assign
+                        && ops[cur_ip.saturating_sub(6)..cur_ip.min(ops.len())].iter().any(|o| {
+                            matches!(
+                                o,
+                                Op::SaveLocalGlobal { .. }
+                                    | Op::SaveLocalElem { .. }
+                                    | Op::PushLocalMark
+                                    | Op::Deref { sigil: GlobalSigil::Scalar, .. }
+                            )
+                        });
                     if !skip_undef_err {
                         return Err(self.err_at("Can't use an undefined value as a symbol reference"));
                     }

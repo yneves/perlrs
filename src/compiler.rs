@@ -1882,7 +1882,12 @@ impl<'a> Compiler<'a> {
                             if stmts_is_list_capable(stmts)
                     )
                 }
-                Some(StmtKind::If { .. } | StmtKind::Unless { .. } | StmtKind::Block(_)) => {
+                Some(
+                    StmtKind::If { .. }
+                        | StmtKind::Unless { .. }
+                        | StmtKind::Block(_)
+                        | StmtKind::Modifier { kind: ModifierKind::If | ModifierKind::Unless, .. },
+                ) => {
                     stmts_is_list_capable(&prog.stmts)
                 }
                 _ => false,
@@ -3686,7 +3691,7 @@ impl<'a> Compiler<'a> {
                         let inner_res = self.compile_stmt(inner, ctx, dst);
                         self.suppress_debug_line_ptr = prev_sup;
                         inner_res?;
-                        if self.cur().locals.len() == pre_locals {
+                        if self.cur().locals.len() == pre_locals && ctx != Context::List {
                             self.cur().free_to(c);
                             let end = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(jmp, end);
@@ -3717,6 +3722,11 @@ impl<'a> Compiler<'a> {
                                     }
                                 }
                             }
+                            if ctx == Context::List {
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::PushList { src: dst }, line);
+                            }
+                            self.cur().free_to(c);
                             let end = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(skip_done, end);
                         }
@@ -5450,10 +5460,26 @@ impl<'a> Compiler<'a> {
             let st = &body[i];
             let is_context_sensitive = ((matches!(
                 st.kind,
-                StmtKind::If { .. } | StmtKind::Unless { .. } | StmtKind::Block(_)
+                StmtKind::If { .. }
+                    | StmtKind::Unless { .. }
+                    | StmtKind::Block(_)
+                    | StmtKind::Modifier { kind: ModifierKind::If | ModifierKind::Unless, .. }
             ) || matches!(
                 &st.kind,
-                StmtKind::Expr(e) if matches!(e.kind, ExprKind::Ternary { .. } | ExprKind::TernaryChain { .. })
+                StmtKind::Expr(e)
+                    if matches!(
+                        e.kind,
+                        ExprKind::Ternary { .. }
+                            | ExprKind::TernaryChain { .. }
+                            | ExprKind::Binary {
+                                op: BinOp::And
+                                    | BinOp::LowAnd
+                                    | BinOp::Or
+                                    | BinOp::LowOr
+                                    | BinOp::DefOr,
+                                ..
+                            }
+                    )
             )) && stmt_tail_has_container_expr(st))
                 || matches!(st.kind, StmtKind::Given { .. })
                 || matches!(
@@ -38002,6 +38028,7 @@ impl<'a> Compiler<'a> {
                     if mode == "act_err_slash"
                         || mode == "act_err_hash_ref"
                         || mode == "act_err_kv_subscript"
+                        || mode == "act_err_too_many_fc"
                     {
                         let msg = if mode == "act_err_hash_ref" {
                             format!(
@@ -38011,6 +38038,11 @@ impl<'a> Compiler<'a> {
                         } else if mode == "act_err_kv_subscript" {
                             format!(
                                 "syntax error at {} line {}, near \"}}{{\"\n",
+                                self.current_file, line
+                            )
+                        } else if mode == "act_err_too_many_fc" {
+                            format!(
+                                "Too many arguments for fc at {} line {}.\n",
                                 self.current_file, line
                             )
                         } else {
@@ -46244,7 +46276,20 @@ fn is_lvalue_pos(e: &Expr) -> bool {
 fn is_list_assign_expr(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Binary { op: BinOp::Assign, lhs, .. } => is_list_like_lvalue(lhs),
-        ExprKind::List(items) if items.len() == 1 => is_list_assign_expr(&items[0]),
+        ExprKind::List(items) => items.last().is_some_and(is_list_assign_expr),
+        ExprKind::Binary { op: BinOp::Comma, rhs, .. } => is_list_assign_expr(rhs),
+        ExprKind::Binary {
+            op: BinOp::And | BinOp::LowAnd | BinOp::Or | BinOp::LowOr | BinOp::DefOr,
+            rhs,
+            ..
+        } => is_list_assign_expr(rhs),
+        ExprKind::Ternary { then_expr, else_expr, .. } => {
+            is_list_assign_expr(then_expr) || is_list_assign_expr(else_expr)
+        }
+        ExprKind::TernaryChain { branches, else_expr } => {
+            branches.iter().any(|(_, t, _)| is_list_assign_expr(t))
+                || is_list_assign_expr(else_expr)
+        }
         _ => false,
     }
 }
@@ -46259,6 +46304,11 @@ fn expr_tail_has_container_expr(e: &Expr) -> bool {
         | ExprKind::Binary { op: BinOp::Comma | BinOp::Range | BinOp::Range3, .. }
         | ExprKind::Qw(_) => true,
         ExprKind::Binary { op: BinOp::Assign, lhs, .. } => is_list_like_lvalue(lhs),
+        ExprKind::Binary {
+            op: BinOp::And | BinOp::LowAnd | BinOp::Or | BinOp::LowOr | BinOp::DefOr,
+            rhs,
+            ..
+        } => expr_tail_has_container_expr(rhs),
         ExprKind::Decl { target, .. } => matches!(target.kind, ExprKind::List(_)),
         ExprKind::Ternary { then_expr, else_expr, .. } => {
             expr_tail_has_container_expr(then_expr) || expr_tail_has_container_expr(else_expr)
@@ -46288,6 +46338,9 @@ fn stmt_tail_has_container_expr(st: &Stmt) -> bool {
     match &st.kind {
         StmtKind::Expr(e) => expr_tail_has_container_expr(e),
         StmtKind::Block(bs) => block_tail_has_container(bs),
+        StmtKind::Modifier { stmt, kind: ModifierKind::If | ModifierKind::Unless, .. } => {
+            stmt_tail_has_container_expr(stmt)
+        }
         StmtKind::If { then_block, elsifs, else_block, .. }
         | StmtKind::Unless { then_block, elsifs, else_block, .. } => {
             block_tail_has_container(then_block)
@@ -48336,6 +48389,9 @@ fn stmt_is_list_capable(s: &Stmt) -> bool {
         | StmtKind::When { .. }
         | StmtKind::Default { .. }
         | StmtKind::Modifier { kind: ModifierKind::When, .. } => true,
+        StmtKind::Modifier { stmt, kind: ModifierKind::If | ModifierKind::Unless, .. } => {
+            stmt_is_list_capable(stmt)
+        }
         StmtKind::TryCatch { try_body, catch_body, .. } => {
             stmts_is_list_capable(try_body) || stmts_is_list_capable(catch_body)
         }

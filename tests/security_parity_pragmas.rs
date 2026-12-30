@@ -8943,6 +8943,248 @@ fn final_closure_v20_r3_g9_to_g14() {
     }
 }
 
+/// Regression closure for V20 R3 parity gaps G15-G20 (PT-01, PT-02, SE-04):
+/// - G15: `fc`/`say` `x2` concat precedence, non-const comma folding, and `* $y` / `% 2` arg parity
+/// - G16: space-separated indirect filehandle `fc (...)` and bareword-only `printf fc $x`
+/// - G17: overridden `fc //i *...` radix/float compile errors and `1.e+1` constant folding
+/// - G18: unconditional decimal trailing-dot float lexing (`1.ne`, `1.if`, reject `1.foo`/`1."a"`)
+/// - G19: multi-element `return`, logical tails, and postfix `if`/`unless` list-assign context
+/// - G20: empty-argument `use feature;` compile-time rejection unless `feature.pm` is overridden
+#[test]
+fn final_closure_v20_r4_g15_to_g20() {
+    const OVR: &str = r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } "#;
+
+    for (label, code, expected) in [
+        // G15: fc/say x2 precedence, comma folding, and * $y / % 2
+        (
+            "g15_act_fc_dot",
+            r#"use feature "fc"; sub x2 { "AB" } my $r = fc x2 . "Z"; print $r;"#.to_owned(),
+            "abz",
+        ),
+        (
+            "g15_act_const_fc_dot",
+            r#"use feature "fc"; sub x2 () { "AB" } use constant K => fc x2 . "Z"; print K;"#.to_owned(),
+            "abz",
+        ),
+        (
+            "g15_act_fc_bind_dot",
+            r#"use feature "fc"; sub x2 { "AB" } my $r = fc x2 =~ /A/ . "Z"; print $r;"#.to_owned(),
+            "1z",
+        ),
+        (
+            "g15_act_fc_mul_comma",
+            r#"use feature "fc"; sub x2 { join(":", @_) } my @a = (fc x2 * 2, 3); print join("|", @a);"#.to_owned(),
+            "*main::2:3",
+        ),
+        (
+            "g15_act_fc_add_comma",
+            r#"use feature "fc"; sub x2 { join(":", @_) } my @a = (fc x2 + 1, 2); print join("|", @a);"#.to_owned(),
+            "1:2",
+        ),
+        (
+            "g15_act_say_mul_comma",
+            r#"use feature "say"; sub x2 { join(":", @_) } say x2 * 2, 3;"#.to_owned(),
+            "*main::2:3\n",
+        ),
+        (
+            "g15_act_say_add_comma",
+            r#"use feature "say"; sub x2 { join(":", @_) } say x2 + 1, 2;"#.to_owned(),
+            "1:2\n",
+        ),
+        (
+            "g15_act_fc_mul_var",
+            r#"use feature "fc"; sub x2 { join(":", @_) } my $y = 3; my $r = fc x2 * $y; print $r;"#.to_owned(),
+            "*main::3",
+        ),
+        (
+            "g15_act_fc_mod_num",
+            r#"use feature "fc"; sub x2 { 9 } my $r = fc x2 % 2; print $r;"#.to_owned(),
+            "9",
+        ),
+        (
+            "g15_act_const_fc_mod_num",
+            r#"use feature "fc"; sub x2 { 9 } use constant K => fc x2 % 2; print K;"#.to_owned(),
+            "9",
+        ),
+        // G16: space-separated indirect filehandle `fc (...)`
+        (
+            "g16_ovr_print_sp_paren_open",
+            format!(r#"{OVR}use feature "fc"; my $b=""; open(my $fh, ">", \$b); *fc = $fh; print fc (1+2); print "BUF=[$b]";"#),
+            "BUF=[3]",
+        ),
+        (
+            "g16_ovr_say_sp_paren_open",
+            format!(r#"use feature "say"; {OVR}use feature "fc"; my $b=""; open(my $fh, ">", \$b); *fc = $fh; say fc (1+2); print "BUF=[$b]";"#),
+            "BUF=[3\n]",
+        ),
+        (
+            "g16_ovr_csay_sp_paren_open",
+            format!(r#"{OVR}use feature "fc"; my $b=""; open(my $fh, ">", \$b); *fc = $fh; CORE::say fc (1+2); print "BUF=[$b]";"#),
+            "BUF=[3\n]",
+        ),
+        (
+            "g16_ovr_printf_sp_paren_open",
+            format!(r#"{OVR}use feature "fc"; my $b=""; open(my $fh, ">", \$b); *fc = $fh; printf fc ("%s", "AB"); print "BUF=[$b]";"#),
+            "BUF=[AB]",
+        ),
+        (
+            "g16_act_print_sp_paren",
+            r#"use feature "fc"; print fc (1+2);"#.to_owned(),
+            "3",
+        ),
+        (
+            "g16_act_print_sp_paren_bind_dot",
+            r#"use v5.16; my $x = "ab"; print fc ($x) =~ /a/ . "Z";"#.to_owned(),
+            "1Z",
+        ),
+        (
+            "g16_nofeat_printf_openfc_var",
+            r#"my $b=""; open(fc, ">", \$b); my $x="AB"; printf fc $x; print "BUF=[$b]";"#.to_owned(),
+            "BUF=[AB]",
+        ),
+        // G17: overridden fc //i *1.e+1 & *0x0o10.4p1
+        (
+            "g17_ovr_const_1ep1",
+            format!(r#"{OVR}use feature "fc"; use constant fc => "FC"; sub i {{ "I:@_" }} print length(fc //i *1.e+1);"#),
+            "2",
+        ),
+        (
+            "g17_ovr_subfc_undef_1ep1",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print(fc //i *1.e+1);"#),
+            "I:1",
+        ),
+        (
+            "g17_ovr_undecl_0x0o10_4p1",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *0x0o10.4p1);"#),
+            "2",
+        ),
+        // G18: trailing-dot decimal floats before word ops and statement modifiers
+        (
+            "g18_word_ops",
+            r#"print join("|", 1.ne "2", 1.lt "2", 1.gt "0", 1.le "1", 1.ge "1", 1.cmp "1", 1.x 3, (1.and 2), (1.or 2), (1.xor 0));"#.to_owned(),
+            "1|1|1|1|1|0|111|2|1|1",
+        ),
+        (
+            "g18_stmt_mods",
+            r#"print 1.if 1; print "|"; print 1.unless 0; print "|"; print 1.for 1; print "|"; print 1.while 0; print "|END";"#.to_owned(),
+            "1|1|1||END",
+        ),
+        // G19: multi-element return, logical tails, and postfix if/unless list-assign context
+        (
+            "g19_ret_multi_state",
+            r#"use feature "state"; sub f { return (1, state (undef) = (10, 20)); } my @a = f(); my $s = f(); print scalar(@a), ":", join(",", @a), "|", $s;"#.to_owned(),
+            "2:1,10|2",
+        ),
+        (
+            "g19_ret_multi_my",
+            r#"sub f { return (1, my (undef) = (10, 20)); } my @a = f(); my $s = f(); print scalar(@a), ":", join(",", @a), "|", $s;"#.to_owned(),
+            "2:1,10|2",
+        ),
+        (
+            "g19_eval_ret_multi_state",
+            r#"use feature "state"; my @a = eval q{ return (1, state (undef) = (10, 20)) }; my $s = eval q{ return (1, state (undef) = (10, 20)) }; print scalar(@a), ":", join(",", @a), "|", $s;"#.to_owned(),
+            "2:1,10|2",
+        ),
+        (
+            "g19_ret_multi_logical_wrap",
+            r#"use feature "state"; sub f { return (1, (1 && (state (undef) = (10, 20)))); } sub g { return (1, (0 || (my (undef) = (10, 20)))); } my @a=f(); my $s=f(); my @b=g(); my $t=g(); print scalar(@a), ":", join(",", @a), "|", $s, ";", scalar(@b), ":", join(",", @b), "|", $t;"#.to_owned(),
+            "2:1,10|2;2:1,10|2",
+        ),
+        (
+            "g19_logical_tails_state",
+            r#"use feature "state"; sub f1 { 1 && (state (undef) = (10, 20)) } sub f2 { 0 || (state (undef) = (10, 20)) } sub f3 { undef // (state (undef) = (10, 20)) } sub f4 { 1 and (state (undef) = (10, 20)) } sub f5 { 0 or (state (undef) = (10, 20)) } my @r; for my $fn (\&f1,\&f2,\&f3,\&f4,\&f5) { my @a=$fn->(); my $s=$fn->(); push @r, scalar(@a).":".join(",",@a)."|".$s; } print join(";", @r);"#.to_owned(),
+            "1:10|2;1:10|2;1:10|2;1:10|2;1:10|2",
+        ),
+        (
+            "g19_mod_if_unless_state_and_my",
+            r#"use feature "state"; sub f1 { (state (undef) = (10, 20)) if 1; } sub f2 { (state (undef) = (10, 20)) unless 0; } sub f3 { (state (undef) = (10, 20)) if 0; } sub f4 { (my (undef) = (10, 20)) if 1; } my @a1=f1(); my $s1=f1(); my @a2=f2(); my $s2=f2(); my @a3=f3(); my $s3=f3(); my @a4=f4(); my $s4=f4(); print join(";", scalar(@a1).":$a1[0]|$s1", scalar(@a2).":$a2[0]|$s2", scalar(@a3).":$a3[0]|$s3", scalar(@a4).":$a4[0]|$s4");"#.to_owned(),
+            "1:10|2;1:10|2;1:0|0;1:10|2",
+        ),
+        (
+            "g19_eval_mod_if_state",
+            r#"use feature "state"; my @a = eval q{ (state (undef) = (10, 20)) if 1 }; my $s = eval q{ (state (undef) = (10, 20)) if 1 }; print scalar(@a), ":", join(",", @a), "|", $s;"#.to_owned(),
+            "1:10|2",
+        ),
+        // G20: overridden empty `use feature;` succeeds
+        (
+            "g20_ovr_use_feature_empty",
+            format!(r#"{OVR}use feature; print 1;"#),
+            "1",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "expected exit 0 for {label}: stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "stdout mismatch for {label}");
+    }
+
+    for (label, bad) in [
+        (
+            "g15_const_mul_undef_var_err",
+            r#"use feature "fc"; sub x2 { join(":", @_) } my $y = 3; use constant K => fc x2 * $y; print K;"#.to_owned(),
+        ),
+        (
+            "g16_nofeat_printf_starfc_var_err",
+            r#"my $b=""; open(my $fh, ">", \$b); *fc = $fh; my $x = "AB"; printf fc $x;"#.to_owned(),
+        ),
+        (
+            "g16_act_printf_sp_paren_multi_err",
+            r#"use feature "fc"; printf fc ("%s", "AB");"#.to_owned(),
+        ),
+        (
+            "g17_ovr_undecl_0x1_4p1_err",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *0x1.4p1);"#),
+        ),
+        (
+            "g17_ovr_undecl_0x1_p1_err",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *0x1.p1);"#),
+        ),
+        (
+            "g17_ovr_undecl_0x1_u4p1_err",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *0x1._4p1);"#),
+        ),
+        (
+            "g17_ovr_undecl_0x0b1_2p1_err",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *0x0b1.2p1);"#),
+        ),
+        (
+            "g17_ovr_undecl_0o10_4p1_err",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *0o10.4p1);"#),
+        ),
+        (
+            "g17_ovr_undecl_0b1_p1_err",
+            format!(r#"{OVR}use feature "fc"; sub i {{ "I:@_" }} print length(fc //i *0b1.p1);"#),
+        ),
+        (
+            "g17_ovr_const_0x1_u4p1_err",
+            format!(r#"{OVR}use feature "fc"; use constant fc => "FC"; sub i {{ "I:@_" }} print length(fc //i *0x1._4p1);"#),
+        ),
+        ("g18_1_dot_foo_err", r#"print 1.foo;"#.to_owned()),
+        ("g18_1_dot_bar_err", r#"print 1.bar;"#.to_owned()),
+        ("g18_1_dot_str_err", r#"print 1."a";"#.to_owned()),
+        ("g18_1_dot_var_err", r#"my $x="a"; print 1.$x;"#.to_owned()),
+        ("g18_1_dot_par_err", r#"print 1.(2);"#.to_owned()),
+        (
+            "g20_use_feature_empty_err",
+            r#"use v5.16; use feature; my @a = (state (undef) = (10)); print scalar(@a);"#.to_owned(),
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert_eq!(r.stdout, "", "expected empty stdout on error for {label}");
+        assert!(
+            !r.stderr.contains('\0')
+                && !r.stderr.contains("fc_proto0_dual")
+                && !r.stderr.contains("fc_stmt_dual")
+                && !r.stderr.contains("const_feat_key")
+                && !r.stderr.contains("const_feat_call")
+                && !r.stderr.contains("ovr_bareword")
+                && !r.stderr.contains("feat_expr_dual"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}
+
 
 
 

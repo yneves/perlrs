@@ -7774,7 +7774,7 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                     out
                 }
             } else if raw_args.is_empty() {
-                vec![("feature_say".to_owned(), Some("1"))]
+                return Err(vm.err_at("No features specified"));
             } else {
                 let mut out: Vec<(String, Option<&'static str>)> = Vec::new();
                 for &a in raw_args {
