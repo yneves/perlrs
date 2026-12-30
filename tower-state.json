@@ -1,9 +1,33 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T15:33:38.433Z",
-  "seq": 1920,
-  "clearances": [],
+  "updatedAt": "2026-12-30T15:35:59.692Z",
+  "seq": 1921,
+  "clearances": [
+    {
+      "id": "clr-8e779fb11fb4",
+      "flightId": "land-m3-delete-dual-mode",
+      "flightName": "land-m3-delete-dual-mode",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T15:35:59.692Z",
+      "initialAcquiredAtMs": 1798644959692,
+      "renewCount": 0,
+      "ownerPid": 841,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T15:40:59.692Z",
+      "expiresAtMs": 1798645259692,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-e56018de01",
