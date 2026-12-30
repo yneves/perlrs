@@ -3090,6 +3090,7 @@ impl Lexer {
                                 v * 2.0f64.powi(rem as i32)
                             }
                         };
+                        self.check_trailing_float_bareword(start)?;
                         return Ok(TokenKind::Float(fval));
                     }
                     if self.peek() == Some('.')
@@ -3221,6 +3222,7 @@ impl Lexer {
                         }
                     }
                     if let Some(fval) = self.maybe_lex_radix_float(2, &bin) {
+                        self.check_trailing_float_bareword(start)?;
                         return Ok(TokenKind::Float(fval));
                     }
                     if bin.is_empty() && !matches!(self.peek(), Some('.' | 'p' | 'P')) {
@@ -3253,6 +3255,7 @@ impl Lexer {
                         }
                     }
                     if let Some(fval) = self.maybe_lex_radix_float(8, &oct) {
+                        self.check_trailing_float_bareword(start)?;
                         return Ok(TokenKind::Float(fval));
                     }
                     if let Ok(val) = i64::from_str_radix(&oct, 8) {
@@ -3277,6 +3280,7 @@ impl Lexer {
                         }
                     }
                     if let Some(fval) = self.maybe_lex_radix_float(8, &oct) {
+                        self.check_trailing_float_bareword(start)?;
                         return Ok(TokenKind::Float(fval));
                     }
                     if let Ok(val) = i64::from_str_radix(&oct, 8) {
@@ -3307,7 +3311,7 @@ impl Lexer {
         if self.peek() == Some('.') && self.peek_at(1) != Some('.') {
             if self
                 .peek_at(1)
-                .map(|c| c.is_ascii_digit())
+                .map(|c| c.is_ascii_digit() || c == '_')
                 .unwrap_or(false)
             {
                 is_float = true;
@@ -3441,12 +3445,40 @@ impl Lexer {
             }
         }
 
-        if matches!(self.peek(), Some('p' | 'P')) {
+        let allow_fc_star_oct_frac = !is_float
+            && !buf.is_empty()
+            && buf.bytes().all(|b| (b'0'..=b'7').contains(&b))
+            && self.saw_feature_fc
+            && !self.force_active_fc_mode
+            && self.const_subs.iter().any(|s| s == "fc")
+            && self.tokens.len() >= 6
+            && matches!(self.tokens[self.tokens.len() - 1].kind, TokenKind::Dot)
+            && matches!(
+                &self.tokens[self.tokens.len() - 2].kind,
+                TokenKind::Ident(ow)
+                    if (ow.starts_with('o') || ow.starts_with('O'))
+                        && ow.len() >= 2
+                        && ow[1..].bytes().all(|b| (b'0'..=b'7').contains(&b) || b == b'_')
+                        && ow[1..].bytes().any(|b| (b'0'..=b'7').contains(&b))
+            )
+            && matches!(self.tokens[self.tokens.len() - 3].kind, TokenKind::Int(0))
+            && matches!(self.tokens[self.tokens.len() - 4].kind, TokenKind::Star)
+            && matches!(
+                &self.tokens[self.tokens.len() - 5].kind,
+                TokenKind::Regex(rx) if rx.pattern.is_empty() && !rx.flags.is_empty()
+            )
+            && matches!(&self.tokens[self.tokens.len() - 6].kind, TokenKind::Ident(w) if w == "fc");
+
+        if !allow_fc_star_oct_frac && matches!(self.peek(), Some('p' | 'P')) {
             let mut look = 1usize;
             if matches!(self.peek_at(look), Some('+' | '-')) {
                 look += 1;
             }
-            if self.peek_at(look).is_some_and(|c| c.is_ascii_digit() || (is_float && c == '_')) {
+            let after_dot = matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Dot));
+            if is_float
+                || after_dot
+                || self.peek_at(look).is_some_and(|c| c.is_ascii_digit())
+            {
                 let mut bad = String::new();
                 while let Some(c) = self.peek() {
                     if c.is_ascii_alphanumeric() || c == '_' {
@@ -3457,13 +3489,42 @@ impl Lexer {
                     }
                 }
                 let l = self.line;
-                if matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Dot)) {
+                if is_float || after_dot {
                     return Err(format!(
                         "Bareword found where operator expected at - line {l}, near \"{buf}{bad}\"\n\t(Missing operator before {bad}?)\nsyntax error at - line {l}, near \"{buf}{bad}\"\nExecution of - aborted due to compilation errors."
                     ));
                 }
                 return Err(format!(
                     "\x01LEXWARN:{l}:Number found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"{buf}{bad}\""
+                ));
+            }
+        }
+
+        if is_float && self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+            let mut look = 0usize;
+            let mut tail_word = String::new();
+            while let Some(c) = self.peek_at(look) {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    tail_word.push(c);
+                    look += 1;
+                } else {
+                    break;
+                }
+            }
+            let is_valid_op = matches!(
+                tail_word.as_str(),
+                "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "and" | "or" | "xor" | "isa"
+                    | "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "x" | "y"
+            ) || (tail_word.starts_with('x')
+                && tail_word.len() >= 2
+                && tail_word.as_bytes()[1].is_ascii_digit());
+            if !is_valid_op {
+                for _ in 0..look {
+                    self.bump();
+                }
+                let l = self.line;
+                return Err(format!(
+                    "Bareword found where operator expected at - line {l}, near \"{buf}{tail_word}\"\n\t(Missing operator before {tail_word}?)\nsyntax error at - line {l}, near \"{buf}{tail_word}\"\nExecution of - aborted due to compilation errors."
                 ));
             }
         }
@@ -6304,6 +6365,40 @@ impl Lexer {
     }
 
     #[inline(never)]
+    fn check_trailing_float_bareword(&mut self, start: usize) -> Result<(), String> {
+        if self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+            let mut look = 0usize;
+            let mut tail_word = String::new();
+            while let Some(c) = self.peek_at(look) {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    tail_word.push(c);
+                    look += 1;
+                } else {
+                    break;
+                }
+            }
+            let is_valid_op = matches!(
+                tail_word.as_str(),
+                "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "and" | "or" | "xor" | "isa"
+                    | "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "x" | "y"
+            ) || (tail_word.starts_with('x')
+                && tail_word.len() >= 2
+                && tail_word.as_bytes()[1].is_ascii_digit());
+            if !is_valid_op {
+                let prefix: String = self.chars[start..self.pos].iter().collect();
+                for _ in 0..look {
+                    self.bump();
+                }
+                let l = self.line;
+                return Err(format!(
+                    "Bareword found where operator expected at - line {l}, near \"{prefix}{tail_word}\"\n\t(Missing operator before {tail_word}?)\nsyntax error at - line {l}, near \"{prefix}{tail_word}\"\nExecution of - aborted due to compilation errors."
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     fn maybe_lex_radix_float(&mut self, radix: u32, int_digits: &str) -> Option<f64> {
         let is_digit = |c: char| c.to_digit(radix).is_some();
         let is_frac = self.peek() == Some('.')
@@ -6345,6 +6440,10 @@ impl Lexer {
             }
             false
         };
+        if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos = saved_pos;
+            return None;
+        }
         let mut exp_str = String::new();
         while let Some(c) = self.peek() {
             if c.is_ascii_digit() {

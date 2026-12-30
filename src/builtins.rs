@@ -1724,16 +1724,24 @@ fn call_builtin_rest(
             let (formatted, _) = perl_sprintf_op(vm, "printf", &fmt, &args[1..])?;
             let any_utf8 = args.iter().any(|&a| crate::stdlib::is_utf8_flagged(vm, a));
             let bytes = format_bytes_for_io(vm, fh_val, &formatted, any_utf8);
-            let fwd_fh = fh_val.map(|f| {
-                resolve_io_id_ext(vm, f)
-                    .map(Value::from_heap)
-                    .unwrap_or(f)
-            });
+            let fwd_fh = if let Some(f) = fh_val {
+                let Some(io_id) = resolve_io_id_ext(vm, f) else {
+                    set_os_errno(vm, 9); // EBADF
+                    return Ok(Value::UNDEF);
+                };
+                if matches!(vm.heap.get(io_id), Some(HeapObj::Io(io)) if matches!(io.inner, IoInner::Closed)) {
+                    set_os_errno(vm, 9); // EBADF
+                    return Ok(Value::UNDEF);
+                }
+                Some(Value::from_heap(io_id))
+            } else {
+                None
+            };
             let ok = vm.write_to_handle_checked(fwd_fh, &bytes)?;
             if ok {
                 Ok(Value::ONE)
             } else {
-                Ok(vm.heap.alloc_str_val(""))
+                Ok(Value::UNDEF)
             }
         }
         BuiltinId::Sprintf => {

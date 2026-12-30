@@ -6214,7 +6214,8 @@ impl Vm {
                         }
                         if !is_unitcheck
                             && pending_phase_abort.is_none()
-                            && !compiled.deferred_strict_errors.is_empty()
+                            && (!compiled.deferred_strict_errors.is_empty()
+                                || !compiled.deferred_feature_checks.is_empty())
                         {
                             if let Some(cur_snap) = last_snapshot_slot {
                                 let mut prior_errs = String::new();
@@ -6245,6 +6246,59 @@ impl Vm {
                                         .map_or(0, |(b, _)| *b);
                                     if (h_bits & *bit) != 0 {
                                         prior_errs.push_str(msg);
+                                    }
+                                }
+                                for (eslot, feat_key, sub_fallback, msg) in
+                                    &compiled.deferred_feature_checks
+                                {
+                                    if *eslot > cur_snap {
+                                        continue;
+                                    }
+                                    if let Some(strict_key) = feat_key.strip_prefix("strict_subs:")
+                                    {
+                                        if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
+                                            if subs_defined_at_slot.contains(&(*eslot, fpkg, fsym))
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                        let (h_bits, active) = self
+                                            .hint_snapshots
+                                            .get((hint_base + *eslot) as usize)
+                                            .map_or((0, false), |(b, m)| {
+                                                (
+                                                    *b,
+                                                    m.iter().any(|(k, v)| {
+                                                        k == strict_key && v.is_truthy(&self.heap)
+                                                    }),
+                                                )
+                                            });
+                                        if !active && (h_bits & 0x0200) != 0 {
+                                            prior_errs.push_str(msg);
+                                        }
+                                    } else if let Some(strict_key) =
+                                        feat_key.strip_prefix("strict_subs_active:")
+                                    {
+                                        if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
+                                            if subs_defined_at_slot.contains(&(*eslot, fpkg, fsym))
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                        let (h_bits, active) = self
+                                            .hint_snapshots
+                                            .get((hint_base + *eslot) as usize)
+                                            .map_or((0, false), |(b, m)| {
+                                                (
+                                                    *b,
+                                                    m.iter().any(|(k, v)| {
+                                                        k == strict_key && v.is_truthy(&self.heap)
+                                                    }),
+                                                )
+                                            });
+                                        if active && (h_bits & 0x0200) != 0 {
+                                            prior_errs.push_str(msg);
+                                        }
                                     }
                                 }
                                 if !prior_errs.is_empty() {

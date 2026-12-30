@@ -46,6 +46,7 @@ struct ScopeState {
     saved_saw_integer_pragma: bool,
     saved_saw_use_feature_say: bool,
     saved_saw_use_feature_state: bool,
+    saved_version_feature_state: bool,
     saved_saw_use_feature_fc: bool,
     saved_saw_use_feature_refaliasing: bool,
     saved_saw_feature_fc_ever: bool,
@@ -100,6 +101,7 @@ struct FuncCompiler {
     saw_integer_pragma: bool,
     saw_use_feature_say: bool,
     saw_use_feature_state: bool,
+    version_feature_state: bool,
     saw_use_feature_fc: bool,
     saw_use_feature_refaliasing: bool,
     saw_feature_fc_ever: bool,
@@ -164,6 +166,7 @@ impl FuncCompiler {
             saw_integer_pragma: false,
             saw_use_feature_say: false,
             saw_use_feature_state: false,
+            version_feature_state: false,
             saw_use_feature_fc: false,
             saw_use_feature_refaliasing: false,
             saw_feature_fc_ever: false,
@@ -1859,6 +1862,21 @@ impl<'a> Compiler<'a> {
                             | ExprKind::Qx(_)
                             | ExprKind::Match { .. }
                             | ExprKind::Binary { op: BinOp::Match | BinOp::NotMatch, .. }
+                    ) || matches!(
+                        &e.kind,
+                        ExprKind::Binary { op: BinOp::Repeat, lhs, .. } if is_list_repeat_lhs(lhs)
+                    ) || matches!(
+                        &e.kind,
+                        ExprKind::Binary { op: BinOp::Assign, lhs, .. } if is_list_like_lvalue(lhs)
+                    ) || matches!(
+                        &e.kind,
+                        ExprKind::Decl { target, .. } if matches!(target.kind, ExprKind::List(_))
+                    ) || matches!(
+                        &e.kind,
+                        ExprKind::Binary {
+                            op: BinOp::And | BinOp::LowAnd | BinOp::Or | BinOp::LowOr | BinOp::DefOr,
+                            ..
+                        } if expr_is_list_capable(e)
                     )
             );
         self.cur().sub.emit(
@@ -1940,6 +1958,7 @@ impl<'a> Compiler<'a> {
             fc.saw_integer_pragma = parent.saw_integer_pragma;
             fc.saw_use_feature_say = parent.saw_use_feature_say;
             fc.saw_use_feature_state = parent.saw_use_feature_state;
+            fc.version_feature_state = parent.version_feature_state;
             fc.saw_use_feature_fc = parent.saw_use_feature_fc;
             fc.saw_use_feature_refaliasing = parent.saw_use_feature_refaliasing;
             fc.saw_feature_fc_ever = parent.saw_feature_fc_ever;
@@ -2467,6 +2486,7 @@ impl<'a> Compiler<'a> {
             saved_saw_integer_pragma: self.cur().saw_integer_pragma,
             saved_saw_use_feature_say: self.cur().saw_use_feature_say,
             saved_saw_use_feature_state: self.cur().saw_use_feature_state,
+            saved_version_feature_state: self.cur().version_feature_state,
             saved_saw_use_feature_fc: self.cur().saw_use_feature_fc,
             saved_saw_use_feature_refaliasing: self.cur().saw_use_feature_refaliasing,
             saved_saw_feature_fc_ever: self.cur().saw_feature_fc_ever,
@@ -2686,6 +2706,7 @@ impl<'a> Compiler<'a> {
             self.cur().saw_integer_pragma = st.saved_saw_integer_pragma;
             self.cur().saw_use_feature_say = st.saved_saw_use_feature_say;
             self.cur().saw_use_feature_state = st.saved_saw_use_feature_state;
+            self.cur().version_feature_state = st.saved_version_feature_state;
             self.cur().saw_use_feature_fc = st.saved_saw_use_feature_fc;
             self.cur().saw_use_feature_refaliasing = st.saved_saw_use_feature_refaliasing;
             self.cur().saw_feature_fc_ever = st.saved_saw_feature_fc_ever;
@@ -4364,6 +4385,8 @@ impl<'a> Compiler<'a> {
                                 if cats.iter().any(|c| c == "state" || c == ":5.10" || c == ":5.12" || c == ":5.14" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
                                     if !*negated {
                                         self.cur().saw_use_feature_state = true;
+                                    } else {
+                                        self.cur().version_feature_state = false;
                                     }
                                 }
                                 if cats.iter().any(|c| c == "fc" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
@@ -4811,6 +4834,7 @@ impl<'a> Compiler<'a> {
             } else {
                 self.cur().saw_use_feature_fc = false;
             }
+            self.cur().version_feature_state = req_ver >= (5, 9, 5);
             if req_ver < (5, 9, 5) {
                 self.cur().saw_use_feature_state = false;
             }
@@ -5278,18 +5302,66 @@ impl<'a> Compiler<'a> {
                     } if expr_is_list_capable(e)
                 )
         );
+        let is_tail_list_assign = from_list
+            && matches!(
+                body.last().map(|s| &s.kind),
+                Some(StmtKind::Expr(Expr {
+                    kind: ExprKind::Binary { op: BinOp::Assign, lhs, .. },
+                    ..
+                })) if is_list_like_lvalue(lhs)
+            );
         if last_rt_idx.is_some() && self.cur().warn_undef_return {
             self.emit_warn_undef_return_if_needed(dst, line);
         }
         self.cur().sub.emit(Op::DrainDestroys, line);
-        self.cur().sub.emit(
-            Op::Return {
-                src: dst,
-                has_val: last_rt_idx.is_some(),
-                from_list,
-            },
-            line,
-        );
+        if is_tail_list_assign {
+            let saved_arr = self.cur().alloc_reg();
+            self.cur().sub.emit(Op::NewArrayFromList { dst: saved_arr }, line);
+            let wr = self.cur().alloc_reg();
+            self.cur().sub.emit(
+                Op::CallBuiltin {
+                    dst: wr,
+                    id: BuiltinId::Wantarray as u16,
+                    fh_reg: u16::MAX,
+                    ctx: Context::Scalar,
+                },
+                line,
+            );
+            let j_scalar = self.cur().sub.emit(Op::JumpIfFalse { cond: wr, target: 0 }, line);
+            self.cur().free_to(wr);
+            self.cur().sub.emit(Op::ClearList, line);
+            self.cur().sub.emit(Op::ArrayToList { arr: saved_arr }, line);
+            self.cur().sub.emit(Op::ClearReg { reg: saved_arr }, line);
+            self.cur().sub.emit(
+                Op::Return {
+                    src: dst,
+                    has_val: last_rt_idx.is_some(),
+                    from_list: true,
+                },
+                line,
+            );
+            let sc_pc = self.cur().sub.ops.len() as u32;
+            self.cur().sub.patch_jump(j_scalar, sc_pc);
+            self.cur().sub.emit(Op::ClearReg { reg: saved_arr }, line);
+            self.cur().free_to(saved_arr);
+            self.cur().sub.emit(
+                Op::Return {
+                    src: dst,
+                    has_val: last_rt_idx.is_some(),
+                    from_list: false,
+                },
+                line,
+            );
+        } else {
+            self.cur().sub.emit(
+                Op::Return {
+                    src: dst,
+                    has_val: last_rt_idx.is_some(),
+                    from_list,
+                },
+                line,
+            );
+        }
         let _ = is_anon;
         let mut fc = self.pop_func()?;
         fc.patch_gotos();
@@ -10392,11 +10464,65 @@ impl<'a> Compiler<'a> {
                         line,
                     );
                     self.cur().free_to(hh_r);
+                    let prev_strict_act = self.deferred_strict_errors.len();
                     self.compile_list_expr(&args[1])?;
+                    if self.deferred_strict_errors.len() > prev_strict_act {
+                        let drained: Vec<_> =
+                            self.deferred_strict_errors.drain(prev_strict_act..).collect();
+                        for (slot, bit, vars_check, msg) in drained {
+                            if bit == 0x0400 {
+                                let feat_key = match vars_check {
+                                    Some((_, sig, _)) => {
+                                        format!("strict_vars:{}:!feature_{}", sig as char, feat_name)
+                                    }
+                                    None => format!("strict_vars::!feature_{}", feat_name),
+                                };
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((slot, feat_key, fb, msg));
+                            } else if bit == 0x0200 {
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((
+                                    slot,
+                                    format!("strict_subs_active:feature_{}", feat_name),
+                                    fb,
+                                    msg,
+                                ));
+                            } else {
+                                self.deferred_strict_errors.push((slot, bit, vars_check, msg));
+                            }
+                        }
+                    }
                     let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                     let ovr_pc = self.cur().sub.ops.len() as u32;
                     self.cur().sub.patch_jump(j_ovr, ovr_pc);
+                    let prev_strict_ovr = self.deferred_strict_errors.len();
                     self.compile_list_expr(&args[2])?;
+                    if self.deferred_strict_errors.len() > prev_strict_ovr {
+                        let drained: Vec<_> =
+                            self.deferred_strict_errors.drain(prev_strict_ovr..).collect();
+                        for (slot, bit, vars_check, msg) in drained {
+                            if bit == 0x0400 {
+                                let feat_key = match vars_check {
+                                    Some((_, sig, _)) => {
+                                        format!("strict_vars:{}:feature_{}", sig as char, feat_name)
+                                    }
+                                    None => format!("strict_vars::feature_{}", feat_name),
+                                };
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((slot, feat_key, fb, msg));
+                            } else if bit == 0x0200 {
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((
+                                    slot,
+                                    format!("strict_subs:feature_{}", feat_name),
+                                    fb,
+                                    msg,
+                                ));
+                            } else {
+                                self.deferred_strict_errors.push((slot, bit, vars_check, msg));
+                            }
+                        }
+                    }
                     let end_pc = self.cur().sub.ops.len() as u32;
                     self.cur().sub.patch_jump(j_done, end_pc);
                     return Ok(());
@@ -10918,6 +11044,7 @@ impl<'a> Compiler<'a> {
                             ExprKind::List(ref items)
                                 if items.is_empty()
                                     || (!self.cur().saw_use_feature_state
+                                        && !self.cur().version_feature_state
                                         && items.iter().all(|it| matches!(it.kind, ExprKind::Undef)))
                                     || items.iter().any(|it| !matches!(
                                         it.kind,
@@ -13892,6 +14019,7 @@ impl<'a> Compiler<'a> {
                             return Ok(());
                         }
                         if (!self.cur().saw_use_feature_state
+                            && !self.cur().version_feature_state
                             && items.iter().all(|it| matches!(it.kind, ExprKind::Undef)))
                             || items.iter().any(|it| {
                                 !matches!(
@@ -14606,8 +14734,14 @@ impl<'a> Compiler<'a> {
                         ));
                     }
                 }
-                self.compile_decl(*kind, target, dst, line)?;
-                self.emit_decl_scalar_container_fix(target, ctx, dst, line);
+                if ctx == Context::List && matches!(target.kind, ExprKind::List(_)) {
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.compile_list_decl(*kind, target, line)?;
+                    self.cur().sub.emit(Op::ListLen { dst }, line);
+                } else {
+                    self.compile_decl(*kind, target, dst, line)?;
+                    self.emit_decl_scalar_container_fix(target, ctx, dst, line);
+                }
             }
             ExprKind::List(items) => {
                 if self.try_compile_pragma_list_sub_items(items, ctx, dst, line)? {
@@ -29309,6 +29443,7 @@ impl<'a> Compiler<'a> {
                             self.current_file, line
                         ));
                     } else if !self.cur().saw_use_feature_state
+                        && !self.cur().version_feature_state
                         && matches!(
                             &target.kind,
                             ExprKind::List(items)
@@ -29597,9 +29732,59 @@ impl<'a> Compiler<'a> {
                         self.assign_list_targets(items, line)?;
                         if ctx == Context::List {
                             self.cur().sub.emit(Op::ClearList, line);
-                            self.cur().sub.emit(Op::ArrayToList { arr: tmp_list }, line);
+                            let has_catchall = items.iter().any(|it| {
+                                matches!(
+                                    it.kind,
+                                    ExprKind::Var {
+                                        sigil: VarSigil::Array | VarSigil::Hash,
+                                        ..
+                                    } | ExprKind::Deref {
+                                        sigil: VarSigil::Array | VarSigil::Hash,
+                                        ..
+                                    }
+                                )
+                            });
+                            if has_catchall {
+                                self.cur().sub.emit(Op::ArrayToList { arr: tmp_list }, line);
+                            } else {
+                                for (k, _) in items.iter().enumerate() {
+                                    let vr = self.cur().alloc_reg();
+                                    if let Ok(idx) = u16::try_from(k) {
+                                        self.cur().sub.emit(
+                                            Op::ArrayGetImm {
+                                                dst: vr,
+                                                target: tmp_list,
+                                                idx,
+                                            },
+                                            line,
+                                        );
+                                    } else {
+                                        let kr = self.cur().alloc_reg();
+                                        let cidx = self
+                                            .cur()
+                                            .sub
+                                            .add_const_val(Value::from_i48_unchecked(k as i64));
+                                        self.cur().sub.emit(
+                                            Op::LoadConst { dst: kr, idx: cidx },
+                                            line,
+                                        );
+                                        self.cur().sub.emit(
+                                            Op::IndexGet {
+                                                dst: vr,
+                                                target: tmp_list,
+                                                key: kr,
+                                                is_hash: false,
+                                            },
+                                            line,
+                                        );
+                                        self.cur().free_to(kr);
+                                    }
+                                    self.cur().sub.emit(Op::PushList { src: vr }, line);
+                                    self.cur().free_to(vr);
+                                }
+                            }
                         }
-                        self.cur().sub.emit(Op::ListLen { dst }, line);
+                        self.cur().sub.emit(Op::ArrayLen { dst, arr: tmp_list }, line);
                         self.cur().sub.emit(Op::ClearReg { reg: tmp_list }, line);
                         self.cur().free_to(tmp_list);
                         return Ok(());
@@ -37189,20 +37374,17 @@ impl<'a> Compiler<'a> {
             if raw_name == "\x00ovr_bareword" && args.len() == 1 {
                 if let ExprKind::Str(bw_name) = &args[0].kind {
                     let emsg = self.err_bareword_strict_subs_cold(bw_name, line);
-                    let begin_sym = self.interner.intern("BEGIN");
-                    if self.cur().sub.name != begin_sym {
-                        let cur_pkg = self.cur().package;
-                        let wsym = self.interner.intern(bw_name);
-                        if !self.deferred_strict_errors.iter().any(|(s, b, _, m)| {
-                            *s == self.active_hint_slot && *b == 0x0200 && m == &emsg
-                        }) {
-                            self.deferred_strict_errors.push((
-                                self.active_hint_slot,
-                                0x0200,
-                                Some((cur_pkg, b'&', wsym)),
-                                emsg.clone(),
-                            ));
-                        }
+                    let cur_pkg = self.cur().package;
+                    let wsym = self.interner.intern(bw_name);
+                    if !self.deferred_strict_errors.iter().any(|(s, b, _, m)| {
+                        *s == self.active_hint_slot && *b == 0x0200 && m == &emsg
+                    }) {
+                        self.deferred_strict_errors.push((
+                            self.active_hint_slot,
+                            0x0200,
+                            Some((cur_pkg, b'&', wsym)),
+                            emsg.clone(),
+                        ));
                     }
                     let h_sym = self.interner.intern("^H");
                     let hr = self.cur().alloc_reg();
@@ -37274,11 +37456,180 @@ impl<'a> Compiler<'a> {
                         line,
                     );
                     self.cur().free_to(hh_r);
+                    let prev_strict_act = self.deferred_strict_errors.len();
                     self.compile_expr(&args[1], ctx, dst)?;
+                    if self.deferred_strict_errors.len() > prev_strict_act {
+                        let drained: Vec<_> =
+                            self.deferred_strict_errors.drain(prev_strict_act..).collect();
+                        for (slot, bit, vars_check, msg) in drained {
+                            if bit == 0x0400 {
+                                let feat_key = match vars_check {
+                                    Some((_, sig, _)) => {
+                                        format!("strict_vars:{}:!feature_{}", sig as char, feat_name)
+                                    }
+                                    None => format!("strict_vars::!feature_{}", feat_name),
+                                };
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((slot, feat_key, fb, msg));
+                            } else if bit == 0x0200 {
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((
+                                    slot,
+                                    format!("strict_subs_active:feature_{}", feat_name),
+                                    fb,
+                                    msg,
+                                ));
+                            } else {
+                                self.deferred_strict_errors.push((slot, bit, vars_check, msg));
+                            }
+                        }
+                    }
                     let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                     let ovr_pc = self.cur().sub.ops.len() as u32;
                     self.cur().sub.patch_jump(j_ovr, ovr_pc);
+                    let prev_strict_ovr = self.deferred_strict_errors.len();
                     self.compile_expr(&args[2], ctx, dst)?;
+                    if self.deferred_strict_errors.len() > prev_strict_ovr {
+                        let drained: Vec<_> =
+                            self.deferred_strict_errors.drain(prev_strict_ovr..).collect();
+                        for (slot, bit, vars_check, msg) in drained {
+                            if bit == 0x0400 {
+                                let feat_key = match vars_check {
+                                    Some((_, sig, _)) => {
+                                        format!("strict_vars:{}:feature_{}", sig as char, feat_name)
+                                    }
+                                    None => format!("strict_vars::feature_{}", feat_name),
+                                };
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((slot, feat_key, fb, msg));
+                            } else if bit == 0x0200 {
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((
+                                    slot,
+                                    format!("strict_subs:feature_{}", feat_name),
+                                    fb,
+                                    msg,
+                                ));
+                            } else {
+                                self.deferred_strict_errors.push((slot, bit, vars_check, msg));
+                            }
+                        }
+                    }
+                    let end_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_done, end_pc);
+                    return Ok(());
+                }
+            }
+            if raw_name == "\x00feat_expr_dual" && args.len() == 3 {
+                if let ExprKind::Str(feat_name) = &args[0].kind {
+                    let feat_sym = self.interner.intern(feat_name);
+                    let cur_slot = self.active_hint_slot;
+                    let sid = self.cur().sub.id;
+                    let j_has_feat = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    self.pragma_bare_feat_pcs.push((
+                        sid,
+                        j_has_feat as u32,
+                        cur_slot,
+                        SymId(u32::MAX),
+                        feat_sym,
+                    ));
+                    let prev_strict_ovr = self.deferred_strict_errors.len();
+                    if ctx == Context::List {
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.compile_list_expr(&args[1])?;
+                        let tmp = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::NewArrayFromList { dst: tmp }, line);
+                        self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                        self.cur().sub.emit(Op::PopListTo { dst }, line);
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: tmp }, line);
+                        self.cur().free_to(tmp);
+                    } else {
+                        self.compile_expr(&args[1], ctx, dst)?;
+                    }
+                    if self.deferred_strict_errors.len() > prev_strict_ovr {
+                        let drained: Vec<_> =
+                            self.deferred_strict_errors.drain(prev_strict_ovr..).collect();
+                        for (slot, bit, vars_check, msg) in drained {
+                            if bit == 0x0400 {
+                                let feat_key = match vars_check {
+                                    Some((_, sig, _)) => {
+                                        format!("strict_vars:{}:feature_{}", sig as char, feat_name)
+                                    }
+                                    None => format!("strict_vars::feature_{}", feat_name),
+                                };
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((slot, feat_key, fb, msg));
+                            } else if bit == 0x0200 {
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((
+                                    slot,
+                                    format!("strict_subs:feature_{}", feat_name),
+                                    fb,
+                                    msg,
+                                ));
+                            } else {
+                                self.deferred_strict_errors.push((slot, bit, vars_check, msg));
+                            }
+                        }
+                    }
+                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    let active_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_has_feat, active_pc);
+                    let prev_strict_act = self.deferred_strict_errors.len();
+                    if let ExprKind::Str(err_msg) = &args[2].kind {
+                        if err_msg.starts_with("\x00err:") {
+                            self.deferred_feature_checks.push((
+                                cur_slot,
+                                format!("!feature_{}", feat_name),
+                                None,
+                                err_msg[5..].to_owned(),
+                            ));
+                            self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                        } else {
+                            self.compile_expr(&args[2], ctx, dst)?;
+                        }
+                    } else if ctx == Context::List {
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.compile_list_expr(&args[2])?;
+                        let tmp = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::NewArrayFromList { dst: tmp }, line);
+                        self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                        self.cur().sub.emit(Op::PopListTo { dst }, line);
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::ArrayToList { arr: tmp }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: tmp }, line);
+                        self.cur().free_to(tmp);
+                    } else {
+                        self.compile_expr(&args[2], ctx, dst)?;
+                    }
+                    if self.deferred_strict_errors.len() > prev_strict_act {
+                        let drained: Vec<_> =
+                            self.deferred_strict_errors.drain(prev_strict_act..).collect();
+                        for (slot, bit, vars_check, msg) in drained {
+                            if bit == 0x0400 {
+                                let feat_key = match vars_check {
+                                    Some((_, sig, _)) => {
+                                        format!("strict_vars:{}:!feature_{}", sig as char, feat_name)
+                                    }
+                                    None => format!("strict_vars::!feature_{}", feat_name),
+                                };
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((slot, feat_key, fb, msg));
+                            } else if bit == 0x0200 {
+                                let fb = vars_check.map(|(vpkg, _, vsym)| (vpkg, vsym));
+                                self.deferred_feature_checks.push((
+                                    slot,
+                                    format!("strict_subs_active:feature_{}", feat_name),
+                                    fb,
+                                    msg,
+                                ));
+                            } else {
+                                self.deferred_strict_errors.push((slot, bit, vars_check, msg));
+                            }
+                        }
+                    }
                     let end_pc = self.cur().sub.ops.len() as u32;
                     self.cur().sub.patch_jump(j_done, end_pc);
                     return Ok(());
@@ -38969,14 +39320,22 @@ impl<'a> Compiler<'a> {
                 let fh_reg = if let Some(fh) = filehandle {
                     self.record_bareword_glob_mention(fh, line);
                     let fr = self.cur().alloc_reg();
-                    let prev_ab = self.allow_bareword_expr;
-                    if bid == BuiltinId::Say && matches!(fh.kind, ExprKind::Bareword(_)) {
-                        self.allow_bareword_expr = true;
+                    if matches!(bid, BuiltinId::Print | BuiltinId::Say | BuiltinId::Printf) {
+                        if let ExprKind::Bareword(bw) = &fh.kind {
+                            let sidx = self.cur().sub.add_const_str(bw.clone());
+                            self.cur().sub.emit(Op::LoadStr { dst: fr, idx: sidx }, line);
+                            fr
+                        } else {
+                            self.compile_expr(fh, Context::Scalar, fr)?;
+                            fr
+                        }
+                    } else {
+                        let prev_ab = self.allow_bareword_expr;
+                        let res = self.compile_expr(fh, Context::Scalar, fr);
+                        self.allow_bareword_expr = prev_ab;
+                        res?;
+                        fr
                     }
-                    let res = self.compile_expr(fh, Context::Scalar, fr);
-                    self.allow_bareword_expr = prev_ab;
-                    res?;
-                    fr
                 } else {
                     u16::MAX
                 };

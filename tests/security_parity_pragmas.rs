@@ -8304,12 +8304,315 @@ fn final_closure_v20_r1_g44_to_g47_const_match_bareword_i0_hexfloat_state_undef(
                 && !r.stderr.contains("fc_stmt_dual")
                 && !r.stderr.contains("const_feat_key")
                 && !r.stderr.contains("const_feat_call")
-                && !r.stderr.contains("ovr_bareword"),
+                && !r.stderr.contains("ovr_bareword")
+                && !r.stderr.contains("feat_expr_dual"),
             "internal sentinel leaked in stderr for {label}: {:?}",
             r.stderr
         );
     }
 }
+
+#[test]
+fn final_closure_v20_r2_g1_to_g8() {
+    const OVR: &str = r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } "#;
+
+    // Positive parity matrix covering G1-G8 (VM-05, SE-01, FM-24).
+    for (label, code, expected) in [
+        // G1: undeclared fc/say/state x2 when sub x2 is declared
+        (
+            "g1_ovr_const_say_x2",
+            format!(r#"{OVR}use feature "say"; sub x2 {{ "HI" }} use constant K => say x2; print "<", K, ">";"#),
+            "<saysay>",
+        ),
+        (
+            "g1_ovr_const_fc_x2",
+            format!(r#"{OVR}use feature "fc"; sub x2 {{ "HI" }} use constant K => fc x2; print "<", K, ">";"#),
+            "<fcfc>",
+        ),
+        (
+            "g1_ovr_const_state_x2",
+            format!(r#"{OVR}use feature "state"; sub x2 {{ "HI" }} use constant K => state x2; print "<", K, ">";"#),
+            "<statestate>",
+        ),
+        (
+            "g1_ovr_const_hr_say_x2",
+            format!(r#"{OVR}use feature "say"; sub x2 {{ "HI" }} use constant {{ K => say x2 }}; print "<", K, ">";"#),
+            "<saysay>",
+        ),
+        (
+            "g1_ovr_const_comma_say_x2",
+            format!(r#"{OVR}use feature "say"; sub x2 {{ "HI" }} use constant K => say x2, 9; print "<", join("|", K), ">";"#),
+            "<saysay|9>",
+        ),
+        (
+            "g1_nofeat_const_say_x2",
+            r#"sub x2 { "HI" } use constant K => say x2; print "<", K, ">";"#.to_owned(),
+            "<saysay>",
+        ),
+        (
+            "g1_nofeat_const_fc_x2",
+            r#"sub x2 { "HI" } use constant K => fc x2; print "<", K, ">";"#.to_owned(),
+            "<fcfc>",
+        ),
+        (
+            "g1_nofeat_const_state_x2",
+            r#"sub x2 { "HI" } use constant K => state x2; print "<", K, ">";"#.to_owned(),
+            "<statestate>",
+        ),
+        (
+            "g1_act_const_fc_x2",
+            r#"use feature "fc"; sub x2 { "HI" } use constant K => fc x2; print "<", K, ">";"#.to_owned(),
+            "<hi>",
+        ),
+        (
+            "g1_out_ovr_say_x2",
+            format!(r#"{OVR}use feature "say"; sub x2 {{ "HI" }} print "<", (say x2), ">";"#),
+            "<saysay>",
+        ),
+        // G2: BEGIN strict subs active & local no strict "subs"
+        (
+            "g2_begin_act_strict",
+            r#"use strict "subs"; use feature "fc"; sub i () { 3 } BEGIN { if (0) { my $x = fc //i *1. + 2; } print "inside\n"; } print "ok\n";"#.to_owned(),
+            "inside\nok\n",
+        ),
+        (
+            "g2_begin_ovr_local_nostrict",
+            format!(r#"{OVR}use strict "subs"; use feature "fc"; sub i () {{ 3 }} BEGIN {{ no strict "subs"; if (0) {{ my $x = fc //i *1. + 2; }} print "inside\n"; }} print "ok\n";"#),
+            "inside\nok\n",
+        ),
+        (
+            "g2_const_act_strict_fc",
+            r#"use strict "subs"; use feature "fc"; use constant K => fc + 1; print "<", K, ">";"#.to_owned(),
+            "<1>",
+        ),
+        // G3: indirect filehandle print/printf fc //i ...
+        (
+            "g3_ovr_print_unopen",
+            format!(r#"{OVR}use feature "fc"; sub i () {{ 4 }} local $_ = "2"; print fc //i *1. + 2;"#),
+            "",
+        ),
+        (
+            "g3_ovr_printf_unopen",
+            format!(r#"{OVR}use feature "fc"; sub i () {{ 4 }} local $_ = "2"; printf fc //i *1. + 2;"#),
+            "",
+        ),
+        (
+            "g3_ovr_print_open",
+            format!(r#"{OVR}use feature "fc"; sub i () {{ 4 }} local $_ = "2"; my $b = ""; open(fc, ">", \$b); print fc //i *1. + 2; print "|<$b>";"#),
+            "|<3>",
+        ),
+        (
+            "g3_ovr_print_open_div",
+            format!(r#"{OVR}use feature "fc"; sub i () {{ 4 }} local $_ = "2"; my $b = ""; open(fc, ">", \$b); print fc //i /2/i / 4; print "|<$b>";"#),
+            "|<0.03125>",
+        ),
+        (
+            "g3_ovr_print_open_bit",
+            format!(r#"{OVR}use feature "fc"; sub i () {{ 4 }} local $_ = "2"; my $b = ""; open(fc, ">", \$b); print fc //i & 3; print "|<$b>";"#),
+            "|<1>",
+        ),
+        (
+            "g3_act_print_fc",
+            r#"use feature "fc"; sub i () { 4 } local $_ = "2"; print fc //i *1. + 2;"#.to_owned(),
+            "3",
+        ),
+        // G4: nullary flag sub /2/i / 4, /2/i / 4 / 2, /2/i/4, /2/g / 4
+        (
+            "g4_act_div_i0",
+            r#"use feature "fc"; sub fc () { undef } sub i () { 4 } local $_ = "2"; print fc //i *1. /2/i / 4;"#.to_owned(),
+            "0.03125",
+        ),
+        (
+            "g4_ovr_div_i0",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i () {{ 4 }} local $_ = "2"; print fc //i *1. /2/i / 4;"#),
+            "0.125",
+        ),
+        (
+            "g4_act_div_i0_2",
+            r#"use feature "fc"; sub fc () { undef } sub i () { 4 } local $_ = "2"; print fc //i *1. /2/i / 4 / 2;"#.to_owned(),
+            "0.015625",
+        ),
+        (
+            "g4_ovr_div_i0_2",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i () {{ 4 }} local $_ = "2"; print fc //i *1. /2/i / 4 / 2;"#),
+            "0.0625",
+        ),
+        (
+            "g4_act_div_g0",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub g () { 2 } local $_ = "2"; print fc //i *1. /2/g / 4;"#.to_owned(),
+            "0.0625",
+        ),
+        (
+            "g4_ovr_div_g0",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub g () {{ 2 }} local $_ = "2"; print fc //i *1. /2/g / 4;"#),
+            "I:*main::10.25",
+        ),
+        // G5: overridden fractional octal-radix float fc //i *0x0o10.4p1
+        (
+            "g5_ovr_0x0o10_4p1",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print length(fc //i *0x0o10.4p1);"#),
+            "138",
+        ),
+        (
+            "g5_ovr_0x0o10_4_2p1",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print length(fc //i *0x0o10.4_2p1);"#),
+            "138",
+        ),
+        (
+            "g5_ovr_0x0o10_4pm1",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print length(fc //i *0x0o10.4p-1);"#),
+            "34",
+        ),
+        (
+            "g5_ovr_0x0O10_4p1",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print length(fc //i *0x0O10.4p1);"#),
+            "138",
+        ),
+        (
+            "g5_ovr_0x0o10_04p2",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print length(fc //i *0x0o10.04p2);"#),
+            "258",
+        ),
+        // G6: radix-float and decimal-float lexing parity
+        (
+            "g6_empty_exp_concat",
+            r#"print join("|", 010.p, 0b1.p, 0o10.p, 0b1.pfoo, 0b1.p_1, 0o10.p_1, 010.p_1, 0b1.p+_1, 0b1.p-_1);"#.to_owned(),
+            "8p|1p|8p|1pfoo|1p_1|8p_1|8p_1|1|1",
+        ),
+        (
+            "g6_dec_dot_underscore",
+            r#"print join("|", 1._1, 1._23, 1._2e1, 1._e1, 1._, 1.5x2);"#.to_owned(),
+            "1.1|1.23|12|10|1|1.51.5",
+        ),
+        // G7: version-bundle pragmas enable active state (undef)
+        (
+            "g7_v516_state_undef",
+            r#"use v5.16; my @a = state (undef); print scalar(@a), "|", defined($a[0]) ? $a[0] : "U";"#.to_owned(),
+            "1|U",
+        ),
+        (
+            "g7_v516_state_undef_assign",
+            r#"use v5.16; my @a = (state (undef) = (10)); print scalar(@a), "|", defined($a[0]) ? $a[0] : "U";"#.to_owned(),
+            "1|10",
+        ),
+        (
+            "g7_5010_state_undef_begin",
+            r#"use 5.010; BEGIN { my @a = state (undef); print scalar(@a); }"#.to_owned(),
+            "1",
+        ),
+        (
+            "g7_v534_state_undef_assign",
+            r#"use v5.34; my @a = (state (undef) = (10, 20)); print scalar(@a), "|", defined($a[0]) ? $a[0] : "U";"#.to_owned(),
+            "1|10",
+        ),
+        // G8: list-context string eval with state/my (undef) = (10, 20)
+        (
+            "g8_eval_state_undef_assign",
+            r#"use feature "state"; my @a = eval q{state (undef) = (10, 20)}; print scalar(@a), "|", join(",", map { defined($_) ? $_ : "U" } @a);"#.to_owned(),
+            "1|10",
+        ),
+        (
+            "g8_eval_my_undef_assign",
+            r#"my @a = eval q{my (undef) = (10, 20)}; print scalar(@a), "|", join(",", map { defined($_) ? $_ : "U" } @a);"#.to_owned(),
+            "1|10",
+        ),
+        (
+            "g8_eval_my_list_assign",
+            r#"my @a = eval q{my ($x, $y) = (10, 20, 30)}; print scalar(@a), "|", join(",", map { defined($_) ? $_ : "U" } @a);"#.to_owned(),
+            "2|10,20",
+        ),
+        (
+            "g8_eval_my_list_decl",
+            r#"my @a = eval q{my ($x, $y)}; print scalar(@a), "|", join(",", map { defined($_) ? $_ : "U" } @a);"#.to_owned(),
+            "2|U,U",
+        ),
+        (
+            "g8_eval_state_undef_only",
+            r#"use feature "state"; my @a = eval q{state (undef)}; print scalar(@a), "|", join(",", map { defined($_) ? $_ : "U" } @a);"#.to_owned(),
+            "1|U",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "expected exit 0 for {label}: stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "stdout mismatch for {label}");
+    }
+
+    // Negative parity matrix (compile/runtime errors, empty stdout, zero internal sentinel leaks).
+    for (label, bad) in [
+        (
+            "g1_act_const_state_x2_err",
+            r#"use feature "state"; sub x2 { "HI" } use constant K => state x2; print "<", K, ">";"#.to_owned(),
+        ),
+        (
+            "g1_ovr_strict_const_say_x2_err",
+            format!(r#"{OVR}use strict "subs"; use feature "say"; sub x2 {{ "HI" }} use constant K => say x2; print "<", K, ">";"#),
+        ),
+        (
+            "g2_begin_ovr_strict_sub_i_err",
+            format!(r#"{OVR}use strict "subs"; use feature "fc"; sub i () {{ 3 }} BEGIN {{ if (0) {{ my $x = fc //i *1. + 2; }} print "inside\n"; }} print "ok\n";"#),
+        ),
+        (
+            "g2_begin_ovr_strict_no_i_err",
+            format!(r#"{OVR}use strict "subs"; use feature "fc"; BEGIN {{ if (0) {{ my $x = fc //i *1. + 2; }} print "inside\n"; }} print "ok\n";"#),
+        ),
+        (
+            "g5_act_0x0o10_4p1_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } print length(fc //i *0x0o10.4p1);"#.to_owned(),
+        ),
+        (
+            "g5_ovr_0x0o10_8p1_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print length(fc //i *0x0o10.8p1);"#),
+        ),
+        (
+            "g6_0b1_1p_1_err",
+            r#"print 0b1.1p_1;"#.to_owned(),
+        ),
+        (
+            "g6_1p5p_err",
+            r#"print 1.5p;"#.to_owned(),
+        ),
+        (
+            "g6_1p5pfoo_err",
+            r#"print 1.5pfoo;"#.to_owned(),
+        ),
+        (
+            "g6_1p5efoo_err",
+            r#"print 1.5efoo;"#.to_owned(),
+        ),
+        (
+            "g6_0x1_p1foo_err",
+            r#"print 0x1.p1foo;"#.to_owned(),
+        ),
+        (
+            "g6_0b1_p1foo_err",
+            r#"print 0b1.p1foo;"#.to_owned(),
+        ),
+        (
+            "g6_1dot_u8p1_err",
+            r#"print 1._8p1;"#.to_owned(),
+        ),
+        (
+            "g7_v58_state_undef_err",
+            r#"use v5.8; my @a = state (undef); print scalar(@a);"#.to_owned(),
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert_eq!(r.stdout, "", "expected empty stdout on error for {label}");
+        assert!(
+            !r.stderr.contains('\0')
+                && !r.stderr.contains("fc_proto0_dual")
+                && !r.stderr.contains("fc_stmt_dual")
+                && !r.stderr.contains("const_feat_key")
+                && !r.stderr.contains("const_feat_call")
+                && !r.stderr.contains("ovr_bareword")
+                && !r.stderr.contains("feat_expr_dual"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}
+
 
 
 
