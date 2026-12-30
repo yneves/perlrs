@@ -2460,8 +2460,9 @@ fn final_closure_v2_r2_eval_escapes_posix_rx_empty_rx_linear_eval_and_inmem_io_g
         let elapsed = t0.elapsed();
         assert_eq!(run.exit_code, 0, "G33 dense package+ident eval failed: stderr={}", run.stderr);
         assert_eq!(run.stdout, "OK\n");
+        let g33_budget = std::time::Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 2 });
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
+            elapsed < g33_budget,
             "G33 dense package+ident eval regressed to O(|code|^2): elapsed={elapsed:?}"
         );
     }
