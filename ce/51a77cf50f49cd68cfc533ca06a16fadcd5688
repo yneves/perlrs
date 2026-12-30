@@ -1,0 +1,20 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-v19-r4-helium6",
+  "clearanceId": "clr-f8455a778979",
+  "commitSha": "ce51a77cf50f49cd68cfc533ca06a16fadcd5688",
+  "treeSha": "53eee8d4a409e0c417a926537cdeada1a9a69f7d",
+  "zones": [
+    "src/lexer.rs",
+    "src/parser.rs",
+    "src/compiler.rs",
+    "src/vm.rs",
+    "tests/security_parity_pragmas.rs"
+  ],
+  "mapHash": "4912a1598689dff54cef0a14846e4e051a5443bf66fbfec40a3b0dae6e94587f",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-30T03:59:24.369Z"
+}
