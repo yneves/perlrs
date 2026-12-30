@@ -365,23 +365,30 @@ impl Lexer {
     }
 
     pub fn is_valid_x_repeat_suffix(rest: &str) -> bool {
-        Self::is_valid_x_repeat_suffix_with_next(rest, None, None)
+        Self::is_valid_x_repeat_suffix_with_chars(rest, &[])
     }
 
-    fn is_valid_x_repeat_suffix_with_next(
-        rest: &str,
-        next_ch: Option<char>,
-        next2_ch: Option<char>,
-    ) -> bool {
+    fn is_valid_x_repeat_suffix_with_chars(rest: &str, after_chars: &[char]) -> bool {
         let bytes = rest.as_bytes();
         if bytes.is_empty() || !bytes[0].is_ascii_digit() {
             return false;
         }
-        let check_exp = |tail: &str| -> bool {
+        let check_exp = |tail: &str, allow_leading_underscore: bool| -> bool {
             let tb = tail.as_bytes();
             if tb.is_empty() {
-                return matches!(next_ch, Some('+' | '-'))
-                    && next2_ch.is_some_and(|c| c.is_ascii_digit());
+                if !matches!(after_chars.first(), Some('+' | '-')) {
+                    return false;
+                }
+                let mut k = 1usize;
+                if allow_leading_underscore {
+                    while after_chars.get(k) == Some(&'_') {
+                        k += 1;
+                    }
+                }
+                return after_chars.get(k).is_some_and(|c| c.is_ascii_digit());
+            }
+            if !allow_leading_underscore && tb[0] == b'_' {
+                return false;
             }
             let mut i = 0usize;
             let mut has_exp = false;
@@ -398,7 +405,7 @@ impl Lexer {
                 return true;
             }
             if tb[i] == b'x' {
-                return Self::is_valid_x_repeat_suffix_with_next(&tail[i + 1..], next_ch, next2_ch);
+                return Self::is_valid_x_repeat_suffix_with_chars(&tail[i + 1..], after_chars);
             }
             false
         };
@@ -419,9 +426,9 @@ impl Lexer {
                 return true;
             }
             if hb[i] == b'x' {
-                return Self::is_valid_x_repeat_suffix_with_next(&hex[i + 1..], next_ch, next2_ch);
+                return Self::is_valid_x_repeat_suffix_with_chars(&hex[i + 1..], after_chars);
             }
-            return matches!(hb[i], b'p' | b'P') && check_exp(&hex[i + 1..]);
+            return matches!(hb[i], b'p' | b'P') && check_exp(&hex[i + 1..], false);
         }
         if let Some(bin) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
             let bb = bin.as_bytes();
@@ -440,9 +447,9 @@ impl Lexer {
                 return true;
             }
             if bb[i] == b'x' {
-                return Self::is_valid_x_repeat_suffix_with_next(&bin[i + 1..], next_ch, next2_ch);
+                return Self::is_valid_x_repeat_suffix_with_chars(&bin[i + 1..], after_chars);
             }
-            return matches!(bb[i], b'p' | b'P') && check_exp(&bin[i + 1..]);
+            return matches!(bb[i], b'p' | b'P') && check_exp(&bin[i + 1..], false);
         }
         if let Some(oct) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
             let ob = oct.as_bytes();
@@ -461,7 +468,7 @@ impl Lexer {
                 return true;
             }
             if ob[i] == b'x' {
-                return Self::is_valid_x_repeat_suffix_with_next(&oct[i + 1..], next_ch, next2_ch);
+                return Self::is_valid_x_repeat_suffix_with_chars(&oct[i + 1..], after_chars);
             }
             return false;
         }
@@ -477,7 +484,7 @@ impl Lexer {
                 return true;
             }
             if bytes[i] == b'x' {
-                return Self::is_valid_x_repeat_suffix_with_next(&rest[i + 1..], next_ch, next2_ch);
+                return Self::is_valid_x_repeat_suffix_with_chars(&rest[i + 1..], after_chars);
             }
             return false;
         }
@@ -489,9 +496,9 @@ impl Lexer {
             return true;
         }
         if bytes[i] == b'x' {
-            return Self::is_valid_x_repeat_suffix_with_next(&rest[i + 1..], next_ch, next2_ch);
+            return Self::is_valid_x_repeat_suffix_with_chars(&rest[i + 1..], after_chars);
         }
-        matches!(bytes[i], b'e' | b'E') && check_exp(&rest[i + 1..])
+        matches!(bytes[i], b'e' | b'E') && check_exp(&rest[i + 1..], true)
     }
 
     pub fn seed_known_subs(
@@ -3256,6 +3263,9 @@ impl Lexer {
             if matches!(self.peek_at(look), Some('+') | Some('-')) {
                 look += 1;
             }
+            while self.peek_at(look) == Some('_') {
+                look += 1;
+            }
             if self
                 .peek_at(look)
                 .map(|c| c.is_ascii_digit())
@@ -4185,14 +4195,48 @@ impl Lexer {
             && word.len() >= 2
             && word.as_bytes()[1].is_ascii_digit()
         {
-            if !Self::is_valid_x_repeat_suffix_with_next(&word[1..], self.peek(), self.peek_at(1)) {
-                let fc_hex_tail = self.saw_feature_fc
+            if !Self::is_valid_x_repeat_suffix_with_chars(&word[1..], &self.chars[self.pos..]) {
+                let fc_hex_tail = word_start > 0
+                    && matches!(self.chars.get(word_start - 1), Some('0' | '_'))
+                    && self.saw_feature_fc
                     && !self.force_active_fc_mode
                     && self.const_subs.iter().any(|s| s == "fc")
-                    && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Int(0)));
+                    && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Int(0)))
+                    && matches!(
+                        self.tokens
+                            .get(self.tokens.len().saturating_sub(2))
+                            .map(|t| &t.kind),
+                        Some(TokenKind::Star)
+                    );
                 if fc_hex_tail {
                     let tail = &word[1..];
-                    if tail.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_') {
+                    let valid_hex_or_hexfloat = |s: &str, after: &[char]| -> bool {
+                        let sb = s.as_bytes();
+                        if sb.is_empty() || !sb[0].is_ascii_hexdigit() {
+                            return false;
+                        }
+                        let mut j = 0usize;
+                        while j < sb.len() && (sb[j].is_ascii_hexdigit() || sb[j] == b'_') {
+                            j += 1;
+                        }
+                        if j == sb.len() {
+                            return true;
+                        }
+                        if matches!(sb[j], b'p' | b'P') {
+                            let exp = &s[j + 1..];
+                            let eb = exp.as_bytes();
+                            if eb.is_empty() {
+                                return matches!(after.first(), Some('+' | '-'))
+                                    && after.get(1).is_some_and(|c| c.is_ascii_digit());
+                            }
+                            if !eb[0].is_ascii_digit() {
+                                return false;
+                            }
+                            return eb.iter().all(|b| b.is_ascii_digit() || *b == b'_');
+                        }
+                        false
+                    };
+                    if valid_hex_or_hexfloat(tail, &self.chars[self.pos..]) {
                         self.expect_term = false;
                         self.prev_word = None;
                         return Ok(Some(TokenKind::Ident(word.to_owned())));
@@ -4200,12 +4244,10 @@ impl Lexer {
                     if let Some(x_idx) = tail.find('x') {
                         let hex_part = &tail[..x_idx];
                         let after_x = &tail[x_idx + 1..];
-                        if !hex_part.is_empty()
-                            && hex_part.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_')
-                            && Self::is_valid_x_repeat_suffix_with_next(
+                        if valid_hex_or_hexfloat(hex_part, &[])
+                            && Self::is_valid_x_repeat_suffix_with_chars(
                                 after_x,
-                                self.peek(),
-                                self.peek_at(1),
+                                &self.chars[self.pos..],
                             )
                         {
                             self.pos = word_start + 1 + hex_part.len();
@@ -4338,7 +4380,31 @@ impl Lexer {
                 }
             }
         }
+        let fc_regex_flag_word = self.saw_feature_fc
+            && !self.force_active_fc_mode
+            && self.const_subs.iter().any(|s| s == "fc")
+            && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Slash))
+            && self.pos > word.len()
+            && self.chars.get(self.pos - word.len() - 1) == Some(&'/')
+            && word.bytes().all(|b| {
+                matches!(
+                    b,
+                    b'm' | b's'
+                        | b'i'
+                        | b'x'
+                        | b'p'
+                        | b'o'
+                        | b'd'
+                        | b'u'
+                        | b'a'
+                        | b'l'
+                        | b'n'
+                        | b'g'
+                        | b'c'
+                )
+            });
         if is_quote_op
+            && !fc_regex_flag_word
             && !after_arrow
             && !after_sigil
             && !after_decl_kw

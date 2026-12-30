@@ -100,6 +100,7 @@ struct FuncCompiler {
     saw_integer_pragma: bool,
     saw_use_feature_say: bool,
     saw_use_feature_state: bool,
+    saw_inner_use_feature_state: bool,
     saw_use_feature_fc: bool,
     saw_use_feature_refaliasing: bool,
     saw_feature_fc_ever: bool,
@@ -164,6 +165,7 @@ impl FuncCompiler {
             saw_integer_pragma: false,
             saw_use_feature_say: false,
             saw_use_feature_state: false,
+            saw_inner_use_feature_state: false,
             saw_use_feature_fc: false,
             saw_use_feature_refaliasing: false,
             saw_feature_fc_ever: false,
@@ -4290,6 +4292,7 @@ impl<'a> Compiler<'a> {
                                 if cats.iter().any(|c| c == "state" || c == ":5.10" || c == ":5.12" || c == ":5.14" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
                                     if !*negated {
                                         self.cur().saw_use_feature_state = true;
+                                        self.cur().saw_inner_use_feature_state = true;
                                     }
                                 }
                                 if cats.iter().any(|c| c == "fc" || c == ":5.16" || c == ":5.18" || c == ":5.20" || c == ":5.22" || c == ":5.24" || c == ":5.26" || c == ":5.28" || c == ":5.30" || c == ":5.32" || c == ":5.34" || c == ":5.36" || c == ":5.38" || c == ":5.40" || c == ":all") {
@@ -10832,9 +10835,11 @@ impl<'a> Compiler<'a> {
                         || is_state_declref_dual(typed_pkg.as_deref())
                         || state_deferred_err(typed_pkg.as_deref(), &self.current_file, line)
                             .is_some()
-                        || matches!(
+                        || !matches!(
                             target.kind,
-                            ExprKind::Bareword(_) | ExprKind::HashRef(_) | ExprKind::DoBlock(_)
+                            ExprKind::Var { .. }
+                                | ExprKind::List(_)
+                                | ExprKind::Unary { op: UnOp::Ref, .. }
                         )
                         || matches!(
                             target.kind,
@@ -13406,13 +13411,13 @@ impl<'a> Compiler<'a> {
                         let state_is_zero = state_proto.as_deref() == Some("");
                         let prev_strict_len = self.deferred_strict_errors.len();
                         let is_ref_arg = matches!(target.kind, ExprKind::Unary { op: UnOp::Ref, .. });
-                        let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                        if state_typed_pkg_cls(typed_pkg.as_deref()).is_none()
+                        let j_has_state = if state_typed_pkg_cls(typed_pkg.as_deref()).is_none()
                             && is_ref_arg
                             && !state_predeclared
                         {
+                            let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             self.pragma_nostate_sub_jump_pcs
-                                .push((sid, j_has_state as u32, cur_slot, cur_pkg));
+                                .push((sid, j as u32, cur_slot, cur_pkg));
                             self.deferred_feature_checks.push((
                                 cur_slot,
                                 "feature_state".to_owned(),
@@ -13422,10 +13427,10 @@ impl<'a> Compiler<'a> {
                                     self.current_file, line
                                 ),
                             ));
+                            j
                         } else {
-                            self.pragma_nostate_call_pcs
-                                .push((sid, j_has_state as u32, cur_pkg, ctx));
-                        }
+                            self.emit_state_feature_jump(cur_pkg, ctx, line)
+                        };
                         let call_args: Vec<Expr> = match &target.kind {
                             ExprKind::List(items) => items.clone(),
                             _ => vec![target.as_ref().clone()],
@@ -13569,10 +13574,11 @@ impl<'a> Compiler<'a> {
                         let state_is_zero = state_proto.as_deref() == Some("");
                         let prev_strict_len = self.deferred_strict_errors.len();
                         let is_ref_arg = matches!(target.kind, ExprKind::Unary { op: UnOp::Ref, .. });
-                        let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                        if typed_cls.is_none() && is_ref_arg && !state_predeclared {
+                        let j_has_state = if typed_cls.is_none() && is_ref_arg && !state_predeclared
+                        {
+                            let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             self.pragma_nostate_sub_jump_pcs
-                                .push((sid, j_has_state as u32, cur_slot, cur_pkg));
+                                .push((sid, j as u32, cur_slot, cur_pkg));
                             self.deferred_feature_checks.push((
                                 cur_slot,
                                 "feature_state".to_owned(),
@@ -13582,10 +13588,10 @@ impl<'a> Compiler<'a> {
                                     self.current_file, line
                                 ),
                             ));
+                            j
                         } else {
-                            self.pragma_nostate_call_pcs
-                                .push((sid, j_has_state as u32, cur_pkg, ctx));
-                        }
+                            self.emit_state_feature_jump(cur_pkg, ctx, line)
+                        };
                         let call_args: Vec<Expr> = match &target.kind {
                             ExprKind::List(items) => items.clone(),
                             _ => vec![target.as_ref().clone()],
@@ -13687,11 +13693,7 @@ impl<'a> Compiler<'a> {
                             let state_sym = self.interner.intern("state");
                             if self.cur().saw_use_feature_state {
                                 let cur_slot = self.active_hint_slot;
-                                let sid = self.cur().sub.id;
-                                let j_has_state =
-                                    self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                                self.pragma_nostate_call_pcs
-                                    .push((sid, j_has_state as u32, cur_pkg, ctx));
+                                let j_has_state = self.emit_state_feature_jump(cur_pkg, ctx, line);
                                 if items.is_empty() {
                                     self.cur().sub.emit(Op::ClearList, line);
                                 } else if let Some(proto) =
@@ -13748,10 +13750,8 @@ impl<'a> Compiler<'a> {
                                 if let Some(cls) = typed_pkg.as_deref() {
                                     let cur_pkg = self.cur().package;
                                     let state_sym = self.interner.intern("state");
-                                    let sid = self.cur().sub.id;
-                                    let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                                    self.pragma_nostate_call_pcs
-                                        .push((sid, j_has_state as u32, cur_pkg, ctx));
+                                    let j_has_state =
+                                        self.emit_state_feature_jump(cur_pkg, ctx, line);
                                     let inv_r = self.cur().alloc_reg();
                                     let sidx = self.cur().sub.add_const_str(cls.to_owned());
                                     self.cur().sub.emit(Op::LoadStr { dst: inv_r, idx: sidx }, line);
@@ -13778,6 +13778,24 @@ impl<'a> Compiler<'a> {
                                 }
                             }
                             let cur_pkg = self.cur().package;
+                            let begin_sym = self.interner.intern("BEGIN");
+                            if self.cur().saw_use_feature_state && self.cur().sub.name == begin_sym
+                            {
+                                let state_sym = self.interner.intern("state");
+                                let j_has_state = self.emit_state_feature_jump(cur_pkg, ctx, line);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.emit_call_named_or_closure_lexsub(
+                                    cur_pkg, state_sym, false, ctx, dst, line,
+                                );
+                                let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                                let decl_pc = self.cur().sub.ops.len() as u32;
+                                self.cur().sub.patch_jump(j_has_state, decl_pc);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                let end_pc = self.cur().sub.ops.len() as u32;
+                                self.cur().sub.patch_jump(j_done, end_pc);
+                                return Ok(());
+                            }
                             self.cur().sub.emit(Op::ClearList, line);
                             let pc = self.cur().sub.ops.len() as u32;
                             let sid = self.cur().sub.id;
@@ -13814,9 +13832,8 @@ impl<'a> Compiler<'a> {
                                 }
                             }
                             let typed_cls = typed_pkg.as_deref().map(str::to_owned);
-                            let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             let sid = self.cur().sub.id;
-                            self.pragma_nostate_call_pcs.push((sid, j_has_state as u32, cur_pkg, ctx));
+                            let j_has_state = self.emit_state_feature_jump(cur_pkg, ctx, line);
                             if let Some(cls) = typed_cls {
                                 let inv_r = self.cur().alloc_reg();
                                 let sidx = self.cur().sub.add_const_str(cls);
@@ -13930,42 +13947,7 @@ impl<'a> Compiler<'a> {
                             let outer_binding = self.resolve_state_outer_binding(*sigil, name);
                             let typed_cls = typed_pkg.as_deref().map(str::to_owned);
                             let sid = self.cur().sub.id;
-                            let begin_sym = self.interner.intern("BEGIN");
-                            let _is_begin_sub = self.cur().sub.name == begin_sym;
-                            let j_has_state = if _is_begin_sub {
-                                let h_sym = self.interner.intern("^H");
-                                let hh_r = self.cur().alloc_reg();
-                                let vr = self.cur().alloc_reg();
-                                self.cur().sub.emit(
-                                    Op::GetGlobalContainer {
-                                        dst: hh_r,
-                                        sigil: GlobalSigil::Hash,
-                                        pkg: SymId::MAIN,
-                                        name: h_sym,
-                                    },
-                                    line,
-                                );
-                                let fk_idx = self.cur().sub.add_const_str("feature_state".to_owned());
-                                self.cur().sub.emit(
-                                    Op::HashGetConst {
-                                        dst: vr,
-                                        target: hh_r,
-                                        key_idx: fk_idx,
-                                    },
-                                    line,
-                                );
-                                let j = self.cur().sub.emit(
-                                    Op::JumpIfTrue { cond: vr, target: 0 },
-                                    line,
-                                );
-                                self.cur().free_to(hh_r);
-                                j
-                            } else {
-                                let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                                self.pragma_nostate_call_pcs
-                                    .push((sid, j as u32, cur_pkg, ctx));
-                                j
-                            };
+                            let j_has_state = self.emit_state_feature_jump(cur_pkg, ctx, line);
                             let mut j_sub_done = None;
                             if let Some(cls) = typed_cls.as_ref() {
                                 let inv_r = self.cur().alloc_reg();
@@ -14392,13 +14374,10 @@ impl<'a> Compiler<'a> {
                             let cur_pkg = self.cur().package;
                             let state_sym = self.interner.intern("state");
                             let cur_slot = self.active_hint_slot;
-                            let sid = self.cur().sub.id;
                             let state_proto = self.sub_protos.get(&(cur_pkg, state_sym)).cloned();
                             let state_is_zero = state_proto.as_deref() == Some("");
                             let prev_strict_len = self.deferred_strict_errors.len();
-                            let j_has_state = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                            self.pragma_nostate_call_pcs
-                                .push((sid, j_has_state as u32, cur_pkg, ctx));
+                            let j_has_state = self.emit_state_feature_jump(cur_pkg, ctx, line);
                             if state_is_zero {
                                 self.deferred_feature_checks.push((
                                     cur_slot,
@@ -14483,9 +14462,11 @@ impl<'a> Compiler<'a> {
                                 cname, self.current_file, line, cname
                             ));
                         }
-                    } else if matches!(
+                    } else if !matches!(
                         target.kind,
-                        ExprKind::Bareword(_) | ExprKind::HashRef(_) | ExprKind::DoBlock(_)
+                        ExprKind::Var { .. }
+                            | ExprKind::List(_)
+                            | ExprKind::Unary { op: UnOp::Ref, .. }
                     ) {
                         return Err(format!(
                             "syntax error at {} line {}, near \"state\"\n",
@@ -24635,6 +24616,42 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn emit_state_feature_jump(&mut self, cur_pkg: SymId, ctx: Context, line: u32) -> usize {
+        let begin_sym = self.interner.intern("BEGIN");
+        if self.cur().sub.name == begin_sym && !self.cur().saw_inner_use_feature_state {
+            let h_sym = self.interner.intern("^H");
+            let hh_r = self.cur().alloc_reg();
+            let vr = self.cur().alloc_reg();
+            self.cur().sub.emit(
+                Op::GetGlobalContainer {
+                    dst: hh_r,
+                    sigil: GlobalSigil::Hash,
+                    pkg: SymId::MAIN,
+                    name: h_sym,
+                },
+                line,
+            );
+            let fk_idx = self.cur().sub.add_const_str("feature_state".to_owned());
+            self.cur().sub.emit(
+                Op::HashGetConst {
+                    dst: vr,
+                    target: hh_r,
+                    key_idx: fk_idx,
+                },
+                line,
+            );
+            let j = self.cur().sub.emit(Op::JumpIfTrue { cond: vr, target: 0 }, line);
+            self.cur().free_to(hh_r);
+            j
+        } else {
+            let sid = self.cur().sub.id;
+            let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+            self.pragma_nostate_call_pcs
+                .push((sid, j as u32, cur_pkg, ctx));
+            j
+        }
+    }
+
     fn resolve_state_outer_binding(
         &mut self,
         sigil: VarSigil,
@@ -27954,41 +27971,9 @@ impl<'a> Compiler<'a> {
                             let typed_cls = state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned);
                             let sid = self.cur().sub.id;
                             let begin_sym = self.interner.intern("BEGIN");
-                            let _is_begin_sub = self.cur().sub.name == begin_sym;
-                            let j_has_state = if _is_begin_sub {
-                                let h_sym = self.interner.intern("^H");
-                                let hh_r = self.cur().alloc_reg();
-                                let vr = self.cur().alloc_reg();
-                                self.cur().sub.emit(
-                                    Op::GetGlobalContainer {
-                                        dst: hh_r,
-                                        sigil: GlobalSigil::Hash,
-                                        pkg: SymId::MAIN,
-                                        name: h_sym,
-                                    },
-                                    line,
-                                );
-                                let fk_idx = self.cur().sub.add_const_str("feature_state".to_owned());
-                                self.cur().sub.emit(
-                                    Op::HashGetConst {
-                                        dst: vr,
-                                        target: hh_r,
-                                        key_idx: fk_idx,
-                                    },
-                                    line,
-                                );
-                                let j = self.cur().sub.emit(
-                                    Op::JumpIfTrue { cond: vr, target: 0 },
-                                    line,
-                                );
-                                self.cur().free_to(hh_r);
-                                j
-                            } else {
-                                let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                                self.pragma_nostate_call_pcs
-                                    .push((sid, j as u32, cur_pkg, ctx));
-                                j
-                            };
+                            let _is_begin_sub = self.cur().sub.name == begin_sym
+                                && !self.cur().saw_inner_use_feature_state;
+                            let j_has_state = self.emit_state_feature_jump(cur_pkg, ctx, line);
                             let mut j_sub_done = None;
                             let mut begin_sync_patch: Option<(usize, Reg)> = None;
                             if let Some(cls) = typed_cls {
@@ -28225,42 +28210,7 @@ impl<'a> Compiler<'a> {
                             let outer_binding = self.resolve_state_outer_binding(*sig, name);
                             let typed_cls = state_typed_pkg_cls(typed_pkg.as_deref()).map(str::to_owned);
                             let sid = self.cur().sub.id;
-                            let begin_sym = self.interner.intern("BEGIN");
-                            let _is_begin_sub = self.cur().sub.name == begin_sym;
-                            let j_has_state = if _is_begin_sub {
-                                let h_sym = self.interner.intern("^H");
-                                let hh_r = self.cur().alloc_reg();
-                                let vr = self.cur().alloc_reg();
-                                self.cur().sub.emit(
-                                    Op::GetGlobalContainer {
-                                        dst: hh_r,
-                                        sigil: GlobalSigil::Hash,
-                                        pkg: SymId::MAIN,
-                                        name: h_sym,
-                                    },
-                                    line,
-                                );
-                                let fk_idx = self.cur().sub.add_const_str("feature_state".to_owned());
-                                self.cur().sub.emit(
-                                    Op::HashGetConst {
-                                        dst: vr,
-                                        target: hh_r,
-                                        key_idx: fk_idx,
-                                    },
-                                    line,
-                                );
-                                let j = self.cur().sub.emit(
-                                    Op::JumpIfTrue { cond: vr, target: 0 },
-                                    line,
-                                );
-                                self.cur().free_to(hh_r);
-                                j
-                            } else {
-                                let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                                self.pragma_nostate_call_pcs
-                                    .push((sid, j as u32, cur_pkg, ctx));
-                                j
-                            };
+                            let j_has_state = self.emit_state_feature_jump(cur_pkg, ctx, line);
                             let lhs_var = Expr {
                                 kind: ExprKind::Var {
                                     sigil: *sig,
@@ -28895,43 +28845,7 @@ impl<'a> Compiler<'a> {
                                 typed_pkg.as_deref(),
                                 Some("\x00bare_state" | "\x00bare_state_args")
                             );
-                            let sid = self.cur().sub.id;
-                            let begin_sym = self.interner.intern("BEGIN");
-                            let _is_begin_sub = self.cur().sub.name == begin_sym;
-                            let j_has_state = if _is_begin_sub {
-                                let h_sym = self.interner.intern("^H");
-                                let hh_r = self.cur().alloc_reg();
-                                let vr = self.cur().alloc_reg();
-                                self.cur().sub.emit(
-                                    Op::GetGlobalContainer {
-                                        dst: hh_r,
-                                        sigil: GlobalSigil::Hash,
-                                        pkg: SymId::MAIN,
-                                        name: h_sym,
-                                    },
-                                    line,
-                                );
-                                let fk_idx = self.cur().sub.add_const_str("feature_state".to_owned());
-                                self.cur().sub.emit(
-                                    Op::HashGetConst {
-                                        dst: vr,
-                                        target: hh_r,
-                                        key_idx: fk_idx,
-                                    },
-                                    line,
-                                );
-                                let j = self.cur().sub.emit(
-                                    Op::JumpIfTrue { cond: vr, target: 0 },
-                                    line,
-                                );
-                                self.cur().free_to(hh_r);
-                                j
-                            } else {
-                                let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                                self.pragma_nostate_call_pcs
-                                    .push((sid, j as u32, cur_pkg, ctx));
-                                j
-                            };
+                            let j_has_state = self.emit_state_feature_jump(cur_pkg, ctx, line);
                             if let Some(cls) = typed_cls.as_ref() {
                                 let meth_expr = Expr {
                                     kind: ExprKind::MethodCall {
@@ -29062,9 +28976,11 @@ impl<'a> Compiler<'a> {
                         }
                         let active_lhs = unwrap_state_declref_active(target, line);
                         return self.compile_assign(&active_lhs, rhs, ctx, dst, line);
-                    } else if matches!(
+                    } else if !matches!(
                         target.kind,
-                        ExprKind::Bareword(_) | ExprKind::HashRef(_) | ExprKind::DoBlock(_)
+                        ExprKind::Var { .. }
+                            | ExprKind::List(_)
+                            | ExprKind::Unary { op: UnOp::Ref, .. }
                     ) {
                         return Err(format!(
                             "syntax error at {} line {}, near \"state\"\n",

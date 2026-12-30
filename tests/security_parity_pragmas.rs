@@ -7230,5 +7230,256 @@ fn final_closure_v19_r3_g32_to_g35_const_ops_slash_amp_xrep() {
     }
 }
 
+/// PT-01, PT-02, PT-03, SE-04: `use constant` feature operator precedence/regex/term-starters,
+/// `fc //i *1.` Slash/SlashSlash/match/`&` binary-op tails, `fc_hex_tail`/hex-float/exp-underscore
+/// lexer parity, and `BEGIN` overridden `use feature "state"` dispatch.
+#[test]
+fn final_closure_v19_r4_g36_to_g39_const_ops_slash_amp_begin_state() {
+    const OVR: &str = r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } "#;
+
+    for (label, code, expected) in [
+        // G36: use constant fc/say/state operator precedence, regexes, and term-starters
+        (
+            "g36_say_act_mul_add",
+            r#"use feature "say"; sub say () { 10 } use constant K => say * 2 + 1; print join(",", K);"#.to_owned(),
+            "1\n1",
+        ),
+        (
+            "g36_say_ovr_mul_add",
+            format!(r#"{OVR}use feature "say"; sub say () {{ 10 }} use constant K => say * 2 + 1; print join(",", K);"#),
+            "21",
+        ),
+        (
+            "g36_fc_act_mul_add",
+            r#"use feature "fc"; sub fc () { 10 } use constant K => fc * 2 + 1; print join(",", K);"#.to_owned(),
+            "1",
+        ),
+        (
+            "g36_say_act_slash_i",
+            r#"use feature "say"; sub say () { 10 } use constant K => say /2/i; print join(",", K);"#.to_owned(),
+            "\n1",
+        ),
+        (
+            "g36_say_act_hash_slash_i",
+            r#"use feature "say"; sub say () { 10 } use constant { K => say /2/i }; print join(",", K);"#.to_owned(),
+            "\n1",
+        ),
+        (
+            "g36_say_act_x2",
+            r#"use feature "say"; sub say () { 10 } use constant K => say x 2; print join(",", K);"#.to_owned(),
+            "",
+        ),
+        (
+            "g36_say_act_nosub_x2",
+            r#"use feature "say"; use constant K => say x 2; print join(",", K);"#.to_owned(),
+            "",
+        ),
+        (
+            "g36_fc_act_ss",
+            r#"use feature "fc"; sub fc () { 10 } use constant K => fc //; print join(",", K);"#.to_owned(),
+            "1",
+        ),
+        (
+            "g36_say_act_ss",
+            r#"use feature "say"; sub say () { 10 } use constant K => say //; print join(",", K);"#.to_owned(),
+            "1\n1",
+        ),
+        (
+            "g36_fc_ovr_div_div",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 10 }} use constant K => fc / 2 / 5; print join(",", K);"#),
+            "1",
+        ),
+        // G37: fc //i *1. Slash/SlashSlash/match/& binary-op tails
+        (
+            "g37_act_ss_mod2",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:$_[0]" } local $_ = "a"; print fc //i *1. // % 2;"#.to_owned(),
+            "1",
+        ),
+        (
+            "g37_ovr_ss_mod2",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *1. // % 2;"#),
+            "I:*main::11",
+        ),
+        (
+            "g37_ovr_ss_match",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *1. // =~ /1/;"#),
+            "I:*main::11",
+        ),
+        (
+            "g37_ovr_ss_notmatch",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *1. // !~ /1/;"#),
+            "I:*main::1",
+        ),
+        (
+            "g37_ovr_pat_match",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *1. /a/ =~ /1/;"#),
+            "I:*main::11",
+        ),
+        (
+            "g37_ovr_flagi_dor",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *1. /2/i // 5;"#),
+            "I:*main::1",
+        ),
+        (
+            "g37_ovr_flagi_div_div",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *1. /2/i / 4 / 2;"#),
+            "I:*main::10",
+        ),
+        (
+            "g37_ovr_flagm_div",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *1. /2/m / 4;"#),
+            "I:*main::10",
+        ),
+        (
+            "g37_ovr_flags_div",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ 2 }} local $_ = "a"; print fc //i *1. /2/s / 4;"#),
+            "2",
+        ),
+        (
+            "g37_ovr_cr_add",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $cr = sub {{ 5 }}; print fc //i *1. &$cr + 1;"#),
+            "I:1",
+        ),
+        (
+            "g37_ovr_f_add",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ 5 }} print fc //i *1. &f + 1;"#),
+            "I:1",
+        ),
+        (
+            "g37_ovr_f_dot",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ "X" }} print fc //i *1. &f . "Y";"#),
+            "I:*main::1XY",
+        ),
+        // G38: *0x0x0ap1 hex float & x1e+_1 decimal exponent underscore
+        (
+            "g38_ovr_hexfloat_p1",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *0x0x0ap1;"#),
+            "I:*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0*main::0",
+        ),
+        (
+            "g38_exp_plus_us",
+            r#"print "a" x1e+_1;"#.to_owned(),
+            "aaaaaaaaaa",
+        ),
+        (
+            "g38_exp_us",
+            r#"print "a" x1e_1;"#.to_owned(),
+            "aaaaaaaaaa",
+        ),
+        // G39: BEGIN overridden & inner use feature "state"
+        (
+            "g39_begin_print_state1",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} BEGIN {{ print state 1; }}"#),
+            "S:1",
+        ),
+        (
+            "g39_begin_my_r_state1",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} BEGIN {{ my $r = state 1; print $r; }}"#),
+            "S:1",
+        ),
+        (
+            "g39_begin_state_empty",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} BEGIN {{ print state(); }}"#),
+            "S:",
+        ),
+        (
+            "g39_begin_inner_use_state",
+            r#"BEGIN { use feature "state"; my $r = (state $x = 7); print $r; }"#.to_owned(),
+            "7",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(
+            r.exit_code, 0,
+            "expected exit 0 for {label}: stderr={}",
+            r.stderr
+        );
+        assert_eq!(r.stdout, expected, "stdout mismatch for {label}");
+    }
+
+    for (label, bad) in [
+        (
+            "g36_fc_act_amp3_err",
+            r#"use feature "fc"; sub fc () { 10 } use constant K => fc & 3; print K;"#.to_owned(),
+        ),
+        (
+            "g36_fc_act_hash_amp3_err",
+            r#"use feature "fc"; sub fc () { 10 } use constant { K => fc & 3 }; print K;"#.to_owned(),
+        ),
+        (
+            "g36_fc_act_nosub_amp3_err",
+            r#"use feature "fc"; use constant K => fc & 3; print K;"#.to_owned(),
+        ),
+        (
+            "g36_fc_act_nosub_x2_err",
+            r#"use feature "fc"; use constant K => fc x 2; print K;"#.to_owned(),
+        ),
+        (
+            "g36_fc_act_nosub_shl1_err",
+            r#"use feature "fc"; use constant K => fc << 1; print K;"#.to_owned(),
+        ),
+        (
+            "g36_fc_act_nosub_pow2_err",
+            r#"use feature "fc"; use constant K => fc ** 2; print K;"#.to_owned(),
+        ),
+        (
+            "g36_say_act_nosub_amp3_err",
+            r#"use feature "say"; use constant K => say & 3; print K;"#.to_owned(),
+        ),
+        (
+            "g36_say_act_nosub_shl1_err",
+            r#"use feature "say"; use constant K => say << 1; print K;"#.to_owned(),
+        ),
+        (
+            "g36_fc_noproto_pow2_err",
+            r#"sub fc { "N:@_" } use constant K => fc ** 2; print K;"#.to_owned(),
+        ),
+        (
+            "g36_fc_unary_div_div_err",
+            r#"sub fc ($) { "U:$_[0]" } use constant K => fc / 2 / 5; print K;"#.to_owned(),
+        ),
+        (
+            "g37_fc_cr_arrow_nonref_err",
+            r#"use feature "fc"; my $cr = sub { 2 }; print fc &$cr->(1,2) + 1;"#.to_owned(),
+        ),
+        (
+            "g38_act_0_x0a_err",
+            r#"use feature "fc"; sub fc () { undef } print 0 x0a;"#.to_owned(),
+        ),
+        (
+            "g38_ovr_0_x0a_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} print 0 x0a;"#),
+        ),
+        (
+            "g38_hex_exp_us_err",
+            r#"print "a" x0x1p+_1;"#.to_owned(),
+        ),
+        (
+            "g39_v526_state_1_err",
+            r#"use v5.26; print state 1;"#.to_owned(),
+        ),
+        (
+            "g39_v516_state_1_err",
+            r#"use v5.16; my $r = state 1; print $r;"#.to_owned(),
+        ),
+        (
+            "g39_v516_const_state_rx_err",
+            r#"use v5.16; use constant K => state /2/i; print K;"#.to_owned(),
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert!(
+            !r.stderr.contains('\0')
+                && !r.stderr.contains("fc_proto0_dual")
+                && !r.stderr.contains("fc_stmt_dual")
+                && !r.stderr.contains("const_feat_key")
+                && !r.stderr.contains("const_feat_call"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}
+
 
 
