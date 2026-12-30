@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:32:02.738Z",
-  "seq": 1777,
-  "clearances": [],
+  "updatedAt": "2026-12-30T12:33:41.038Z",
+  "seq": 1778,
+  "clearances": [
+    {
+      "id": "clr-3ef7b6a89d47",
+      "flightId": "m1-revert-lex",
+      "flightName": "m1-revert-lex",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/lexer.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T12:33:41.038Z",
+      "initialAcquiredAtMs": 1798634021038,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T12:38:41.038Z",
+      "expiresAtMs": 1798634321038,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-875444cf6c",
