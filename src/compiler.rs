@@ -27994,6 +27994,7 @@ impl<'a> Compiler<'a> {
                                 j
                             };
                             let mut j_sub_done = None;
+                            let mut begin_sync_patch: Option<(usize, Reg)> = None;
                             if let Some(cls) = typed_cls {
                                 let inv_r = self.cur().alloc_reg();
                                 let sidx = self.cur().sub.add_const_str(cls);
@@ -28143,6 +28144,13 @@ impl<'a> Compiler<'a> {
                                     self.emit_call_named_or_closure_lexsub(
                                         cur_pkg, state_sym, false, ctx, dst, line,
                                     );
+                                    if _is_begin_sub {
+                                        let sync_r = self.cur().alloc_reg();
+                                        self.compile_expr(target, Context::Scalar, sync_r)?;
+                                        begin_sync_patch =
+                                            Some((self.cur().sub.emit(Op::Nop, line), sync_r));
+                                        self.cur().free_to(sync_r);
+                                    }
                                 }
                             }
                             self.drain_nostate_strict_vars(prev_strict_len);
@@ -28170,6 +28178,21 @@ impl<'a> Compiler<'a> {
                                     .iter()
                                     .map(|(s, n, vs, _, _, _)| (*s, n.clone(), *vs))
                                     .collect();
+                                if let Some((patch_idx, sync_r)) = begin_sync_patch {
+                                    if let Some((_, _, val_sym)) = new_states
+                                        .iter()
+                                        .find(|(nsig, nname, _)| {
+                                            *nsig == VarSigil::Scalar && nname == name
+                                        })
+                                    {
+                                        self.cur().sub.ops[patch_idx] = Op::StoreGlobal {
+                                            sigil: GlobalSigil::Scalar,
+                                            pkg: SymId::MAIN,
+                                            name: *val_sym,
+                                            src: sync_r,
+                                        };
+                                    }
+                                }
                                 if let Some(ob) = outer_binding {
                                     for (nsig, nname, val_sym) in new_states {
                                         if nsig == VarSigil::Scalar && nname == *name {

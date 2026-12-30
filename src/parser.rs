@@ -5979,6 +5979,7 @@ impl<'a> Parser<'a> {
                         let mut ovr_compile_err = false;
                         let mut act_compile_err: Option<&'static str> = None;
                         let mut act_defor_rhs: Option<Expr> = None;
+                        let mut act_mid_skip = 0usize;
                         let mut ovr_prepend_ops: Vec<(BinOp, u8, u8, Expr)> = Vec::new();
                         let mut act_prepend_ops: Vec<(BinOp, u8, u8, Expr)> = Vec::new();
                         let mut mid_prepend_ops: Vec<(BinOp, u8, u8, Expr)> = Vec::new();
@@ -6797,6 +6798,60 @@ impl<'a> Parser<'a> {
                                                             32,
                                                             rhs,
                                                         ));
+                                                    } else if matches!(
+                                                        self.peek().kind,
+                                                        TokenKind::Amp
+                                                    ) && matches!(
+                                                        self.peek_at(1).kind,
+                                                        TokenKind::Int(_)
+                                                    ) {
+                                                        let lit = self.make_regex_lit(
+                                                            String::new(),
+                                                            false,
+                                                            String::new(),
+                                                            line,
+                                                            false,
+                                                            None,
+                                                        )?;
+                                                        ovr_prepend_ops.push((
+                                                            BinOp::Concat,
+                                                            49,
+                                                            50,
+                                                            Expr {
+                                                                kind: ExprKind::Match {
+                                                                    target: None,
+                                                                    regex: Box::new(lit),
+                                                                    negated: false,
+                                                                },
+                                                                line,
+                                                            },
+                                                        ));
+                                                        ovr_trailing_dot = false;
+                                                        self.bump(); // &
+                                                        let n_val = match self.bump().kind {
+                                                            TokenKind::Int(n) => n,
+                                                            _ => 0,
+                                                        };
+                                                        mid_prepend_ops.push((
+                                                            BinOp::BitAnd,
+                                                            39,
+                                                            40,
+                                                            Expr {
+                                                                kind: ExprKind::Int(n_val),
+                                                                line,
+                                                            },
+                                                        ));
+                                                        act_mid_skip = 1;
+                                                        act_defor_rhs = Some(Expr {
+                                                            kind: ExprKind::Var {
+                                                                sigil: VarSigil::Code,
+                                                                name: format!(
+                                                                    "{}::{}",
+                                                                    self.current_package, n_val
+                                                                ),
+                                                            },
+                                                            line,
+                                                        });
                                                     } else if (self.peek_infix_op().is_some()
                                                         && !(matches!(
                                                             self.peek().kind,
@@ -8574,7 +8629,7 @@ impl<'a> Parser<'a> {
                             let mut drhs_ops =
                                 Vec::with_capacity(tight_tail.len() + mid_tail.len());
                             drhs_ops.extend(tight_tail.iter().cloned());
-                            drhs_ops.extend(mid_tail.iter().cloned());
+                            drhs_ops.extend(mid_tail[act_mid_skip..].iter().cloned());
                             let mut p_drhs = 0;
                             let drhs_full = fold_pratt(drhs, &drhs_ops, &mut p_drhs, 0, line);
                             Expr {
@@ -14505,7 +14560,10 @@ impl<'a> Parser<'a> {
                     return Ok(make_const_dual(word, act_expr, ovr_expr));
                 }
                 if !self.starts_term() {
-                    let act_expr = if word == "state" || self.at(&TokenKind::StarStar) {
+                    let act_expr = if word == "state"
+                        || self.at(&TokenKind::StarStar)
+                        || (word == "fc" && self.at(&TokenKind::SlashSlash))
+                    {
                         make_die(format!(
                             "syntax error at {} line {}, near \"{}\"\n",
                             cur_file, line, word

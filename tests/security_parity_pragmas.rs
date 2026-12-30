@@ -7090,6 +7090,18 @@ fn final_closure_v19_r3_g32_to_g35_const_ops_slash_amp_xrep() {
             format!(r#"{ACT_FC}local $_ = "a"; print fc //i *0x0x0o10;"#),
             "00000000",
         ),
+        (
+            "g32_preflight_ovr_do_state_withsub",
+            format!(
+                r#"{OVR}use feature "state"; sub state {{ 99 }} use constant K => do {{ state $x = 1; $x + 1 }}; print K;"#
+            ),
+            "2",
+        ),
+        (
+            "g33_preflight_act_ss_amp3",
+            r#"use feature "fc"; sub fc () { undef } sub i { "" } print scalar(fc //i *1. // & 3);"#.to_owned(),
+            "1",
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(8192));
         assert_eq!(r.exit_code, 0, "expected exit 0 for {label}: stderr={}", r.stderr);
@@ -7155,6 +7167,14 @@ fn final_closure_v19_r3_g32_to_g35_const_ops_slash_amp_xrep() {
         (
             "g32_preflight_act_fc_pow_err",
             r#"use feature "fc"; sub fc () { 10 } use constant K => fc ** 2; print K;"#.to_owned(),
+        ),
+        (
+            "g32_preflight_act_fc_dor_err",
+            r#"use feature "fc"; sub fc () { 10 } use constant K => fc // 5; print K;"#.to_owned(),
+        ),
+        (
+            "g32_preflight_v516_fc_dor_err",
+            r#"use v5.16; sub fc () { 10 } use constant K => fc // 5; print K;"#.to_owned(),
         ),
         (
             "g32_preflight_v516_state_eq_err",
