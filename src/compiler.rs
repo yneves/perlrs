@@ -744,6 +744,7 @@ pub struct Compiler<'a> {
     global_mentions: HashMap<(SymId, SymId), GlobalMentionInfo>,
     global_mention_order: Vec<(SymId, SymId)>,
     has_once_warn_candidate: bool,
+    has_dynamic_constant_use: bool,
     seen_mention_nodes: HashSet<usize>,
     phase_lexicals: HashMap<(VarSigil, String), (SymId, SymId)>,
     utf8_const_strs: Vec<(u32, u32, u32)>,
@@ -839,6 +840,7 @@ impl<'a> Compiler<'a> {
             global_mentions: HashMap::new(),
             global_mention_order: Vec::new(),
             has_once_warn_candidate: false,
+            has_dynamic_constant_use: false,
             seen_mention_nodes: HashSet::new(),
             phase_lexicals: HashMap::new(),
             utf8_const_strs: Vec::new(),
@@ -3104,6 +3106,8 @@ impl<'a> Compiler<'a> {
                             } else {
                                 this.undef_const_subs.remove(&(pkg, sym));
                             }
+                        } else {
+                            this.has_dynamic_constant_use = true;
                         }
                     }
                 };
@@ -3155,6 +3159,8 @@ impl<'a> Compiler<'a> {
                             } else {
                                 self.undef_const_subs.remove(&(pkg, sym));
                             }
+                        } else {
+                            self.has_dynamic_constant_use = true;
                         }
                     }
                     ExprKind::List(list_items) if !list_items.is_empty() => {
@@ -3190,6 +3196,8 @@ impl<'a> Compiler<'a> {
                                 let sym = self.interner.intern(&cname);
                                 self.sub_protos.insert((pkg, sym), String::new());
                                 self.pragma_const_subs.insert((pkg, sym));
+                            } else {
+                                self.has_dynamic_constant_use = true;
                             }
                         } else if let ExprKind::Qw(words) = &head.kind {
                             if let Some(cname) = words.first().filter(|c| !is_core_non_feat_kw(c)) {
@@ -3217,6 +3225,8 @@ impl<'a> Compiler<'a> {
                             } else {
                                 self.scalar_const_subs.remove(&(pkg, sym));
                             }
+                        } else {
+                            self.has_dynamic_constant_use = true;
                         }
                     }
                     ExprKind::Qw(words) => {
@@ -3249,6 +3259,8 @@ impl<'a> Compiler<'a> {
                             let sym = self.interner.intern(&cname);
                             self.sub_protos.insert((pkg, sym), String::new());
                             self.pragma_const_subs.insert((pkg, sym));
+                        } else {
+                            self.has_dynamic_constant_use = true;
                         }
                     }
                 }
@@ -13072,6 +13084,7 @@ impl<'a> Compiler<'a> {
                         | "die" | "warn" | "exit" | "print" | "say" | "fork" | "wait" | "getppid"
                         | "ref"
                 ) && (w != "fc" || self.cur().saw_use_feature_fc)
+                    && (w != "say" || self.cur().saw_use_feature_say)
                 {
                     if self.cur().uses_warnings
                         && (self.cur().warnings_mask & WARN_AMBIGUOUS) != 0
@@ -13121,7 +13134,9 @@ impl<'a> Compiler<'a> {
                         "STDIN" | "STDOUT" | "STDERR" | "ARGV" | "ARGVOUT" | "DATA"
                     )
                     && !w.contains("::")
-                    && BuiltinId::from_name(w).is_none()
+                    && (BuiltinId::from_name(w).is_none()
+                        || (w == "fc" && !self.cur().saw_use_feature_fc)
+                        || (w == "say" && !self.cur().saw_use_feature_say))
                 {
                     let msg = self.err_bareword_strict_subs_cold(w, line);
                     let wsym = self.interner.intern(w);
@@ -13139,8 +13154,60 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 // Treat bareword as string constant or zero-arg sub call if needed
-                let idx = self.cur().sub.add_const_str(w.clone());
-                self.cur().sub.emit(Op::LoadStr { dst, idx }, line);
+                let begin_sym = self.interner.intern("BEGIN");
+                if self.has_dynamic_constant_use
+                    && self.cur().sub.name != begin_sym
+                    && !self.allow_bareword_expr
+                    && !self.bareword_fh_ptrs.contains(&(expr as *const Expr as usize))
+                    && !w.contains("::")
+                    && w != "fc"
+                    && w != "say"
+                    && BuiltinId::from_name(w).is_none()
+                    && !matches!(
+                        w.as_str(),
+                        "STDIN" | "STDOUT" | "STDERR" | "ARGV" | "ARGVOUT" | "DATA"
+                    )
+                {
+                    let wsym = self.interner.intern(w);
+                    let sid = self.cur().sub.id;
+                    let cur_slot = self.active_hint_slot;
+                    let j_defined = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    self.pragma_bare_feat_pcs.push((
+                        sid,
+                        j_defined as u32,
+                        cur_slot,
+                        cur_pkg,
+                        wsym,
+                    ));
+                    let idx = self.cur().sub.add_const_str(w.clone());
+                    self.cur().sub.emit(Op::LoadStr { dst, idx }, line);
+                    if ctx == Context::List {
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::PushList { src: dst }, line);
+                    }
+                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    let sub_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_defined, sub_pc);
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(
+                        Op::CallNamed {
+                            dst,
+                            name: wsym,
+                            pkg: cur_pkg,
+                            ctx,
+                        },
+                        line,
+                    );
+                    let end_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_done, end_pc);
+                } else {
+                    let idx = self.cur().sub.add_const_str(w.clone());
+                    self.cur().sub.emit(Op::LoadStr { dst, idx }, line);
+                    if ctx == Context::List {
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::PushList { src: dst }, line);
+                    }
+                }
             }
             ExprKind::SpecialConst(sc) => {
                 self.compile_special_const_cold(*sc, ctx, dst, line);
@@ -36387,7 +36454,7 @@ impl<'a> Compiler<'a> {
                 self.cur().free_to(inv_r);
                 return Ok(());
             }
-            if raw_name == "\x00const_feat_key" && args.len() == 1 {
+            if raw_name == "\x00const_feat_key" && (args.len() == 1 || args.len() == 2) {
                 if let ExprKind::Str(feat_name) = &args[0].kind {
                     let h_sym = self.interner.intern("^H");
                     let hh_r = self.cur().alloc_reg();
@@ -36495,11 +36562,59 @@ impl<'a> Compiler<'a> {
                     let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                     let ovr_pc = self.cur().sub.ops.len() as u32;
                     self.cur().sub.patch_jump(j_ovr, ovr_pc);
-                    let sidx = self.cur().sub.add_const_str(feat_name.clone());
-                    self.cur().sub.emit(Op::LoadStr { dst, idx: sidx }, line);
-                    if ctx == Context::List {
+                    if args.len() == 2 {
+                        let cur_pkg = self.cur().package;
+                        let fsym = self.interner.intern(feat_name);
                         self.cur().sub.emit(Op::ClearList, line);
-                        self.cur().sub.emit(Op::PushList { src: dst }, line);
+                        self.cur().sub.emit(
+                            Op::CallNamed {
+                                dst,
+                                name: fsym,
+                                pkg: cur_pkg,
+                                ctx,
+                            },
+                            line,
+                        );
+                    } else {
+                        let hr = self.cur().alloc_reg();
+                        let mr = self.cur().alloc_reg();
+                        let br = self.cur().alloc_reg();
+                        self.cur().sub.emit(
+                            Op::LoadGlobal {
+                                dst: hr,
+                                sigil: GlobalSigil::Scalar,
+                                pkg: SymId::MAIN,
+                                name: h_sym,
+                            },
+                            line,
+                        );
+                        let mask_idx = self.cur().sub.add_const_val(Value::from_i48_unchecked(0x0200));
+                        self.cur().sub.emit(Op::LoadConst { dst: mr, idx: mask_idx }, line);
+                        self.cur().sub.emit(Op::BitAnd { dst: br, a: hr, b: mr }, line);
+                        let j_ok = self.cur().sub.emit(Op::JumpIfFalse { cond: br, target: 0 }, line);
+                        let emsg = self.err_bareword_strict_subs_cold(feat_name, line);
+                        let eidx = self.cur().sub.add_const_str(emsg);
+                        self.cur().sub.emit(Op::LoadStr { dst: hr, idx: eidx }, line);
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::PushList { src: hr }, line);
+                        self.cur().sub.emit(
+                            Op::CallBuiltin {
+                                dst,
+                                id: BuiltinId::Die as u16,
+                                fh_reg: u16::MAX,
+                                ctx: Context::Void,
+                            },
+                            line,
+                        );
+                        let ok_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_ok, ok_pc);
+                        self.cur().free_to(hr);
+                        let sidx = self.cur().sub.add_const_str(feat_name.clone());
+                        self.cur().sub.emit(Op::LoadStr { dst, idx: sidx }, line);
+                        if ctx == Context::List {
+                            self.cur().sub.emit(Op::ClearList, line);
+                            self.cur().sub.emit(Op::PushList { src: dst }, line);
+                        }
                     }
                     let end_pc = self.cur().sub.ops.len() as u32;
                     self.cur().sub.patch_jump(j_done, end_pc);
@@ -36607,6 +36722,7 @@ impl<'a> Compiler<'a> {
                     let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                     let active_pc = self.cur().sub.ops.len() as u32;
                     self.cur().sub.patch_jump(j_has_feat, active_pc);
+                    let act_ops_start = self.cur().sub.ops.len();
                     let prev_strict_act = self.deferred_strict_errors.len();
                     let prev_fc_act = self.deferred_feature_checks.len();
                     if mode == "act_err" {
@@ -36672,51 +36788,36 @@ impl<'a> Compiler<'a> {
                             }
                         }
                     }
+                    let mut state_remap: Vec<(SymId, SymId)> = Vec::new();
                     for &(osig, ref oname, oval, oinit, _, _) in &added_ovr_states {
                         if let Some(&(_, _, aval, ainit, _, _)) = added_act_states
                             .iter()
                             .rev()
                             .find(|a| a.0 == osig && a.1 == *oname)
                         {
-                            if osig == VarSigil::Scalar && aval != oval {
-                                let tr = self.cur().alloc_reg();
-                                self.cur().sub.emit(
-                                    Op::LoadGlobal {
-                                        dst: tr,
-                                        sigil: GlobalSigil::Scalar,
-                                        pkg: SymId::MAIN,
-                                        name: aval,
-                                    },
-                                    line,
-                                );
-                                self.cur().sub.emit(
-                                    Op::StoreGlobal {
-                                        sigil: GlobalSigil::Scalar,
-                                        pkg: SymId::MAIN,
-                                        name: oval,
-                                        src: tr,
-                                    },
-                                    line,
-                                );
-                                self.cur().sub.emit(
-                                    Op::LoadGlobal {
-                                        dst: tr,
-                                        sigil: GlobalSigil::Scalar,
-                                        pkg: SymId::MAIN,
-                                        name: ainit,
-                                    },
-                                    line,
-                                );
-                                self.cur().sub.emit(
-                                    Op::StoreGlobal {
-                                        sigil: GlobalSigil::Scalar,
-                                        pkg: SymId::MAIN,
-                                        name: oinit,
-                                        src: tr,
-                                    },
-                                    line,
-                                );
-                                self.cur().free_to(tr);
+                            if aval != oval {
+                                state_remap.push((aval, oval));
+                            }
+                            if ainit != oinit {
+                                state_remap.push((ainit, oinit));
+                            }
+                        }
+                    }
+                    if !state_remap.is_empty() {
+                        for op in &mut self.cur().sub.ops[act_ops_start..] {
+                            match op {
+                                Op::LoadGlobal { name, .. }
+                                | Op::StoreGlobal { name, .. }
+                                | Op::GetGlobalContainer { name, .. }
+                                | Op::SaveLocalGlobal { name, .. } => {
+                                    for &(from, to) in &state_remap {
+                                        if *name == from {
+                                            *name = to;
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }

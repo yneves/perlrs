@@ -6064,3 +6064,333 @@ fn final_closure_v18_r5_g16_to_g19_fc_stmt_const_star_lval() {
         );
     }
 }
+
+/// PT-01, PT-02, PT-03, SE-04: fc_stmt_dual nested blocks/state vars/string eval/control headers,
+/// `use constant` strict-subs and pre-declared feature subs, and `fc //i` `*1.`/`*0x0x...` parity.
+#[test]
+fn final_closure_v19_r1_g24_to_g26_fc_blocks_state_const_strict_star1dot_hex() {
+    const OVR: &str = r#"BEGIN { $INC{"feature.pm"} = 1; *feature::import = sub {}; } "#;
+
+    for (label, code, expected) in [
+        // G24(1): `no feature "fc"` inside blocks must not be broken by outer stmt scan
+        (
+            "g24_sub_no_fc",
+            r#"use feature "fc"; sub fc () { 12 } my $f = sub { no feature "fc"; fc / 2 }; print $f->();"#.to_owned(),
+            "6",
+        ),
+        (
+            "g24_do_no_fc",
+            r#"use feature "fc"; sub fc () { 12 } my $x = do { no feature "fc"; fc / 2 }; print $x;"#.to_owned(),
+            "6",
+        ),
+        (
+            "g24_eval_block_no_fc",
+            r#"use feature "fc"; sub fc () { 12 } my $x = eval { no feature "fc"; fc / 2 }; print $x;"#.to_owned(),
+            "6",
+        ),
+        (
+            "g24_map_no_fc",
+            r#"use feature "fc"; sub fc () { 12 } my @a = map { no feature "fc"; fc / 2 } (1); print "@a";"#.to_owned(),
+            "6",
+        ),
+        (
+            "g24_hash_act",
+            r#"use feature "fc"; sub fc () { 12 } local $_ = "a"; my $h = { a => fc / 2, b => /a/ + 5 }; print "$h->{a}|", ($h->{b} // "");"#.to_owned(),
+            "0|",
+        ),
+        (
+            "g24_hash_ovr",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} local $_ = "a"; my $h = {{ a => fc / 2, b => /a/ + 5 }}; print "$h->{{a}}|$h->{{b}}";"#),
+            "6|6",
+        ),
+        // G24(2): `state` scalar and array persistence across repeated calls
+        (
+            "g24_state_scalar_act",
+            r#"use feature "fc", "state"; sub fc () { 12 } sub f { local $_ = "a"; state $x = (fc / 2, /a/ + 10); ++$x } print f(), ",", f();"#.to_owned(),
+            "1,2",
+        ),
+        (
+            "g24_state_array_act",
+            r#"use feature "fc", "state"; sub fc () { 12 } sub f { local $_ = "a"; state @a = (fc / 2, /a/ + 10); push @a, 9; scalar @a } print f(), ",", f();"#.to_owned(),
+            "2,3",
+        ),
+        (
+            "g24_state_scalar_ovr",
+            format!(r#"use feature "state"; {OVR}use feature "fc"; sub fc () {{ 12 }} sub f {{ local $_ = "a"; state $x = (fc / 2, /a/ + 10); ++$x }} print f(), ",", f();"#),
+            "12,13",
+        ),
+        // G24(3): string eval inheriting `feature "fc"` with inner `no feature "fc"`
+        (
+            "g24_eval_str_no_fc",
+            r#"use feature "fc"; sub fc () { 12 } eval q{ no feature "fc"; print fc / 2; }; die $@ if $@;"#.to_owned(),
+            "6",
+        ),
+        (
+            "g24_eval_str_mixed_fc",
+            r#"use feature "fc"; sub fc () { 12 } eval q{ { no feature "fc"; print fc / 2, "|"; } local $_ = "a"; print fc / 2 or /a/ + 5; }; die $@ if $@;"#.to_owned(),
+            "6|0",
+        ),
+        // G24(4): `if` / `for` control headers with bare `fc /`
+        (
+            "g24_if_act",
+            r#"use feature "fc"; sub fc () { 0 } local $_ = "a"; my $x = 9; if (my $y = fc / 2 or /a/ + 5) { print "y=$y"; }"#.to_owned(),
+            "",
+        ),
+        (
+            "g24_if_ovr",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 0 }} local $_ = "a"; my $x = 9; if (my $y = fc / 2 or /a/ + 5) {{ print "y=$y"; }}"#),
+            "y=0",
+        ),
+        (
+            "g24_for_act",
+            r#"use feature "fc"; sub fc () { 12 } local $_ = "a"; my @out; for my $v (fc / 2, /a/ + 3) { push @out, $v } print join("|", @out);"#.to_owned(),
+            "0",
+        ),
+        (
+            "g24_for_ovr",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} local $_ = "a"; my @out; for my $v (fc / 2, /a/ + 3) {{ push @out, $v }} print join("|", @out);"#),
+            "6|4",
+        ),
+        // G25(1)-(2): `use constant` with active feature value and pre-declared feature subs
+        (
+            "g25_val_act_strict",
+            r#"use strict; use feature "fc"; local $_ = "AB"; use constant FOO => fc, 12; print join("|", FOO);"#.to_owned(),
+            "|12",
+        ),
+        (
+            "g25_predecl_fc_ovr",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ "BAR" }} use constant fc, 12; print BAR;"#),
+            "12",
+        ),
+        (
+            "g25_predecl_fc_ovr_strict",
+            format!(r#"{OVR}use strict; use feature "fc"; sub fc () {{ "BAR" }} use constant fc, 12; print BAR;"#),
+            "12",
+        ),
+        (
+            "g25_predecl_say_ovr",
+            format!(r#"{OVR}use feature "say"; sub say () {{ "FOO" }} use constant say, 12; print FOO;"#),
+            "12",
+        ),
+        (
+            "g25_predecl_state_ovr",
+            format!(r#"{OVR}use feature "state"; sub state () {{ "MYKEY" }} use constant state, 12; print MYKEY;"#),
+            "12",
+        ),
+        (
+            "g25_predecl_fc_hash_ovr",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ "BAR" }} use constant {{ fc, 12 }}; print BAR;"#),
+            "12",
+        ),
+        // G26(1): `*1.` followed by `++`/`--`, `/a/`, `/a/ + 2`, `//`, `// 9`
+        (
+            "g26_ovr_plusplus",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $n = 4; print fc //i *1. ++$n;"#),
+            "I:*main::15",
+        ),
+        (
+            "g26_ovr_minusminus",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $n = 4; print fc //i *1. --$n;"#),
+            "I:*main::13",
+        ),
+        (
+            "g26_ovr_slash",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *1. /a/;"#),
+            "I:*main::11",
+        ),
+        (
+            "g26_ovr_slash_i",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "A"; print fc //i *1. /a/i;"#),
+            "I:*main::11",
+        ),
+        (
+            "g26_ovr_slash_plus",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *1. /a/ + 2;"#),
+            "I:2",
+        ),
+        (
+            "g26_ovr_slashslash_only",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *1. //;"#),
+            "I:*main::11",
+        ),
+        (
+            "g26_act_slashslash_9",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *1. // 9;"#.to_owned(),
+            "1",
+        ),
+        // G26(2): `*1.` followed by `%$h{a}`, `%$a[1]`, `&{$cr}`, `&$cr`
+        (
+            "g26_ovr_pct_h_a",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $h = {{ a => 7 }}; print fc //i *1. %$h{{a}};"#),
+            "I:*main::17",
+        ),
+        (
+            "g26_act_pct_h_a",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; my %h = (a => 7); print fc //i *1. %$h{a};"#.to_owned(),
+            "1",
+        ),
+        (
+            "g26_ovr_pct_a_1",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $a = [10, 20]; print fc //i *1. %$a[1];"#),
+            "I:*main::120",
+        ),
+        (
+            "g26_ovr_pct_h_multi",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $h = {{ a => 7, b => 8 }}; print fc //i *1. %$h{{a,b}};"#),
+            "I:*main::18",
+        ),
+        (
+            "g26_act_pct_h_a_b",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; my %h = (a => { b => 7 }); print fc //i *1. %$h{a}{b};"#.to_owned(),
+            "1",
+        ),
+        (
+            "g26_ovr_amp_brace_cr",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $cr = sub {{ "Z" }}; print fc //i *1. &{{$cr}};"#),
+            "I:*main::1Z",
+        ),
+        (
+            "g26_ovr_amp_scalar_cr",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $cr = sub {{ "Z" }}; print fc //i *1. &$cr;"#),
+            "I:*main::1Z",
+        ),
+        // G26(3): `*0x0x...` / `*0x0_x...` binary/hex repeat counts
+        (
+            "g26_act_0x0x0b10",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *0x0x0b10;"#.to_owned(),
+            "00",
+        ),
+        (
+            "g26_act_0x0x0B10",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *0x0x0B10;"#.to_owned(),
+            "00",
+        ),
+        (
+            "g26_act_0x0x0b1_0",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *0x0x0b1_0;"#.to_owned(),
+            "00",
+        ),
+        (
+            "g26_act_0x0x0x10",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *0x0x0x10;"#.to_owned(),
+            "0000000000000000",
+        ),
+        (
+            "g26_ovr_0x0x0x10",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *0x0x0x10;"#),
+            "I:",
+        ),
+        (
+            "g26_act_0x0x0X10",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *0x0x0X10;"#.to_owned(),
+            "0000000000000000",
+        ),
+        (
+            "g26_act_0x0_x0b10",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *0x0_x0b10;"#.to_owned(),
+            "00",
+        ),
+        (
+            "g26_ovr_0x0_x0b10",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *0x0_x0b10;"#),
+            "I:",
+        ),
+        (
+            "g26_act_0x0_x0x10",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *0x0_x0x10;"#.to_owned(),
+            "0000000000000000",
+        ),
+        (
+            "g26_ovr_0x0_x0x10",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *0x0_x0x10;"#),
+            "I:",
+        ),
+        (
+            "g26_act_0x0_x2",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *0x0_x2;"#.to_owned(),
+            "00",
+        ),
+        (
+            "g26_ovr_0x0_x2",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *0x0_x2;"#),
+            "I:",
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
+        assert_eq!(r.exit_code, 0, "expected rc=0 for {label}: stderr={}", r.stderr);
+        assert_eq!(r.stdout, expected, "stdout mismatch for {label}: stderr={}", r.stderr);
+    }
+
+    for (label, bad) in [
+        // G25(1): `use strict "subs"` must reject bareword fc/state/say before `,`
+        ("g25_strict_fc_comma", r#"use strict; use constant fc, 12; print fc;"#.to_owned()),
+        ("g25_strict_state_comma", r#"use strict; use constant state, 12; print state;"#.to_owned()),
+        ("g25_strict_say_comma", r#"use strict; use constant say, 12; print say;"#.to_owned()),
+        (
+            "g25_ovr_strict_fc_comma",
+            format!(r#"{OVR}use strict; use feature "fc"; use constant fc, 12; print fc;"#),
+        ),
+        (
+            "g25_strict_val_fc_comma",
+            r#"use strict; use constant FOO => fc, 12; print FOO;"#.to_owned(),
+        ),
+        (
+            "g25_ovr_strict_hash_val_fc",
+            format!(r#"{OVR}use strict; use feature "fc"; use constant {{ FOO => fc, BAR => 2 }}; print FOO, "|", BAR;"#),
+        ),
+        // G25(2): active feature still overrides pre-declared sub
+        (
+            "g25_act_predecl_fc_err",
+            r#"use feature "fc"; sub fc () { "BAR" } use constant fc, 12; print BAR;"#.to_owned(),
+        ),
+        (
+            "g25_act_predecl_say_err",
+            r#"use feature "say"; sub say () { "FOO" } use constant say, 12; print FOO;"#.to_owned(),
+        ),
+        (
+            "g25_act_predecl_state_err",
+            r#"use feature "state"; sub state () { "MYKEY" } use constant state, 12; print MYKEY;"#.to_owned(),
+        ),
+        // G26 negative parity cases
+        (
+            "g26_act_plusplus_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; my $n = 4; print fc //i *1. ++$n;"#.to_owned(),
+        ),
+        (
+            "g26_act_slash_only_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *1. /a/;"#.to_owned(),
+        ),
+        (
+            "g26_act_slash_plus_div0",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *1. /a/ + 2;"#.to_owned(),
+        ),
+        (
+            "g26_act_slashslash_only_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } local $_ = "a"; print fc //i *1. //;"#.to_owned(),
+        ),
+        (
+            "g26_ovr_slashslash_9_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} local $_ = "a"; print fc //i *1. // 9;"#),
+        ),
+        (
+            "g26_ovr_pct_h_nested_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $h = {{ a => {{ b => 7 }} }}; print fc //i *1. %$h{{a}}{{b}};"#),
+        ),
+        (
+            "g26_ovr_0x0x0X10_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *0x0x0X10;"#),
+        ),
+    ] {
+        let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
+        assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);
+        assert!(
+            !r.stderr.contains('\0')
+                && !r.stderr.contains("fc_proto0_dual")
+                && !r.stderr.contains("fc_stmt_dual")
+                && !r.stderr.contains("const_feat_key"),
+            "internal sentinel leaked in stderr for {label}: {:?}",
+            r.stderr
+        );
+    }
+}
+

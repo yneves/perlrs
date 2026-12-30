@@ -4683,10 +4683,12 @@ impl Vm {
             })
             .is_some_and(|v| v.is_truthy(&self.heap));
         let eval_pkg = self.interner.resolve(pkg).to_owned();
+        let keep_fc_proto_for_no_feature =
+            caller_feature_fc && code.contains("no") && code.contains("feature");
         let mut eval_sub_protos: Vec<(String, String)> = Vec::new();
         for &(spkg, sname, ref proto) in &existing_protos {
             let bare = self.interner.resolve(sname);
-            if bare == "fc" && caller_feature_fc {
+            if bare == "fc" && caller_feature_fc && !keep_fc_proto_for_no_feature {
                 continue;
             }
             if spkg == SymId::MAIN {
@@ -4706,6 +4708,7 @@ impl Vm {
                 &eval_sub_protos,
                 &eval_pkg,
                 utf8_mode,
+                caller_feature_fc,
             ) {
                 Ok(p) => p,
                 Err(e) => {
