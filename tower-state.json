@@ -1,9 +1,35 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:24:13.354Z",
-  "seq": 1771,
-  "clearances": [],
+  "updatedAt": "2026-12-30T12:26:30.600Z",
+  "seq": 1772,
+  "clearances": [
+    {
+      "id": "clr-c7b768a05f31",
+      "flightId": "land-sync-dotfly-main",
+      "flightName": "land-sync-dotfly-main",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        ".fly/adapters/cold-audit.sh",
+        ".fly/adapters/presets.json",
+        ".fly/adapters/run-lane.sh",
+        ".fly/repo.envelope.fbw",
+        ".fly/starter-flight.fbw",
+        ".gitattributes"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T12:26:30.600Z",
+      "initialAcquiredAtMs": 1798633590600,
+      "renewCount": 0,
+      "ownerPid": 21452,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T12:31:30.600Z",
+      "expiresAtMs": 1798633890600,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-51186bca4f",
