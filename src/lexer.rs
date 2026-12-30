@@ -1944,6 +1944,25 @@ impl Lexer {
                             self.expect_term = true;
                             TokenKind::Slash
                         }
+                        Err(_)
+                            if !self.force_active_fc_mode
+                                && matches!(
+                                    self.tokens.last().map(|t| &t.kind),
+                                    Some(TokenKind::Ident(w))
+                                        if (w == "fc" && !self.saw_feature_fc)
+                                            || (matches!(w.as_str(), "fc" | "say" | "state")
+                                                && self.tokens.iter().rev().take(64).any(|t| {
+                                                    matches!(&t.kind, TokenKind::Ident(k) if k == "constant")
+                                                }))
+                                ) =>
+                        {
+                            self.pos = saved_pos;
+                            self.line = saved_line;
+                            self.bump();
+                            self.prev_word = None;
+                            self.expect_term = true;
+                            TokenKind::Slash
+                        }
                         Err(e) => return Err(e),
                     }
                 } else {
@@ -3123,6 +3142,41 @@ impl Lexer {
                             "\x01LEXWARN:{l}:Bareword found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"0x{hex}{bad}\""
                         ));
                     }
+                    if !hex.is_empty()
+                        && self.peek().is_some_and(|c| {
+                            c.is_ascii_alphabetic() && c != 'x' && c != 'X'
+                        })
+                    {
+                        let tlen = self.tokens.len();
+                        let allow_fc_star_oct = prefix_ch == 'x'
+                            && hex == "0"
+                            && matches!(self.peek(), Some('o' | 'O'))
+                            && self.saw_feature_fc
+                            && !self.force_active_fc_mode
+                            && self.const_subs.iter().any(|s| s == "fc")
+                            && tlen >= 3
+                            && matches!(self.tokens[tlen - 1].kind, TokenKind::Star)
+                            && matches!(
+                                &self.tokens[tlen - 2].kind,
+                                TokenKind::Regex(rx) if rx.pattern.is_empty() && !rx.flags.is_empty()
+                            )
+                            && matches!(&self.tokens[tlen - 3].kind, TokenKind::Ident(w) if w == "fc");
+                        if !allow_fc_star_oct {
+                            let mut bad = String::new();
+                            while let Some(c) = self.peek() {
+                                if c.is_ascii_alphanumeric() || c == '_' {
+                                    bad.push(c);
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let l = self.line;
+                            return Err(format!(
+                                "\x01LEXWARN:{l}:Bareword found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"0x{hex}{bad}\""
+                            ));
+                        }
+                    }
                     if hex.is_empty() {
                         if self.peek() == Some('.') {
                             return Err(format!("Bareword found where operator expected at line {}", self.line));
@@ -3315,6 +3369,29 @@ impl Lexer {
                     }
                     return Ok(TokenKind::VStr(vs));
                 }
+            } else if matches!(self.peek_at(1), Some('p' | 'P'))
+                || (self.peek_at(1) == Some('_') && {
+                    let mut k = 2usize;
+                    while matches!(self.peek_at(k), Some('0'..='9' | '_')) {
+                        k += 1;
+                    }
+                    matches!(self.peek_at(k), Some('p' | 'P'))
+                })
+            {
+                self.bump(); // '.'
+                let mut bad = String::new();
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        bad.push(c);
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let l = self.line;
+                return Err(format!(
+                    "Bareword found where operator expected at - line {l}, near \"{buf}.{bad}\"\n\t(Missing operator before {bad}?)\nsyntax error at - line {l}, near \"{buf}.{bad}\"\nExecution of - aborted due to compilation errors."
+                ));
             } else if matches!(
                 self.peek_at(1),
                 Some(';') | Some(',') | Some(')') | Some(']') | Some('}') | Some(' ') | Some('\t')
@@ -3364,12 +3441,12 @@ impl Lexer {
             }
         }
 
-        if !is_float && matches!(self.peek(), Some('p' | 'P')) {
+        if matches!(self.peek(), Some('p' | 'P')) {
             let mut look = 1usize;
             if matches!(self.peek_at(look), Some('+' | '-')) {
                 look += 1;
             }
-            if self.peek_at(look).is_some_and(|c| c.is_ascii_digit()) {
+            if self.peek_at(look).is_some_and(|c| c.is_ascii_digit() || (is_float && c == '_')) {
                 let mut bad = String::new();
                 while let Some(c) = self.peek() {
                     if c.is_ascii_alphanumeric() || c == '_' {
@@ -4282,6 +4359,7 @@ impl Lexer {
                 && matches!(&self.tokens[tlen - 4].kind, TokenKind::Ident(w) if w == "fc");
             if fc_hex_tail
                 && self.chars.get(self.pos) == Some(&'.')
+                && self.chars.get(self.pos + 1) != Some(&'_')
                 && word[1..].bytes().all(|b| b.is_ascii_hexdigit() || b == b'_')
                 && word[1..].bytes().any(|b| b.is_ascii_hexdigit())
             {

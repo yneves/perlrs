@@ -12293,6 +12293,12 @@ impl<'a> Compiler<'a> {
             }
         }
         match &target.kind {
+            ExprKind::Undef => {
+                let r = self.cur().alloc_reg();
+                self.cur().sub.emit(Op::LoadUndef { dst: r }, line);
+                self.cur().sub.emit(Op::PushList { src: r }, line);
+                self.cur().free_to(r);
+            }
             ExprKind::Var { sigil: VarSigil::Array, .. } => {
                 let r = self.cur().alloc_reg();
                 self.compile_decl(kind, target, r, line)?;
@@ -12307,6 +12313,13 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::List(items) => {
                 for it in items {
+                    if matches!(it.kind, ExprKind::Undef) {
+                        let r = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::LoadUndef { dst: r }, line);
+                        self.cur().sub.emit(Op::PushList { src: r }, line);
+                        self.cur().free_to(r);
+                        continue;
+                    }
                     let sub_decl = Expr {
                         kind: ExprKind::Decl {
                             kind,
@@ -27434,7 +27447,10 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         line: u32,
     ) -> Result<bool, String> {
-        if matches!(target.kind, ExprKind::List(_)) {
+        if let ExprKind::List(items) = &target.kind {
+            if items.iter().all(|it| matches!(it.kind, ExprKind::Undef)) {
+                return Ok(false);
+            }
             return Err(self.err_at("Initialization of state variables in list currently forbidden", line));
         }
         let t_ptr = target as *const Expr as usize;
@@ -29111,43 +29127,75 @@ impl<'a> Compiler<'a> {
                                 };
                                 self.compile_assign(&lv_call, rhs, ctx, dst, line)?;
                             } else {
+                                let err_msg = format!(
+                                    "Can't modify non-lvalue subroutine call of &{}::state in scalar assignment at {} line {}.\n",
+                                    self.interner.resolve(cur_pkg),
+                                    self.current_file,
+                                    line
+                                );
                                 self.deferred_feature_checks.push((
                                     cur_slot,
                                     "feature_state".to_owned(),
                                     None,
-                                    format!(
-                                        "Can't modify non-lvalue subroutine call of &{}::state in scalar assignment at {} line {}.\n",
-                                        self.interner.resolve(cur_pkg),
-                                        self.current_file,
-                                        line
-                                    ),
+                                    err_msg.clone(),
                                 ));
-                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                let msg_r = self.cur().alloc_reg();
+                                let sidx = self.cur().sub.add_const_str(err_msg);
+                                self.cur().sub.emit(Op::LoadStr { dst: msg_r, idx: sidx }, line);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::PushList { src: msg_r }, line);
+                                self.cur().sub.emit(
+                                    Op::CallBuiltin {
+                                        dst,
+                                        id: BuiltinId::Die as u16,
+                                        fh_reg: u16::MAX,
+                                        ctx,
+                                    },
+                                    line,
+                                );
+                                self.cur().free_to(msg_r);
                             }
                             self.drain_nostate_strict_vars(prev_strict_len);
                             let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                             let decl_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_has_state, decl_pc);
-                            if !is_bare_state && items.is_empty() {
+                            if !is_bare_state
+                                && items.iter().all(|it| matches!(it.kind, ExprKind::Undef))
+                            {
                                 self.compile_assign(target, rhs, ctx, dst, line)?;
                             } else {
+                                let err_msg = if is_bare_state {
+                                    format!(
+                                        "syntax error at {} line {}, near \"state\"\n",
+                                        self.current_file, line
+                                    )
+                                } else {
+                                    format!(
+                                        "Initialization of state variables in list currently forbidden at {} line {}.\n",
+                                        self.current_file, line
+                                    )
+                                };
                                 self.deferred_feature_checks.push((
                                     cur_slot,
                                     "!feature_state".to_owned(),
                                     None,
-                                    if is_bare_state {
-                                        format!(
-                                            "syntax error at {} line {}, near \"state\"\n",
-                                            self.current_file, line
-                                        )
-                                    } else {
-                                        format!(
-                                            "Initialization of state variables in list currently forbidden at {} line {}.\n",
-                                            self.current_file, line
-                                        )
-                                    },
+                                    err_msg.clone(),
                                 ));
-                                self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                                let msg_r = self.cur().alloc_reg();
+                                let sidx = self.cur().sub.add_const_str(err_msg);
+                                self.cur().sub.emit(Op::LoadStr { dst: msg_r, idx: sidx }, line);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::PushList { src: msg_r }, line);
+                                self.cur().sub.emit(
+                                    Op::CallBuiltin {
+                                        dst,
+                                        id: BuiltinId::Die as u16,
+                                        fh_reg: u16::MAX,
+                                        ctx,
+                                    },
+                                    line,
+                                );
+                                self.cur().free_to(msg_r);
                             }
                             let end_pc = self.cur().sub.ops.len() as u32;
                             self.cur().sub.patch_jump(j_done, end_pc);
@@ -37068,6 +37116,51 @@ impl<'a> Compiler<'a> {
                     }
                     let end_pc = self.cur().sub.ops.len() as u32;
                     self.cur().sub.patch_jump(j_done, end_pc);
+                    return Ok(());
+                }
+            }
+            if raw_name == "\x00ovr_bareword" && args.len() == 1 {
+                if let ExprKind::Str(bw_name) = &args[0].kind {
+                    let h_sym = self.interner.intern("^H");
+                    let hr = self.cur().alloc_reg();
+                    let mr = self.cur().alloc_reg();
+                    let br = self.cur().alloc_reg();
+                    self.cur().sub.emit(
+                        Op::LoadGlobal {
+                            dst: hr,
+                            sigil: GlobalSigil::Scalar,
+                            pkg: SymId::MAIN,
+                            name: h_sym,
+                        },
+                        line,
+                    );
+                    let mask_idx = self.cur().sub.add_const_val(Value::from_i48_unchecked(0x0200));
+                    self.cur().sub.emit(Op::LoadConst { dst: mr, idx: mask_idx }, line);
+                    self.cur().sub.emit(Op::BitAnd { dst: br, a: hr, b: mr }, line);
+                    let j_ok = self.cur().sub.emit(Op::JumpIfFalse { cond: br, target: 0 }, line);
+                    let emsg = self.err_bareword_strict_subs_cold(bw_name, line);
+                    let eidx = self.cur().sub.add_const_str(emsg);
+                    self.cur().sub.emit(Op::LoadStr { dst: hr, idx: eidx }, line);
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(Op::PushList { src: hr }, line);
+                    self.cur().sub.emit(
+                        Op::CallBuiltin {
+                            dst,
+                            id: BuiltinId::Die as u16,
+                            fh_reg: u16::MAX,
+                            ctx: Context::Void,
+                        },
+                        line,
+                    );
+                    let ok_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_ok, ok_pc);
+                    self.cur().free_to(hr);
+                    let sidx = self.cur().sub.add_const_str(bw_name.clone());
+                    self.cur().sub.emit(Op::LoadStr { dst, idx: sidx }, line);
+                    if ctx == Context::List {
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(Op::PushList { src: dst }, line);
+                    }
                     return Ok(());
                 }
             }
