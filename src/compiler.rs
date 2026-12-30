@@ -30012,13 +30012,12 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 self.compile_list_args(std::slice::from_ref(rhs), line)?;
-                if ctx == Context::Scalar {
+                if ctx != Context::Void {
                     self.cur().sub.emit(Op::ListLen { dst }, line);
                 }
                 self.assign_list_targets(items, line)?;
                 if ctx == Context::List {
                     self.emit_list_assign_lhs_to_list(items, false, line)?;
-                    self.cur().sub.emit(Op::ListLen { dst }, line);
                 }
             }
             ExprKind::Index {

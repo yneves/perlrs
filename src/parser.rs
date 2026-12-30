@@ -5337,6 +5337,36 @@ impl<'a> Parser<'a> {
                 if let Some(pe) = self.try_parse_inline_fc_expr(&synth, line) {
                     ovr_expr = replace_undecl_fc_bw(pe, &ovr_bw);
                     mode = "expr";
+                } else {
+                    let i_init = if self.is_declared_sub(&rx.flags) {
+                        Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Bareword(rx.flags.clone()),
+                                    line,
+                                }),
+                                args: Vec::new(),
+                                filehandle: None,
+                            },
+                            line,
+                        }
+                    } else {
+                        Expr {
+                            kind: ExprKind::Bareword(rx.flags.clone()),
+                            line,
+                        }
+                    };
+                    let mut p_fb = 0usize;
+                    let rhs_fb = fold_act(i_init, &ops, &mut p_fb, 0, line);
+                    ovr_expr = Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::DefOr,
+                            lhs: Box::new(ovr_bw),
+                            rhs: Box::new(rhs_fb),
+                        },
+                        line,
+                    };
+                    mode = "expr";
                 }
             }
         }
@@ -20075,15 +20105,26 @@ impl<'a> Parser<'a> {
                 }
                 if matches!(word.as_str(), "print" | "printf")
                     && !self.feature_fc
-                    && !self.at(&TokenKind::LParen)
-                    && matches!(&self.peek().kind, TokenKind::Ident(w) if w == "fc")
+                    && matches!(
+                        if self.at(&TokenKind::LParen) {
+                            &self.peek_at(1).kind
+                        } else {
+                            &self.peek().kind
+                        },
+                        TokenKind::Ident(w) if w == "fc"
+                    )
                     && !self.is_declared_sub("fc")
                     && !self.lex_subs.contains_key("fc")
                     && matches!(
-                        &self.peek_at(1).kind,
+                        if self.at(&TokenKind::LParen) {
+                            &self.peek_at(2).kind
+                        } else {
+                            &self.peek_at(1).kind
+                        },
                         TokenKind::Regex(rx) if rx.pattern.is_empty() && !rx.flags.is_empty()
                     )
                 {
+                    let has_p = self.eat(&TokenKind::LParen);
                     self.bump(); // consume `fc`
                     let m_expr = self.parse_primary()?;
                     let mut tail_ops: Vec<(BinOp, u8, u8, Expr)> = Vec::new();
@@ -20137,10 +20178,13 @@ impl<'a> Parser<'a> {
                         parse_slash_rx(self, &mut tail_ops)?;
                     }
                     let extra_args = if self.eat(&TokenKind::Comma) {
-                        flatten_comma(self.parse_expr(11)?)
+                        flatten_comma(self.parse_expr(if has_p { 0 } else { 11 })?)
                     } else {
                         Vec::new()
                     };
+                    if has_p {
+                        self.expect_token(&TokenKind::RParen, "')'")?;
+                    }
                     fn fold_print_fc_nf(
                         init: Expr,
                         ops: &[(BinOp, u8, u8, Expr)],
@@ -21598,6 +21642,8 @@ impl<'a> Parser<'a> {
                 | TokenKind::VarScalar(_)
                 | TokenKind::VarArray(_)
                 | TokenKind::VarHash(_)
+                | TokenKind::VarCode(_)
+                | TokenKind::Regex(_)
                 | TokenKind::Qw(_)
                 | TokenKind::Qx(_)
                 | TokenKind::LParen

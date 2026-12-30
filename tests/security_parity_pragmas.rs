@@ -8531,6 +8531,26 @@ fn final_closure_v20_r2_g1_to_g8() {
             r#"use feature "state"; my @a = eval q{state (undef)}; print scalar(@a), "|", join(",", map { defined($_) ? $_ : "U" } @a);"#.to_owned(),
             "1|U",
         ),
+        (
+            "g8_sub_state_undef_sc_and_list",
+            r#"use feature "state"; sub f { state (undef) = (10, 20) } my $r = f(); my @a = f(); print "$r|", scalar(@a), ":", join(",", @a);"#.to_owned(),
+            "2|1:10",
+        ),
+        (
+            "g8_v516_sub_state_undef_sc_and_list",
+            r#"use v5.16; sub f { state (undef) = (10, 20) } my $r = f(); my @a = f(); print "$r|", scalar(@a), ":", join(",", @a);"#.to_owned(),
+            "2|1:10",
+        ),
+        (
+            "g3_paren_print_fc_dori_open",
+            r#"local $_ = "2"; my $b = ""; open(fc, ">", \$b); print(fc //i *1. + 2); print "|<$b>";"#.to_owned(),
+            "|<3>",
+        ),
+        (
+            "g3_print_fc_varcode_and_rx",
+            r#"local $_ = "2"; sub f { 10 } my $b = ""; open(fc, ">", \$b); print fc &f / 2; print "|"; print fc /2/i / 4; print "|<$b>";"#.to_owned(),
+            "||<50.25>",
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
         assert_eq!(r.exit_code, 0, "expected exit 0 for {label}: stderr={}", r.stderr);
