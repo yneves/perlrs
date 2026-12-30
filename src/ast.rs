@@ -493,6 +493,7 @@ pub struct CompiledHintState {
     pub mro_c3: bool,
     pub feature_fc: bool,
     pub fc_overridden: bool,
+    pub overridden_builtins: Vec<String>,
     pub feature_say: bool,
     pub feature_state: bool,
     pub feature_bitwise: bool,

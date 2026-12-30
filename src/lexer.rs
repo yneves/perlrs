@@ -193,6 +193,7 @@ pub struct Lexer {
     begin_overload_const: Option<(OverloadConstKind, bool)>,
     last_multiline_str: Option<(char, u32, u32, String)>,
     const_subs: Vec<String>,
+    overridden_builtins: Vec<String>,
     declared_subs_lex: Vec<String>,
     declared_packages_lex: Vec<String>,
     current_package: String,
@@ -276,6 +277,7 @@ impl Lexer {
             begin_overload_const: None,
             last_multiline_str: None,
             const_subs: Vec::new(),
+            overridden_builtins: Vec::new(),
             declared_subs_lex: Vec::new(),
             declared_packages_lex: Vec::new(),
             current_package: "main".to_owned(),
@@ -621,6 +623,7 @@ impl Lexer {
         declared: &std::collections::HashSet<String>,
         protos: &std::collections::HashMap<String, String>,
         consts: &std::collections::HashSet<String>,
+        overridden_builtins: &[String],
         declared_packages: &std::collections::HashSet<String>,
         next_heredoc_id: usize,
         skip_heredoc_ranges: &[(usize, usize, usize)],
@@ -657,6 +660,7 @@ impl Lexer {
             .collect();
         lex.seed_known_subs(declared, protos, current_pkg);
         lex.set_const_subs(consts, current_pkg);
+        lex.overridden_builtins = overridden_builtins.to_vec();
         lex.tokenize_all_with_warnings_spans_and_heredocs()
     }
 
@@ -4162,7 +4166,9 @@ impl Lexer {
                 | "getpeername" | "shutdown" | "send" | "recv" | "socketpair"
                 | "last" | "next" | "redo" | "goto" | "CORE::dump" | "new" | "package" | "sub" | "elsif"
                 | "ok" | "is" | "isnt" | "like" | "unlike" | "cmp_ok" | "pass" | "fail" | "diag" | "note"
-        ) && !self.const_subs.iter().any(|s| s == &word)) || (if self.exact_feature_mode {
+        ) && !(self.const_subs.iter().any(|s| s == &word)
+            && self.overridden_builtins.iter().any(|s| s == &word)))
+            || (if self.exact_feature_mode {
             prev_is_print_fh_intro
                 || prev_is_indirect_pkg_inv
                 || (word == "say" && self.feature_say)

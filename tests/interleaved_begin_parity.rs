@@ -1268,6 +1268,14 @@ fn diff_round5_g20_to_g26_interleaved_regressions() {
             r#"use subs "length"; sub length () { 10 } print length / 2, "\n";"#,
         ),
         (
+            "r6_use_constant_print_and_length_do_not_shadow_core",
+            r#"use constant print => 3; use constant length => 10; print join("|", length("abcd"), main::print(), main::length()), "\n";"#,
+        ),
+        (
+            "r6_use_subs_non_overridable_print_stays_core",
+            r#"use subs "print"; sub print () { 10 } print "still_core\n";"#,
+        ),
+        (
             "r7_our_inside_begin_does_not_leak_scope",
             r#"use strict; BEGIN { our $OK = 1; } print "$OK\n";"#,
         ),

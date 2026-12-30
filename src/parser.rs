@@ -65,6 +65,7 @@ pub struct Parser<'a> {
     feature_evalbytes: bool,
     feature_fc: bool,
     fc_overridden: bool,
+    overridden_builtins: Vec<String>,
     feature_state: bool,
     feature_say: bool,
     feature_try: bool,
@@ -335,6 +336,7 @@ impl<'a> Parser<'a> {
             feature_evalbytes: false,
             feature_fc: caller_feature_fc,
             fc_overridden: false,
+            overridden_builtins: Vec::new(),
             feature_state: caller_feature_state,
             feature_say: false,
             feature_try: false,
@@ -648,6 +650,7 @@ impl<'a> Parser<'a> {
                 &declared_subs,
                 &sub_protos,
                 &const_subs,
+                &init_snap.state.overridden_builtins,
                 &HashSet::new(),
                 0,
                 &[],
@@ -677,6 +680,7 @@ impl<'a> Parser<'a> {
             feature_evalbytes: init_snap.state.feature_evalbytes,
             feature_fc: init_snap.state.feature_fc,
             fc_overridden: init_snap.state.fc_overridden,
+            overridden_builtins: init_snap.state.overridden_builtins.clone(),
             feature_state: init_snap.state.feature_state,
             feature_say: init_snap.state.feature_say,
             feature_try: init_snap.state.feature_try,
@@ -1327,6 +1331,7 @@ impl<'a> Parser<'a> {
         let s = &snap.state;
         self.feature_fc = s.feature_fc;
         self.fc_overridden = s.fc_overridden;
+        self.overridden_builtins = s.overridden_builtins.clone();
         self.feature_say = s.feature_say;
         self.feature_state = s.feature_state;
         self.feature_bitwise = s.feature_bitwise;
@@ -1495,6 +1500,7 @@ impl<'a> Parser<'a> {
             &self.declared_subs,
             &self.sub_protos,
             &self.const_subs,
+            &self.overridden_builtins,
             &self.declared_packages,
             self.next_heredoc_id,
             &self.consumed_heredoc_ranges,
@@ -1536,6 +1542,7 @@ impl<'a> Parser<'a> {
             feature_evalbytes: false,
             feature_fc: false,
             fc_overridden: false,
+            overridden_builtins: Vec::new(),
             feature_state: false,
             feature_say: false,
             feature_try: false,
@@ -1972,6 +1979,7 @@ impl<'a> Parser<'a> {
         let saved_evalbytes = self.feature_evalbytes;
         let saved_fc = self.feature_fc;
         let saved_fc_overridden = self.fc_overridden;
+        let saved_overridden_builtins = self.overridden_builtins.clone();
         let saved_state = self.feature_state;
         let saved_say = self.feature_say;
         let saved_try = self.feature_try;
@@ -2052,6 +2060,7 @@ impl<'a> Parser<'a> {
         self.feature_evalbytes = saved_evalbytes;
         self.feature_fc = saved_fc;
         self.fc_overridden = saved_fc_overridden;
+        self.overridden_builtins = saved_overridden_builtins;
         self.feature_state = saved_state;
         self.feature_say = saved_say;
         self.feature_try = saved_try;
@@ -12577,6 +12586,7 @@ impl<'a> Parser<'a> {
             feature_evalbytes: self.feature_evalbytes,
             feature_fc: self.feature_fc,
             fc_overridden: self.fc_overridden,
+            overridden_builtins: self.overridden_builtins.clone(),
             feature_state: self.feature_state,
             feature_say: self.feature_say,
             feature_try: self.feature_try,
@@ -12702,6 +12712,7 @@ impl<'a> Parser<'a> {
             feature_evalbytes: self.feature_evalbytes,
             feature_fc: self.feature_fc,
             fc_overridden: self.fc_overridden,
+            overridden_builtins: self.overridden_builtins.clone(),
             feature_state: self.feature_state,
             feature_say: self.feature_say,
             feature_try: self.feature_try,

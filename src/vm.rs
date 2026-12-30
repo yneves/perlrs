@@ -39797,7 +39797,11 @@ impl<'a> VmCompileTimeHost<'a> {
                     if let Some(HeapObj::Glob(g)) = self.vm.heap.get(gid) {
                         if let Some(cv) = g.code {
                             let ov_name = self.vm.interner.resolve(ov_sym).to_owned();
-                            if ov_name.is_empty() || ov_name.starts_with("__perlrs_") {
+                            if ov_name.is_empty()
+                                || ov_name.starts_with("__perlrs_")
+                                || !crate::builtins::core_keyword_proto(&ov_name)
+                                    .is_some_and(|p| p.is_some())
+                            {
                                 continue;
                             }
                             let proto = self
@@ -39899,6 +39903,25 @@ impl<'a> VmCompileTimeHost<'a> {
                 || cg_pkg_sym
                     .is_some_and(|cg| self.vm.builtin_override_subs.contains(&(cg, fc_sym)))
         });
+        if !self.vm.builtin_override_subs.is_empty() {
+            for &(opkg, osym) in &self.vm.builtin_override_subs {
+                let active_for_pkg = opkg == cur_pkg_sym_for_fc
+                    || (cg_pkg_sym == Some(opkg)
+                        && !self
+                            .vm
+                            .builtin_override_subs
+                            .contains(&(cur_pkg_sym_for_fc, osym)));
+                if !active_for_pkg {
+                    continue;
+                }
+                let oname = self.vm.interner.resolve(osym);
+                if crate::builtins::core_keyword_proto(oname).is_some_and(|p| p.is_some()) {
+                    st.overridden_builtins.push(oname.to_owned());
+                }
+            }
+            st.overridden_builtins.sort();
+            st.overridden_builtins.dedup();
+        }
         st.feature_say = hh_flag(self.vm, "feature_say");
         st.feature_state = hh_flag(self.vm, "feature_state");
         st.feature_bitwise = hh_flag(self.vm, "feature_bitwise") || self.vm.initial_bitwise;
