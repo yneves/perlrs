@@ -1089,6 +1089,7 @@ impl<'a> Compiler<'a> {
                 }
                 let ssym = self.interner.intern(short);
                 self.sub_protos.remove(&(spkg, ssym));
+                self.initial_proto_subs.remove(&(spkg, ssym));
             }
         }
         if !state.cleared_sub_protos.is_empty() {
@@ -1102,6 +1103,7 @@ impl<'a> Compiler<'a> {
                 };
                 let ssym = self.interner.intern(short);
                 self.sub_protos.remove(&(spkg, ssym));
+                self.initial_proto_subs.remove(&(spkg, ssym));
             }
         }
         if !state.added_sub_protos.is_empty() {
@@ -1125,6 +1127,7 @@ impl<'a> Compiler<'a> {
                 if let Some(p) = proto_opt {
                     let ssym = self.interner.intern(short);
                     self.sub_protos.insert((spkg, ssym), p.clone());
+                    self.initial_proto_subs.insert((spkg, ssym));
                 }
             }
         }
@@ -7193,7 +7196,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                if !updated_existing_stub && !skip_undef_stub {
+                if !updated_existing_stub && !skip_undef_stub && !self.pre_snapshotted_hints {
                     let stub_idx = self.named_subs.len();
                     let undef_begin_fid = if let Some(ref p) = recorded_proto {
                         let sfid = self.subs.len() as u32;

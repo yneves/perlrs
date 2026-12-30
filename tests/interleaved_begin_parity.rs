@@ -787,6 +787,30 @@ fn diff_round3_g8_to_g13_interleaved_regressions() {
         "[g8_try_catch_experimental_warn] expected experimental warning on stderr, got: {got_try_err:?}"
     );
 
+    // Forward-declared prototyped subs defined later (top-level and inside a block)
+    // must not be clobbered by stale SubDecl stub undef BEGINs (PT-01).
+    let fwd_cases: &[(&str, &str)] = &[
+        (
+            "fwd_proto_top_level",
+            r#"use strict; sub pf ($); my @a = (1, 2, 3); print pf(@a), "\n"; sub pf ($) { $_[0] }"#,
+        ),
+        (
+            "fwd_proto_in_block",
+            r#"use strict; sub pf ($); my @a = (1, 2, 3); print pf(@a), "\n"; { no warnings "prototype"; sub pf ($) { $_[0] } }"#,
+        ),
+        (
+            "fwd_proto_undef_stub_prototype",
+            r#"use strict; sub pf ($); print prototype("main::pf"), "|", (exists(&pf) ? 1 : 0), "|", (defined(&pf) ? 1 : 0), "\n";"#,
+        ),
+        (
+            "fwd_proto_after_def_keeps_def",
+            r#"use strict; sub pf ($) { $_[0] + 10 } { no warnings "prototype"; sub pf ($$); } print prototype("main::pf"), "|", pf(5), "\n";"#,
+        ),
+    ];
+    for (name, code) in fwd_cases {
+        assert_diff_matches_perl(name, code);
+    }
+
     // G11 stderr check: no spurious syntax error on BEGIN { exit 0 } inside eval {}
     let (got_ev_out, got_ev_err, got_ev_rc) = run_bin(
         PERLRS_BIN,

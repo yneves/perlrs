@@ -40847,16 +40847,27 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         };
         let sks = self.vm.interner.resolve(sname).to_owned();
         self.vm.check_stash_write_allowed(spkg, &sks)?;
-        if self.vm.find_sub_in_pkg(spkg, sname).is_none() {
+        let existing = self.vm.find_sub_in_pkg(spkg, sname);
+        let already_defined = existing.is_some_and(|cv| {
+            cv.as_heap().is_some_and(|cid| {
+                matches!(
+                    self.vm.heap.get(cid),
+                    Some(HeapObj::Closure { func_id, .. }) if *func_id != u32::MAX
+                )
+            })
+        });
+        if existing.is_none() {
             self.vm.declare_perl_sub_stub(spkg, sname);
         }
         if !self.unit_installed_subs.contains(&(spkg, sname)) {
             self.unit_installed_subs.push((spkg, sname));
         }
-        if let Some(p) = proto {
-            let clean = p.strip_prefix("\x01lvalue:").unwrap_or(p);
-            if clean != "\x01lvalue" {
-                self.vm.set_sub_proto_cache(spkg, sname, clean.to_owned());
+        if !already_defined {
+            if let Some(p) = proto {
+                let clean = p.strip_prefix("\x01lvalue:").unwrap_or(p);
+                if clean != "\x01lvalue" {
+                    self.vm.set_sub_proto_cache(spkg, sname, clean.to_owned());
+                }
             }
         }
         Ok(())
