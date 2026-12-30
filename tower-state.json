@@ -1,45 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:24:04.676Z",
-  "seq": 1770,
-  "clearances": [
-    {
-      "id": "clr-b7f9d25e024e",
-      "flightId": "land-docs-playbook-1",
-      "flightName": "land-docs-playbook-1",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "docs/README.md",
-        "docs/guides/hardening-playbook.md",
-        "docs/iso/plain-writing.json",
-        "docs/iso/user-docs.json"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T12:24:04.676Z",
-      "initialAcquiredAtMs": 1798633444676,
-      "renewCount": 0,
-      "ownerPid": 19357,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T12:29:04.676Z",
-      "expiresAtMs": 1798633744676,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T12:24:13.354Z",
+  "seq": 1771,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-aa0ab901d4",
-      "ts": "2026-12-27T05:46:37.346Z",
-      "kind": "LANDED",
-      "flightId": "land-r9-lexfile",
-      "headSha": "414d27bb60e3b5720a7990dec64d20c17994c9c0",
-      "zones": [
-        "src/cli.rs"
-      ],
-      "summary": "Flight land-r9-lexfile landed 414d27bb touching zones [src/cli.rs]"
-    },
     {
       "id": "ntm-51186bca4f",
       "ts": "2026-12-27T06:03:43.719Z",
@@ -2919,6 +2884,20 @@
         "fbw"
       ],
       "summary": "Flight land-migrate-dotfly landed df8e80d6 touching zones [.fly/repo.map.fbw, docs/architecture/overview.md, docs/guides/contributing.md, fbw]"
+    },
+    {
+      "id": "ntm-847828c788",
+      "ts": "2026-12-30T12:24:13.354Z",
+      "kind": "LANDED",
+      "flightId": "land-docs-playbook-1",
+      "headSha": "755607a074ebbab5f02243a5ee7b836ab24af72f",
+      "zones": [
+        "docs/README.md",
+        "docs/guides/hardening-playbook.md",
+        "docs/iso/plain-writing.json",
+        "docs/iso/user-docs.json"
+      ],
+      "summary": "Flight land-docs-playbook-1 landed 755607a0 touching zones [docs/README.md, docs/guides/hardening-playbook.md, docs/iso/plain-writing.json, docs/iso/user-docs.json]"
     }
   ],
   "waiters": []
