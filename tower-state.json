@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T01:37:57.490Z",
-  "seq": 1562,
-  "clearances": [
-    {
-      "id": "clr-568bd849bcc3",
-      "flightId": "land-v19-r2-g27-to-g31",
-      "flightName": "land-v19-r2-g27-to-g31",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T01:37:57.490Z",
-      "initialAcquiredAtMs": 1798594677490,
-      "renewCount": 0,
-      "ownerPid": 36825,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T01:42:57.490Z",
-      "expiresAtMs": 1798594977490,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T01:38:01.177Z",
+  "seq": 1563,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2670,6 +2646,20 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v19-r1-predecl-say landed 637ffe6a touching zones [src/parser.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-4c722687fe",
+      "ts": "2026-12-30T01:38:01.177Z",
+      "kind": "LANDED",
+      "flightId": "land-v19-r2-g27-to-g31",
+      "headSha": "cdf456637ce726da12d432e02709fac7297902fa",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v19-r2-g27-to-g31 landed cdf45663 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
