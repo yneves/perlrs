@@ -1,13 +1,13 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:22:28.538Z",
-  "seq": 1769,
+  "updatedAt": "2026-12-30T12:24:04.676Z",
+  "seq": 1770,
   "clearances": [
     {
-      "id": "clr-2a331475716e",
-      "flightId": "docs-playbook-1",
-      "flightName": "docs-playbook-1",
+      "id": "clr-b7f9d25e024e",
+      "flightId": "land-docs-playbook-1",
+      "flightName": "land-docs-playbook-1",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
@@ -18,12 +18,13 @@
         "docs/iso/user-docs.json"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-30T12:22:28.538Z",
-      "initialAcquiredAtMs": 1798633348538,
+      "acquiredAt": "2026-12-30T12:24:04.676Z",
+      "initialAcquiredAtMs": 1798633444676,
       "renewCount": 0,
+      "ownerPid": 19357,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T12:27:28.538Z",
-      "expiresAtMs": 1798633648538,
+      "expiresAt": "2026-12-30T12:29:04.676Z",
+      "expiresAtMs": 1798633744676,
       "missionId": null
     }
   ],
