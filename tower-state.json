@@ -1,75 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T15:35:59.692Z",
-  "seq": 1921,
-  "clearances": [
-    {
-      "id": "clr-8e779fb11fb4",
-      "flightId": "land-m3-delete-dual-mode",
-      "flightName": "land-m3-delete-dual-mode",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T15:35:59.692Z",
-      "initialAcquiredAtMs": 1798644959692,
-      "renewCount": 0,
-      "ownerPid": 841,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T15:40:59.692Z",
-      "expiresAtMs": 1798645259692,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T15:36:03.995Z",
+  "seq": 1922,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-e56018de01",
-      "ts": "2026-12-27T12:24:48.386Z",
-      "kind": "LANDED",
-      "flightId": "land-w3-gap19-gap02",
-      "headSha": "ca353d4da0485b16d7cf0b46fd4be031d9aeadb7",
-      "zones": [
-        "Cargo.lock",
-        "Cargo.toml",
-        "crates/perlrs-core/Cargo.toml",
-        "crates/perlrs-regex-vm/Cargo.toml",
-        "crates/perlrs-regex-vm/src/lib.rs",
-        "crates/perlrs-regex-vm/src/unidata.rs",
-        "crates/perlrs-vm-hot/Cargo.toml",
-        "crates/perlrs-vm/Cargo.toml",
-        "crates/perlrs-vm/src/stdlib.rs",
-        "macos.order",
-        "scripts/parity.sh",
-        "src/builtins.rs",
-        "src/bytecode.rs",
-        "src/cli.rs",
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/intern.rs",
-        "src/jit.rs",
-        "src/lexer.rs",
-        "src/lib.rs",
-        "src/parser.rs",
-        "src/perlfunc_ext.rs",
-        "src/platform.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/value.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/unit_core.rs",
-        "web/pkg/perlrs.wasm"
-      ],
-      "summary": "Flight land-w3-gap19-gap02 landed ca353d4d touching zones [Cargo.lock, Cargo.toml, crates/perlrs-core/Cargo.toml, crates/perlrs-regex-vm/Cargo.toml, crates/perlrs-regex-vm/src/lib.rs, crates/perlrs-regex-vm/src/unidata.rs, crates/perlrs-vm-hot/Cargo.toml, crates/perlrs-vm/Cargo.toml, crates/perlrs-vm/src/stdlib.rs, macos.order, scripts/parity.sh, src/builtins.rs, src/bytecode.rs, src/cli.rs, src/compiler.rs, src/gc.rs, src/intern.rs, src/jit.rs, src/lexer.rs, src/lib.rs, src/parser.rs, src/perlfunc_ext.rs, src/platform.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/value.rs, src/vm.rs, src/vm_hot.rs, tests/unit_core.rs, web/pkg/perlrs.wasm]"
-    },
     {
       "id": "ntm-9c5f4f31ab",
       "ts": "2026-12-27T12:55:29.187Z",
@@ -2925,6 +2860,20 @@
         "src/vm.rs"
       ],
       "summary": "Flight land-m2-interleaved landed 5af02818 touching zones [src/ast.rs, src/cli.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs]"
+    },
+    {
+      "id": "ntm-1594029dec",
+      "ts": "2026-12-30T15:36:03.995Z",
+      "kind": "LANDED",
+      "flightId": "land-m3-delete-dual-mode",
+      "headSha": "ac301493d024a7c12a5f9b9bf0df536ee5790261",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs"
+      ],
+      "summary": "Flight land-m3-delete-dual-mode landed ac301493 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs]"
     }
   ],
   "waiters": []
