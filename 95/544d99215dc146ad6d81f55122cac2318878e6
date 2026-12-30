@@ -1,0 +1,17 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-clean-dotfbw",
+  "clearanceId": "clr-6802d7a6021b",
+  "commitSha": "95544d99215dc146ad6d81f55122cac2318878e6",
+  "treeSha": "9238c9c1abd7ce1b11d18de177e82f4f65e922f2",
+  "zones": [
+    ".gitignore",
+    ".fly/starter-flight.fbw"
+  ],
+  "mapHash": "4912a1598689dff54cef0a14846e4e051a5443bf66fbfec40a3b0dae6e94587f",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-30T12:39:26.151Z"
+}
