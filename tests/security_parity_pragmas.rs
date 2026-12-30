@@ -7350,6 +7350,46 @@ fn final_closure_v19_r4_g36_to_g39_const_ops_slash_amp_begin_state() {
             format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ "X" }} print fc //i *1. &f . "Y";"#),
             "I:*main::1XY",
         ),
+        (
+            "g37_ovr_f_mul",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ 5 }} print fc //i *1. &f * 2;"#),
+            "I:*main::110",
+        ),
+        (
+            "g37_ovr_f_mod",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ 5 }} print fc //i *1. &f % 2;"#),
+            "I:*main::11",
+        ),
+        (
+            "g37_ovr_f_div",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ 5 }} print fc //i *1. &f / 2;"#),
+            "I:*main::12.5",
+        ),
+        (
+            "g37_ovr_f_dor",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ 5 }} print fc //i *1. &f // 5;"#),
+            "I:*main::15",
+        ),
+        (
+            "g37_ovr_f_match",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f {{ 5 }} print fc //i *1. &f =~ /5/;"#),
+            "I:*main::11",
+        ),
+        (
+            "g37_ovr_cr_match",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} my $cr = sub {{ 5 }}; print fc //i *1. &$cr =~ /5/;"#),
+            "I:*main::11",
+        ),
+        (
+            "g37_act_f_mul",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub f { 5 } print fc //i *1. &f * 2;"#.to_owned(),
+            "1",
+        ),
+        (
+            "g37_act_f_match",
+            r#"use feature "fc"; sub fc () { undef } sub i { "I:@_" } sub f { 5 } print fc //i *1. &f =~ /5/;"#.to_owned(),
+            "1",
+        ),
         // G38: *0x0x0ap1 hex float & x1e+_1 decimal exponent underscore
         (
             "g38_ovr_hexfloat_p1",

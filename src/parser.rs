@@ -8612,6 +8612,7 @@ impl<'a> Parser<'a> {
                                 }
                                 fn unwrap_unary_arg_ops(
                                     arg: &Expr,
+                                    line: u32,
                                 ) -> Option<(BinOp, Expr, Vec<(BinOp, u8, u8, Expr)>)> {
                                     match &arg.kind {
                                         ExprKind::Unary {
@@ -8628,9 +8629,56 @@ impl<'a> Parser<'a> {
                                             };
                                             Some((bop, operand.as_ref().clone(), Vec::new()))
                                         }
+                                        ExprKind::Var {
+                                            sigil: VarSigil::Glob | VarSigil::Hash,
+                                            name,
+                                        } => {
+                                            let bop = if matches!(
+                                                arg.kind,
+                                                ExprKind::Var {
+                                                    sigil: VarSigil::Glob,
+                                                    ..
+                                                }
+                                            ) {
+                                                BinOp::Mul
+                                            } else {
+                                                BinOp::Mod
+                                            };
+                                            let short =
+                                                name.strip_prefix("main::").unwrap_or(name);
+                                            let rhs = if let Ok(n) = short.parse::<i64>() {
+                                                Expr {
+                                                    kind: ExprKind::Int(n),
+                                                    line,
+                                                }
+                                            } else {
+                                                Expr {
+                                                    kind: ExprKind::Bareword(name.clone()),
+                                                    line,
+                                                }
+                                            };
+                                            Some((bop, rhs, Vec::new()))
+                                        }
+                                        ExprKind::Deref {
+                                            sigil: VarSigil::Glob | VarSigil::Hash,
+                                            operand,
+                                        } => {
+                                            let bop = if matches!(
+                                                arg.kind,
+                                                ExprKind::Deref {
+                                                    sigil: VarSigil::Glob,
+                                                    ..
+                                                }
+                                            ) {
+                                                BinOp::Mul
+                                            } else {
+                                                BinOp::Mod
+                                            };
+                                            Some((bop, operand.as_ref().clone(), Vec::new()))
+                                        }
                                         ExprKind::Binary { op, lhs, rhs } => {
                                             let (bop, first, mut rest) =
-                                                unwrap_unary_arg_ops(lhs)?;
+                                                unwrap_unary_arg_ops(lhs, line)?;
                                             let (lbp, rbp) = binop_bp(*op);
                                             rest.push((*op, lbp, rbp, rhs.as_ref().clone()));
                                             Some((bop, first, rest))
@@ -8647,6 +8695,34 @@ impl<'a> Parser<'a> {
                                     fold_hash: &dyn Fn(&[Expr]) -> Expr,
                                 ) -> Option<(Expr, Vec<(BinOp, u8, u8, Expr)>)> {
                                     match &e.kind {
+                                        ExprKind::Match {
+                                            target: Some(t),
+                                            regex,
+                                            negated,
+                                        } => {
+                                            let (base, ops) = rewrite_amp_chain(
+                                                t,
+                                                is_ident_arrow,
+                                                is_ident_paren,
+                                                pkg,
+                                                line,
+                                                fold_hash,
+                                            )?;
+                                            if !ops.is_empty() {
+                                                return None;
+                                            }
+                                            Some((
+                                                Expr {
+                                                    kind: ExprKind::Match {
+                                                        target: Some(Box::new(base)),
+                                                        regex: regex.clone(),
+                                                        negated: *negated,
+                                                    },
+                                                    line,
+                                                },
+                                                Vec::new(),
+                                            ))
+                                        }
                                         ExprKind::Binary { op, lhs, rhs } => {
                                             let (base, mut ops) = rewrite_amp_chain(
                                                 lhs,
@@ -8723,7 +8799,7 @@ impl<'a> Parser<'a> {
                                                     && args.len() == 1
                                                 {
                                                     if let Some((bop, first, mut rest)) =
-                                                        unwrap_unary_arg_ops(&args[0])
+                                                        unwrap_unary_arg_ops(&args[0], line)
                                                     {
                                                         let (lbp, rbp) = binop_bp(bop);
                                                         let mut ops =
@@ -8902,6 +8978,28 @@ impl<'a> Parser<'a> {
                                         )
                                     };
                                 if let Some((rhs_term, extra_amp_ops)) = call_rhs {
+                                    if matches!(
+                                        self.tokens.get(mid_start_pos + 1).map(|t| &t.kind),
+                                        Some(TokenKind::Ident(id))
+                                            if self.is_declared_sub(id)
+                                                && self.lookup_sub_proto(id) != Some("")
+                                    ) && (matches!(
+                                        self.tokens.get(mid_start_pos + 2).map(|t| &t.kind),
+                                        Some(
+                                            TokenKind::Slash
+                                                | TokenKind::SlashSlash
+                                                | TokenKind::StarStar
+                                                | TokenKind::Shl
+                                        )
+                                    ) || matches!(
+                                        self.tokens.get(mid_start_pos + 2).map(|t| &t.kind),
+                                        Some(TokenKind::Ident(w)) if w == "x"
+                                    ) || extra_amp_ops
+                                        .first()
+                                        .is_some_and(|(op, _, _, _)| matches!(op, BinOp::Div)))
+                                    {
+                                        act_compile_err = Some("act_err_kv_subscript");
+                                    }
                                     ovr_tail_src.push((BinOp::Concat, 49, 50, rhs_term));
                                     ovr_tail_src.extend(extra_amp_ops);
                                     ovr_mid_skip = 1;

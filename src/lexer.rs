@@ -1889,10 +1889,22 @@ impl Lexer {
                     && self
                         .peek_at(1)
                         .is_some_and(|c| !c.is_ascii_whitespace() && c != '/' && c != '=');
-                if indirect_regex
+                let fc_amp_ident_slashslash = self.saw_feature_fc
+                    && !self.force_active_fc_mode
+                    && self.const_subs.iter().any(|s| s == "fc")
+                    && self.peek_at(1) == Some('/')
+                    && matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Ident(_)))
+                    && matches!(
+                        self.tokens
+                            .get(self.tokens.len().saturating_sub(2))
+                            .map(|t| &t.kind),
+                        Some(TokenKind::Amp)
+                    );
+                if (indirect_regex
                     || (expect
                         && !(self.peek_at(1) == Some('/')
-                            && matches!(self.prev_word.as_deref(), Some("shift") | Some("pop") | Some("undef"))))
+                            && matches!(self.prev_word.as_deref(), Some("shift") | Some("pop") | Some("undef")))))
+                    && !fc_amp_ident_slashslash
                 {
                     // Bare regex literal `/pattern/flags`
                     let saved_pos = self.pos;
@@ -1922,7 +1934,7 @@ impl Lexer {
                                     self.tokens
                                         .get(self.tokens.len().saturating_sub(2))
                                         .map(|t| &t.kind),
-                                    Some(TokenKind::Slash)
+                                    Some(TokenKind::Slash | TokenKind::Amp)
                                 ))) =>
                         {
                             self.pos = saved_pos;
