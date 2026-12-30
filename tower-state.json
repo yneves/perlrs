@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T22:41:42.617Z",
-  "seq": 2052,
-  "clearances": [
-    {
-      "id": "clr-6d2f4148290b",
-      "flightId": "land-r5-say-line-fh",
-      "flightName": "land-r5-say-line-fh",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/parser.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T22:41:42.617Z",
-      "initialAcquiredAtMs": 1798670502617,
-      "renewCount": 0,
-      "ownerPid": 87284,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T22:46:42.617Z",
-      "expiresAtMs": 1798670802617,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T22:41:46.732Z",
+  "seq": 2053,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-dfb1510b13",
-      "ts": "2026-12-27T14:43:06.932Z",
-      "kind": "LANDED",
-      "flightId": "sec-10",
-      "headSha": "5375126343964df383782cb188e0be0ab4063cf6",
-      "zones": [
-        "crates/perlrs-compiler/Cargo.toml",
-        "crates/perlrs-frontend/Cargo.toml",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs"
-      ],
-      "summary": "Flight sec-10 landed 53751263 touching zones [crates/perlrs-compiler/Cargo.toml, crates/perlrs-frontend/Cargo.toml, src/compiler.rs, src/lexer.rs, src/parser.rs]"
-    },
     {
       "id": "ntm-5571a8e9f2",
       "ts": "2026-12-27T14:47:45.844Z",
@@ -2903,6 +2866,18 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r5-c22-c32-c40 landed 5c1f1c56 touching zones [src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-1662c01b5e",
+      "ts": "2026-12-30T22:41:46.732Z",
+      "kind": "LANDED",
+      "flightId": "land-r5-say-line-fh",
+      "headSha": "04029ddd81b6b6dd1fba4a653192cf6609be8045",
+      "zones": [
+        "src/parser.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r5-say-line-fh landed 04029ddd touching zones [src/parser.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
