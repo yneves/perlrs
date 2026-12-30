@@ -4024,7 +4024,8 @@ impl Vm {
             self.emit_split_re_debug_compile(offset as usize);
         }
         for &cid in check_ids.iter().rev() {
-            let _ = self.exec_func(cid + offset, Vec::new(), Vec::new(), Context::Void)?;
+            let fid = Self::resolve_compiled_fid(cid, offset);
+            let _ = self.exec_func(fid, Vec::new(), Vec::new(), Context::Void)?;
         }
         Ok(())
     }
@@ -5404,7 +5405,7 @@ impl Vm {
             }
             if run_check_init || !is_main {
                 for &eid in &compiled.end_ids {
-                    self.end_ids.push(eid + offset);
+                    self.end_ids.push(Self::resolve_compiled_fid(eid, offset));
                 }
             }
             for &(spkg, sname, fid, _, sline) in &compiled.named_subs {
@@ -5828,7 +5829,7 @@ impl Vm {
         }
         if run_check_init || !is_main {
             for &eid in &compiled.end_ids {
-                self.end_ids.push(eid + offset);
+                self.end_ids.push(Self::resolve_compiled_fid(eid, offset));
             }
         }
         let mut pending_phase_abort: Option<String> = None;
@@ -5883,193 +5884,17 @@ impl Vm {
                 }
             }
             if !compiled.deferred_feature_checks.is_empty() {
-                for (slot, feat_key, sub_fallback, msg) in &compiled.deferred_feature_checks {
-                    let hint_active = |key: &str| -> bool {
-                        self.hint_snapshots
-                            .get(*slot as usize)
-                            .is_some_and(|(_, m)| {
-                                m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap))
-                            })
-                    };
-                    let cond_matches = |expr: &str| -> bool {
-                        expr.split('&').all(|clause| {
-                            if let Some(k) = clause.strip_prefix('+') {
-                                hint_active(k)
-                            } else if let Some(k) = clause.strip_prefix('-') {
-                                !hint_active(k)
-                            } else {
-                                hint_active(clause)
-                            }
-                        })
-                    };
-                    if let Some(raw_key) = feat_key.strip_prefix("warn:") {
-                        if cond_matches(raw_key) {
-                            self.emit_runtime_warning(msg.clone())?;
-                        }
-                        continue;
-                    }
-                    if let Some(cond_expr) = feat_key.strip_prefix("cond:") {
-                        if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
-                            let has_sub = pre_subs
-                                .get(slot)
-                                .map_or_else(
-                                    || self.find_sub_in_pkg(fpkg, fsym).is_some(),
-                                    |s| s.contains(&(fpkg, fsym)),
-                                );
-                            if has_sub {
-                                continue;
-                            }
-                        }
-                        if cond_matches(cond_expr) {
-                            return Err(msg.clone());
-                        }
-                        continue;
-                    }
-                    if let Some(raw_key) = feat_key.strip_prefix("strict_subs_active:") {
-                        let (h_bits, active) = self
-                            .hint_snapshots
-                            .get(*slot as usize)
-                            .map_or((0, false), |(b, m)| {
-                                (
-                                    *b,
-                                    m.iter().any(|(k, v)| k == raw_key && v.is_truthy(&self.heap)),
-                                )
-                            });
-                        if active && (h_bits & 0x0200) != 0 {
-                            return Err(msg.clone());
-                        }
-                        continue;
-                    }
-                    if let Some(rest) = feat_key.strip_prefix("strict_vars:") {
-                        if let Some((sig_s, raw_key)) = rest.split_once(':') {
-                            let want_active = raw_key.starts_with('!');
-                            let key = raw_key.strip_prefix('!').unwrap_or(raw_key);
-                            let (h_bits, active) = self
-                                .hint_snapshots
-                                .get(*slot as usize)
-                                .map_or((0, false), |(b, m)| {
-                                    (
-                                        *b,
-                                        m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap)),
-                                    )
-                                });
-                            if active == want_active && (h_bits & 0x0400) != 0 {
-                                let imported = if let (Some(&(vpkg, vsym)), Some(&sig_byte)) =
-                                    (sub_fallback.as_ref(), sig_s.as_bytes().first())
-                                {
-                                    pre_vars.get(slot).map_or_else(
-                                        || self.vars_imported.contains(&(vpkg, sig_byte, vsym)),
-                                        |s| s.contains(&(vpkg, sig_byte, vsym)),
-                                    )
-                                } else {
-                                    false
-                                };
-                                if !imported {
-                                    return Err(msg.clone());
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                    if let Some(raw_key) = feat_key.strip_prefix("!feature_or_sub:") {
-                        let active = hint_active(raw_key);
-                        let sub_def = sub_fallback.as_ref().is_some_and(|&(fpkg, fsym)| {
-                            pre_subs.get(slot).map_or_else(
-                                || self.find_sub_in_pkg(fpkg, fsym).is_some(),
-                                |s| s.contains(&(fpkg, fsym)),
-                            )
-                        });
-                        if active || sub_def {
-                            return Err(msg.clone());
-                        }
-                        continue;
-                    }
-                    if let Some(raw_key) = feat_key.strip_prefix("!no_feature_with_sub:") {
-                        let active = hint_active(raw_key);
-                        let sub_def = sub_fallback.as_ref().is_some_and(|&(fpkg, fsym)| {
-                            pre_subs.get(slot).map_or_else(
-                                || self.find_sub_in_pkg(fpkg, fsym).is_some(),
-                                |s| s.contains(&(fpkg, fsym)),
-                            )
-                        });
-                        if !active && sub_def {
-                            return Err(msg.clone());
-                        }
-                        continue;
-                    }
-                    if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
-                        let has_sub = pre_subs
-                            .get(slot)
-                            .map_or_else(
-                                || self.find_sub_in_pkg(fpkg, fsym).is_some(),
-                                |s| s.contains(&(fpkg, fsym)),
-                            );
-                        if has_sub {
-                            continue;
-                        }
-                    }
-                    if let Some(strict_key) = feat_key.strip_prefix("strict_subs:") {
-                        let (h_bits, active) = self
-                            .hint_snapshots
-                            .get(*slot as usize)
-                            .map_or((0, false), |(b, m)| {
-                                (
-                                    *b,
-                                    m.iter().any(|(k, v)| k == strict_key && v.is_truthy(&self.heap)),
-                                )
-                            });
-                        if !active && (h_bits & 0x0200) != 0 {
-                            return Err(msg.clone());
-                        }
-                        continue;
-                    }
-                    let (invert, raw_key) = match feat_key.strip_prefix('!') {
-                        Some(k) => (true, k),
-                        None => (false, feat_key.as_str()),
-                    };
-                    let active = hint_active(raw_key);
-                    if if invert { active } else { !active } {
-                        return Err(msg.clone());
-                    }
-                }
+                self.run_deferred_feature_checks(
+                    &compiled.deferred_feature_checks,
+                    &pre_subs,
+                    &pre_vars,
+                    None,
+                )?;
             }
-            for (sub_id, str_idx, hint_slot) in utf8_const_strs {
-                let h_bits = self
-                    .hint_snapshots
-                    .get(hint_slot as usize)
-                    .map_or(0, |(b, _)| *b);
-                let fidx = (sub_id + offset) as usize;
-                let s = self.sub_at(fidx).const_strs[str_idx as usize].clone();
-                if (h_bits & 0x0080_0000) != 0 {
-                    let old = self.subs[fidx].const_str_vals[str_idx as usize];
-                    let id = self.heap.alloc(HeapObj::Str(s));
-                    self.heap.retain_id(id);
-                    let v = Value::from_heap(id);
-                    self.subs[fidx].const_str_vals[str_idx as usize] = v;
-                    if old.is_heap() {
-                        self.heap.release(old);
-                    }
-                    crate::stdlib::mark_utf8_str_val(self, v);
-                } else if utf8_source_decoded {
-                    let raw: String = s.as_bytes().iter().map(|&b| b as char).collect();
-                    let old = self.subs[fidx].const_str_vals[str_idx as usize];
-                    let v = if let Some(ss) = Value::from_small_str(&raw) {
-                        ss
-                    } else {
-                        let id = self.heap.alloc(HeapObj::Str(raw.clone()));
-                        self.heap.retain_id(id);
-                        Value::from_heap(id)
-                    };
-                    self.subs[fidx].const_strs[str_idx as usize] = raw;
-                    self.subs[fidx].const_str_vals[str_idx as usize] = v;
-                    if old.is_heap() {
-                        self.heap.release(old);
-                    }
-                }
-            }
+            self.apply_utf8_const_strs(offset, &utf8_const_strs, 0, utf8_source_decoded);
             if num_begins > 0 {
                 for (i, &bid) in compiled.begin_ids.iter().enumerate() {
-                    let begin_fid = bid + offset;
+                    let begin_fid = Self::resolve_compiled_fid(bid, offset);
                     let is_unitcheck =
                         self.interner.resolve(self.sub_at(begin_fid as usize).name) == "UNITCHECK";
                     if abort_remaining_begins && !is_unitcheck {
@@ -10934,6 +10759,239 @@ impl Vm {
         }
     }
 
+    #[inline]
+    pub fn record_builtin_override_sub_if_imported(&mut self, pkg: SymId, name: SymId) {
+        if self.current_package() != pkg || self.interner.resolve(pkg) == "CORE::GLOBAL" {
+            self.record_builtin_override_sub(pkg, name);
+        }
+    }
+
+    #[inline]
+    fn resolve_compiled_fid(raw: u32, offset: u32) -> u32 {
+        if (raw & 0x8000_0000) != 0 {
+            raw & 0x7FFF_FFFF
+        } else {
+            raw + offset
+        }
+    }
+
+    #[inline(never)]
+    fn apply_utf8_const_strs(
+        &mut self,
+        offset: u32,
+        utf8_const_strs: &[(u32, u32, u32)],
+        fallback_hint_bits: i64,
+        utf8_source_decoded: bool,
+    ) {
+        for &(sub_id, str_idx, hint_slot) in utf8_const_strs {
+            let h_bits = if hint_slot == u32::MAX {
+                fallback_hint_bits
+            } else {
+                self.hint_snapshots
+                    .get(hint_slot as usize)
+                    .map_or(fallback_hint_bits, |(b, _)| *b)
+            };
+            let fidx = (sub_id + offset) as usize;
+            let s = self.sub_at(fidx).const_strs[str_idx as usize].clone();
+            if (h_bits & 0x0080_0000) != 0 {
+                let old = self.subs[fidx].const_str_vals[str_idx as usize];
+                let id = self.heap.alloc(HeapObj::Str(s));
+                self.heap.retain_id(id);
+                let v = Value::from_heap(id);
+                self.subs[fidx].const_str_vals[str_idx as usize] = v;
+                if old.is_heap() {
+                    self.heap.release(old);
+                }
+                crate::stdlib::mark_utf8_str_val(self, v);
+            } else if utf8_source_decoded {
+                let raw: String = s.as_bytes().iter().map(|&b| b as char).collect();
+                let old = self.subs[fidx].const_str_vals[str_idx as usize];
+                let v = if let Some(ss) = Value::from_small_str(&raw) {
+                    ss
+                } else {
+                    let id = self.heap.alloc(HeapObj::Str(raw.clone()));
+                    self.heap.retain_id(id);
+                    Value::from_heap(id)
+                };
+                self.subs[fidx].const_strs[str_idx as usize] = raw;
+                self.subs[fidx].const_str_vals[str_idx as usize] = v;
+                if old.is_heap() {
+                    self.heap.release(old);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_deferred_feature_checks(
+        &mut self,
+        checks: &[(u32, String, Option<(SymId, SymId)>, String)],
+        pre_subs: &HashMap<u32, HashSet<(SymId, SymId)>>,
+        pre_vars: &HashMap<u32, HashSet<(SymId, u8, SymId)>>,
+        fallback_slot: Option<u32>,
+    ) -> VmResult<()> {
+        for (raw_slot, feat_key, sub_fallback, msg) in checks {
+            let slot_val = if *raw_slot != u32::MAX
+                && (*raw_slot as usize) < self.hint_snapshots.len()
+            {
+                *raw_slot
+            } else if let Some(fs) = fallback_slot {
+                fs
+            } else {
+                *raw_slot
+            };
+            let slot = &slot_val;
+            let hint_active = |key: &str| -> bool {
+                self.hint_snapshots
+                    .get(*slot as usize)
+                    .is_some_and(|(_, m)| {
+                        m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap))
+                    })
+            };
+            let cond_matches = |expr: &str| -> bool {
+                expr.split('&').all(|clause| {
+                    if let Some(k) = clause.strip_prefix('+') {
+                        hint_active(k)
+                    } else if let Some(k) = clause.strip_prefix('-') {
+                        !hint_active(k)
+                    } else {
+                        hint_active(clause)
+                    }
+                })
+            };
+            if let Some(raw_key) = feat_key.strip_prefix("warn:") {
+                if cond_matches(raw_key) {
+                    self.emit_runtime_warning(msg.clone())?;
+                }
+                continue;
+            }
+            if let Some(cond_expr) = feat_key.strip_prefix("cond:") {
+                if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
+                    let has_sub = pre_subs
+                        .get(slot)
+                        .map_or_else(
+                            || self.find_sub_in_pkg(fpkg, fsym).is_some(),
+                            |s| s.contains(&(fpkg, fsym)),
+                        );
+                    if has_sub {
+                        continue;
+                    }
+                }
+                if cond_matches(cond_expr) {
+                    return Err(msg.clone());
+                }
+                continue;
+            }
+            if let Some(raw_key) = feat_key.strip_prefix("strict_subs_active:") {
+                let (h_bits, active) = self
+                    .hint_snapshots
+                    .get(*slot as usize)
+                    .map_or((0, false), |(b, m)| {
+                        (
+                            *b,
+                            m.iter().any(|(k, v)| k == raw_key && v.is_truthy(&self.heap)),
+                        )
+                    });
+                if active && (h_bits & 0x0200) != 0 {
+                    return Err(msg.clone());
+                }
+                continue;
+            }
+            if let Some(rest) = feat_key.strip_prefix("strict_vars:") {
+                if let Some((sig_s, raw_key)) = rest.split_once(':') {
+                    let want_active = raw_key.starts_with('!');
+                    let key = raw_key.strip_prefix('!').unwrap_or(raw_key);
+                    let (h_bits, active) = self
+                        .hint_snapshots
+                        .get(*slot as usize)
+                        .map_or((0, false), |(b, m)| {
+                            (
+                                *b,
+                                m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap)),
+                            )
+                        });
+                    if active == want_active && (h_bits & 0x0400) != 0 {
+                        let imported = if let (Some(&(vpkg, vsym)), Some(&sig_byte)) =
+                            (sub_fallback.as_ref(), sig_s.as_bytes().first())
+                        {
+                            pre_vars.get(slot).map_or_else(
+                                || self.vars_imported.contains(&(vpkg, sig_byte, vsym)),
+                                |s| s.contains(&(vpkg, sig_byte, vsym)),
+                            )
+                        } else {
+                            false
+                        };
+                        if !imported {
+                            return Err(msg.clone());
+                        }
+                    }
+                    continue;
+                }
+            }
+            if let Some(raw_key) = feat_key.strip_prefix("!feature_or_sub:") {
+                let active = hint_active(raw_key);
+                let sub_def = sub_fallback.as_ref().is_some_and(|&(fpkg, fsym)| {
+                    pre_subs.get(slot).map_or_else(
+                        || self.find_sub_in_pkg(fpkg, fsym).is_some(),
+                        |s| s.contains(&(fpkg, fsym)),
+                    )
+                });
+                if active || sub_def {
+                    return Err(msg.clone());
+                }
+                continue;
+            }
+            if let Some(raw_key) = feat_key.strip_prefix("!no_feature_with_sub:") {
+                let active = hint_active(raw_key);
+                let sub_def = sub_fallback.as_ref().is_some_and(|&(fpkg, fsym)| {
+                    pre_subs.get(slot).map_or_else(
+                        || self.find_sub_in_pkg(fpkg, fsym).is_some(),
+                        |s| s.contains(&(fpkg, fsym)),
+                    )
+                });
+                if !active && sub_def {
+                    return Err(msg.clone());
+                }
+                continue;
+            }
+            if let Some(&(fpkg, fsym)) = sub_fallback.as_ref() {
+                let has_sub = pre_subs
+                    .get(slot)
+                    .map_or_else(
+                        || self.find_sub_in_pkg(fpkg, fsym).is_some(),
+                        |s| s.contains(&(fpkg, fsym)),
+                    );
+                if has_sub {
+                    continue;
+                }
+            }
+            if let Some(strict_key) = feat_key.strip_prefix("strict_subs:") {
+                let (h_bits, active) = self
+                    .hint_snapshots
+                    .get(*slot as usize)
+                    .map_or((0, false), |(b, m)| {
+                        (
+                            *b,
+                            m.iter().any(|(k, v)| k == strict_key && v.is_truthy(&self.heap)),
+                        )
+                    });
+                if !active && (h_bits & 0x0200) != 0 {
+                    return Err(msg.clone());
+                }
+                continue;
+            }
+            let (invert, raw_key) = match feat_key.strip_prefix('!') {
+                Some(k) => (true, k),
+                None => (false, feat_key.as_str()),
+            };
+            let active = hint_active(raw_key);
+            if if invert { active } else { !active } {
+                return Err(msg.clone());
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_sub_val(&mut self, pkg: SymId, name: SymId, code: Value) {
         self.pkgs_with_subs.insert(pkg);
         if name == SymId::DESTROY || name == SymId::AUTOLOAD {
@@ -15638,6 +15696,8 @@ impl Vm {
         if let Some(id) = old_ha { self.heap.release_id(id); }
         if let Some(cv) = old_co {
             self.builtin_override_subs.remove(&(pkg, name));
+            self.const_subs.remove(&(pkg, name));
+            self.sub_proto_cache.remove(&(pkg, name));
             self.heap.release(cv);
         }
         if pkg == SymId::MAIN && name == SymId::UNDERSCORE {
@@ -15663,6 +15723,9 @@ impl Vm {
                 .filter(|&(p, _)| p == target_pkg || self.interner.resolve(p).starts_with(&pkg_prefix))
                 .collect();
             for k in keys {
+                self.builtin_override_subs.remove(&k);
+                self.const_subs.remove(&k);
+                self.sub_proto_cache.remove(&k);
                 if let Some(sgid) = self.stashes.remove(&k) {
                     self.heap.release_id(sgid);
                 }
@@ -16136,7 +16199,7 @@ impl Vm {
                     }
                     self.promote_local_glob_to_slot_save(pkg, name);
                     self.set_sub_val(pkg, name, v);
-                    self.record_builtin_override_sub(pkg, name);
+                    self.record_builtin_override_sub_if_imported(pkg, name);
                 }
                 Some(HeapObj::Glob(src_g)) => {
                     for e in &mut self.container_ic4 {
@@ -16325,7 +16388,7 @@ impl Vm {
                         for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
                         if slot_kind == 4 {
                             self.set_sub_val(pkg, name, Value::from_heap(tid));
-                            self.record_builtin_override_sub(pkg, name);
+                            self.record_builtin_override_sub_if_imported(pkg, name);
                         } else if slot_kind == 5 {
                             self.set_glob_io(pkg, name, tid);
                         } else {
@@ -16452,7 +16515,7 @@ impl Vm {
             { let _g = self.heap.gen_of(stub); self.rare_mut().stub_sub_names.insert((stub, _g), (stash_pkg, sym)); }
             let stub_v = Value::from_heap(stub);
             self.set_sub_val(stash_pkg, sym, stub_v);
-            self.record_builtin_override_sub(stash_pkg, sym);
+            self.record_builtin_override_sub_if_imported(stash_pkg, sym);
             self.heap.release(stub_v);
             self.set_sub_proto_cache(stash_pkg, sym, proto_s);
             return;
@@ -16463,7 +16526,7 @@ impl Vm {
             match self.heap.get(id) {
                 Some(HeapObj::Closure { .. }) => {
                     self.set_sub_val(stash_pkg, sym, vv);
-                    self.record_builtin_override_sub(stash_pkg, sym);
+                    self.record_builtin_override_sub_if_imported(stash_pkg, sym);
                     return;
                 }
                 Some(HeapObj::Glob(_)) => {
@@ -16499,7 +16562,7 @@ impl Vm {
                         });
                         let cv = Value::from_heap(cid);
                         self.set_sub_val(stash_pkg, sym, cv);
-                        self.record_builtin_override_sub(stash_pkg, sym);
+                        self.record_builtin_override_sub_if_imported(stash_pkg, sym);
                         self.heap.release(cv);
                         self.const_subs.insert((stash_pkg, sym));
                         self.sub_proto_cache.insert((stash_pkg, sym), String::new());
@@ -16520,7 +16583,7 @@ impl Vm {
                         });
                         let cv = Value::from_heap(cid);
                         self.set_sub_val(stash_pkg, sym, cv);
-                        self.record_builtin_override_sub(stash_pkg, sym);
+                        self.record_builtin_override_sub_if_imported(stash_pkg, sym);
                         self.heap.release(cv);
                         self.heap.retain_id(target_id);
                         self.set_const_list_sub_cold(stash_pkg, sym, target_id);
@@ -16550,7 +16613,7 @@ impl Vm {
             }
             if slot_kind == 4 {
                 self.set_sub_val(stash_pkg, sym, Value::from_heap(target_id));
-                self.record_builtin_override_sub(stash_pkg, sym);
+                self.record_builtin_override_sub_if_imported(stash_pkg, sym);
             } else if slot_kind == 5 {
                 self.set_glob_io(stash_pkg, sym, target_id);
             } else if slot_kind != 0 {
@@ -27035,6 +27098,9 @@ impl Vm {
                                 .filter(|&(p, _)| p == stash_pkg)
                                 .collect();
                             for k in keys {
+                                self.builtin_override_subs.remove(&k);
+                                self.const_subs.remove(&k);
+                                self.sub_proto_cache.remove(&k);
                                 if let Some(gid) = self.stashes.remove(&k) {
                                     if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
                                         g.package = alias_sym;
@@ -27055,6 +27121,9 @@ impl Vm {
                                 .filter(|&(p, _)| p == stash_pkg)
                                 .collect();
                             for k in keys {
+                                self.builtin_override_subs.remove(&k);
+                                self.const_subs.remove(&k);
+                                self.sub_proto_cache.remove(&k);
                                 if let Some(gid) = self.stashes.remove(&k) {
                                     if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
                                         g.package = anon_sym;
@@ -28811,6 +28880,9 @@ impl Vm {
                                 .collect();
                             let mut saved = Vec::new();
                             for k in keys {
+                                self.builtin_override_subs.remove(&k);
+                                self.const_subs.remove(&k);
+                                self.sub_proto_cache.remove(&k);
                                 if let Some(gid) = self.stashes.remove(&k) {
                                     self.bind_deleted_sub_ops_cold(k.0, k.1, gid);
                                     let rel = if k.0 == child_pkg {
@@ -29650,6 +29722,9 @@ impl Vm {
             format: None,
         })));
         self.stashes.insert((pkg, name), new_gid);
+        self.builtin_override_subs.remove(&(pkg, name));
+        self.const_subs.remove(&(pkg, name));
+        self.sub_proto_cache.remove(&(pkg, name));
         self.heap.release_id(old_gid);
         if pkg == SymId::MAIN && name == SymId::UNDERSCORE {
             self.underscore_cell = self.ensure_global_scalar_cell(SymId::MAIN, SymId::UNDERSCORE);
@@ -33950,6 +34025,20 @@ impl Vm {
                         }
                     }
                     self.record_stub_name_for_closure(id);
+                    let target_cv = Value::from_heap(id);
+                    let mut undef_pairs: Vec<(SymId, SymId)> = Vec::new();
+                    for (&(gp, gn), &gid) in &self.stashes {
+                        if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                            if g.code == Some(target_cv) {
+                                undef_pairs.push((gp, gn));
+                            }
+                        }
+                    }
+                    for pair in undef_pairs {
+                        self.builtin_override_subs.remove(&pair);
+                        self.const_subs.remove(&pair);
+                        self.sub_proto_cache.remove(&pair);
+                    }
                     let old_upvals = if let Some(HeapObj::Closure { func_id, upvalues, .. }) = self.heap.get_mut(id) {
                         *func_id = u32::MAX;
                         std::mem::take(upvalues).into_vec()
@@ -39096,7 +39185,7 @@ impl Vm {
         let end_ids = compiled.end_ids;
         let offset = self.append_compiled_subs_raw(compiled.subs)?;
         for eid in end_ids {
-            self.end_ids.push(eid + offset);
+            self.end_ids.push(Self::resolve_compiled_fid(eid, offset));
         }
         Ok(())
     }
@@ -39218,7 +39307,8 @@ struct VmCompileTimeHost<'a> {
     last_all_protos: HashMap<(SymId, SymId), String>,
     last_imported_subs: HashSet<(SymId, SymId)>,
     has_non_main_known_subs: bool,
-    checked_stmt_count: usize,
+    checked_stmt_counts: Vec<usize>,
+    utf8_source_decoded: bool,
     cur_state: crate::ast::CompiledHintState,
     exited: bool,
     source_may_svreadonly: bool,
@@ -39303,6 +39393,11 @@ impl<'a> VmCompileTimeHost<'a> {
         cur_state.mro_c3 = vm.initial_mro_c3;
         let start_hint_slot = vm.hint_snapshots.len();
         let last_imported_subs = vm.builtin_override_subs.clone();
+        let utf8_source_decoded = if in_eval {
+            vm.pending_utf8_source_decoded
+        } else {
+            !source.is_ascii()
+        };
         let mut host = Self {
             vm,
             file_name: file_name.to_owned(),
@@ -39327,7 +39422,8 @@ impl<'a> VmCompileTimeHost<'a> {
             last_all_protos: HashMap::default(),
             last_imported_subs,
             has_non_main_known_subs: false,
-            checked_stmt_count: 0,
+            checked_stmt_counts: vec![0],
+            utf8_source_decoded,
             cur_state,
             exited: false,
             source_may_svreadonly,
@@ -39658,6 +39754,14 @@ impl<'a> VmCompileTimeHost<'a> {
         st.hints_present = true;
         st.scoped_phase_lexicals.clear();
         st.removed_sub_protos.clear();
+        st.added_sub_protos.clear();
+        st.cleared_sub_protos.clear();
+        st.added_imported_subs.clear();
+        st.removed_imported_subs.clear();
+        st.preinstalled_end_ids.clear();
+        st.preinstalled_unitcheck_ids.clear();
+        st.preinstalled_check_ids.clear();
+        st.preinstalled_init_ids.clear();
         let h_bits = self
             .vm
             .interner
@@ -40368,6 +40472,9 @@ impl<'a> VmCompileTimeHost<'a> {
         let mut innermost: HashMap<(crate::ast::VarSigil, String), (u32, u32, u32)> =
             HashMap::default();
         for &(sid, did, occ, sigil, ref name) in lexicals {
+            if sid == u32::MAX {
+                continue;
+            }
             innermost.insert((sigil, name.clone()), (sid, did, occ));
         }
         for ((sigil, name), (sid, did, occ)) in innermost {
@@ -40396,14 +40503,19 @@ impl<'a> VmCompileTimeHost<'a> {
         pkg: &str,
         preceding_stmts: &[crate::ast::Stmt],
         in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
+        abort_line: u32,
     ) -> Result<(), String> {
-        if (self.cur_state.strict_flags & 6) == 0 || preceding_stmts.len() <= self.checked_stmt_count
-        {
-            self.checked_stmt_count = preceding_stmts.len();
+        let prev_checked = self.checked_stmt_counts.last().copied().unwrap_or(0);
+        if (self.cur_state.strict_flags & 6) == 0 || preceding_stmts.len() <= prev_checked {
+            if let Some(last) = self.checked_stmt_counts.last_mut() {
+                *last = preceding_stmts.len();
+            }
             return Ok(());
         }
-        let slice = &preceding_stmts[self.checked_stmt_count..];
-        self.checked_stmt_count = preceding_stmts.len();
+        let slice = &preceding_stmts[prev_checked..];
+        if let Some(last) = self.checked_stmt_counts.last_mut() {
+            *last = preceding_stmts.len();
+        }
         let mut combined_env = self.eval_env.clone();
         for &(_, _, _, sigil, ref name) in in_scope_lexicals {
             let pair = (sigil, name.clone());
@@ -40458,6 +40570,10 @@ impl<'a> VmCompileTimeHost<'a> {
                 }
             }
             if !errs.is_empty() {
+                errs.push_str(&format!(
+                    "BEGIN not safe after errors--compilation aborted at {} line {}.\n",
+                    self.file_name, abort_line
+                ));
                 return Err(errs);
             }
         }
@@ -40472,7 +40588,7 @@ impl<'a> VmCompileTimeHost<'a> {
         in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
         remaining_source: &str,
         abort_line: u32,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(Option<String>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>), String> {
         let use_filter_stream =
             !remaining_source.is_empty() && self.vm.has_inc("Filter/Util/Call.pm");
         if use_filter_stream {
@@ -40581,6 +40697,26 @@ impl<'a> VmCompileTimeHost<'a> {
                 return Err(errs);
             }
         }
+        if !compiled.deferred_feature_checks.is_empty() {
+            let empty_subs = HashMap::default();
+            let empty_vars = HashMap::default();
+            let fb_slot = if self.cur_state.hint_slot != u32::MAX {
+                Some(self.cur_state.hint_slot)
+            } else {
+                None
+            };
+            if let Err(e) = self.vm.run_deferred_feature_checks(
+                &compiled.deferred_feature_checks,
+                &empty_subs,
+                &empty_vars,
+                fb_slot,
+            ) {
+                if use_filter_stream {
+                    crate::stdlib::filter_util_pop_stream(self.vm);
+                }
+                return Err(e);
+            }
+        }
         if !compiled.subs.is_empty() {
             self.vm.has_arg_lvalue_writer = true;
             self.vm.has_perl_arg_lvalue_writer = true;
@@ -40599,6 +40735,12 @@ impl<'a> VmCompileTimeHost<'a> {
                 return Err(e);
             }
         };
+        self.vm.apply_utf8_const_strs(
+            offset,
+            &compiled.utf8_const_strs,
+            self.cur_state.hint_bits,
+            self.utf8_source_decoded,
+        );
         for &(spkg, sname, fid, _, sline) in &compiled.named_subs {
             let sks = self.vm.interner.resolve(sname).to_owned();
             if let Err(e) = self.vm.check_stash_write_allowed(spkg, &sks) {
@@ -40613,15 +40755,37 @@ impl<'a> VmCompileTimeHost<'a> {
                 self.vm.set_perl_sub_at(spkg, sname, fid + offset, sline);
             }
         }
-        for &eid in &compiled.end_ids {
-            self.vm.end_ids.push(eid + offset);
+        let pre_end_ids: Vec<u32> = compiled
+            .end_ids
+            .iter()
+            .map(|&eid| Vm::resolve_compiled_fid(eid, offset))
+            .collect();
+        let pre_check_ids: Vec<u32> = compiled
+            .check_ids
+            .iter()
+            .map(|&cid| Vm::resolve_compiled_fid(cid, offset))
+            .collect();
+        let pre_init_ids: Vec<u32> = compiled
+            .init_ids
+            .iter()
+            .map(|&iid| Vm::resolve_compiled_fid(iid, offset))
+            .collect();
+        let mut pre_unitcheck_ids: Vec<u32> = Vec::new();
+        let mut exec_begin_ids: Vec<u32> = Vec::new();
+        for bid in compiled.begin_ids {
+            let begin_fid = Vm::resolve_compiled_fid(bid, offset);
+            if self.vm.interner.resolve(self.vm.sub_at(begin_fid as usize).name) == "UNITCHECK" {
+                pre_unitcheck_ids.push(begin_fid);
+            } else {
+                exec_begin_ids.push(begin_fid);
+            }
         }
-        if self.is_main && !self.ran_begins && !compiled.begin_ids.is_empty() {
+        pre_unitcheck_ids.reverse();
+        if self.is_main && !self.ran_begins && !exec_begin_ids.is_empty() {
             self.vm.set_global_phase("START");
             self.ran_begins = true;
         }
-        for bid in compiled.begin_ids {
-            let begin_fid = bid + offset;
+        for begin_fid in exec_begin_ids {
             let begin_upvals: Vec<GcId> = if !self.vm.sub_at(begin_fid as usize).upvalues.is_empty()
             {
                 if self
@@ -40669,9 +40833,12 @@ impl<'a> VmCompileTimeHost<'a> {
                     if use_filter_stream {
                         crate::stdlib::filter_util_pop_stream(self.vm);
                     }
-                    return Ok(None);
+                    return Ok((None, pre_end_ids, pre_unitcheck_ids, pre_check_ids, pre_init_ids));
                 }
                 Err(e) => {
+                    for &eid in &pre_end_ids {
+                        self.vm.end_ids.push(eid);
+                    }
                     if use_filter_stream {
                         crate::stdlib::filter_util_pop_stream(self.vm);
                     }
@@ -40726,7 +40893,7 @@ impl<'a> VmCompileTimeHost<'a> {
         } else {
             None
         };
-        Ok(filtered_tail)
+        Ok((filtered_tail, pre_end_ids, pre_unitcheck_ids, pre_check_ids, pre_init_ids))
     }
 }
 
@@ -40743,9 +40910,13 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         };
         let wb = self.vm.snapshot_live_warning_bits();
         self.scope_stack.push((h, wb, self.cur_state.clone()));
+        self.checked_stmt_counts.push(0);
     }
 
     fn on_scope_pop(&mut self, current_pkg: &str) -> Result<crate::ast::CompileTimeSnapshot, String> {
+        if self.checked_stmt_counts.len() > 1 {
+            self.checked_stmt_counts.pop();
+        }
         if let Some((saved_h, saved_wb, saved_st)) = self.scope_stack.pop() {
             if saved_h.0 != 0 || !saved_h.1.is_empty() || self.vm.has_live_h_glob() {
                 self.vm.restore_and_release_live_hints(saved_h);
@@ -40878,7 +41049,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         pkg: &str,
         stmt: &crate::ast::Stmt,
         in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
-    ) -> Result<Option<u32>, String> {
+    ) -> Result<Option<crate::ast::CompiledHintState>, String> {
         self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(stmt), in_scope_lexicals, true);
         if let crate::ast::StmtKind::SubDef { name, .. } = &stmt.kind {
             let (spkg, sname) = if let Some((pp, nn)) = name.rsplit_once("::") {
@@ -41015,6 +41186,21 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 return Err(active_errs);
             }
         }
+        if !compiled.deferred_feature_checks.is_empty() {
+            let empty_subs = HashMap::default();
+            let empty_vars = HashMap::default();
+            let fb_slot = if self.cur_state.hint_slot != u32::MAX {
+                Some(self.cur_state.hint_slot)
+            } else {
+                None
+            };
+            self.vm.run_deferred_feature_checks(
+                &compiled.deferred_feature_checks,
+                &empty_subs,
+                &empty_vars,
+                fb_slot,
+            )?;
+        }
         if !compiled.subs.is_empty() {
             self.vm.has_arg_lvalue_writer = true;
             self.vm.has_perl_arg_lvalue_writer = true;
@@ -41035,6 +41221,55 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             }
         }
         let offset = self.vm.append_compiled_subs_raw(compiled.subs)?;
+        self.vm.apply_utf8_const_strs(
+            offset,
+            &compiled.utf8_const_strs,
+            self.cur_state.hint_bits,
+            self.utf8_source_decoded,
+        );
+        let pre_end_ids: Vec<u32> = compiled
+            .end_ids
+            .iter()
+            .map(|&eid| Vm::resolve_compiled_fid(eid, offset))
+            .collect();
+        let pre_check_ids: Vec<u32> = compiled
+            .check_ids
+            .iter()
+            .map(|&cid| Vm::resolve_compiled_fid(cid, offset))
+            .collect();
+        let pre_init_ids: Vec<u32> = compiled
+            .init_ids
+            .iter()
+            .map(|&iid| Vm::resolve_compiled_fid(iid, offset))
+            .collect();
+        let mut pre_unitcheck_ids: Vec<u32> = Vec::new();
+        let mut exec_begin_ids: Vec<u32> = Vec::new();
+        for bid in compiled.begin_ids {
+            let begin_fid = Vm::resolve_compiled_fid(bid, offset);
+            if self.vm.interner.resolve(self.vm.sub_at(begin_fid as usize).name) == "UNITCHECK" {
+                pre_unitcheck_ids.push(begin_fid);
+            } else {
+                exec_begin_ids.push(begin_fid);
+            }
+        }
+        pre_unitcheck_ids.reverse();
+        for begin_fid in exec_begin_ids {
+            let begin_upvals: Vec<GcId> = if !self.vm.sub_at(begin_fid as usize).upvalues.is_empty()
+            {
+                let count = self.vm.sub_at(begin_fid as usize).upvalues.len();
+                (0..count)
+                    .map(|_| self.vm.heap.alloc(HeapObj::ScalarCell(Value::UNDEF)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let saved_cg_done = self.vm.cg_require_done_mod.take();
+            let res = self
+                .vm
+                .exec_func(begin_fid, Vec::new(), begin_upvals, Context::Void);
+            self.vm.cg_require_done_mod = saved_cg_done;
+            res?;
+        }
         let mut installed_fid = None;
         for &(spkg, sname, fid, _, sline) in &compiled.named_subs {
             let sks = self.vm.interner.resolve(sname).to_owned();
@@ -41078,7 +41313,15 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 installed_fid = Some(real_fid);
             }
         }
-        Ok(installed_fid)
+        Ok(installed_fid.map(|_| crate::ast::CompiledHintState {
+            hints_present: false,
+            hint_slot: u32::MAX,
+            preinstalled_end_ids: pre_end_ids,
+            preinstalled_unitcheck_ids: pre_unitcheck_ids,
+            preinstalled_check_ids: pre_check_ids,
+            preinstalled_init_ids: pre_init_ids,
+            ..Default::default()
+        }))
     }
 
     fn on_begin_block(
@@ -41090,7 +41333,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
         remaining_source: &str,
     ) -> Result<crate::ast::CompileTimeSnapshot, String> {
-        self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals)?;
+        self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals, line)?;
         self.ensure_phase_lexicals_for_stmts(body, in_scope_lexicals, false);
         let stmt = crate::ast::Stmt {
             kind: crate::ast::StmtKind::PhaseBlock {
@@ -41099,14 +41342,19 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             },
             line,
         };
-        let filtered = self.exec_compile_time_stmts(
+        let (filtered, pre_end, pre_uc, pre_chk, pre_init) = self.exec_compile_time_stmts(
             pkg,
             vec![stmt],
             in_scope_lexicals,
             remaining_source,
             line,
         )?;
-        Ok(self.capture_snapshot(pkg, filtered, self.exited))
+        let mut snap = self.capture_snapshot(pkg, filtered, self.exited);
+        snap.state.preinstalled_end_ids = pre_end;
+        snap.state.preinstalled_unitcheck_ids = pre_uc;
+        snap.state.preinstalled_check_ids = pre_chk;
+        snap.state.preinstalled_init_ids = pre_init;
+        Ok(snap)
     }
 
     fn on_use_stmt(
@@ -41121,7 +41369,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
         remaining_source: &str,
     ) -> Result<crate::ast::CompileTimeSnapshot, String> {
-        self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals)?;
+        self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals, line)?;
         let stmt = crate::ast::Stmt {
             kind: crate::ast::StmtKind::Use {
                 negated,
@@ -41132,14 +41380,19 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             line,
         };
         self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(&stmt), in_scope_lexicals, false);
-        let filtered = self.exec_compile_time_stmts(
+        let (filtered, pre_end, pre_uc, pre_chk, pre_init) = self.exec_compile_time_stmts(
             pkg,
             vec![stmt],
             in_scope_lexicals,
             remaining_source,
             line,
         )?;
-        Ok(self.capture_snapshot(pkg, filtered, self.exited))
+        let mut snap = self.capture_snapshot(pkg, filtered, self.exited);
+        snap.state.preinstalled_end_ids = pre_end;
+        snap.state.preinstalled_unitcheck_ids = pre_uc;
+        snap.state.preinstalled_check_ids = pre_chk;
+        snap.state.preinstalled_init_ids = pre_init;
+        Ok(snap)
     }
 }
 
@@ -41670,7 +41923,7 @@ impl Vm {
             self.set_global_phase("CHECK");
             let mut dummy_abort_begins = false;
             for cid in check_ids.into_iter().rev() {
-                let fid = cid + offset;
+                let fid = Self::resolve_compiled_fid(cid, offset);
                 let line = self.sub_at(fid as usize).lines.first().copied().unwrap_or(0);
                 if let Err(e) = self.exec_func(fid, Vec::new(), Vec::new(), Context::Void) {
                     if is_main {
@@ -41694,7 +41947,7 @@ impl Vm {
             self.set_global_phase("INIT");
             let mut dummy_abort_begins = false;
             for iid in init_ids {
-                let fid = iid + offset;
+                let fid = Self::resolve_compiled_fid(iid, offset);
                 let line = self.sub_at(fid as usize).lines.first().copied().unwrap_or(0);
                 if let Err(e) = self.exec_func(fid, Vec::new(), Vec::new(), Context::Void) {
                     if is_main {

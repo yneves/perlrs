@@ -509,6 +509,10 @@ pub struct CompiledHintState {
     pub added_imported_subs: Vec<String>,
     pub removed_imported_subs: Vec<String>,
     pub scoped_phase_lexicals: Vec<(VarSigil, String, String, u32, bool)>,
+    pub preinstalled_end_ids: Vec<u32>,
+    pub preinstalled_unitcheck_ids: Vec<u32>,
+    pub preinstalled_check_ids: Vec<u32>,
+    pub preinstalled_init_ids: Vec<u32>,
 }
 
 /// Post-evaluation snapshot returned by `CompileTimeHost` to `Parser` at statement
@@ -558,7 +562,7 @@ pub trait CompileTimeHost {
         pkg: &str,
         stmt: &Stmt,
         in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
-    ) -> Result<Option<u32>, String>;
+    ) -> Result<Option<CompiledHintState>, String>;
     fn on_begin_block(
         &mut self,
         pkg: &str,

@@ -828,6 +828,209 @@ fn diff_round3_g8_to_g13_interleaved_regressions() {
 }
 
 #[test]
+fn diff_round4_g14_to_g19_interleaved_regressions() {
+    let cases: &[(&str, &str)] = &[
+        // G14: Phase blocks (END, UNITCHECK, CHECK, INIT) and deferred feature/experimental checks inside sub & BEGIN (PT-01).
+        (
+            "g14_end_in_sub",
+            r#"use strict; sub foo { END { print "END_IN_SUB\n"; } 1 } print "MAIN\n";"#,
+        ),
+        (
+            "g14_unitcheck_in_sub",
+            r#"use strict; sub foo { UNITCHECK { print "UC_IN_SUB\n"; } 1 } print "MAIN\n";"#,
+        ),
+        (
+            "g14_check_init_in_sub",
+            r#"use strict; sub foo { CHECK { print "CHK_IN_SUB\n"; } INIT { print "INIT_IN_SUB\n"; } 1 } print "MAIN\n";"#,
+        ),
+        (
+            "g14_check_init_in_begin",
+            r#"BEGIN { CHECK { print "CHK_IN_B\n"; } INIT { print "INIT_IN_B\n"; } } print "M\n";"#,
+        ),
+        (
+            "g14_end_lifo_with_begin",
+            r#"END { print "E1\n"; } BEGIN { END { print "E2\n"; } } END { print "E3\n"; } print "M\n";"#,
+        ),
+        (
+            "g14_unitcheck_lifo_with_begin",
+            r#"UNITCHECK { print "U1\n"; } BEGIN { UNITCHECK { print "U2\n"; } print "B_AFTER\n"; } UNITCHECK { print "U3\n"; } print "M\n";"#,
+        ),
+        (
+            "g14_end_in_dying_begin",
+            r#"BEGIN { END { print "E_DIE\n"; } die "boom\n"; }"#,
+        ),
+        // G15: utf8_const_strs inside pre-installed sub & BEGIN under `use utf8` / `no utf8` (PT-01).
+        (
+            "g15_utf8_sub_uc",
+            "use utf8; sub f { my $s = \"é\"; return (utf8::is_utf8($s) ? \"U\" : \"B\") . \"|\" . ord(uc($s)); } my $r = f(); print \"$r\\n\";",
+        ),
+        (
+            "g15_utf8_sub_regex_w",
+            "use utf8; sub foo { my $s = \"é\"; return ($s =~ /^\\w$/ ? \"W\" : \"NW\"); } print foo(), \"\\n\";",
+        ),
+        (
+            "g15_utf8_begin_uc",
+            "use utf8; BEGIN { my $s = \"é\"; print((utf8::is_utf8($s) ? \"U\" : \"B\"), \"|\", ord(uc($s)), \"\\n\"); }",
+        ),
+        (
+            "g15_utf8_inside_sub",
+            "sub f { use utf8; my $s = \"é\"; ord(uc($s)) } print f(), \"\\n\";",
+        ),
+        (
+            "g15_no_utf8_inside_utf8_sub",
+            "use utf8; sub g { no utf8; my $s = \"é\"; return (utf8::is_utf8($s) ? \"U\" : \"B\") . \"|\" . length($s); } print g(), \"\\n\";",
+        ),
+        // G16: splice_relex_tail expect_term inside expression-position blocks (do/eval/sub/map/grep/sort) (PT-01).
+        (
+            "g16_do_block_regex",
+            r#"local $_ = "ab"; my $x = do { use feature "fc"; /a/ ? 1 : 0 }; print "$x\n";"#,
+        ),
+        (
+            "g16_eval_block_regex",
+            r#"local $_ = "ab"; my $x = eval { use feature "fc"; /a/ ? 1 : 0 }; print "$x\n";"#,
+        ),
+        (
+            "g16_anon_sub_regex",
+            r#"local $_ = "ab"; my $fn = sub { use feature "fc"; /a/ ? 1 : 0 }; print $fn->(), "\n";"#,
+        ),
+        (
+            "g16_map_grep_regex",
+            r#"my @m = map { use feature "fc"; /a/i ? fc($_) : () } ("Ab", "Cd"); my @g = grep { use feature "fc"; /a/i } ("Ab", "Cd"); print join("|", @m), ":", join("|", @g), "\n";"#,
+        ),
+        (
+            "g16_nested_block_in_do_regex",
+            r#"local $_ = "ab"; my $x = do { { use feature "fc"; 1 } /a/ ? 1 : 0 }; print "$x\n";"#,
+        ),
+        (
+            "g16_do_block_heredoc",
+            "my $x = do { use feature \"fc\"; <<'EOF' };\nHELLO\nEOF\nprint $x;",
+        ),
+        (
+            "g16_eval_block_starstar",
+            r#"my $x = eval { use feature "fc"; ** }; print "$x\n";"#,
+        ),
+        (
+            "g16_do_block_followed_by_div",
+            r#"my $x = do { use feature "fc"; 4 } / 2; print "$x\n";"#,
+        ),
+        (
+            "g16_map_block_followed_by_regex_term",
+            r#"local $_ = "a"; my @r = map { use feature "fc"; fc($_) } /a/ ? ("X") : ("Y"); print "@r\n";"#,
+        ),
+        // G17: Block-scoped strict errors abort before BEGIN/use (SE-04 / PT-01).
+        (
+            "g17_block_strict_before_begin_exit",
+            r#"{ use strict; $undecl = 1; BEGIN { print "RAN\n"; exit 0; } }"#,
+        ),
+        (
+            "g17_sub_strict_before_begin_exit",
+            r#"sub f { use strict; $undecl = 1; BEGIN { print "RAN\n"; exit 0; } }"#,
+        ),
+        (
+            "g17_block_strict_before_use_mod",
+            r#"{ use strict; $undecl = 1; BEGIN { $INC{"M.pm"}=1; *M::import=sub{ print "IMP\n" }; } use M; }"#,
+        ),
+        (
+            "g17_header_lexicals_no_false_positive",
+            r#"for my $x (1, 2) { use strict; my $y = $x + 1; BEGIN { our $B_OK = 1; } print "$y,"; } print "OK\n";"#,
+        ),
+        (
+            "g17_signature_lexicals_no_false_positive",
+            r#"use feature "signatures"; no warnings "experimental::signatures"; sub f ($x) { use strict; my $y = $x; BEGIN { our $S_OK = 1; } return $y; } print f(42), "\n";"#,
+        ),
+        // G18: CORE builtin override tracking (GvIMPORTED_CV, delete/undef CORE::GLOBAL, use subs "fc"/"say") (PT-01).
+        (
+            "g18_same_pkg_glob_assign_no_override",
+            r#"BEGIN { *length = sub { "IMP" }; } print length("abc"), "\n";"#,
+        ),
+        (
+            "g18_same_pkg_alias_no_override",
+            r#"package F; sub length { "F" } package M; BEGIN { *M::length = \&F::length; } print length("abc"), "\n";"#,
+        ),
+        (
+            "g18_cross_pkg_import_does_override",
+            r#"package F; sub import { *M::length = sub { "IMP" }; } package M; BEGIN { F->import; } print length("abc"), "\n";"#,
+        ),
+        (
+            "g18_delete_core_global_restores_builtin",
+            "BEGIN { *CORE::GLOBAL::uc = sub { \"CG\" }; }\nBEGIN { delete $CORE::GLOBAL::{\"uc\"}; }\nprint uc(\"abc\"), \"\\n\";",
+        ),
+        (
+            "g18_undef_core_global_restores_builtin",
+            "BEGIN { *CORE::GLOBAL::uc = sub { \"CG\" }; }\nBEGIN { undef *CORE::GLOBAL::uc; }\nprint uc(\"abc\"), \"\\n\";",
+        ),
+        (
+            "g18_use_subs_fc_overrides_feature_fc",
+            r#"use feature "fc"; use subs "fc"; sub fc { "UFC" } print fc("ABC"), "\n";"#,
+        ),
+        (
+            "g18_use_subs_say_overrides_feature_say",
+            r#"use feature "say"; use subs "say"; sub say { print "USAY:@_\n" } say("hi");"#,
+        ),
+        // G19: Loop/sub phase-promoted lexicals with \$x, eval, and named sub preserve per-iteration cells (PT-01).
+        (
+            "g19_loop_ref_closure_isolation",
+            r#"my @out; for my $i (1, 2, 3) { my $x = $i * 10; BEGIN { my $r = \$x; } push @out, sub { $x }; } print join(",", map { $_->() } @out), "\n";"#,
+        ),
+        (
+            "g19_loop_begin_eval_reset",
+            r#"for my $i (1, 2) { my $x; BEGIN { eval q{$x = 10} } print "$i:", ($x//"u"), "\n"; $x = $i; }"#,
+        ),
+        (
+            "g19_loop_begin_and_named_sub",
+            r#"for my $i (1, 2) { my $x; BEGIN { $x = 10 } sub f { $x } print "$i:", (defined($x)?$x:"u"), ":", (defined(f())?f():"u"), "\n"; $x = $i; }"#,
+        ),
+        (
+            "g19_loop_begin_saved_ref_shares_iter1",
+            r#"our $R; for my $i (1, 2) { my $x; BEGIN { $x = 10; $R = \$x; } print "$i:", ($x//"u"), ":", ($$R//"u"), "\n"; $x = $i; }"#,
+        ),
+        (
+            "g19_sub_called_twice_phase_lexical",
+            r#"sub g { my $x; BEGIN { $x = 10 } print(($x//"u"), "\n"); $x = 99; } g(); g();"#,
+        ),
+    ];
+    for (name, code) in cases {
+        assert_diff_matches_perl(name, code);
+    }
+
+    // G14 (-c): CHECK inside sub runs under -c
+    let (p_out, _, p_rc) = run_bin("perl", &["-c", "-e", r#"use strict; sub foo { CHECK { print "CHK_IN_SUB\n"; } 1 }"#]);
+    let (r_out, _, r_rc) = run_bin(PERLRS_BIN, &["-c", "-e", r#"use strict; sub foo { CHECK { print "CHK_IN_SUB\n"; } 1 }"#]);
+    assert_eq!(r_rc, p_rc, "[g14_check_in_sub_dash_c] rc mismatch");
+    assert_eq!(r_out, p_out, "[g14_check_in_sub_dash_c] stdout mismatch");
+
+    // G14 (experimental warnings inside sub and BEGIN match perl5 stderr byte-for-byte)
+    for (label, code) in [
+        (
+            "g14_try_in_sub_warn",
+            r#"use feature "try"; sub foo { try { my $x = 1 } catch ($e) {} } print "OK\n";"#,
+        ),
+        (
+            "g14_smartmatch_in_sub_warn",
+            r#"use strict; sub foo { my $x = 1; return $x ~~ 1; }"#,
+        ),
+        (
+            "g14_smartmatch_in_begin_warn",
+            r#"BEGIN { my $x = 1; my $r = ($x ~~ 1); }"#,
+        ),
+    ] {
+        let (p_out, p_err, p_rc) = run_bin("perl", &["-e", code]);
+        let (r_out, r_err, r_rc) = run_bin(PERLRS_BIN, &["-e", code]);
+        assert_eq!(r_rc, p_rc, "[{label}] rc mismatch");
+        assert_eq!(r_out, p_out, "[{label}] stdout mismatch");
+        assert_eq!(r_err, p_err, "[{label}] stderr mismatch");
+    }
+
+    // G17 (-c): block-scoped strict before BEGIN { exit 0 } must fail under -c
+    let (r_c_out, _, r_c_rc) = run_bin(
+        PERLRS_BIN,
+        &["-c", "-e", r#"{ use strict; $undecl = 1; BEGIN { print "RAN\n"; exit 0; } }"#],
+    );
+    assert_ne!(r_c_rc, 0, "[g17_dash_c] expected nonzero rc");
+    assert!(r_c_out.is_empty(), "[g17_dash_c] BEGIN must not run; stdout={r_c_out:?}");
+}
+
+#[test]
 fn interleaved_begin_vm_isolation_and_linear_eval_budget() {
     // SE-03: Independent Vm instances share zero compile-time feature/stash state.
     let code_ovr = format!(

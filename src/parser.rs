@@ -951,12 +951,7 @@ impl<'a> Parser<'a> {
                 check_prior_deferred_errors(self, abort_line)?;
                 let remaining = self.remaining_source_for_host();
                 let lexicals = build_lexicals(&self.top_my_decls, &self.block_my_decls);
-                let check_stmts: &[Stmt] =
-                    if self.block_depth == 0 && self.sub_parse_depth == 0 {
-                        stmts.as_slice()
-                    } else {
-                        &[]
-                    };
+                let check_stmts = stmts.as_slice();
                 let snap = {
                     let Some(host) = self.ct_host.as_deref_mut() else {
                         stmts.push(stmt);
@@ -964,7 +959,7 @@ impl<'a> Parser<'a> {
                     };
                     host.on_begin_block(&cur_pkg, body, abort_line, check_stmts, &lexicals, &remaining)?
                 };
-                self.apply_compile_time_snapshot(&snap)?;
+                self.apply_compile_time_snapshot(&snap, true)?;
                 stmts.push(Stmt {
                     kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
                     line,
@@ -980,12 +975,7 @@ impl<'a> Parser<'a> {
                 check_prior_deferred_errors(self, line)?;
                 let remaining = self.remaining_source_for_host();
                 let lexicals = build_lexicals(&self.top_my_decls, &self.block_my_decls);
-                let check_stmts: &[Stmt] =
-                    if self.block_depth == 0 && self.sub_parse_depth == 0 {
-                        stmts.as_slice()
-                    } else {
-                        &[]
-                    };
+                let check_stmts = stmts.as_slice();
                 let snap = {
                     let Some(host) = self.ct_host.as_deref_mut() else {
                         stmts.push(stmt);
@@ -1003,7 +993,7 @@ impl<'a> Parser<'a> {
                         &remaining,
                     )?
                 };
-                self.apply_compile_time_snapshot(&snap)?;
+                self.apply_compile_time_snapshot(&snap, true)?;
                 stmts.push(Stmt {
                     kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
                     line,
@@ -1015,7 +1005,7 @@ impl<'a> Parser<'a> {
                     host.on_sub_decl(&cur_pkg, name, proto.as_deref(), line)?;
                 }
                 if !self.at(&TokenKind::Eof) {
-                    self.splice_relex_tail(None)?;
+                    self.splice_relex_tail(None, true)?;
                 }
                 stmts.push(stmt);
                 Ok(())
@@ -1108,9 +1098,9 @@ impl<'a> Parser<'a> {
                         host.on_sub_def(&cur_pkg, &stmt, &lexicals)?
                     };
                     if !self.at(&TokenKind::Eof) {
-                        self.splice_relex_tail(None)?;
+                        self.splice_relex_tail(None, true)?;
                     }
-                    if installed.is_some() {
+                    if let Some(mut sub_state) = installed {
                         let fq_name = if name.contains("::") {
                             name.clone()
                         } else {
@@ -1123,19 +1113,12 @@ impl<'a> Parser<'a> {
                                 Some(p.strip_prefix("\x01lvalue:").unwrap_or(p).to_owned())
                             }
                         });
-                        let cleared = if clean_proto.is_none() {
-                            vec![fq_name.clone()]
-                        } else {
-                            Vec::new()
-                        };
+                        if clean_proto.is_none() {
+                            sub_state.cleared_sub_protos.push(fq_name.clone());
+                        }
+                        sub_state.added_sub_protos.push((fq_name, clean_proto));
                         stmts.push(Stmt {
-                            kind: StmtKind::CompiledHintSync(Box::new(CompiledHintState {
-                                hints_present: false,
-                                hint_slot: u32::MAX,
-                                added_sub_protos: vec![(fq_name, clean_proto)],
-                                cleared_sub_protos: cleared,
-                                ..Default::default()
-                            })),
+                            kind: StmtKind::CompiledHintSync(Box::new(sub_state)),
                             line,
                         });
                         return Ok(());
@@ -1144,7 +1127,7 @@ impl<'a> Parser<'a> {
                     if let Some(host) = self.ct_host.as_deref_mut() {
                         host.on_sub_decl(&cur_pkg, name, proto.as_deref(), line)?;
                         if !self.at(&TokenKind::Eof) {
-                            self.splice_relex_tail(None)?;
+                            self.splice_relex_tail(None, true)?;
                         }
                     }
                 }
@@ -1163,7 +1146,7 @@ impl<'a> Parser<'a> {
                     };
                     host.on_package_change(name, version.as_deref())
                 };
-                self.apply_compile_time_snapshot(&snap)?;
+                self.apply_compile_time_snapshot(&snap, true)?;
                 stmts.push(stmt);
                 Ok(())
             }
@@ -1192,7 +1175,11 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
-    fn apply_compile_time_snapshot(&mut self, snap: &CompileTimeSnapshot) -> Result<(), String> {
+    fn apply_compile_time_snapshot(
+        &mut self,
+        snap: &CompileTimeSnapshot,
+        expect_term_after_splice: bool,
+    ) -> Result<(), String> {
         let s = &snap.state;
         self.feature_fc = s.feature_fc;
         self.feature_say = s.feature_say;
@@ -1270,7 +1257,7 @@ impl<'a> Parser<'a> {
             && !snap.exited
             && !self.at(&TokenKind::Eof)
         {
-            self.splice_relex_tail(snap.filtered_tail.as_deref())?;
+            self.splice_relex_tail(snap.filtered_tail.as_deref(), expect_term_after_splice)?;
         }
         Ok(())
     }
@@ -1315,7 +1302,11 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
-    fn splice_relex_tail(&mut self, filtered_tail: Option<&str>) -> Result<(), String> {
+    fn splice_relex_tail(
+        &mut self,
+        filtered_tail: Option<&str>,
+        expect_term: bool,
+    ) -> Result<(), String> {
         let resume_char = self
             .token_spans
             .get(self.pos)
@@ -1359,7 +1350,7 @@ impl<'a> Parser<'a> {
             &self.declared_packages,
             self.next_heredoc_id,
             &self.consumed_heredoc_ranges,
-            self.expr_depth == 0,
+            expect_term,
         )?;
         self.tokens.truncate(self.pos);
         self.tokens.extend(new_tokens);
@@ -1797,6 +1788,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.parse_block_with_lexicals(&[], true)
+    }
+
+    fn parse_expr_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.parse_block_with_lexicals(&[], false)
+    }
+
+    fn parse_block_with_lexicals(
+        &mut self,
+        extra_lexicals: &[(VarSigil, String)],
+        expect_term_after_close: bool,
+    ) -> Result<Vec<Stmt>, String> {
         let line = self.line();
         self.block_depth += 1;
         if self.block_depth > 200 {
@@ -1839,7 +1842,13 @@ impl<'a> Parser<'a> {
             self.expect_token(&TokenKind::LBrace, "'{'")?;
             if let Some(host) = self.ct_host.as_deref_mut() {
                 host.on_scope_push();
-                self.block_local_my_counts.push(0);
+                self.block_local_my_counts.push(extra_lexicals.len());
+                for (sigil, name) in extra_lexicals {
+                    let did = self.next_ct_decl_id;
+                    self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
+                    self.block_my_decls
+                        .push((u32::MAX, did, 0, *sigil, name.clone()));
+                }
                 let sid = self.next_ct_scope_id;
                 self.next_ct_scope_id = self.next_ct_scope_id.saturating_add(1);
                 self.ct_scope_stack.push(sid);
@@ -1925,7 +1934,7 @@ impl<'a> Parser<'a> {
             }
             if let (Ok(_), Some(snap_res)) = (&res, pop_snap) {
                 let snap = snap_res?;
-                self.apply_compile_time_snapshot(&snap)?;
+                self.apply_compile_time_snapshot(&snap, expect_term_after_close)?;
                 self.pending_after_stmts.push(Stmt {
                     kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
                     line: self.line(),
@@ -1972,7 +1981,8 @@ impl<'a> Parser<'a> {
                 }
             };
             self.expect_token(&TokenKind::RParen, "')'")?;
-            let catch_body = self.parse_block()?;
+            let catch_lex = [(VarSigil::Scalar, catch_var.clone())];
+            let catch_body = self.parse_block_with_lexicals(&catch_lex, true)?;
             return Ok(Some(Stmt {
                 kind: StmtKind::TryCatch {
                     try_body,
@@ -2860,21 +2870,24 @@ impl<'a> Parser<'a> {
         self.expect_token(&TokenKind::LParen, "'('")?;
         let cond = self.parse_expr(0)?;
         self.expect_token(&TokenKind::RParen, "')'")?;
-        let then_block = self.parse_block()?;
+        let mut cond_lex = Vec::new();
+        collect_expr_my_decls_parser(&cond, &mut cond_lex);
+        let then_block = self.parse_block_with_lexicals(&cond_lex, true)?;
         let mut elsifs = Vec::new();
         while self.eat_word("elsif") {
             let _eline = self.line();
             self.expect_token(&TokenKind::LParen, "'('")?;
             let ec = self.parse_expr(0)?;
             self.expect_token(&TokenKind::RParen, "')'")?;
-            let eb = self.parse_block()?;
+            collect_expr_my_decls_parser(&ec, &mut cond_lex);
+            let eb = self.parse_block_with_lexicals(&cond_lex, true)?;
             elsifs.push((ec, eb));
         }
         if self.is_word("elseif") {
             return Err(format!("elseif should be elsif at line {}", self.line()));
         }
         let else_block = if self.eat_word("else") {
-            Some(self.parse_block()?)
+            Some(self.parse_block_with_lexicals(&cond_lex, true)?)
         } else {
             None
         };
@@ -2912,9 +2925,11 @@ impl<'a> Parser<'a> {
             self.parse_expr(0)?
         };
         self.expect_token(&TokenKind::RParen, "')'")?;
-        let body = self.parse_block()?;
+        let mut cond_lex = Vec::new();
+        collect_expr_my_decls_parser(&cond, &mut cond_lex);
+        let body = self.parse_block_with_lexicals(&cond_lex, true)?;
         let continue_block = if self.eat_word("continue") {
-            Some(self.parse_block()?)
+            Some(self.parse_block_with_lexicals(&cond_lex, true)?)
         } else {
             None
         };
@@ -2954,9 +2969,19 @@ impl<'a> Parser<'a> {
                 Some(Box::new(self.parse_expr(0)?))
             };
             self.expect_token(&TokenKind::RParen, "')'")?;
-            let body = self.parse_block()?;
+            let mut for_lex = Vec::new();
+            if let Some(ref e) = init {
+                collect_expr_my_decls_parser(e, &mut for_lex);
+            }
+            if let Some(ref e) = cond {
+                collect_expr_my_decls_parser(e, &mut for_lex);
+            }
+            if let Some(ref e) = step {
+                collect_expr_my_decls_parser(e, &mut for_lex);
+            }
+            let body = self.parse_block_with_lexicals(&for_lex, true)?;
             let continue_block = if self.eat_word("continue") {
-                Some(self.parse_block()?)
+                Some(self.parse_block_with_lexicals(&for_lex, true)?)
             } else {
                 None
             };
@@ -3082,16 +3107,31 @@ impl<'a> Parser<'a> {
             self.expect_token(&TokenKind::LParen, "'('")?;
             let list = self.parse_expr(0)?;
             self.expect_token(&TokenKind::RParen, "')'")?;
-            let body = self.parse_block()?;
-            let continue_block = if self.eat_word("continue") {
-                Some(self.parse_block()?)
-            } else {
-                None
-            };
             let effective_decl = if refalias && decl == Some(DeclKind::State) {
                 Some(DeclKind::My)
             } else {
                 decl
+            };
+            let mut fe_lex = Vec::new();
+            if effective_decl == Some(DeclKind::My) {
+                if let Some(ref ve) = var {
+                    match &ve.kind {
+                        ExprKind::Var { sigil, name } => fe_lex.push((*sigil, name.clone())),
+                        ExprKind::Unary { op: UnOp::Ref, operand } => {
+                            if let ExprKind::Var { sigil, name } = &operand.kind {
+                                fe_lex.push((*sigil, name.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            collect_expr_my_decls_parser(&list, &mut fe_lex);
+            let body = self.parse_block_with_lexicals(&fe_lex, true)?;
+            let continue_block = if self.eat_word("continue") {
+                Some(self.parse_block_with_lexicals(&fe_lex, true)?)
+            } else {
+                None
             };
             return Ok(Stmt {
                 kind: StmtKind::Foreach {
@@ -3419,7 +3459,11 @@ impl<'a> Parser<'a> {
         if !self.at(&TokenKind::LBrace) {
             return Err(self.err_at_line_parts("Illegal declaration of subroutine ", &fq_name_for_attrs, "", line));
         }
-        let user_body = self.parse_block()?;
+        let mut sig_lex = Vec::new();
+        if let Some(ref sig) = sig_opt {
+            collect_sig_param_lexicals(sig, &mut sig_lex);
+        }
+        let user_body = self.parse_block_with_lexicals(&sig_lex, true)?;
         self.register_declared_sub(&emit_name, proto.as_deref());
         if let Some((short, entry)) = lex_binding {
             Rc::make_mut(&mut self.lex_subs).insert(short, entry);
@@ -3920,13 +3964,13 @@ impl<'a> Parser<'a> {
             let saved_pkg = std::mem::replace(&mut self.current_package, name.clone());
             if let Some(host) = self.ct_host.as_deref_mut() {
                 let snap = host.on_package_change(&name, version.as_deref());
-                let _ = self.apply_compile_time_snapshot(&snap);
+                let _ = self.apply_compile_time_snapshot(&snap, true);
             }
             let b = self.parse_block();
             self.current_package = saved_pkg.clone();
             if let Some(host) = self.ct_host.as_deref_mut() {
                 let snap = host.on_package_change(&saved_pkg, None);
-                let _ = self.apply_compile_time_snapshot(&snap);
+                let _ = self.apply_compile_time_snapshot(&snap, true);
             }
             Some(b?)
         } else {
@@ -6930,7 +6974,7 @@ impl<'a> Parser<'a> {
         match word {
             "do" => {
                 if self.at(&TokenKind::LBrace) {
-                    let body = self.parse_block()?;
+                    let body = self.parse_expr_block()?;
                     Ok(Expr {
                         kind: ExprKind::DoBlock(body),
                         line,
@@ -6946,7 +6990,7 @@ impl<'a> Parser<'a> {
             }
             "eval" => {
                 if self.at(&TokenKind::LBrace) {
-                    let body = self.parse_block()?;
+                    let body = self.parse_expr_block()?;
                     Ok(Expr {
                         kind: ExprKind::EvalBlock(body),
                         line,
@@ -8542,7 +8586,11 @@ impl<'a> Parser<'a> {
             return Err(self.err_at_line("Illegal declaration of anonymous subroutine", line));
         }
         self.anon_sub_depth = self.anon_sub_depth.saturating_add(1);
-        let user_body_res = self.parse_block();
+        let mut anon_sig_lex = Vec::new();
+        if let Some(ref sig) = sig_opt {
+            collect_sig_param_lexicals(sig, &mut anon_sig_lex);
+        }
+        let user_body_res = self.parse_block_with_lexicals(&anon_sig_lex, false);
         self.anon_sub_depth = self.anon_sub_depth.saturating_sub(1);
         let user_body = user_body_res?;
         let mut body = if let Some(sig) = sig_opt {
@@ -18716,60 +18764,18 @@ fn collect_stmt_our_decls_parser(stmt: &Stmt, out: &mut Vec<(VarSigil, String)>)
     }
 }
 
-fn collect_stmt_my_decls_parser(stmt: &Stmt, out: &mut Vec<(VarSigil, String)>) {
-    fn visit_expr(e: &Expr, out: &mut Vec<(VarSigil, String)>) {
-        match &e.kind {
-            ExprKind::Decl {
-                kind: DeclKind::My,
-                target,
-                ..
-            } => collect_target(target, out),
-            ExprKind::Binary { lhs, rhs, .. } => {
-                visit_expr(lhs, out);
-                visit_expr(rhs, out);
-            }
-            ExprKind::Unary { operand, .. } => visit_expr(operand, out),
-            ExprKind::List(items) | ExprKind::ArrayRef(items) => {
-                for it in items {
-                    visit_expr(it, out);
-                }
-            }
-            ExprKind::HashRef(items) => {
-                for it in items {
-                    visit_expr(it, out);
-                }
-            }
-            ExprKind::Call { callee, filehandle, args } => {
-                visit_expr(callee, out);
-                if let Some(fh) = filehandle {
-                    visit_expr(fh, out);
-                }
-                for a in args {
-                    visit_expr(a, out);
-                }
-            }
-            ExprKind::MethodCall { invocant, args, .. } => {
-                visit_expr(invocant, out);
-                for a in args {
-                    visit_expr(a, out);
-                }
-            }
-            ExprKind::Ternary { cond, then_expr, else_expr } => {
-                visit_expr(cond, out);
-                visit_expr(then_expr, out);
-                visit_expr(else_expr, out);
-            }
-            ExprKind::Index { target, index, .. } => {
-                visit_expr(target, out);
-                visit_expr(index, out);
-            }
-            ExprKind::Slice { target, indices, .. } => {
-                visit_expr(target, out);
-                visit_expr(indices, out);
-            }
+fn collect_sig_param_lexicals(params: &[SigParam], out: &mut Vec<(VarSigil, String)>) {
+    for p in params {
+        match &p.kind {
+            SigParamKind::Scalar { name: Some(n), .. } => out.push((VarSigil::Scalar, n.clone())),
+            SigParamKind::SlurpyArray { name: Some(n) } => out.push((VarSigil::Array, n.clone())),
+            SigParamKind::SlurpyHash { name: Some(n) } => out.push((VarSigil::Hash, n.clone())),
             _ => {}
         }
     }
+}
+
+fn collect_expr_my_decls_parser(e: &Expr, out: &mut Vec<(VarSigil, String)>) {
     fn collect_target(t: &Expr, out: &mut Vec<(VarSigil, String)>) {
         match &t.kind {
             ExprKind::Var { sigil, name } => out.push((*sigil, name.clone())),
@@ -18782,6 +18788,61 @@ fn collect_stmt_my_decls_parser(stmt: &Stmt, out: &mut Vec<(VarSigil, String)>) 
             _ => {}
         }
     }
+    match &e.kind {
+        ExprKind::Decl {
+            kind: DeclKind::My,
+            target,
+            ..
+        } => collect_target(target, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_expr_my_decls_parser(lhs, out);
+            collect_expr_my_decls_parser(rhs, out);
+        }
+        ExprKind::Unary { operand, .. } => collect_expr_my_decls_parser(operand, out),
+        ExprKind::List(items) | ExprKind::ArrayRef(items) => {
+            for it in items {
+                collect_expr_my_decls_parser(it, out);
+            }
+        }
+        ExprKind::HashRef(items) => {
+            for it in items {
+                collect_expr_my_decls_parser(it, out);
+            }
+        }
+        ExprKind::Call { callee, filehandle, args } => {
+            collect_expr_my_decls_parser(callee, out);
+            if let Some(fh) = filehandle {
+                collect_expr_my_decls_parser(fh, out);
+            }
+            for a in args {
+                collect_expr_my_decls_parser(a, out);
+            }
+        }
+        ExprKind::MethodCall { invocant, args, .. } => {
+            collect_expr_my_decls_parser(invocant, out);
+            for a in args {
+                collect_expr_my_decls_parser(a, out);
+            }
+        }
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            collect_expr_my_decls_parser(cond, out);
+            collect_expr_my_decls_parser(then_expr, out);
+            collect_expr_my_decls_parser(else_expr, out);
+        }
+        ExprKind::Index { target, index, .. } => {
+            collect_expr_my_decls_parser(target, out);
+            collect_expr_my_decls_parser(index, out);
+        }
+        ExprKind::Slice { target, indices, .. } => {
+            collect_expr_my_decls_parser(target, out);
+            collect_expr_my_decls_parser(indices, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_stmt_my_decls_parser(stmt: &Stmt, out: &mut Vec<(VarSigil, String)>) {
+    let visit_expr = collect_expr_my_decls_parser;
     match &stmt.kind {
         StmtKind::Expr(e) => visit_expr(e, out),
         StmtKind::Labeled { stmt, .. } | StmtKind::Modifier { stmt, .. } => {

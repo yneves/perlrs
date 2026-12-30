@@ -22066,6 +22066,8 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         if let Some(oc) = old_code {
                             vm.heap.release(oc);
                         }
+                        vm.builtin_override_subs.remove(&(gp, gn));
+                        vm.const_subs.remove(&(gp, gn));
                         vm.sub_proto_cache.remove(&(gp, gn));
                     }
                 }
@@ -22088,7 +22090,12 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     if let Some(id) = old_s { vm.heap.release_id(id); }
                     if let Some(id) = old_a { vm.heap.release_id(id); }
                     if let Some(id) = old_h { vm.heap.release_id(id); }
-                    if let Some(v) = old_c { vm.heap.release(v); }
+                    if let Some(v) = old_c {
+                        vm.builtin_override_subs.remove(&(gpkg, gname));
+                        vm.const_subs.remove(&(gpkg, gname));
+                        vm.sub_proto_cache.remove(&(gpkg, gname));
+                        vm.heap.release(v);
+                    }
                     if let Some(id) = old_i { vm.heap.release_id(id); }
                     if let Some(id) = old_f { vm.heap.release_id(id); }
                     if gpkg == SymId::MAIN && gname == SymId::UNDERSCORE {

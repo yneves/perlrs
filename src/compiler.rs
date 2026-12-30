@@ -607,6 +607,42 @@ impl FuncCompiler {
         (reg, is_cell)
     }
 
+    fn declare_local_steal_slot(&mut self, sigil: VarSigil, name: &str) -> Reg {
+        let reg = if self.preserve_cells_on_goto && sigil == VarSigil::Scalar {
+            let r = self.peak_reg.max(self.next_reg);
+            if r >= u16::MAX - 1 {
+                self.overflow_err.get_or_insert_with(|| {
+                    "Too many registers/locals in single subroutine (> 65533)".to_owned()
+                });
+                return 0;
+            }
+            self.peak_reg = r + 1;
+            self.next_reg = self.peak_reg;
+            if self.peak_reg > self.sub.num_regs {
+                self.sub.num_regs = self.peak_reg;
+            }
+            r
+        } else {
+            self.alloc_reg()
+        };
+        self.sub
+            .local_var_names
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push((reg, name.to_owned()));
+        let seq = self.next_seq();
+        self.push_local(LocalVar {
+            sigil,
+            name: name.to_owned(),
+            reg,
+            depth: self.scope_depth,
+            is_cell: true,
+            no_proto_lvalue: false,
+            seq,
+            max_end_after: 0,
+        });
+        reg
+    }
+
     fn declare_local_scalar_uninit(&mut self, name: &str, line: u32) -> (Reg, bool) {
         let captured = self.captured_names.contains(&(VarSigil::Scalar, name.to_owned()));
         let reg = if self.preserve_cells_on_goto && captured {
@@ -745,6 +781,7 @@ pub struct Compiler<'a> {
     utf8_const_strs: Vec<(u32, u32, u32)>,
     utf8_const_seen: HashSet<(u32, u32)>,
     known_bareword_subs: HashMap<SymId, HashSet<String>>,
+    explicit_builtin_overrides: HashMap<SymId, HashSet<String>>,
     pending_closure_state_binds: Option<HashMap<usize, (String, String)>>,
     pending_closure_lexsub_binds: Option<HashMap<(SymId, SymId), String>>,
     pending_is_re_code: bool,
@@ -840,6 +877,7 @@ impl<'a> Compiler<'a> {
             utf8_const_strs: Vec::new(),
             utf8_const_seen: HashSet::new(),
             known_bareword_subs: HashMap::new(),
+            explicit_builtin_overrides: HashMap::new(),
             pending_closure_state_binds: None,
             pending_closure_lexsub_binds: None,
             pending_is_re_code: false,
@@ -901,7 +939,8 @@ impl<'a> Compiler<'a> {
     pub fn seed_imported_subs(&mut self, subs: &[(SymId, SymId)]) {
         for &(p, n) in subs {
             let short = self.interner.resolve(n).to_owned();
-            self.known_bareword_subs.entry(p).or_default().insert(short);
+            self.known_bareword_subs.entry(p).or_default().insert(short.clone());
+            self.explicit_builtin_overrides.entry(p).or_default().insert(short);
         }
     }
 
@@ -1058,6 +1097,9 @@ impl<'a> Compiler<'a> {
                 if let Some(set) = self.known_bareword_subs.get_mut(&spkg) {
                     set.remove(short);
                 }
+                if let Some(set) = self.explicit_builtin_overrides.get_mut(&spkg) {
+                    set.remove(short);
+                }
             }
         }
         if !state.added_imported_subs.is_empty() {
@@ -1070,6 +1112,10 @@ impl<'a> Compiler<'a> {
                     (cur_pkg, fq_name.as_str())
                 };
                 self.known_bareword_subs
+                    .entry(spkg)
+                    .or_default()
+                    .insert(short.to_owned());
+                self.explicit_builtin_overrides
                     .entry(spkg)
                     .or_default()
                     .insert(short.to_owned());
@@ -1087,9 +1133,32 @@ impl<'a> Compiler<'a> {
                 if let Some(set) = self.known_bareword_subs.get_mut(&spkg) {
                     set.remove(short);
                 }
+                if let Some(set) = self.explicit_builtin_overrides.get_mut(&spkg) {
+                    set.remove(short);
+                }
                 let ssym = self.interner.intern(short);
                 self.sub_protos.remove(&(spkg, ssym));
                 self.initial_proto_subs.remove(&(spkg, ssym));
+            }
+        }
+        if !state.preinstalled_end_ids.is_empty() {
+            for &fid in &state.preinstalled_end_ids {
+                self.end_ids.push(fid | 0x8000_0000);
+            }
+        }
+        if !state.preinstalled_unitcheck_ids.is_empty() {
+            for &fid in &state.preinstalled_unitcheck_ids {
+                self.unitcheck_ids.push(fid | 0x8000_0000);
+            }
+        }
+        if !state.preinstalled_check_ids.is_empty() {
+            for &fid in &state.preinstalled_check_ids {
+                self.check_ids.push(fid | 0x8000_0000);
+            }
+        }
+        if !state.preinstalled_init_ids.is_empty() {
+            for &fid in &state.preinstalled_init_ids {
+                self.init_ids.push(fid | 0x8000_0000);
             }
         }
         if !state.cleared_sub_protos.is_empty() {
@@ -3302,6 +3371,10 @@ impl<'a> Compiler<'a> {
                         let short = raw.strip_prefix('&').unwrap_or(&raw);
                         if !short.is_empty() && !short.starts_with(':') {
                             self.known_bareword_subs.entry(pkg).or_default().insert(short.to_owned());
+                            self.explicit_builtin_overrides
+                                .entry(pkg)
+                                .or_default()
+                                .insert(short.to_owned());
                         }
                     }
                 }
@@ -12351,14 +12424,14 @@ impl<'a> Compiler<'a> {
     ) -> Option<(SymId, SymId, bool)> {
         let cur_depth = self.cur().scope_depth;
         let occ = self.current_my_occ(sigil, name);
-        if let Some(&(_, _, pkg, sym, _, _, cap_sub)) = self
+        if let Some(&(_, _, pkg, sym, _, _, _cap_sub)) = self
             .cur()
             .scoped_phase_lexicals
             .iter()
             .rev()
             .find(|(s, n, _, _, d, o, _)| *d == cur_depth && *s == sigil && n == name && *o == occ)
         {
-            let use_local_steal = !cap_sub && (cur_depth > 0 || self.stack.len() > 1);
+            let use_local_steal = cur_depth > 0 || self.stack.len() > 1;
             if !use_local_steal {
                 let seq = self.cur().next_seq();
                 self.cur().active_scoped_phase_lexicals.push((
@@ -14836,73 +14909,82 @@ impl<'a> Compiler<'a> {
                                 "Internal compiler error: missing phase lexical binding".to_owned()
                             })?;
                         if use_local_steal {
-                            let (lr, is_cell) = self.cur().declare_local(sigil, &name, line);
-                            if sigil == VarSigil::Scalar {
-                                let tmp = self.cur().alloc_reg();
-                                self.cur().sub.emit(
-                                    Op::LoadGlobal {
-                                        dst: tmp,
-                                        sigil: GlobalSigil::Scalar,
-                                        pkg,
-                                        name: sym,
-                                    },
-                                    line,
-                                );
-                                let u = self.cur().alloc_reg();
-                                self.cur().sub.emit(Op::LoadUndef { dst: u }, line);
-                                self.cur().sub.emit(
-                                    Op::StoreGlobal {
-                                        sigil: GlobalSigil::Scalar,
-                                        pkg,
-                                        name: sym,
-                                        src: u,
-                                    },
-                                    line,
-                                );
-                                self.cur().free_to(u);
-                                if is_cell {
-                                    self.cur().sub.emit(Op::StoreCell { cell: lr, src: tmp }, line);
-                                    self.cur().sub.emit(Op::LoadCell { dst, cell: lr }, line);
-                                } else {
-                                    self.cur().sub.emit(Op::Move { dst: lr, src: tmp }, line);
-                                    self.cur().sub.emit(Op::Move { dst, src: lr }, line);
+                            let lr = self.cur().declare_local_steal_slot(sigil, &name);
+                            let taken_name = format!("{}_taken", self.interner.resolve(sym));
+                            let taken_sym = self.interner.intern(&taken_name);
+                            let tmp_taken = self.cur().alloc_reg();
+                            self.cur().sub.emit(
+                                Op::LoadGlobal {
+                                    dst: tmp_taken,
+                                    sigil: GlobalSigil::Scalar,
+                                    pkg,
+                                    name: taken_sym,
+                                },
+                                line,
+                            );
+                            let j_fresh = self.cur().sub.emit(
+                                Op::JumpIfTrue {
+                                    cond: tmp_taken,
+                                    target: 0,
+                                },
+                                line,
+                            );
+                            let one_idx = self.cur().sub.add_const_val(Value::ONE);
+                            self.cur().sub.emit(
+                                Op::LoadConst {
+                                    dst: tmp_taken,
+                                    idx: one_idx,
+                                },
+                                line,
+                            );
+                            self.cur().sub.emit(
+                                Op::StoreGlobal {
+                                    sigil: GlobalSigil::Scalar,
+                                    pkg,
+                                    name: taken_sym,
+                                    src: tmp_taken,
+                                },
+                                line,
+                            );
+                            self.cur().sub.emit(
+                                Op::GetGlobalContainer {
+                                    dst: lr,
+                                    sigil: to_global_sigil(sigil),
+                                    pkg,
+                                    name: sym,
+                                },
+                                line,
+                            );
+                            let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                            let fresh_pc = self.cur().sub.ops.len() as u32;
+                            self.cur().sub.patch_jump(j_fresh, fresh_pc);
+                            match sigil {
+                                VarSigil::Scalar => {
+                                    self.cur().sub.emit(Op::LoadUndef { dst: tmp_taken }, line);
+                                    self.cur().sub.emit(
+                                        Op::NewCell {
+                                            dst: lr,
+                                            init: tmp_taken,
+                                        },
+                                        line,
+                                    );
                                 }
-                                self.cur().free_to(tmp);
-                            } else if sigil == VarSigil::Array {
-                                let ga = self.cur().alloc_reg();
-                                self.cur().sub.emit(
-                                    Op::GetGlobalContainer {
-                                        dst: ga,
-                                        sigil: GlobalSigil::Array,
-                                        pkg,
-                                        name: sym,
-                                    },
-                                    line,
-                                );
-                                self.cur().sub.emit(Op::ClearList, line);
-                                self.cur().sub.emit(Op::ArrayToList { arr: ga }, line);
-                                self.cur().sub.emit(Op::AssignListToArray { dst: lr }, line);
-                                self.cur().sub.emit(Op::ClearList, line);
-                                self.cur().sub.emit(Op::AssignListToArray { dst: ga }, line);
-                                self.cur().free_to(ga);
-                                self.cur().sub.emit(Op::Move { dst, src: lr }, line);
+                                VarSigil::Array => {
+                                    self.cur().sub.emit(Op::NewArray { dst: lr }, line);
+                                }
+                                VarSigil::Hash => {
+                                    self.cur().sub.emit(Op::NewHash { dst: lr }, line);
+                                }
+                                _ => {
+                                    self.cur().sub.emit(Op::LoadUndef { dst: lr }, line);
+                                }
+                            }
+                            let done_pc = self.cur().sub.ops.len() as u32;
+                            self.cur().sub.patch_jump(j_done, done_pc);
+                            self.cur().free_to(tmp_taken);
+                            if sigil == VarSigil::Scalar {
+                                self.cur().sub.emit(Op::LoadCell { dst, cell: lr }, line);
                             } else {
-                                let gh = self.cur().alloc_reg();
-                                self.cur().sub.emit(
-                                    Op::GetGlobalContainer {
-                                        dst: gh,
-                                        sigil: GlobalSigil::Hash,
-                                        pkg,
-                                        name: sym,
-                                    },
-                                    line,
-                                );
-                                self.cur().sub.emit(Op::ClearList, line);
-                                self.cur().sub.emit(Op::HashToList { arr_or_hash: gh }, line);
-                                self.cur().sub.emit(Op::AssignListToHash { dst: lr }, line);
-                                self.cur().sub.emit(Op::ClearList, line);
-                                self.cur().sub.emit(Op::AssignListToHash { dst: gh }, line);
-                                self.cur().free_to(gh);
                                 self.cur().sub.emit(Op::Move { dst, src: lr }, line);
                             }
                         } else if sigil == VarSigil::Scalar {
@@ -18781,6 +18863,11 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             BinOp::SmartMatch => {
+                if !self.cur().smartmatch_warn_off {
+                    let file = self.current_file.clone();
+                    self.compile_warnings
+                        .push(format!("Smartmatch is experimental at {file} line {line}.\n"));
+                }
                 let mark = self.cur().next_reg;
                 let a = self.cur().alloc_reg();
                 let b = self.cur().alloc_reg();
@@ -28199,16 +28286,20 @@ impl<'a> Compiler<'a> {
             if filehandle.is_none()
                 && !name.contains("::")
                 && !matches!(name.as_str(), "print" | "printf")
+                && !(name == "say" && self.cur().saw_use_feature_say)
             {
                 let cur_pkg = self.cur().package;
                 let cg_pkg = self.interner.intern("CORE::GLOBAL");
-                let override_pkg = if !(name == "fc" && self.cur().saw_use_feature_fc)
-                    && !(name == "say" && self.cur().saw_use_feature_say)
-                    && self
-                        .known_bareword_subs
+                let cur_pkg_overrides = if name == "fc" && self.cur().saw_use_feature_fc {
+                    self.explicit_builtin_overrides
                         .get(&cur_pkg)
                         .is_some_and(|s| s.contains(name))
-                {
+                } else {
+                    self.known_bareword_subs
+                        .get(&cur_pkg)
+                        .is_some_and(|s| s.contains(name))
+                };
+                let override_pkg = if cur_pkg_overrides {
                     Some(cur_pkg)
                 } else if self.known_bareword_subs.get(&cg_pkg).is_some_and(|s| s.contains(name)) {
                     Some(cg_pkg)
