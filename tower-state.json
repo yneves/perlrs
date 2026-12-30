@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:39:26.167Z",
-  "seq": 1784,
-  "clearances": [],
+  "updatedAt": "2026-12-30T12:40:17.094Z",
+  "seq": 1785,
+  "clearances": [
+    {
+      "id": "clr-238a1c01c2c9",
+      "flightId": "m2a-ast-lexer",
+      "flightName": "m2a-ast-lexer",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/ast.rs",
+        "src/lexer.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T12:40:17.094Z",
+      "initialAcquiredAtMs": 1798634417094,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T12:45:17.094Z",
+      "expiresAtMs": 1798634717094,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-0aa9e24bf4",
