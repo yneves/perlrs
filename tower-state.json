@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T00:30:45.941Z",
-  "seq": 1539,
-  "clearances": [
-    {
-      "id": "clr-b3a9a502af02",
-      "flightId": "land-v19-r1-g24-to-g26",
-      "flightName": "land-v19-r1-g24-to-g26",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T00:30:45.941Z",
-      "initialAcquiredAtMs": 1798590645941,
-      "renewCount": 0,
-      "ownerPid": 15786,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T00:35:45.941Z",
-      "expiresAtMs": 1798590945941,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T00:30:49.576Z",
+  "seq": 1540,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2630,6 +2606,20 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v18-r5-eval-pkg-and-star1dot landed 8c44d724 touching zones [src/parser.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-0b00065341",
+      "ts": "2026-12-30T00:30:49.576Z",
+      "kind": "LANDED",
+      "flightId": "land-v19-r1-g24-to-g26",
+      "headSha": "e74577538ae0646813c1fab90be9769b6d10e1de",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v19-r1-g24-to-g26 landed e7457753 touching zones [src/compiler.rs, src/parser.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
