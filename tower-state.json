@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T09:05:17.689Z",
-  "seq": 1703,
-  "clearances": [],
+  "updatedAt": "2026-12-30T09:06:12.893Z",
+  "seq": 1704,
+  "clearances": [
+    {
+      "id": "clr-5b4312568f8b",
+      "flightId": "v20-r2-dori-bind",
+      "flightName": "v20-r2-dori-bind",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/parser.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T09:06:12.893Z",
+      "initialAcquiredAtMs": 1798621572893,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T09:11:12.893Z",
+      "expiresAtMs": 1798621872893,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
