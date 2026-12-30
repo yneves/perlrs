@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T20:15:00.315Z",
-  "seq": 2018,
-  "clearances": [],
+  "updatedAt": "2026-12-30T20:23:23.429Z",
+  "seq": 2019,
+  "clearances": [
+    {
+      "id": "clr-7daa42f0da08",
+      "flightId": "land-r4-perf-jit-leaf",
+      "flightName": "land-r4-perf-jit-leaf",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T20:23:23.429Z",
+      "initialAcquiredAtMs": 1798662203429,
+      "renewCount": 0,
+      "ownerPid": 73429,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T20:28:23.429Z",
+      "expiresAtMs": 1798662503429,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-f5bac608d6",
