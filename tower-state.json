@@ -1,13 +1,13 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:39:17.803Z",
-  "seq": 1782,
+  "updatedAt": "2026-12-30T12:39:22.057Z",
+  "seq": 1783,
   "clearances": [
     {
-      "id": "clr-3c9d647cbb10",
-      "flightId": "clean-dotfbw",
-      "flightName": "clean-dotfbw",
+      "id": "clr-6802d7a6021b",
+      "flightId": "land-clean-dotfbw",
+      "flightName": "land-clean-dotfbw",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
@@ -16,12 +16,13 @@
         ".gitignore"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-30T12:39:17.803Z",
-      "initialAcquiredAtMs": 1798634357803,
+      "acquiredAt": "2026-12-30T12:39:22.057Z",
+      "initialAcquiredAtMs": 1798634362057,
       "renewCount": 0,
+      "ownerPid": 77663,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T12:44:17.803Z",
-      "expiresAtMs": 1798634657803,
+      "expiresAt": "2026-12-30T12:44:22.057Z",
+      "expiresAtMs": 1798634662057,
       "missionId": null
     }
   ],
