@@ -1,49 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T16:27:51.829Z",
-  "seq": 1959,
-  "clearances": [
-    {
-      "id": "clr-bf0b71a015e4",
-      "flightId": "land-m5-ov-g33",
-      "flightName": "land-m5-ov-g33",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T16:27:51.829Z",
-      "initialAcquiredAtMs": 1798648071829,
-      "renewCount": 0,
-      "ownerPid": 57344,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T16:32:51.829Z",
-      "expiresAtMs": 1798648371829,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T16:27:55.811Z",
+  "seq": 1960,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-5cab301df6",
-      "ts": "2026-12-27T14:09:56.985Z",
-      "kind": "LANDED",
-      "flightId": "land-research-corpus",
-      "headSha": "1bb4bf6af57d5de65162a32e032b513d48de1d18",
-      "zones": [
-        ".gitignore",
-        "research/REDACTION_AUDIT.md",
-        "research/data",
-        "research/paper.md",
-        "research/report.md",
-        "research/scripts"
-      ],
-      "summary": "Flight land-research-corpus landed 1bb4bf6a touching zones [.gitignore, research/REDACTION_AUDIT.md, research/data, research/paper.md, research/report.md, research/scripts]"
-    },
     {
       "id": "ntm-8f31908e1c",
       "ts": "2026-12-27T14:12:45.158Z",
@@ -2902,6 +2863,19 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-m5-parity-fixes landed f153725f touching zones [src/ast.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-7611c067f5",
+      "ts": "2026-12-30T16:27:55.811Z",
+      "kind": "LANDED",
+      "flightId": "land-m5-ov-g33",
+      "headSha": "58e568de3784e3cfcd88bd986d9809dbf9de30fe",
+      "zones": [
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-m5-ov-g33 landed 58e568de touching zones [src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
