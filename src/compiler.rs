@@ -10930,6 +10930,7 @@ impl<'a> Compiler<'a> {
                     ExprKind::Bareword(w) => {
                         BuiltinId::from_name(w).is_none()
                             && !self.is_bareword_sub(w)
+                            && !self.has_dynamic_constant_use
                             && !(self.cur().bytes_mode && matches!(w.as_str(), "length" | "ord" | "chr"))
                     }
                     _ => false,
