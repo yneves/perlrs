@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T15:40:05.970Z",
-  "seq": 1929,
-  "clearances": [
-    {
-      "id": "clr-3c94b1f4754f",
-      "flightId": "land-m4-interleaved-tests",
-      "flightName": "land-m4-interleaved-tests",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".fly/repo.map.fbw",
-        "crates/perlrs-vm/src/stdlib.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T15:40:05.970Z",
-      "initialAcquiredAtMs": 1798645205970,
-      "renewCount": 0,
-      "ownerPid": 6941,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T15:45:05.970Z",
-      "expiresAtMs": 1798645505970,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T15:40:08.892Z",
+  "seq": 1930,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-9c5f4f31ab",
-      "ts": "2026-12-27T12:55:29.187Z",
-      "kind": "LANDED",
-      "flightId": "land-w3-vmhot-flatten",
-      "headSha": "ef359ec863e9ff28ccfdc60e23b21bfd20459189",
-      "zones": [
-        "macos.order",
-        "src/vm_hot.rs",
-        "web/pkg/perlrs.wasm"
-      ],
-      "summary": "Flight land-w3-vmhot-flatten landed ef359ec8 touching zones [macos.order, src/vm_hot.rs, web/pkg/perlrs.wasm]"
-    },
     {
       "id": "ntm-cbe5d87bcc",
       "ts": "2026-12-27T13:38:58.310Z",
@@ -2899,6 +2861,21 @@
         "src/vm.rs"
       ],
       "summary": "Flight land-m3-delete-dual-mode landed ac301493 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs]"
+    },
+    {
+      "id": "ntm-6092870c95",
+      "ts": "2026-12-30T15:40:08.892Z",
+      "kind": "LANDED",
+      "flightId": "land-m4-interleaved-tests",
+      "headSha": "361582c009b8469424cdd612c294f9ccc286a6df",
+      "zones": [
+        ".fly/repo.map.fbw",
+        "crates/perlrs-vm/src/stdlib.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-m4-interleaved-tests landed 361582c0 touching zones [.fly/repo.map.fbw, crates/perlrs-vm/src/stdlib.rs, src/stdlib.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
