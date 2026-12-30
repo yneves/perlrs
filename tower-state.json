@@ -1,51 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T22:04:45.154Z",
-  "seq": 2039,
-  "clearances": [
-    {
-      "id": "clr-7756e78d8de4",
-      "flightId": "land-r5-refute-r1-r7",
-      "flightName": "land-r5-refute-r1-r7",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/ast.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T22:04:45.154Z",
-      "initialAcquiredAtMs": 1798668285154,
-      "renewCount": 0,
-      "ownerPid": 49143,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T22:09:45.154Z",
-      "expiresAtMs": 1798668585154,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T22:04:48.098Z",
+  "seq": 2040,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-492358c462",
-      "ts": "2026-12-27T14:36:55.224Z",
-      "kind": "LANDED",
-      "flightId": "sec-06",
-      "headSha": "19ea6dfe75bd647aff1a1f6de98f05c9f9bb54c2",
-      "zones": [
-        "crates/perlrs-sys/Cargo.toml",
-        "crates/perlrs-sys/src/lib.rs",
-        "crates/perlrs-sys/src/sysops.rs",
-        "src/perlfunc_ext.rs",
-        "src/platform.rs"
-      ],
-      "summary": "Flight sec-06 landed 19ea6dfe touching zones [crates/perlrs-sys/Cargo.toml, crates/perlrs-sys/src/lib.rs, crates/perlrs-sys/src/sysops.rs, src/perlfunc_ext.rs, src/platform.rs]"
-    },
     {
       "id": "ntm-a4084a9093",
       "ts": "2026-12-27T14:41:25.614Z",
@@ -2901,6 +2860,22 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r5-g20-g26 landed 2817c745 touching zones [src/ast.rs, src/cli.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-21d5eb5a0d",
+      "ts": "2026-12-30T22:04:48.098Z",
+      "kind": "LANDED",
+      "flightId": "land-r5-refute-r1-r7",
+      "headSha": "081a8f109a45f700914f790d0f13ba2fb3e1ea2b",
+      "zones": [
+        "src/ast.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r5-refute-r1-r7 landed 081a8f10 touching zones [src/ast.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
