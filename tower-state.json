@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T09:59:09.709Z",
-  "seq": 1721,
-  "clearances": [],
+  "updatedAt": "2026-12-30T10:00:04.706Z",
+  "seq": 1722,
+  "clearances": [
+    {
+      "id": "clr-360b1c5c98a2",
+      "flightId": "v20-r3-g11-i-guard",
+      "flightName": "v20-r3-g11-i-guard",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/lexer.rs",
+        "src/parser.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T10:00:04.706Z",
+      "initialAcquiredAtMs": 1798624804706,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T10:05:04.706Z",
+      "expiresAtMs": 1798625104706,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-4c7168a486",
