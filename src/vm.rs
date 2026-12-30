@@ -1526,6 +1526,7 @@ pub struct Vm {
     pub sub_proto_cache: HashMap<(SymId, SymId), String>,
     pub sub_proto_cache_bytes: usize,
     pub pkgs_with_subs: HashSet<SymId>,
+    pub builtin_override_subs: HashSet<(SymId, SymId)>,
     pub require_compile_hints: Option<Box<Vec<Option<(i64, Vec<(String, Value)>, Value)>>>>,
     pub utf8_regex_ids: Option<Box<HashSet<(GcId, u32)>>>,
     pub eval_utf8_subs: Option<Box<HashSet<usize>>>,
@@ -1816,6 +1817,7 @@ impl Vm {
             sub_proto_cache: HashMap::default(),
             sub_proto_cache_bytes: 0,
             pkgs_with_subs: HashSet::default(),
+            builtin_override_subs: HashSet::default(),
             require_compile_hints: None,
             utf8_regex_ids: None,
             eval_utf8_subs: None,
@@ -3928,7 +3930,9 @@ impl Vm {
         let use_interleaved =
             source.contains("BEGIN") || source.contains("use") || source.contains("no");
         let (compiled, exited_in_begin) = if use_interleaved {
-            let (prog, phase_lexicals, defined_consts, undef_consts, ct_protos, ct_lvals, ct_kv_lvals, ct_ours) = {
+            let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
+                let init_imp: Vec<(SymId, SymId)> =
+                    self.builtin_override_subs.iter().copied().collect();
                 let mut host = VmCompileTimeHost::new(
                     self,
                     file_name,
@@ -3952,7 +3956,6 @@ impl Vm {
                     !source.is_ascii(),
                     &mut host,
                 );
-                let plex = host.top_phase_lexicals();
                 let dconsts = host.defined_const_subs.clone();
                 let uconsts = host.undef_const_subs.clone();
                 let lvals = host.lvalue_subs.clone();
@@ -3963,7 +3966,7 @@ impl Vm {
                 }
                 drop(host);
                 let prog = prog_res.map_err(|(e, _)| e)?;
-                (prog, plex, dconsts, uconsts, init_protos, lvals, kv_lvals, ours)
+                (prog, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, ours)
             };
             let exited = prog.exited_in_begin;
             let live_emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
@@ -3975,9 +3978,9 @@ impl Vm {
                 self.initial_bitwise,
                 self.initial_mro_c3,
             );
-            compiler.seed_phase_lexicals(&phase_lexicals);
+            compiler.seed_imported_subs(&init_imported);
             compiler.seed_defined_const_subs(&defined_consts);
-        compiler.seed_undef_const_subs(&undef_consts);
+            compiler.seed_undef_const_subs(&undef_consts);
             compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
             compiler.seed_our_vars(&ct_ours);
             if !ct_protos.is_empty() {
@@ -4795,7 +4798,9 @@ impl Vm {
         let (compiled, eval_exited_in_begin) = {
             let eval_warn_on = warn_flag || (caller_wmask & !warn_flags::SPECIAL_BITS) != 0;
             let eval_raw_utf8 = self.pending_utf8_source_decoded;
-            let (prog, phase_lexicals, defined_consts, undef_consts, ct_protos, ct_lvals, ct_kv_lvals, ct_ours) = {
+            let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
+                let init_imp: Vec<(SymId, SymId)> =
+                    self.builtin_override_subs.iter().copied().collect();
                 let mut host = VmCompileTimeHost::new(
                     self,
                     &eval_name,
@@ -4819,7 +4824,6 @@ impl Vm {
                     eval_raw_utf8,
                     &mut host,
                 );
-                let plex = host.top_phase_lexicals();
                 let dconsts = host.defined_const_subs.clone();
                 let uconsts = host.undef_const_subs.clone();
                 let lvals = host.lvalue_subs.clone();
@@ -4830,7 +4834,7 @@ impl Vm {
                 }
                 drop(host);
                 match prog_res {
-                    Ok(p) => (p, plex, dconsts, uconsts, init_protos, lvals, kv_lvals, ours),
+                    Ok(p) => (p, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, ours),
                     Err((e, _)) => {
                         if code.contains("sub ") {
                             self.compile_partial_eval_subs(code, pkg, &eval_name, eval_warn_on, caller_wmask);
@@ -4886,7 +4890,7 @@ impl Vm {
             if !merged_protos.is_empty() {
                 compiler.set_initial_sub_protos(merged_protos);
             }
-            compiler.seed_phase_lexicals(&phase_lexicals);
+            compiler.seed_imported_subs(&init_imported);
             compiler.seed_defined_const_subs(&defined_consts);
             compiler.seed_undef_const_subs(&undef_consts);
             compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
@@ -5269,6 +5273,7 @@ impl Vm {
             || err.starts_with("\x00EXIT:")
             || err.starts_with("\x00LOOPCTL:")
             || err.contains("BEGIN failed--compilation aborted")
+            || err.contains("UNITCHECK failed--call queue aborted")
         {
             return err;
         }
@@ -6059,6 +6064,82 @@ impl Vm {
                     self.subs[fidx].const_str_vals[str_idx as usize] = v;
                     if old.is_heap() {
                         self.heap.release(old);
+                    }
+                }
+            }
+            if num_begins > 0 {
+                for (i, &bid) in compiled.begin_ids.iter().enumerate() {
+                    let begin_fid = bid + offset;
+                    let is_unitcheck =
+                        self.interner.resolve(self.sub_at(begin_fid as usize).name) == "UNITCHECK";
+                    if abort_remaining_begins && !is_unitcheck {
+                        continue;
+                    }
+                    let begin_line = self
+                        .sub_at(begin_fid as usize)
+                        .lines
+                        .first()
+                        .copied()
+                        .unwrap_or(0);
+                    let begin_upvals: Vec<GcId> = if !self.sub_at(begin_fid as usize).upvalues.is_empty() {
+                        if self
+                            .rare_state
+                            .as_deref()
+                            .is_some_and(|r| !r.eval_begin_upvals.is_empty())
+                        {
+                            self.subs[begin_fid as usize]
+                                .upvalues
+                                .iter()
+                                .filter_map(|d| {
+                                    let uid = self
+                                        .rare_state
+                                        .as_deref()
+                                        .and_then(|r| r.eval_begin_upvals.get(d.index as usize).copied())?;
+                                    self.heap.retain_id(uid);
+                                    Some(uid)
+                                })
+                                .collect()
+                        } else {
+                            let count = self.sub_at(begin_fid as usize).upvalues.len();
+                            (0..count)
+                                .map(|_| self.heap.alloc(HeapObj::ScalarCell(Value::UNDEF)))
+                                .collect()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let prev_bpc = self.current_begin_pc;
+                    if let Some(&(sub_id, pc)) = compiled.begin_pcs.get(i) {
+                        self.current_begin_pc = Some((sub_id + offset, pc, begin_fid));
+                    }
+                    let bres = self.exec_func(begin_fid, Vec::new(), begin_upvals, Context::Void);
+                    self.current_begin_pc = prev_bpc;
+                    if let Err(e) = bres {
+                        if e.starts_with("\x00EXIT:") || Self::is_fatal_budget_err(&e) {
+                            return Err(e);
+                        }
+                        if is_main && run_check_init && self.frames.is_empty() {
+                            let phase_name = if is_unitcheck { "UNITCHECK" } else { "BEGIN" };
+                            self.handle_main_phase_err_cold(
+                                phase_name,
+                                file_name,
+                                source_for_data,
+                                begin_line,
+                                e,
+                                &mut pending_phase_abort,
+                                &mut skip_init_phase,
+                                &mut abort_remaining_begins,
+                            );
+                        } else if is_unitcheck {
+                            let mut msg = e;
+                            if !msg.ends_with('\n') {
+                                msg.push('\n');
+                            }
+                            msg.push_str("UNITCHECK failed--call queue aborted.\n");
+                            return Err(msg);
+                        } else {
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -8669,6 +8750,9 @@ impl Vm {
         let val = Value::from_heap(cid);
         self.set_sub_val(pkg, name, val);
         self.heap.release_id(cid);
+        if self.interner.resolve(pkg) == "CORE::GLOBAL" {
+            self.record_builtin_override_sub(pkg, name);
+        }
     }
 
     #[inline(never)]
@@ -10838,6 +10922,16 @@ impl Vm {
             return Ok(cid);
         }
         Ok(self.ensure_global_scalar_cell(pkg, short))
+    }
+
+    #[inline]
+    pub fn record_builtin_override_sub(&mut self, pkg: SymId, name: SymId) {
+        let s = self.interner.resolve(name);
+        if crate::bytecode::BuiltinId::from_name(s).is_some()
+            || matches!(s, "readline" | "readpipe" | "glob" | "print" | "printf")
+        {
+            self.builtin_override_subs.insert((pkg, name));
+        }
     }
 
     pub fn set_sub_val(&mut self, pkg: SymId, name: SymId, code: Value) {
@@ -15542,7 +15636,10 @@ impl Vm {
         if let Some(id) = old_sc { self.heap.release_id(id); }
         if let Some(id) = old_ar { self.heap.release_id(id); }
         if let Some(id) = old_ha { self.heap.release_id(id); }
-        if let Some(cv) = old_co { self.heap.release(cv); }
+        if let Some(cv) = old_co {
+            self.builtin_override_subs.remove(&(pkg, name));
+            self.heap.release(cv);
+        }
         if pkg == SymId::MAIN && name == SymId::UNDERSCORE {
             self.underscore_cell = self.ensure_global_scalar_cell(SymId::MAIN, SymId::UNDERSCORE);
             self.underscore_array_undef = true;
@@ -16039,6 +16136,7 @@ impl Vm {
                     }
                     self.promote_local_glob_to_slot_save(pkg, name);
                     self.set_sub_val(pkg, name, v);
+                    self.record_builtin_override_sub(pkg, name);
                 }
                 Some(HeapObj::Glob(src_g)) => {
                     for e in &mut self.container_ic4 {
@@ -16227,6 +16325,7 @@ impl Vm {
                         for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
                         if slot_kind == 4 {
                             self.set_sub_val(pkg, name, Value::from_heap(tid));
+                            self.record_builtin_override_sub(pkg, name);
                         } else if slot_kind == 5 {
                             self.set_glob_io(pkg, name, tid);
                         } else {
@@ -16317,6 +16416,7 @@ impl Vm {
         let sym = self.interner.intern(key);
         self.remove_stash_cold_entry_cold(stash_pkg, sym);
         self.const_subs.remove(&(stash_pkg, sym));
+        self.builtin_override_subs.remove(&(stash_pkg, sym));
         self.materialized_gvs.remove(&(stash_pkg, sym));
         if vv.is_undef() {
             if let Some(&gid) = self.stashes.get(&(stash_pkg, sym)) {
@@ -16352,6 +16452,7 @@ impl Vm {
             { let _g = self.heap.gen_of(stub); self.rare_mut().stub_sub_names.insert((stub, _g), (stash_pkg, sym)); }
             let stub_v = Value::from_heap(stub);
             self.set_sub_val(stash_pkg, sym, stub_v);
+            self.record_builtin_override_sub(stash_pkg, sym);
             self.heap.release(stub_v);
             self.set_sub_proto_cache(stash_pkg, sym, proto_s);
             return;
@@ -16362,6 +16463,7 @@ impl Vm {
             match self.heap.get(id) {
                 Some(HeapObj::Closure { .. }) => {
                     self.set_sub_val(stash_pkg, sym, vv);
+                    self.record_builtin_override_sub(stash_pkg, sym);
                     return;
                 }
                 Some(HeapObj::Glob(_)) => {
@@ -16397,6 +16499,7 @@ impl Vm {
                         });
                         let cv = Value::from_heap(cid);
                         self.set_sub_val(stash_pkg, sym, cv);
+                        self.record_builtin_override_sub(stash_pkg, sym);
                         self.heap.release(cv);
                         self.const_subs.insert((stash_pkg, sym));
                         self.sub_proto_cache.insert((stash_pkg, sym), String::new());
@@ -16417,6 +16520,7 @@ impl Vm {
                         });
                         let cv = Value::from_heap(cid);
                         self.set_sub_val(stash_pkg, sym, cv);
+                        self.record_builtin_override_sub(stash_pkg, sym);
                         self.heap.release(cv);
                         self.heap.retain_id(target_id);
                         self.set_const_list_sub_cold(stash_pkg, sym, target_id);
@@ -16446,6 +16550,7 @@ impl Vm {
             }
             if slot_kind == 4 {
                 self.set_sub_val(stash_pkg, sym, Value::from_heap(target_id));
+                self.record_builtin_override_sub(stash_pkg, sym);
             } else if slot_kind == 5 {
                 self.set_glob_io(stash_pkg, sym, target_id);
             } else if slot_kind != 0 {
@@ -28729,6 +28834,7 @@ impl Vm {
                         let sym = self.interner.intern(k_ref);
                         self.remove_stash_cold_entry_cold(stash_pkg, sym);
                         self.const_subs.remove(&(stash_pkg, sym));
+                        self.builtin_override_subs.remove(&(stash_pkg, sym));
                         let was_materialized = self.materialized_gvs.remove(&(stash_pkg, sym));
                         self.sub_proto_cache.remove(&(stash_pkg, sym));
                         if let Some(old_gid) = self.stashes.remove(&(stash_pkg, sym)) {
@@ -38894,7 +39000,9 @@ impl Vm {
         emit_dbg: bool,
     ) -> VmResult<Option<crate::compiler::CompiledProgram>> {
         let init_pkg_name = self.interner.resolve(pkg).to_owned();
-        let (prog, phase_lexicals, defined_consts, undef_consts, ct_protos, ct_lvals, ct_kv_lvals, ct_ours) = {
+        let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
+            let init_imp: Vec<(SymId, SymId)> =
+                self.builtin_override_subs.iter().copied().collect();
             let mut host = VmCompileTimeHost::new(
                 self,
                 eff_file,
@@ -38918,7 +39026,6 @@ impl Vm {
                 !source.is_ascii(),
                 &mut host,
             );
-            let plex = host.top_phase_lexicals();
             let dconsts = host.defined_const_subs.clone();
             let uconsts = host.undef_const_subs.clone();
             let lvals = host.lvalue_subs.clone();
@@ -38929,7 +39036,7 @@ impl Vm {
             }
             drop(host);
             match prog_res {
-                Ok(p) => (p, plex, dconsts, uconsts, init_protos, lvals, kv_lvals, ours),
+                Ok(p) => (p, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, ours),
                 Err((err, _)) => {
                     let res = self.handle_parse_error_with_begins(
                         err,
@@ -38957,7 +39064,7 @@ impl Vm {
             self.initial_bitwise,
             self.initial_mro_c3,
         );
-        compiler.seed_phase_lexicals(&phase_lexicals);
+        compiler.seed_imported_subs(&init_imported);
         compiler.seed_defined_const_subs(&defined_consts);
         compiler.seed_undef_const_subs(&undef_consts);
         compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
@@ -39089,7 +39196,7 @@ struct VmCompileTimeHost<'a> {
     ran_begins: bool,
     eval_env: Vec<(crate::ast::VarSigil, String)>,
     unit_id: u64,
-    phase_lexicals: HashMap<(u32, crate::ast::VarSigil, String), (SymId, SymId)>,
+    phase_lexicals: HashMap<(u32, crate::ast::VarSigil, String), (SymId, SymId, u32, u32, bool)>,
     defined_const_subs: Vec<(SymId, SymId)>,
     undef_const_subs: Vec<(SymId, SymId)>,
     known_undef_subs: Vec<(SymId, SymId)>,
@@ -39109,6 +39216,7 @@ struct VmCompileTimeHost<'a> {
     )>,
     last_known_subs: HashMap<String, (Option<String>, bool)>,
     last_all_protos: HashMap<(SymId, SymId), String>,
+    last_imported_subs: HashSet<(SymId, SymId)>,
     has_non_main_known_subs: bool,
     checked_stmt_count: usize,
     cur_state: crate::ast::CompiledHintState,
@@ -39194,6 +39302,7 @@ impl<'a> VmCompileTimeHost<'a> {
         cur_state.feature_bitwise = vm.initial_bitwise;
         cur_state.mro_c3 = vm.initial_mro_c3;
         let start_hint_slot = vm.hint_snapshots.len();
+        let last_imported_subs = vm.builtin_override_subs.clone();
         let mut host = Self {
             vm,
             file_name: file_name.to_owned(),
@@ -39216,6 +39325,7 @@ impl<'a> VmCompileTimeHost<'a> {
             last_lexer_state: None,
             last_known_subs: HashMap::default(),
             last_all_protos: HashMap::default(),
+            last_imported_subs,
             has_non_main_known_subs: false,
             checked_stmt_count: 0,
             cur_state,
@@ -39234,25 +39344,14 @@ impl<'a> VmCompileTimeHost<'a> {
     }
 
     #[inline(never)]
-    fn top_phase_lexicals(&self) -> HashMap<(crate::ast::VarSigil, String), (SymId, SymId)> {
-        let mut out: HashMap<(crate::ast::VarSigil, String), (SymId, SymId)> = HashMap::default();
-        for (&(sid, sigil, ref name), &binding) in &self.phase_lexicals {
-            if sid == 0 {
-                out.insert((sigil, name.clone()), binding);
-            }
-        }
-        out
-    }
-
-    #[inline(never)]
     fn active_phase_lexicals(
         &self,
-        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
     ) -> HashMap<(crate::ast::VarSigil, String), (SymId, SymId)> {
         let mut out: HashMap<(crate::ast::VarSigil, String), (SymId, SymId)> = HashMap::default();
-        for (sid, sigil, name) in in_scope_lexicals {
-            if let Some(&binding) = self.phase_lexicals.get(&(*sid, *sigil, name.clone())) {
-                out.insert((*sigil, name.clone()), binding);
+        for &(_, did, _, sigil, ref name) in in_scope_lexicals {
+            if let Some(&(pkg, sym, _, _, _)) = self.phase_lexicals.get(&(did, sigil, name.clone())) {
+                out.insert((sigil, name.clone()), (pkg, sym));
             }
         }
         out
@@ -39823,6 +39922,27 @@ impl<'a> VmCompileTimeHost<'a> {
             }
         }
         state.removed_sub_protos = removed_subs.clone();
+        if self.vm.builtin_override_subs != self.last_imported_subs {
+            for &(spkg, sname) in &self.vm.builtin_override_subs {
+                if !self.last_imported_subs.contains(&(spkg, sname)) {
+                    state.added_imported_subs.push(format!(
+                        "{}::{}",
+                        self.vm.interner.resolve(spkg),
+                        self.vm.interner.resolve(sname)
+                    ));
+                }
+            }
+            for &(spkg, sname) in &self.last_imported_subs {
+                if !self.vm.builtin_override_subs.contains(&(spkg, sname)) {
+                    state.removed_imported_subs.push(format!(
+                        "{}::{}",
+                        self.vm.interner.resolve(spkg),
+                        self.vm.interner.resolve(sname)
+                    ));
+                }
+            }
+            self.last_imported_subs = self.vm.builtin_override_subs.clone();
+        }
         let cur_pkg_prefix = format!("{}::", current_pkg);
         let cur_pkg_bare_subs: Vec<(String, Option<String>, bool)> = cur_subs
             .iter()
@@ -39862,7 +39982,8 @@ impl<'a> VmCompileTimeHost<'a> {
     fn ensure_phase_lexicals_for_stmts(
         &mut self,
         stmts: &[crate::ast::Stmt],
-        lexicals: &[(u32, crate::ast::VarSigil, String)],
+        lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
+        is_sub_def: bool,
     ) {
         if lexicals.is_empty() {
             return;
@@ -40182,21 +40303,89 @@ impl<'a> VmCompileTimeHost<'a> {
         for st in stmts {
             scan_stmt(st, &mut refs, &mut has_eval);
         }
-        let mut innermost: HashMap<(crate::ast::VarSigil, String), u32> = HashMap::default();
-        for (sid, sigil, name) in lexicals {
-            innermost.insert((*sigil, name.clone()), *sid);
+        let mut has_ref_op = false;
+        fn check_ref_expr(e: &crate::ast::Expr, found: &mut bool) {
+            if *found {
+                return;
+            }
+            match &e.kind {
+                crate::ast::ExprKind::Unary {
+                    op: crate::ast::UnOp::Ref,
+                    operand,
+                } => {
+                    if matches!(operand.kind, crate::ast::ExprKind::Var { .. }) {
+                        *found = true;
+                    } else {
+                        check_ref_expr(operand, found);
+                    }
+                }
+                crate::ast::ExprKind::Binary { lhs, rhs, .. } => {
+                    check_ref_expr(lhs, found);
+                    check_ref_expr(rhs, found);
+                }
+                crate::ast::ExprKind::List(xs)
+                | crate::ast::ExprKind::ArrayRef(xs)
+                | crate::ast::ExprKind::HashRef(xs) => {
+                    for x in xs {
+                        check_ref_expr(x, found);
+                    }
+                }
+                crate::ast::ExprKind::Call { callee, args, .. } => {
+                    check_ref_expr(callee, found);
+                    for a in args {
+                        check_ref_expr(a, found);
+                    }
+                }
+                _ => {}
+            }
         }
-        for ((sigil, name), sid) in innermost {
+        fn check_ref_stmt(s: &crate::ast::Stmt, found: &mut bool) {
+            if *found {
+                return;
+            }
+            match &s.kind {
+                crate::ast::StmtKind::Expr(e) => check_ref_expr(e, found),
+                crate::ast::StmtKind::Block(bs)
+                | crate::ast::StmtKind::PhaseBlock { body: bs, .. }
+                | crate::ast::StmtKind::SubDef { body: bs, .. } => {
+                    for st in bs {
+                        check_ref_stmt(st, found);
+                    }
+                }
+                crate::ast::StmtKind::Modifier { stmt, expr, .. } => {
+                    check_ref_stmt(stmt, found);
+                    check_ref_expr(expr, found);
+                }
+                _ => {}
+            }
+        }
+        if !is_sub_def && !has_eval {
+            for st in stmts {
+                check_ref_stmt(st, &mut has_ref_op);
+            }
+        }
+        let pin_global = is_sub_def || has_eval || has_ref_op;
+        let mut innermost: HashMap<(crate::ast::VarSigil, String), (u32, u32, u32)> =
+            HashMap::default();
+        for &(sid, did, occ, sigil, ref name) in lexicals {
+            innermost.insert((sigil, name.clone()), (sid, did, occ));
+        }
+        for ((sigil, name), (sid, did, occ)) in innermost {
             if !has_eval && !refs.contains(&(sigil, name.clone())) {
                 continue;
             }
-            let key = (sid, sigil, name.clone());
-            if !self.phase_lexicals.contains_key(&key) {
+            let key = (did, sigil, name.clone());
+            if let Some(entry) = self.phase_lexicals.get_mut(&key) {
+                if pin_global {
+                    entry.4 = true;
+                }
+            } else {
                 let sym = self
                     .vm
                     .interner
-                    .intern(&format!("__perlrs_plex_ct_{}_s{}_{}", self.unit_id, sid, name));
-                self.phase_lexicals.insert(key, (SymId::MAIN, sym));
+                    .intern(&format!("__perlrs_plex_ct_{}_d{}_{}", self.unit_id, did, name));
+                self.phase_lexicals
+                    .insert(key, (SymId::MAIN, sym, sid, occ, pin_global));
             }
         }
     }
@@ -40206,7 +40395,7 @@ impl<'a> VmCompileTimeHost<'a> {
         &mut self,
         pkg: &str,
         preceding_stmts: &[crate::ast::Stmt],
-        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
     ) -> Result<(), String> {
         if (self.cur_state.strict_flags & 6) == 0 || preceding_stmts.len() <= self.checked_stmt_count
         {
@@ -40216,8 +40405,8 @@ impl<'a> VmCompileTimeHost<'a> {
         let slice = &preceding_stmts[self.checked_stmt_count..];
         self.checked_stmt_count = preceding_stmts.len();
         let mut combined_env = self.eval_env.clone();
-        for (_, sigil, name) in in_scope_lexicals {
-            let pair = (*sigil, name.clone());
+        for &(_, _, _, sigil, ref name) in in_scope_lexicals {
+            let pair = (sigil, name.clone());
             if !combined_env.contains(&pair) {
                 combined_env.push(pair);
             }
@@ -40236,10 +40425,13 @@ impl<'a> VmCompileTimeHost<'a> {
         };
         let pkg_sym = self.vm.interner.intern(pkg);
         let ct_protos = self.all_vm_sub_protos();
+        let live_imported: Vec<(SymId, SymId)> =
+            self.vm.builtin_override_subs.iter().copied().collect();
         let active_plex = self.active_phase_lexicals(in_scope_lexicals);
         let mut comp = Compiler::new(&mut self.vm.interner, &self.file_name);
         comp.set_initial_strict(self.cur_state.strict_flags);
         comp.set_initial_hint_state(self.cur_state.clone());
+        comp.seed_imported_subs(&live_imported);
         comp.seed_phase_lexicals(&active_plex);
         comp.seed_defined_const_subs(&self.defined_const_subs);
         comp.seed_undef_const_subs(&self.undef_const_subs);
@@ -40277,7 +40469,7 @@ impl<'a> VmCompileTimeHost<'a> {
         &mut self,
         pkg: &str,
         stmts: Vec<crate::ast::Stmt>,
-        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
         remaining_source: &str,
         abort_line: u32,
     ) -> Result<Option<String>, String> {
@@ -40300,6 +40492,8 @@ impl<'a> VmCompileTimeHost<'a> {
             exited_in_begin: false,
         };
         let ct_protos = self.all_vm_sub_protos();
+        let live_imported: Vec<(SymId, SymId)> =
+            self.vm.builtin_override_subs.iter().copied().collect();
         let active_plex = self.active_phase_lexicals(in_scope_lexicals);
         let is_devel_dbg_mod = self.file_name.contains("Devel/") && self.file_name.ends_with(".pm");
         let live_emit_dbg =
@@ -40321,6 +40515,7 @@ impl<'a> VmCompileTimeHost<'a> {
                 comp.set_initial_feature_state(true);
             }
             comp.set_initial_hint_state(self.cur_state.clone());
+            comp.seed_imported_subs(&live_imported);
             comp.seed_phase_lexicals(&active_plex);
             comp.seed_defined_const_subs(&self.defined_const_subs);
         comp.seed_undef_const_subs(&self.undef_const_subs);
@@ -40564,11 +40759,17 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
     fn take_scope_phase_lexicals(
         &mut self,
         scope_id: u32,
-    ) -> Vec<(crate::ast::VarSigil, String, String)> {
+    ) -> Vec<(crate::ast::VarSigil, String, String, u32, bool)> {
         let mut out = Vec::new();
-        for (&(sid, sigil, ref name), &(_, sym)) in &self.phase_lexicals {
+        for (&(_, sigil, ref name), &(_, sym, sid, occ, cap_sub)) in &self.phase_lexicals {
             if sid == scope_id {
-                out.push((sigil, name.clone(), self.vm.interner.resolve(sym).to_owned()));
+                out.push((
+                    sigil,
+                    name.clone(),
+                    self.vm.interner.resolve(sym).to_owned(),
+                    occ,
+                    cap_sub,
+                ));
             }
         }
         out
@@ -40665,9 +40866,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         &mut self,
         pkg: &str,
         stmt: &crate::ast::Stmt,
-        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
     ) -> Result<Option<u32>, String> {
-        self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(stmt), in_scope_lexicals);
+        self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(stmt), in_scope_lexicals, true);
         if let crate::ast::StmtKind::SubDef { name, .. } = &stmt.kind {
             let (spkg, sname) = if let Some((pp, nn)) = name.rsplit_once("::") {
                 (
@@ -40726,6 +40927,8 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             exited_in_begin: false,
         };
         let ct_protos = self.all_vm_sub_protos();
+        let live_imported: Vec<(SymId, SymId)> =
+            self.vm.builtin_override_subs.iter().copied().collect();
         let active_plex = self.active_phase_lexicals(in_scope_lexicals);
         let is_devel_dbg_mod = self.file_name.contains("Devel/") && self.file_name.ends_with(".pm");
         let live_emit_dbg =
@@ -40747,6 +40950,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 comp.set_initial_feature_state(true);
             }
             comp.set_initial_hint_state(self.cur_state.clone());
+            comp.seed_imported_subs(&live_imported);
             comp.seed_phase_lexicals(&active_plex);
             comp.seed_defined_const_subs(&self.defined_const_subs);
         comp.seed_undef_const_subs(&self.undef_const_subs);
@@ -40827,8 +41031,40 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             if fid == u32::MAX {
                 self.vm.declare_perl_sub_stub(spkg, sname);
             } else {
-                self.vm.set_perl_sub_at(spkg, sname, fid + offset, sline);
-                installed_fid = Some(fid + offset);
+                let real_fid = fid + offset;
+                self.vm.set_perl_sub_at(spkg, sname, real_fid, sline);
+                if self.in_eval
+                    && !self.vm.sub_at(real_fid as usize).upvalues.is_empty()
+                    && self
+                        .vm
+                        .rare_state
+                        .as_deref()
+                        .is_some_and(|r| !r.eval_begin_upvals.is_empty())
+                {
+                    let sub_upvals: Vec<GcId> = self.vm.subs[real_fid as usize]
+                        .upvalues
+                        .iter()
+                        .filter_map(|d| {
+                            let uid = self
+                                .vm
+                                .rare_state
+                                .as_deref()
+                                .and_then(|r| r.eval_begin_upvals.get(d.index as usize).copied())?;
+                            self.vm.heap.retain_id(uid);
+                            Some(uid)
+                        })
+                        .collect();
+                    if !sub_upvals.is_empty() {
+                        let cid = self.vm.heap.alloc(HeapObj::Closure {
+                            func_id: real_fid,
+                            upvalues: crate::gc::CompactGcIds::from_vec(sub_upvals),
+                            package: spkg,
+                        });
+                        self.vm.set_sub_val(spkg, sname, Value::from_heap(cid));
+                        self.vm.heap.release_id(cid);
+                    }
+                }
+                installed_fid = Some(real_fid);
             }
         }
         Ok(installed_fid)
@@ -40840,11 +41076,11 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         body: &[crate::ast::Stmt],
         line: u32,
         preceding_stmts: &[crate::ast::Stmt],
-        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
         remaining_source: &str,
     ) -> Result<crate::ast::CompileTimeSnapshot, String> {
         self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals)?;
-        self.ensure_phase_lexicals_for_stmts(body, in_scope_lexicals);
+        self.ensure_phase_lexicals_for_stmts(body, in_scope_lexicals, false);
         let stmt = crate::ast::Stmt {
             kind: crate::ast::StmtKind::PhaseBlock {
                 phase: "BEGIN".to_owned(),
@@ -40871,7 +41107,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         args: Option<&crate::ast::Expr>,
         line: u32,
         preceding_stmts: &[crate::ast::Stmt],
-        in_scope_lexicals: &[(u32, crate::ast::VarSigil, String)],
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
         remaining_source: &str,
     ) -> Result<crate::ast::CompileTimeSnapshot, String> {
         self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals)?;
@@ -40884,7 +41120,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             },
             line,
         };
-        self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(&stmt), in_scope_lexicals);
+        self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(&stmt), in_scope_lexicals, false);
         let filtered = self.exec_compile_time_stmts(
             pkg,
             vec![stmt],
@@ -43671,7 +43907,9 @@ impl Vm {
             source.contains("BEGIN") || source.contains("use") || source.contains("no");
         let (compiled, exited_in_begin) = if use_interleaved {
             let init_pkg_name = self.interner.resolve(pkg).to_owned();
-            let (prog, phase_lexicals, defined_consts, undef_consts, ct_protos, ct_lvals, ct_kv_lvals, ct_ours) = {
+            let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
+                let init_imp: Vec<(SymId, SymId)> =
+                    self.builtin_override_subs.iter().copied().collect();
                 let mut host = VmCompileTimeHost::new(
                     self,
                     eff_file,
@@ -43695,7 +43933,6 @@ impl Vm {
                     !source.is_ascii(),
                     &mut host,
                 );
-                let plex = host.top_phase_lexicals();
                 let dconsts = host.defined_const_subs.clone();
                 let uconsts = host.undef_const_subs.clone();
                 let lvals = host.lvalue_subs.clone();
@@ -43706,7 +43943,7 @@ impl Vm {
                 }
                 drop(host);
                 match prog_res {
-                    Ok(p) => (p, plex, dconsts, uconsts, init_protos, lvals, kv_lvals, ours),
+                    Ok(p) => (p, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, ours),
                     Err((err, _partial_stmts)) => {
                         return self.handle_parse_error_with_begins(
                             err,
@@ -43728,7 +43965,7 @@ impl Vm {
                 self.initial_bitwise,
                 self.initial_mro_c3,
             );
-            compiler.seed_phase_lexicals(&phase_lexicals);
+            compiler.seed_imported_subs(&init_imported);
             compiler.seed_defined_const_subs(&defined_consts);
             compiler.seed_undef_const_subs(&undef_consts);
             compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);

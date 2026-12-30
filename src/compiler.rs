@@ -77,7 +77,7 @@ struct FuncCompiler {
     locals: Vec<LocalVar>,
     our_vars: Vec<(VarSigil, String, SymId, u32, u32)>, // (sigil, name, pkg, depth, seq)
     state_vars: Vec<(VarSigil, String, SymId, SymId, u32, u32)>, // (sigil, name, val_sym, init_sym, depth, seq)
-    scoped_phase_lexicals: Vec<(VarSigil, String, SymId, SymId, u32)>, // (sigil, name, pkg, sym, depth)
+    scoped_phase_lexicals: Vec<(VarSigil, String, SymId, SymId, u32, u32, bool)>, // (sigil, name, pkg, sym, depth, occ, captured_by_sub)
     active_scoped_phase_lexicals: Vec<(VarSigil, String, SymId, SymId, u32, u32)>, // (sigil, name, pkg, sym, depth, seq)
     closure_state_vars: Vec<(VarSigil, String, String, String, u32, u32)>, // (sigil, name, val_alias, init_alias, depth, seq)
     closure_state_binds: HashMap<usize, (String, String)>, // decl_target_ptr -> (val_alias, init_alias)
@@ -898,6 +898,13 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    pub fn seed_imported_subs(&mut self, subs: &[(SymId, SymId)]) {
+        for &(p, n) in subs {
+            let short = self.interner.resolve(n).to_owned();
+            self.known_bareword_subs.entry(p).or_default().insert(short);
+        }
+    }
+
     pub fn seed_defined_const_subs(&mut self, subs: &[(SymId, SymId)]) {
         for &(p, n) in subs {
             self.known_defined_const_subs.insert((p, n));
@@ -1026,7 +1033,7 @@ impl<'a> Compiler<'a> {
         }
         if !state.scoped_phase_lexicals.is_empty() {
             let cur_depth = self.cur().scope_depth;
-            for (sigil, name, sym_str) in &state.scoped_phase_lexicals {
+            for (sigil, name, sym_str, occ, cap_sub) in &state.scoped_phase_lexicals {
                 let sym = self.interner.intern(sym_str);
                 self.cur().scoped_phase_lexicals.push((
                     *sigil,
@@ -1034,7 +1041,38 @@ impl<'a> Compiler<'a> {
                     SymId::MAIN,
                     sym,
                     cur_depth,
+                    *occ,
+                    *cap_sub,
                 ));
+            }
+        }
+        if !state.removed_imported_subs.is_empty() {
+            let cur_pkg = self.cur().package;
+            for rem in &state.removed_imported_subs {
+                let (spkg, short) = if let Some((p, n)) = rem.rsplit_once("::") {
+                    let pp = if p.is_empty() { "main" } else { p };
+                    (self.interner.intern(pp), n)
+                } else {
+                    (cur_pkg, rem.as_str())
+                };
+                if let Some(set) = self.known_bareword_subs.get_mut(&spkg) {
+                    set.remove(short);
+                }
+            }
+        }
+        if !state.added_imported_subs.is_empty() {
+            let cur_pkg = self.cur().package;
+            for fq_name in &state.added_imported_subs {
+                let (spkg, short) = if let Some((p, n)) = fq_name.rsplit_once("::") {
+                    let pp = if p.is_empty() { "main" } else { p };
+                    (self.interner.intern(pp), n)
+                } else {
+                    (cur_pkg, fq_name.as_str())
+                };
+                self.known_bareword_subs
+                    .entry(spkg)
+                    .or_default()
+                    .insert(short.to_owned());
             }
         }
         if !state.removed_sub_protos.is_empty() {
@@ -1075,10 +1113,15 @@ impl<'a> Compiler<'a> {
                 } else {
                     (cur_pkg, fq_name.as_str())
                 };
-                self.known_bareword_subs
-                    .entry(spkg)
-                    .or_default()
-                    .insert(short.to_owned());
+                let is_core_builtin = (BuiltinId::from_name(short).is_some()
+                    || matches!(short, "readline" | "readpipe" | "glob" | "print" | "printf"))
+                    && !matches!(short, "fc" | "say");
+                if !is_core_builtin {
+                    self.known_bareword_subs
+                        .entry(spkg)
+                        .or_default()
+                        .insert(short.to_owned());
+                }
                 if let Some(p) = proto_opt {
                     let ssym = self.interner.intern(short);
                     self.sub_protos.insert((spkg, ssym), p.clone());
@@ -1914,10 +1957,19 @@ impl<'a> Compiler<'a> {
         {
             return;
         }
+        let mut pre_scoped_top: HashSet<(VarSigil, String)> = HashSet::new();
+        for st in stmts {
+            if let StmtKind::CompiledHintSync(hs) = &st.kind {
+                for (sigil, name, _, _, _) in &hs.scoped_phase_lexicals {
+                    pre_scoped_top.insert((*sigil, name.clone()));
+                }
+            }
+        }
         let phase_refs = collect_phase_refs_in_stmts(tail);
         let unit_id = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
         for (sigil, name) in top_my {
             if phase_refs.contains(&(sigil, name.clone()))
+                && !pre_scoped_top.contains(&(sigil, name.clone()))
                 && !self.phase_lexicals.contains_key(&(sigil, name.clone()))
             {
                 let sym = self.interner.intern(&format!("__perlrs_plex_{}_{}", unit_id, name));
@@ -12254,42 +12306,72 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn current_my_occ(&self, sigil: VarSigil, name: &str) -> u32 {
+        let fc = self.cur_ref();
+        let cur_depth = fc.scope_depth;
+        let loc_cnt = fc
+            .locals
+            .iter()
+            .filter(|l| l.depth == cur_depth && l.sigil == sigil && l.name == name)
+            .count();
+        let plex_cnt = fc
+            .active_scoped_phase_lexicals
+            .iter()
+            .filter(|(s, n, _, _, d, _)| *d == cur_depth && *s == sigil && n == name)
+            .count();
+        (loc_cnt + plex_cnt) as u32
+    }
+
     fn is_top_phase_lexical(&self, sigil: VarSigil, name: &str) -> bool {
-        if self.stack.len() == 1 && self.stack[0].scope_depth == 0 {
+        let cur_depth = self.cur_ref().scope_depth;
+        let occ = self.current_my_occ(sigil, name);
+        if self
+            .cur_ref()
+            .scoped_phase_lexicals
+            .iter()
+            .any(|(s, n, _, _, d, o, _)| *d == cur_depth && *s == sigil && n == name && *o == occ)
+        {
+            return true;
+        }
+        if self.stack.len() == 1 && cur_depth == 0 && occ == 0 {
             if self.phase_lexicals.contains_key(&(sigil, name.to_owned())) {
                 return true;
             }
         }
-        let cur_depth = self.cur_ref().scope_depth;
-        self.cur_ref()
-            .scoped_phase_lexicals
-            .iter()
-            .any(|(s, n, _, _, d)| *d == cur_depth && *s == sigil && n == name)
+        false
     }
 
-    fn bind_decl_phase_lexical(&mut self, sigil: VarSigil, name: &str) -> Option<(SymId, SymId)> {
+    fn bind_decl_phase_lexical(
+        &mut self,
+        sigil: VarSigil,
+        name: &str,
+    ) -> Option<(SymId, SymId, bool)> {
         let cur_depth = self.cur().scope_depth;
-        if let Some(&(_, _, pkg, sym, _)) = self
+        let occ = self.current_my_occ(sigil, name);
+        if let Some(&(_, _, pkg, sym, _, _, cap_sub)) = self
             .cur()
             .scoped_phase_lexicals
             .iter()
             .rev()
-            .find(|(s, n, _, _, d)| *d == cur_depth && *s == sigil && n == name)
+            .find(|(s, n, _, _, d, o, _)| *d == cur_depth && *s == sigil && n == name && *o == occ)
         {
-            let seq = self.cur().next_seq();
-            self.cur().active_scoped_phase_lexicals.push((
-                sigil,
-                name.to_owned(),
-                pkg,
-                sym,
-                cur_depth,
-                seq,
-            ));
-            return Some((pkg, sym));
+            let use_local_steal = !cap_sub && (cur_depth > 0 || self.stack.len() > 1);
+            if !use_local_steal {
+                let seq = self.cur().next_seq();
+                self.cur().active_scoped_phase_lexicals.push((
+                    sigil,
+                    name.to_owned(),
+                    pkg,
+                    sym,
+                    cur_depth,
+                    seq,
+                ));
+            }
+            return Some((pkg, sym, use_local_steal));
         }
-        if self.stack.len() == 1 && cur_depth == 0 {
+        if self.stack.len() == 1 && cur_depth == 0 && occ == 0 {
             if let Some(&(pkg, sym)) = self.phase_lexicals.get(&(sigil, name.to_owned())) {
-                return Some((pkg, sym));
+                return Some((pkg, sym, false));
             }
         }
         None
@@ -14745,12 +14827,82 @@ impl<'a> Compiler<'a> {
                         return Err(format!("Can't use global ${} in \"my\"\n", name));
                     }
                     if self.is_top_phase_lexical(sigil, &name) {
-                        let (pkg, sym) = self
+                        let (pkg, sym, use_local_steal) = self
                             .bind_decl_phase_lexical(sigil, &name)
                             .ok_or_else(|| {
                                 "Internal compiler error: missing phase lexical binding".to_owned()
                             })?;
-                        if sigil == VarSigil::Scalar {
+                        if use_local_steal {
+                            let (lr, is_cell) = self.cur().declare_local(sigil, &name, line);
+                            if sigil == VarSigil::Scalar {
+                                let tmp = self.cur().alloc_reg();
+                                self.cur().sub.emit(
+                                    Op::LoadGlobal {
+                                        dst: tmp,
+                                        sigil: GlobalSigil::Scalar,
+                                        pkg,
+                                        name: sym,
+                                    },
+                                    line,
+                                );
+                                let u = self.cur().alloc_reg();
+                                self.cur().sub.emit(Op::LoadUndef { dst: u }, line);
+                                self.cur().sub.emit(
+                                    Op::StoreGlobal {
+                                        sigil: GlobalSigil::Scalar,
+                                        pkg,
+                                        name: sym,
+                                        src: u,
+                                    },
+                                    line,
+                                );
+                                self.cur().free_to(u);
+                                if is_cell {
+                                    self.cur().sub.emit(Op::StoreCell { cell: lr, src: tmp }, line);
+                                    self.cur().sub.emit(Op::LoadCell { dst, cell: lr }, line);
+                                } else {
+                                    self.cur().sub.emit(Op::Move { dst: lr, src: tmp }, line);
+                                    self.cur().sub.emit(Op::Move { dst, src: lr }, line);
+                                }
+                                self.cur().free_to(tmp);
+                            } else if sigil == VarSigil::Array {
+                                let ga = self.cur().alloc_reg();
+                                self.cur().sub.emit(
+                                    Op::GetGlobalContainer {
+                                        dst: ga,
+                                        sigil: GlobalSigil::Array,
+                                        pkg,
+                                        name: sym,
+                                    },
+                                    line,
+                                );
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::ArrayToList { arr: ga }, line);
+                                self.cur().sub.emit(Op::AssignListToArray { dst: lr }, line);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::AssignListToArray { dst: ga }, line);
+                                self.cur().free_to(ga);
+                                self.cur().sub.emit(Op::Move { dst, src: lr }, line);
+                            } else {
+                                let gh = self.cur().alloc_reg();
+                                self.cur().sub.emit(
+                                    Op::GetGlobalContainer {
+                                        dst: gh,
+                                        sigil: GlobalSigil::Hash,
+                                        pkg,
+                                        name: sym,
+                                    },
+                                    line,
+                                );
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::HashToList { arr_or_hash: gh }, line);
+                                self.cur().sub.emit(Op::AssignListToHash { dst: lr }, line);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                self.cur().sub.emit(Op::AssignListToHash { dst: gh }, line);
+                                self.cur().free_to(gh);
+                                self.cur().sub.emit(Op::Move { dst, src: lr }, line);
+                            }
+                        } else if sigil == VarSigil::Scalar {
                             self.cur().sub.emit(
                                 Op::LoadGlobal {
                                     dst,

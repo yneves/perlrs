@@ -1124,6 +1124,7 @@ fn export_single_symbol(
                     if to_pkg != from_pkg {
                         vm.imported_cvs.insert((to_pkg, sym));
                     }
+                    vm.record_builtin_override_sub(to_pkg, sym);
                 }
                 for e in &mut vm.container_ic4 {
                     e.1 = SymId::EMPTY;
@@ -1156,6 +1157,7 @@ fn export_single_symbol(
         if to_pkg != from_pkg {
             vm.imported_cvs.insert((to_pkg, sym));
         }
+        vm.record_builtin_override_sub(to_pkg, sym);
     }
     Ok(())
 }
@@ -8383,6 +8385,7 @@ fn subs_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         vm.check_stash_write_allowed(caller_pkg, &sname)?;
         let sym = vm.interner.intern(&sname);
         vm.declare_perl_sub_stub(caller_pkg, sym);
+        vm.record_builtin_override_sub(caller_pkg, sym);
     }
     Ok(Value::ONE)
 }

@@ -4469,7 +4469,7 @@ impl Lexer {
             }
         } else if self.peek() == Some('*') {
             self.bump();
-            if expect && !after_arrow && self.exact_feature_mode {
+            if expect && !after_arrow {
                 self.expect_term = false;
                 Ok(TokenKind::VarGlob("*".to_owned()))
             } else {
@@ -4483,7 +4483,7 @@ impl Lexer {
             }
         } else if self.peek() == Some('=') {
             self.bump();
-            if expect && !after_arrow && self.exact_feature_mode {
+            if expect && !after_arrow {
                 self.expect_term = false;
                 Ok(TokenKind::VarGlob("=".to_owned()))
             } else {

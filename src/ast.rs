@@ -506,7 +506,9 @@ pub struct CompiledHintState {
     pub added_sub_protos: Vec<(String, Option<String>)>,
     pub cleared_sub_protos: Vec<String>,
     pub removed_sub_protos: Vec<String>,
-    pub scoped_phase_lexicals: Vec<(VarSigil, String, String)>,
+    pub added_imported_subs: Vec<String>,
+    pub removed_imported_subs: Vec<String>,
+    pub scoped_phase_lexicals: Vec<(VarSigil, String, String, u32, bool)>,
 }
 
 /// Post-evaluation snapshot returned by `CompileTimeHost` to `Parser` at statement
@@ -535,7 +537,7 @@ pub trait CompileTimeHost {
     fn initial_snapshot(&mut self, current_pkg: &str) -> CompileTimeSnapshot;
     fn on_scope_push(&mut self);
     fn on_scope_pop(&mut self, current_pkg: &str) -> Result<CompileTimeSnapshot, String>;
-    fn take_scope_phase_lexicals(&mut self, scope_id: u32) -> Vec<(VarSigil, String, String)>;
+    fn take_scope_phase_lexicals(&mut self, scope_id: u32) -> Vec<(VarSigil, String, String, u32, bool)>;
     fn on_package_change(
         &mut self,
         new_pkg: &str,
@@ -555,7 +557,7 @@ pub trait CompileTimeHost {
         &mut self,
         pkg: &str,
         stmt: &Stmt,
-        in_scope_lexicals: &[(u32, VarSigil, String)],
+        in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
     ) -> Result<Option<u32>, String>;
     fn on_begin_block(
         &mut self,
@@ -563,7 +565,7 @@ pub trait CompileTimeHost {
         body: &[Stmt],
         line: u32,
         preceding_stmts: &[Stmt],
-        in_scope_lexicals: &[(u32, VarSigil, String)],
+        in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
         remaining_source: &str,
     ) -> Result<CompileTimeSnapshot, String>;
     #[allow(clippy::too_many_arguments)]
@@ -576,7 +578,7 @@ pub trait CompileTimeHost {
         args: Option<&Expr>,
         line: u32,
         preceding_stmts: &[Stmt],
-        in_scope_lexicals: &[(u32, VarSigil, String)],
+        in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
         remaining_source: &str,
     ) -> Result<CompileTimeSnapshot, String>;
 }

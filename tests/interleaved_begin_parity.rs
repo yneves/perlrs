@@ -667,6 +667,143 @@ fn diff_round2_g1_to_g7_interleaved_regressions() {
 }
 
 #[test]
+fn diff_round3_g8_to_g13_interleaved_regressions() {
+    // PT-01 / SE-03 / SE-04: Permanent regressions for Round 2 blind-audit findings G8-G13.
+    let cases: &[(&str, &str)] = &[
+        // G8: UNITCHECK and synthetic compile-time warning BEGINs must run on interleaved path
+        (
+            "g8_unitcheck_main_with_use_strict",
+            r#"use strict; UNITCHECK { print "UC1\n"; } print "MAIN\n";"#,
+        ),
+        (
+            "g8_unitcheck_lifo_order",
+            r#"use strict; UNITCHECK { print "U1\n"; } UNITCHECK { print "U2\n"; } BEGIN { print "B1\n"; } print "M\n";"#,
+        ),
+        (
+            "g8_unitcheck_die_main",
+            r#"use strict; UNITCHECK { die "boom\n"; } print "AFTER\n";"#,
+        ),
+        (
+            "g8_unitcheck_in_string_eval",
+            r#"eval q{ UNITCHECK { print "UC_EV\n"; } print "EV\n"; }; print "ERR=$@\n" if $@;"#,
+        ),
+        (
+            "g8_unitcheck_die_in_string_eval",
+            r#"eval q{ UNITCHECK { die "boom\n"; } print "NO\n"; }; print "GOT=", ($@ =~ /boom/ && $@ =~ /UNITCHECK failed/ ? 1 : 0), "\n";"#,
+        ),
+        // G9: Plain subs/methods must not hijack CORE builtins; use subs & CORE::GLOBAL must persist across scope pops
+        (
+            "g9_plain_sub_length_no_hijack",
+            r#"use strict; sub length { "BAD" } print length("abc"), "\n";"#,
+        ),
+        (
+            "g9_plain_method_shift_no_hijack",
+            r#"package MyObj; use strict; sub shift { "BAD" } sub foo { my $x = shift; $x } print MyObj::foo("OK"), "\n";"#,
+        ),
+        (
+            "g9_plain_subs_join_keys_uc_time_abs_no_hijack",
+            r#"use strict; sub join { "BAD" } sub keys { "BAD" } sub uc { "BAD" } sub abs { "BAD" } my %h = (a => 1); print join(",", keys(%h), uc("hi"), abs(-7)), "\n";"#,
+        ),
+        (
+            "g9_use_subs_override_persists_into_later_sub",
+            r#"use subs "length"; sub length { "OVR" } sub foo { return length("abc"); } print foo(), "\n";"#,
+        ),
+        (
+            "g9_core_global_override_persists_across_sub_and_block",
+            r#"BEGIN { *CORE::GLOBAL::length = sub { "CG" }; } sub foo { return length("abc"); } { my $x = 1; } print foo(), ":", length("abc"), "\n";"#,
+        ),
+        // G10: Deferred lexer errors must abort before subsequent BEGIN/use
+        (
+            "g10_deferred_err_blocks_begin",
+            r#"my $x = 0x; BEGIN { print "SHOULD_NOT_RUN\n"; }"#,
+        ),
+        (
+            "g10_deferred_err_blocks_begin_exit",
+            r#"my $x = 0x; BEGIN { print "EXITING\n"; exit 0; }"#,
+        ),
+        (
+            "g10_deferred_err_blocks_use",
+            r#"my $x = 0x; BEGIN { $INC{"M10.pm"}=1; *M10::import=sub{ print "IMP_RAN\n" }; } use M10;"#,
+        ),
+        // G11: BEGIN { exit 0 } inside expression-position blocks preserves prior END blocks without syntax error
+        (
+            "g11_begin_exit_in_eval_block",
+            r#"END { print "E_OUT\n"; } eval { BEGIN { print "B_EV\n"; exit 0; } print "NEVER\n"; }; print "AFTER\n";"#,
+        ),
+        (
+            "g11_begin_exit_in_do_block",
+            r#"END { print "E_OUT\n"; } do { BEGIN { print "B_DO\n"; exit 0; } print "NEVER\n"; }; print "AFTER\n";"#,
+        ),
+        (
+            "g11_begin_exit_in_anon_sub",
+            r#"END { print "E_OUT\n"; } my $f = sub { BEGIN { print "B_ANON\n"; exit 0; } print "NEVER\n"; }; print "AFTER\n";"#,
+        ),
+        // G12: Exact lexical scoping for phase-promoted `my` across eval pre-decl, same-scope re-decl, loops, subs, and closures
+        (
+            "g12_eval_pre_decl_sees_outer_my",
+            r#"my $x = 1; my $r = eval q{ my $y = $x; my $x; BEGIN { $x = 20 } "$y:$x" }; print "$x:$r\n";"#,
+        ),
+        (
+            "g12_eval_pre_decl_sub_captures_outer_my",
+            r#"my $x = 1; my $r = eval q{ sub f { $x } my $x; BEGIN { $x = 20 } $x . ":" . f() }; print "$x:$r\n";"#,
+        ),
+        (
+            "g12_same_scope_redecl_not_aliased",
+            r#"my $x; BEGIN { $x = 10; } my $x; print "x=", (defined($x) ? $x : "undef"), "\n";"#,
+        ),
+        (
+            "g12_same_scope_redecl_distinct_refs",
+            r#"my $x = 1; my $r = \$x; BEGIN { $x = 10; } my $x = 2; BEGIN { $x = 20; } print "$$r:$x\n";"#,
+        ),
+        (
+            "g12_loop_iteration_fresh_pad",
+            r#"for my $i (1, 2) { my $x; BEGIN { $x = 10; } print "$i:", (defined($x) ? $x : "undef"), "\n"; $x = $i; }"#,
+        ),
+        (
+            "g12_sub_reentry_fresh_pad",
+            r#"sub f { my $x; BEGIN { $x = 10; } my $v = defined($x) ? $x : "undef"; $x = $_[0]; return $v; } print f(1), ":", f(2), "\n";"#,
+        ),
+        (
+            "g12_loop_closure_distinct_cells",
+            r#"my @subs; for my $i (1, 2) { my $x = $i * 10; BEGIN { $x = 99 } push @subs, sub { $x }; } print $subs[0]->(), ",", $subs[1]->(), "\n";"#,
+        ),
+        // G13: Unspaced `**` and `*=` in term position on fast path
+        ("g13_fast_path_star_star_glob", r#"my $x = **; print "SS=$x\n";"#),
+        ("g13_fast_path_star_eq_glob", r#"my $y = *=; print "SE=$y\n";"#),
+    ];
+
+    for (label, code) in cases {
+        assert_diff_matches_perl(label, code);
+    }
+
+    // G8 experimental try/catch warning check
+    let (_, got_try_err, got_try_rc) = run_bin(
+        PERLRS_BIN,
+        &["-e", r#"use feature "try"; try { my $x = 1 } catch ($e) {}"#],
+    );
+    assert_eq!(got_try_rc, 0);
+    assert!(
+        got_try_err.contains("try is experimental") || got_try_err.contains("experimental"),
+        "[g8_try_catch_experimental_warn] expected experimental warning on stderr, got: {got_try_err:?}"
+    );
+
+    // G11 stderr check: no spurious syntax error on BEGIN { exit 0 } inside eval {}
+    let (got_ev_out, got_ev_err, got_ev_rc) = run_bin(
+        PERLRS_BIN,
+        &[
+            "-e",
+            r#"END { print "E_OUT\n"; } eval { BEGIN { print "B_EV\n"; exit 0; } print "NEVER\n"; }; print "AFTER\n";"#,
+        ],
+    );
+    assert_eq!(got_ev_rc, 0);
+    assert_eq!(got_ev_out, "B_EV\nE_OUT\n");
+    assert!(
+        got_ev_err.is_empty(),
+        "[g11_eval_block_no_stderr] unexpected stderr: {got_ev_err:?}"
+    );
+}
+
+#[test]
 fn interleaved_begin_vm_isolation_and_linear_eval_budget() {
     // SE-03: Independent Vm instances share zero compile-time feature/stash state.
     let code_ovr = format!(
