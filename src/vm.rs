@@ -40330,7 +40330,18 @@ impl<'a> VmCompileTimeHost<'a> {
                 comp.set_initial_sub_protos(ct_protos);
             }
             if self.in_eval {
-                comp.compile_eval_program_with_env_ctx(&prog, pkg_sym, &self.eval_env, Context::Void)
+                let eff_env: Vec<(crate::ast::VarSigil, String)> = self
+                    .eval_env
+                    .iter()
+                    .map(|(sig, name)| {
+                        if active_plex.contains_key(&(*sig, name.clone())) {
+                            (*sig, String::new())
+                        } else {
+                            (*sig, name.clone())
+                        }
+                    })
+                    .collect();
+                comp.compile_eval_program_with_env_ctx(&prog, pkg_sym, &eff_env, Context::Void)
             } else {
                 comp.compile_program_with_warnings(&prog, pkg_sym, self.cur_state.uses_warnings)
             }
@@ -40745,7 +40756,18 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 comp.set_initial_sub_protos(ct_protos);
             }
             if self.in_eval {
-                comp.compile_eval_program_with_env_ctx(&prog, pkg_sym, &self.eval_env, Context::Void)?
+                let eff_env: Vec<(crate::ast::VarSigil, String)> = self
+                    .eval_env
+                    .iter()
+                    .map(|(sig, name)| {
+                        if active_plex.contains_key(&(*sig, name.clone())) {
+                            (*sig, String::new())
+                        } else {
+                            (*sig, name.clone())
+                        }
+                    })
+                    .collect();
+                comp.compile_eval_program_with_env_ctx(&prog, pkg_sym, &eff_env, Context::Void)?
             } else {
                 comp.compile_program_with_warnings(&prog, pkg_sym, self.cur_state.uses_warnings)?
             }

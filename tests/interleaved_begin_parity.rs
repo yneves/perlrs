@@ -591,6 +591,15 @@ fn diff_round2_g1_to_g7_interleaved_regressions() {
         // G7: fast-path `* 010` leading-zero rejection and `* 1` parity
         ("g7_fast_path_spaced_star_leading_zero", r#"my $x = * 010; print "OK\n";"#),
         ("g7_fast_path_spaced_star_single_digit", r#"my $x = * 1; print "OK1\n";"#),
+        // G2 (eval shadow): inner `my` inside string eval with `BEGIN` must not mutate outer `eval_env` lexical
+        (
+            "g2_eval_shadow_outer_my_begin",
+            r#"my $x = 1; BEGIN { $x = 10 } my $r = eval q{ my $x = 2; BEGIN { $x = 20 } $x }; print "$x:$r\n";"#,
+        ),
+        (
+            "g2_eval_shadow_outer_my_uninit_begin",
+            r#"my $x = 1; my $r = eval q{ my $x; BEGIN { $x = 20 } $x }; print "$x:$r\n";"#,
+        ),
     ];
 
     for (label, code) in &cases {
