@@ -4737,12 +4737,8 @@ impl<'a> Compiler<'a> {
             } else {
                 self.cur().saw_use_feature_fc = false;
             }
-            if req_ver >= (5, 9, 5) {
-                self.cur().saw_use_feature_state = true;
-                self.cur().saw_use_feature_say = true;
-            } else {
+            if req_ver < (5, 9, 5) {
                 self.cur().saw_use_feature_state = false;
-                self.cur().saw_use_feature_say = false;
             }
             if req_ver >= (5, 27, 0) {
                 self.cur().bitwise_mode = true;
