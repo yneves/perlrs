@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T01:44:32.827Z",
-  "seq": 1572,
-  "clearances": [
-    {
-      "id": "clr-eee1e1b40068",
-      "flightId": "land-v19-r2-helium-polish",
-      "flightName": "land-v19-r2-helium-polish",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T01:44:32.827Z",
-      "initialAcquiredAtMs": 1798595072827,
-      "renewCount": 0,
-      "ownerPid": 64050,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T01:49:32.827Z",
-      "expiresAtMs": 1798595372827,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T01:44:36.423Z",
+  "seq": 1573,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2684,6 +2660,20 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v19-r2-g27-to-g31 landed cdf45663 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-33aabbc7bf",
+      "ts": "2026-12-30T01:44:36.423Z",
+      "kind": "LANDED",
+      "flightId": "land-v19-r2-helium-polish",
+      "headSha": "25db8dbd2caaac4eb8e79346da18f3c1e390e556",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v19-r2-helium-polish landed 25db8dbd touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
