@@ -1,34 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T03:59:19.499Z",
-  "seq": 1634,
-  "clearances": [
-    {
-      "id": "clr-f8455a778979",
-      "flightId": "land-v19-r4-helium6",
-      "flightName": "land-v19-r4-helium6",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T03:59:19.499Z",
-      "initialAcquiredAtMs": 1798603159499,
-      "renewCount": 0,
-      "ownerPid": 48457,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T04:04:19.499Z",
-      "expiresAtMs": 1798603459499,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T03:59:24.384Z",
+  "seq": 1635,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2804,6 +2779,21 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v19-r4-begin-patch landed 3eefa62d touching zones [src/compiler.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-162e6da0bf",
+      "ts": "2026-12-30T03:59:24.384Z",
+      "kind": "LANDED",
+      "flightId": "land-v19-r4-helium6",
+      "headSha": "ce51a77cf50f49cd68cfc533ca06a16fadcd5688",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v19-r4-helium6 landed ce51a77c touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
