@@ -8290,6 +8290,10 @@ fn final_closure_v20_r1_g44_to_g47_const_match_bareword_i0_hexfloat_state_undef(
             "g46_undecl_ovr_strict_fc_dori_0x0b1_p1_err",
             format!(r#"{OVR}use strict "subs"; use feature "fc"; my $x = fc //i *0x0b1.p1; print "<$x>";"#),
         ),
+        (
+            "g45_undecl_ovr_strict_fc_dori_i0_add_err",
+            format!(r#"use strict "subs"; {OVR}use feature "fc"; sub i () {{ 3 }} $_ = "a1"; my $x = fc //i *1. + 2; print "<$x>";"#),
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));
         assert_ne!(r.exit_code, 0, "expected error for {label}: stdout={}", r.stdout);

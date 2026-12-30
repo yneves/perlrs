@@ -37188,6 +37188,22 @@ impl<'a> Compiler<'a> {
             }
             if raw_name == "\x00ovr_bareword" && args.len() == 1 {
                 if let ExprKind::Str(bw_name) = &args[0].kind {
+                    let emsg = self.err_bareword_strict_subs_cold(bw_name, line);
+                    let begin_sym = self.interner.intern("BEGIN");
+                    if self.cur().sub.name != begin_sym {
+                        let cur_pkg = self.cur().package;
+                        let wsym = self.interner.intern(bw_name);
+                        if !self.deferred_strict_errors.iter().any(|(s, b, _, m)| {
+                            *s == self.active_hint_slot && *b == 0x0200 && m == &emsg
+                        }) {
+                            self.deferred_strict_errors.push((
+                                self.active_hint_slot,
+                                0x0200,
+                                Some((cur_pkg, b'&', wsym)),
+                                emsg.clone(),
+                            ));
+                        }
+                    }
                     let h_sym = self.interner.intern("^H");
                     let hr = self.cur().alloc_reg();
                     let mr = self.cur().alloc_reg();
@@ -37205,7 +37221,6 @@ impl<'a> Compiler<'a> {
                     self.cur().sub.emit(Op::LoadConst { dst: mr, idx: mask_idx }, line);
                     self.cur().sub.emit(Op::BitAnd { dst: br, a: hr, b: mr }, line);
                     let j_ok = self.cur().sub.emit(Op::JumpIfFalse { cond: br, target: 0 }, line);
-                    let emsg = self.err_bareword_strict_subs_cold(bw_name, line);
                     let eidx = self.cur().sub.add_const_str(emsg);
                     self.cur().sub.emit(Op::LoadStr { dst: hr, idx: eidx }, line);
                     self.cur().sub.emit(Op::ClearList, line);
