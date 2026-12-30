@@ -1,0 +1,17 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-v20-r4-print-fh-spans",
+  "clearanceId": "clr-a9806e4fa112",
+  "commitSha": "2da7454f83fba19b76217d29db19f3cce046af3e",
+  "treeSha": "388085bfe517f65c7521d285943d5730e2474c8f",
+  "zones": [
+    "src/parser.rs",
+    "tests/security_parity_pragmas.rs"
+  ],
+  "mapHash": "4912a1598689dff54cef0a14846e4e051a5443bf66fbfec40a3b0dae6e94587f",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-30T10:59:44.460Z"
+}
