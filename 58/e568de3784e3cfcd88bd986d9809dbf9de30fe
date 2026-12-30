@@ -1,0 +1,18 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-m5-ov-g33",
+  "clearanceId": "clr-bf0b71a015e4",
+  "commitSha": "58e568de3784e3cfcd88bd986d9809dbf9de30fe",
+  "treeSha": "fb9f23cae79fbed1612d99212d7d98320102c5f4",
+  "zones": [
+    "src/parser.rs",
+    "src/vm.rs",
+    "tests/interleaved_begin_parity.rs"
+  ],
+  "mapHash": "42b88b3add8a9225950dc12d5e004cf9fa49877b1975ad33fe9b37eaeaebac27",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-30T16:27:55.775Z"
+}
