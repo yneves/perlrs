@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T16:26:32.946Z",
-  "seq": 1955,
-  "clearances": [],
+  "updatedAt": "2026-12-30T16:27:10.337Z",
+  "seq": 1956,
+  "clearances": [
+    {
+      "id": "clr-9b6b5729828f",
+      "flightId": "swap-perl-drc-mjs",
+      "flightName": "swap-perl-drc-mjs",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "scripts/check-debug-budgets.mjs",
+        "scripts/drc-debug-budgets.tt"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T16:27:10.337Z",
+      "initialAcquiredAtMs": 1798648030337,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T16:32:10.337Z",
+      "expiresAtMs": 1798648330337,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5cab301df6",
