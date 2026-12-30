@@ -7025,6 +7025,71 @@ fn final_closure_v19_r3_g32_to_g35_const_ops_slash_amp_xrep() {
             format!(r#"{ACT_FC}print length(fc //i *0x0x1e1x2);"#),
             "20",
         ),
+        // Additional pre-flight differential coverage for G32-G35
+        (
+            "g32_preflight_nofeat_say_and_state_ops",
+            r#"sub say () { 10 } sub state { 10 } use constant A => say / 2; use constant B => say == 10; use constant C => say || 5; use constant D => state || 5; print join("|", A, B, C, D);"#.to_owned(),
+            "5|1|10|10",
+        ),
+        (
+            "g32_preflight_act_fc_mul_mod_and_say_mul_comma",
+            r#"use feature "fc", "say"; sub fc () { 10 } sub say () { 10 } use constant A => fc * 2; use constant B => fc % 3; use constant C => say * 2; print join("|", A, B, C);"#.to_owned(),
+            "*main::2\n*main::2|0|1",
+        ),
+        (
+            "g32_preflight_ovr_fc_say_state_ops_and_dyn_arr",
+            format!(
+                r#"{OVR}use strict; use feature "fc", "say", "state"; sub fc () {{ 10 }} sub say () {{ 10 }} sub state () {{ 10 }} use constant A => fc ** 2; use constant B => fc == 10; use constant C => fc || 5; use constant D => fc // 5; use constant E => say / 2; use constant F => say + 1, 2; use constant G => state == 10; use constant H => state || 5; print join("|", A, B, C, D, E, join(",", F), G, H);"#
+            ),
+            "100|1|10|10|5|11,2|1|10",
+        ),
+        (
+            "g32_preflight_dyn_const_my_array_and_do_state",
+            format!(
+                r#"use v5.16; sub state () {{ 99 }} use constant K => do {{ state $x = 1; $x + 1 }}; print K;"#
+            ),
+            "2",
+        ),
+        (
+            "g32_preflight_dyn_list_my_array",
+            format!(
+                r#"{OVR}use feature "fc"; use strict; sub fc ($) {{ $_[0] }} use constant fc "X", "Y", 12; my @a = X; print join("-", @a);"#
+            ),
+            "Y-12",
+        ),
+        (
+            "g33_preflight_cmp_dor_tern_amp_unary_rxi",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i ($) {{ "I:@_" }} local $_ = "a"; print join("|", scalar(fc //i *1. // <=> 1), scalar(fc //i *1. /a/ <=> 1), scalar(fc //i *1. // // 5), scalar(fc //i *1. /a/ // 5), scalar(fc //i *1. // & 3));"#
+            ),
+            "-1|-1|I:*main::11|I:*main::11|0",
+        ),
+        (
+            "g33_preflight_tern_and_unary_rxi_or",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ 0 }} sub i {{ "" }} local $_ = "a"; print scalar(fc //i *1. // ? 1 : 2), "|", scalar(fc //i *1. /a/ ? 1 : 2);"#
+            ),
+            "0|0",
+        ),
+        (
+            "g33_preflight_unary_rxi_or_and_eq",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ 1 }} sub i ($) {{ 2 }} print join("|", scalar(fc //i *1. /2/i || 5), scalar(fc //i *1. /2/i && 5), scalar(fc //i *1. /2/i == 1));"#
+            ),
+            "1|1|1",
+        ),
+        (
+            "g34_preflight_proto_bypass_and_cr_idx_ovr",
+            format!(
+                r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f ($) {{ "P:@_" }} my $cr = sub {{ return ["CV"] }}; sub t {{ join("|", scalar(fc //i *1. &f(1,2)), scalar(fc //i *1. &f), scalar(fc //i *1. &$cr->[0])) }} print t(7,8);"#
+            ),
+            "I:*main::1P:1 2|I:*main::1P:7 8|I:*main::1CV",
+        ),
+        (
+            "g35_preflight_act_star0x0x0o10",
+            format!(r#"{ACT_FC}local $_ = "a"; print fc //i *0x0x0o10;"#),
+            "00000000",
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(8192));
         assert_eq!(r.exit_code, 0, "expected exit 0 for {label}: stderr={}", r.stderr);
@@ -7086,6 +7151,38 @@ fn final_closure_v19_r3_g32_to_g35_const_ops_slash_amp_xrep() {
         (
             "g35_act_star0x0x08_err",
             format!(r#"{ACT_FC}print fc //i *0x0x08;"#),
+        ),
+        (
+            "g32_preflight_act_fc_pow_err",
+            r#"use feature "fc"; sub fc () { 10 } use constant K => fc ** 2; print K;"#.to_owned(),
+        ),
+        (
+            "g32_preflight_v516_state_eq_err",
+            r#"use v5.16; sub state () { 10 } use constant K => state == 10; print K;"#.to_owned(),
+        ),
+        (
+            "g32_preflight_ovr_fc_2arg_0_err",
+            format!(r#"{OVR}use feature "fc"; sub fc ($$) {{ join(":", @_) }} use constant K => fc; print K;"#),
+        ),
+        (
+            "g32_preflight_ovr_do_state_nosub_err",
+            format!(r#"{OVR}use feature "state"; use constant K => do {{ state $x = 1; $x + 1 }}; print K;"#),
+        ),
+        (
+            "g34_preflight_act_fp_proto_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "" } sub f ($) { "P:@_" } print scalar(fc //i *1. &f(1,2));"#.to_owned(),
+        ),
+        (
+            "g34_preflight_act_cr_idx_err",
+            r#"use feature "fc"; sub fc () { undef } sub i { "" } my $cr = sub { return ["CV"] }; print scalar(fc //i *1. &$cr->[0]);"#.to_owned(),
+        ),
+        (
+            "g35_preflight_ovr_0o10_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 1 }} sub i {{ "" }} print scalar(fc //i *0x0x0o10);"#),
+        ),
+        (
+            "g35_preflight_ovr_0O10_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 1 }} sub i {{ "" }} print scalar(fc //i *0x0x0O10);"#),
         ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));

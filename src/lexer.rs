@@ -3729,7 +3729,7 @@ impl Lexer {
 
         self.expect_term = matches!(
             word.as_str(),
-            "return" | "print" | "say" | "printf" | "die" | "warn" | "if" | "unless" | "while"
+            "return" | "print" | "printf" | "die" | "warn" | "if" | "unless" | "while"
                 | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor" | "not" | "eq" | "ne"
                 | "lt" | "le" | "gt" | "ge" | "cmp" | "x" | "my" | "our" | "local"
                 | "use" | "no" | "require" | "eval" | "do" | "ref" | "defined" | "undef"
@@ -3751,7 +3751,8 @@ impl Lexer {
                 | "getpeername" | "shutdown" | "send" | "recv" | "socketpair"
                 | "last" | "next" | "redo" | "goto" | "CORE::dump" | "new" | "package" | "sub" | "elsif"
                 | "ok" | "is" | "isnt" | "like" | "unlike" | "cmp_ok" | "pass" | "fail" | "diag" | "note"
-        ) || (word == "state" && !self.const_subs.iter().any(|s| s == "state"))
+        ) || (word == "say" && !self.const_subs.iter().any(|s| s == "say"))
+            || (word == "state" && !self.const_subs.iter().any(|s| s == "state"))
             || (word == "fc"
                 && ((self.force_active_fc_mode && self.saw_feature_fc)
                     || !self.const_subs.iter().any(|s| s == "fc")
@@ -3759,6 +3760,7 @@ impl Lexer {
             || (!after_arrow
                 && !after_sub
                 && word != "fc"
+                && word != "say"
                 && word != "state"
                 && self.declared_subs_lex.iter().any(|s| s == &word)
                 && !self.const_subs.iter().any(|s| s == &word));

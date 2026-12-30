@@ -27907,6 +27907,7 @@ impl Vm {
             match self.heap.get(id) {
                 Some(HeapObj::Glob(g)) => return Ok(g.array),
                 Some(HeapObj::Array(_)) => return Ok(Some(id)),
+                Some(HeapObj::Closure { .. }) => return Err(self.err_at("Not an ARRAY reference")),
                 Some(HeapObj::Str(_)) => {}
                 _ if tgt.as_ref_target(&self.heap).is_some() => {
                     return Err(self.err_at("Not an ARRAY reference"));
