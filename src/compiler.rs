@@ -3055,6 +3055,15 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 let reg_hash_items = |this: &mut Self, items: &[Expr]| {
+                    if items.iter().any(|e| {
+                        matches!(
+                            &e.kind,
+                            ExprKind::Call { callee, .. }
+                                if matches!(&callee.kind, ExprKind::Bareword(b) if b == "\x00const_feat_call")
+                        )
+                    }) {
+                        this.has_dynamic_constant_use = true;
+                    }
                     let mut flat_keys: Vec<(Option<String>, Option<&Expr>)> = Vec::new();
                     let mut expect_key = true;
                     let mut pending_k: Option<String> = None;
@@ -10277,6 +10286,48 @@ impl<'a> Compiler<'a> {
 
     fn compile_list_expr(&mut self, expr: &Expr) -> Result<(), String> {
         let line = expr.line;
+        if let ExprKind::Call { callee, args, filehandle: None } = &expr.kind {
+            if args.len() == 3
+                && matches!(&callee.kind, ExprKind::Bareword(b) if b == "\x00const_feat_call")
+            {
+                if let ExprKind::Str(feat_name) = &args[0].kind {
+                    let h_sym = self.interner.intern("^H");
+                    let hh_r = self.cur().alloc_reg();
+                    let vr = self.cur().alloc_reg();
+                    self.cur().sub.emit(
+                        Op::GetGlobalContainer {
+                            dst: hh_r,
+                            sigil: GlobalSigil::Hash,
+                            pkg: SymId::MAIN,
+                            name: h_sym,
+                        },
+                        line,
+                    );
+                    let fk_idx = self.cur().sub.add_const_str(format!("feature_{}", feat_name));
+                    self.cur().sub.emit(
+                        Op::HashGetConst {
+                            dst: vr,
+                            target: hh_r,
+                            key_idx: fk_idx,
+                        },
+                        line,
+                    );
+                    let j_ovr = self.cur().sub.emit(
+                        Op::JumpIfFalse { cond: vr, target: 0 },
+                        line,
+                    );
+                    self.cur().free_to(hh_r);
+                    self.compile_list_expr(&args[1])?;
+                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                    let ovr_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_ovr, ovr_pc);
+                    self.compile_list_expr(&args[2])?;
+                    let end_pc = self.cur().sub.ops.len() as u32;
+                    self.cur().sub.patch_jump(j_done, end_pc);
+                    return Ok(());
+                }
+            }
+        }
         if self.cur().saw_use_feature_fc {
             if let Some((cls, arg_expr)) = extract_fc_pkg_xterm_outer(expr) {
                 let cls_owned = cls.to_owned();
@@ -14964,7 +15015,14 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        if items.len() == 2 {
+        let has_const_feat_call = items.iter().any(|e| {
+            matches!(
+                &e.kind,
+                ExprKind::Call { callee, .. }
+                    if matches!(&callee.kind, ExprKind::Bareword(b) if b == "\x00const_feat_call")
+            )
+        });
+        if !has_const_feat_call && items.len() == 2 {
             if let ExprKind::Str(k) = &items[0].kind {
                 if k.len() <= 6 {
                     let key_idx = self.cur().sub.add_const_str(k.clone());
@@ -14976,7 +15034,7 @@ impl<'a> Compiler<'a> {
                     return Ok(());
                 }
             }
-        } else if items.len() == 4 {
+        } else if !has_const_feat_call && items.len() == 4 {
             if let (ExprKind::Str(k1), ExprKind::Str(k2)) = (&items[0].kind, &items[2].kind) {
                 if k1.len() <= 6 && k2.len() <= 6 {
                     let k1_idx_u32 = self.cur().sub.add_const_str(k1.clone());
@@ -14995,7 +15053,8 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        if items.len() >= 4
+        if !has_const_feat_call
+            && items.len() >= 4
             && items.len() % 2 == 0
             && items.iter().step_by(2).all(|k| {
                 matches!(k.kind, ExprKind::Str(_) | ExprKind::Bareword(_))
@@ -42176,13 +42235,20 @@ impl<'a> Compiler<'a> {
             }),
             ExprKind::List(items) => items.iter().any(|it| self.expr_may_clobber_list(it)),
             ExprKind::HashRef(items) => {
-                if items.len() == 2 {
+                let has_const_feat_call = items.iter().any(|e| {
+                    matches!(
+                        &e.kind,
+                        ExprKind::Call { callee, .. }
+                            if matches!(&callee.kind, ExprKind::Bareword(b) if b == "\x00const_feat_call")
+                    )
+                });
+                if !has_const_feat_call && items.len() == 2 {
                     if let ExprKind::Str(k) = &items[0].kind {
                         if k.len() <= 6 {
                             return self.expr_may_clobber_list(&items[1]);
                         }
                     }
-                } else if items.len() == 4 {
+                } else if !has_const_feat_call && items.len() == 4 {
                     if let (ExprKind::Str(k1), ExprKind::Str(k2)) = (&items[0].kind, &items[2].kind) {
                         if k1.len() <= 6 && k2.len() <= 6 {
                             return self.expr_may_clobber_list(&items[1])

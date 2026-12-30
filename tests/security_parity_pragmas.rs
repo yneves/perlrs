@@ -6559,6 +6559,46 @@ fn final_closure_v19_r2_g27_to_g31_fc_mix_const_args_star1dot_xrep() {
             "12",
         ),
         (
+            "g28_fc_0proto_paren_val_act",
+            r#"use feature "fc","say"; sub fc () { "SUB:" . (@_ ? $_[0] : "") } use constant K => fc("X"); print K;"#.to_owned(),
+            "x",
+        ),
+        (
+            "g28_say_0proto_paren_val_act",
+            r#"use feature "fc","say"; sub say () { "SAY:" . join(",", @_) } use constant S => say("hi"); print S;"#.to_owned(),
+            "hi\n1",
+        ),
+        (
+            "g28_fc_opt_proto_hashref_act",
+            r#"use feature "fc","say"; sub fc ($;$) { "SUB:" . join(",", @_) } use constant { K => fc "X", M => 12 }; print K, "|", M;"#.to_owned(),
+            "x|12",
+        ),
+        (
+            "g28_fc_noproto_hashref_act",
+            r#"use feature "fc"; sub fc { "S:" . join(",", @_) } use constant { K => fc "X", M => 12 }; print K, "|", M;"#.to_owned(),
+            "x|12",
+        ),
+        (
+            "g28_print_x_fh_strict",
+            r#"use strict; print x; print "OK";"#.to_owned(),
+            "OK",
+        ),
+        (
+            "g31_chained_x2x3",
+            r#"print "a" x2x3;"#.to_owned(),
+            "aaaaaa",
+        ),
+        (
+            "g31_chained_star0x0x0x10",
+            r#"my $r = *0x0x0x10; print defined($r) ? "[$r]" : "U";"#.to_owned(),
+            "[]",
+        ),
+        (
+            "g31_chained_star0x0x0x1_0",
+            r#"my $r = *0x0x0x1_0; print defined($r) ? "[$r]" : "U";"#.to_owned(),
+            "[]",
+        ),
+        (
             "g29_act_ss_i_plus2",
             format!(r#"{ACT_FC}local $_ = "a"; print fc //i *1. //i + 2;"#),
             "1",

@@ -107,6 +107,7 @@ pub struct Parser<'a> {
     token_spans: Vec<(usize, usize)>,
     begin_require_resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
     in_use_constant_args: bool,
+    has_dynamic_const_use: bool,
     suppress_fc_slash_dual: bool,
     in_active_fc_stmt_slice: bool,
     current_min_bp: u8,
@@ -363,6 +364,7 @@ impl<'a> Parser<'a> {
             token_spans,
             begin_require_resolver,
             in_use_constant_args: false,
+            has_dynamic_const_use: false,
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
@@ -566,6 +568,7 @@ impl<'a> Parser<'a> {
             token_spans: Vec::new(),
             begin_require_resolver: None,
             in_use_constant_args: false,
+            has_dynamic_const_use: false,
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
@@ -9066,6 +9069,7 @@ impl<'a> Parser<'a> {
             token_spans: Vec::new(),
             begin_require_resolver: self.begin_require_resolver,
             in_use_constant_args: false,
+            has_dynamic_const_use: self.has_dynamic_const_use,
             suppress_fc_slash_dual: true,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
@@ -9160,6 +9164,7 @@ impl<'a> Parser<'a> {
             token_spans: Vec::new(),
             begin_require_resolver: self.begin_require_resolver,
             in_use_constant_args: false,
+            has_dynamic_const_use: self.has_dynamic_const_use,
             suppress_fc_slash_dual: true,
             in_active_fc_stmt_slice: true,
             current_min_bp: 0,
@@ -9448,6 +9453,7 @@ impl<'a> Parser<'a> {
             token_spans: Vec::new(),
             begin_require_resolver: self.begin_require_resolver,
             in_use_constant_args: false,
+            has_dynamic_const_use: false,
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
@@ -9711,6 +9717,7 @@ impl<'a> Parser<'a> {
             token_spans: Vec::new(),
             begin_require_resolver: self.begin_require_resolver,
             in_use_constant_args: false,
+            has_dynamic_const_use: false,
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
@@ -13723,10 +13730,99 @@ impl<'a> Parser<'a> {
                     self.feature_say
                 };
                 let fq = format!("{}::{}", self.current_package, word);
-                let user_is_zero = self.lookup_sub_proto(&word) == Some("");
-                let user_is_unary = self
-                    .lookup_sub_proto(&word)
-                    .is_some_and(is_unary_proto_str);
+                let user_proto = self.lookup_sub_proto(&word).map(str::to_owned);
+                let user_is_zero = user_proto.as_deref() == Some("");
+                let user_is_unary = user_proto.as_deref().is_some_and(is_unary_proto_str);
+                let proto_allows_arity = |proto: &str, argc: usize| -> bool {
+                    let bytes = proto.as_bytes();
+                    let mut i = 0usize;
+                    let mut in_opt = false;
+                    let mut min_a = 0usize;
+                    let mut max_a: Option<usize> = Some(0);
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b' ' | b'\t' => {
+                                i += 1;
+                            }
+                            b';' => {
+                                in_opt = true;
+                                i += 1;
+                            }
+                            b'@' | b'%' => {
+                                max_a = None;
+                                break;
+                            }
+                            b'\\' => {
+                                i += 1;
+                                if i < bytes.len() && bytes[i] == b'[' {
+                                    while i < bytes.len() && bytes[i] != b']' {
+                                        i += 1;
+                                    }
+                                    if i < bytes.len() {
+                                        i += 1;
+                                    }
+                                } else if i < bytes.len() {
+                                    i += 1;
+                                }
+                                if !in_opt {
+                                    min_a += 1;
+                                }
+                                if let Some(m) = max_a.as_mut() {
+                                    *m += 1;
+                                }
+                            }
+                            b'$' | b'_' | b'*' | b'+' | b'&' => {
+                                if !in_opt && bytes[i] != b'_' {
+                                    min_a += 1;
+                                }
+                                if let Some(m) = max_a.as_mut() {
+                                    *m += 1;
+                                }
+                                i += 1;
+                            }
+                            _ => {
+                                i += 1;
+                            }
+                        }
+                    }
+                    argc >= min_a && max_a.is_none_or(|m| argc <= m)
+                };
+                let cur_file = self.current_file.clone();
+                let make_ovr_or_die = |args: Vec<Expr>| -> Expr {
+                    if let Some(ref p) = user_proto {
+                        if !proto_allows_arity(p, args.len()) {
+                            return Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword("die".to_owned()),
+                                        line,
+                                    }),
+                                    args: vec![Expr {
+                                        kind: ExprKind::Str(format!(
+                                            "Too many arguments for {} at {} line {}\n",
+                                            fq, cur_file, line
+                                        )),
+                                        line,
+                                    }],
+                                    filehandle: None,
+                                },
+                                line,
+                            };
+                        }
+                    }
+                    Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(fq.clone()),
+                                line,
+                            }),
+                            args,
+                            filehandle: None,
+                        },
+                        line,
+                    }
+                };
+                self.has_dynamic_const_use = true;
                 if self.at(&TokenKind::LParen) {
                     let args = self.parse_paren_args()?;
                     if !feat_on {
@@ -13753,17 +13849,7 @@ impl<'a> Parser<'a> {
                         },
                         line,
                     };
-                    let ovr_call = Expr {
-                        kind: ExprKind::Call {
-                            callee: Box::new(Expr {
-                                kind: ExprKind::Bareword(fq),
-                                line,
-                            }),
-                            args,
-                            filehandle: None,
-                        },
-                        line,
-                    };
+                    let ovr_call = make_ovr_or_die(args);
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
@@ -13881,17 +13967,7 @@ impl<'a> Parser<'a> {
                             },
                             line,
                         };
-                        let ovr_call = Expr {
-                            kind: ExprKind::Call {
-                                callee: Box::new(Expr {
-                                    kind: ExprKind::Bareword(fq),
-                                    line,
-                                }),
-                                args: vec![arg0],
-                                filehandle: None,
-                            },
-                            line,
-                        };
+                        let ovr_call = make_ovr_or_die(vec![arg0]);
                         return Ok(Expr {
                             kind: ExprKind::Call {
                                 callee: Box::new(Expr {
@@ -13941,17 +14017,7 @@ impl<'a> Parser<'a> {
                     let mut ovr_args = Vec::with_capacity(1 + rest.len());
                     ovr_args.push(arg0);
                     ovr_args.extend(rest);
-                    let ovr_call = Expr {
-                        kind: ExprKind::Call {
-                            callee: Box::new(Expr {
-                                kind: ExprKind::Bareword(fq),
-                                line,
-                            }),
-                            args: ovr_args,
-                            filehandle: None,
-                        },
-                        line,
-                    };
+                    let ovr_call = make_ovr_or_die(ovr_args);
                     return Ok(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
@@ -14013,17 +14079,7 @@ impl<'a> Parser<'a> {
                     let mut ovr_args = Vec::with_capacity(1 + rest.len());
                     ovr_args.push(arg0);
                     ovr_args.extend(rest);
-                    Expr {
-                        kind: ExprKind::Call {
-                            callee: Box::new(Expr {
-                                kind: ExprKind::Bareword(fq),
-                                line,
-                            }),
-                            args: ovr_args,
-                            filehandle: None,
-                        },
-                        line,
-                    }
+                    make_ovr_or_die(ovr_args)
                 };
                 return Ok(Expr {
                     kind: ExprKind::Call {
@@ -15351,7 +15407,13 @@ impl<'a> Parser<'a> {
                                 | "__LINE__" | "__FILE__" | "__PACKAGE__" | "__SUB__"
                         )
                     );
-                if (is_std_fh && (self.peek_at_starts_print_arg(1) || at_end))
+                if ((is_std_fh
+                    || (name == "x"
+                        && at_end
+                        && !self.has_dynamic_const_use
+                        && !self.declared_subs.contains("x")
+                        && !self.lex_subs.contains_key("x")))
+                    && (self.peek_at_starts_print_arg(1) || at_end))
                     || (!is_non_fh_word
                         && !next_is_indirect_invocant
                         && !name.contains("::")
@@ -17278,6 +17340,7 @@ impl<'a> Parser<'a> {
             token_spans: Vec::new(),
             begin_require_resolver: self.begin_require_resolver,
             in_use_constant_args: false,
+            has_dynamic_const_use: false,
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,
@@ -17385,6 +17448,7 @@ impl<'a> Parser<'a> {
             token_spans: Vec::new(),
             begin_require_resolver: self.begin_require_resolver,
             in_use_constant_args: false,
+            has_dynamic_const_use: false,
             suppress_fc_slash_dual: false,
             in_active_fc_stmt_slice: false,
             current_min_bp: 0,

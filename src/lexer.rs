@@ -408,6 +408,9 @@ impl Lexer {
             if i == hb.len() {
                 return true;
             }
+            if hb[i] == b'x' {
+                return Self::is_valid_x_repeat_suffix_with_next(&hex[i + 1..], next_ch, next2_ch);
+            }
             return matches!(hb[i], b'p' | b'P') && check_exp(&hb[i + 1..]);
         }
         if let Some(bin) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
@@ -426,6 +429,9 @@ impl Lexer {
             if i == bb.len() {
                 return true;
             }
+            if bb[i] == b'x' {
+                return Self::is_valid_x_repeat_suffix_with_next(&bin[i + 1..], next_ch, next2_ch);
+            }
             return matches!(bb[i], b'p' | b'P') && check_exp(&bb[i + 1..]);
         }
         if bytes[0] == b'0'
@@ -433,9 +439,17 @@ impl Lexer {
             && (bytes[1].is_ascii_digit() || bytes[1] == b'_')
             && next_ch != Some('.')
         {
-            return bytes[1..]
-                .iter()
-                .all(|&b| (b'0'..=b'7').contains(&b) || b == b'_');
+            let mut i = 1usize;
+            while i < bytes.len() && ((b'0'..=b'7').contains(&bytes[i]) || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i == bytes.len() {
+                return true;
+            }
+            if bytes[i] == b'x' {
+                return Self::is_valid_x_repeat_suffix_with_next(&rest[i + 1..], next_ch, next2_ch);
+            }
+            return false;
         }
         let mut i = 0usize;
         while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
@@ -443,6 +457,9 @@ impl Lexer {
         }
         if i == bytes.len() {
             return true;
+        }
+        if bytes[i] == b'x' {
+            return Self::is_valid_x_repeat_suffix_with_next(&rest[i + 1..], next_ch, next2_ch);
         }
         matches!(bytes[i], b'e' | b'E') && check_exp(&bytes[i + 1..])
     }
