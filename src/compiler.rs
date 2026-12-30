@@ -5457,7 +5457,8 @@ impl<'a> Compiler<'a> {
             return Ok(Some(fid));
         }
         let last_is_branch_container = last_rt_idx.and_then(|i| {
-            let st = &body[i];
+            let raw_st = &body[i];
+            let st = unwrap_labeled_stmt(raw_st);
             let is_context_sensitive = ((matches!(
                 st.kind,
                 StmtKind::If { .. }
@@ -5489,7 +5490,7 @@ impl<'a> Compiler<'a> {
                             || is_list_assign_expr(e)
                 );
             if is_context_sensitive {
-                Some((i, st))
+                Some((i, raw_st))
             } else {
                 None
             }
@@ -46274,7 +46275,52 @@ fn is_lvalue_pos(e: &Expr) -> bool {
 }
 
 #[inline(never)]
+fn unwrap_labeled_stmt(mut st: &Stmt) -> &Stmt {
+    while let StmtKind::Labeled { stmt, .. } = &st.kind {
+        st = stmt.as_ref();
+    }
+    st
+}
+
+#[inline(never)]
+fn stmt_has_list_assign_return(st: &Stmt) -> bool {
+    match &st.kind {
+        StmtKind::Expr(Expr { kind: ExprKind::Return(Some(e)), .. }) => is_list_assign_expr(e),
+        StmtKind::Labeled { stmt, .. } => stmt_has_list_assign_return(stmt),
+        StmtKind::Block(bs) => bs.iter().any(stmt_has_list_assign_return),
+        StmtKind::Modifier { stmt, .. } => stmt_has_list_assign_return(stmt),
+        StmtKind::If { then_block, elsifs, else_block, .. }
+        | StmtKind::Unless { then_block, elsifs, else_block, .. } => {
+            then_block.iter().any(stmt_has_list_assign_return)
+                || elsifs.iter().any(|(_, b)| b.iter().any(stmt_has_list_assign_return))
+                || else_block.as_deref().is_some_and(|b| b.iter().any(stmt_has_list_assign_return))
+        }
+        _ => false,
+    }
+}
+
+#[inline(never)]
+fn stmt_has_container_return(st: &Stmt) -> bool {
+    match &st.kind {
+        StmtKind::Expr(Expr { kind: ExprKind::Return(Some(e)), .. }) => expr_tail_has_container_expr(e),
+        StmtKind::Labeled { stmt, .. } => stmt_has_container_return(stmt),
+        StmtKind::Block(bs) => bs.iter().any(stmt_has_container_return),
+        StmtKind::Modifier { stmt, .. } => stmt_has_container_return(stmt),
+        StmtKind::If { then_block, elsifs, else_block, .. }
+        | StmtKind::Unless { then_block, elsifs, else_block, .. } => {
+            then_block.iter().any(stmt_has_container_return)
+                || elsifs.iter().any(|(_, b)| b.iter().any(stmt_has_container_return))
+                || else_block.as_deref().is_some_and(|b| b.iter().any(stmt_has_container_return))
+        }
+        _ => false,
+    }
+}
+
+#[inline(never)]
 fn stmt_block_has_list_assign(stmts: &[Stmt]) -> bool {
+    if stmts.iter().any(stmt_has_list_assign_return) {
+        return true;
+    }
     let Some(last) = stmts.iter().rev().find(|s| {
         !matches!(
             s.kind,
@@ -46285,6 +46331,9 @@ fn stmt_block_has_list_assign(stmts: &[Stmt]) -> bool {
     };
     match &last.kind {
         StmtKind::Expr(e) => is_list_assign_expr(e),
+        StmtKind::Labeled { stmt, .. } => {
+            stmt_block_has_list_assign(std::slice::from_ref(stmt.as_ref()))
+        }
         StmtKind::Block(bs) => stmt_block_has_list_assign(bs),
         StmtKind::Modifier { stmt, kind: ModifierKind::If | ModifierKind::Unless, .. } => {
             stmt_block_has_list_assign(std::slice::from_ref(stmt.as_ref()))
@@ -46318,6 +46367,7 @@ fn is_list_assign_expr(e: &Expr) -> bool {
                 || is_list_assign_expr(else_expr)
         }
         ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) => stmt_block_has_list_assign(bs),
+        ExprKind::Return(Some(inner)) => is_list_assign_expr(inner),
         _ => false,
     }
 }
@@ -46346,13 +46396,15 @@ fn expr_tail_has_container_expr(e: &Expr) -> bool {
                 || expr_tail_has_container_expr(else_expr)
         }
         ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) => {
-            bs.iter().rev().find(|s| {
-                !matches!(
-                    s.kind,
-                    StmtKind::PhaseBlock { .. } | StmtKind::SubDef { .. } | StmtKind::SubDecl { .. } | StmtKind::Empty
-                )
-            }).is_some_and(stmt_tail_has_container_expr)
+            bs.iter().any(stmt_has_container_return)
+                || bs.iter().rev().find(|s| {
+                    !matches!(
+                        s.kind,
+                        StmtKind::PhaseBlock { .. } | StmtKind::SubDef { .. } | StmtKind::SubDecl { .. } | StmtKind::Empty
+                    )
+                }).is_some_and(stmt_tail_has_container_expr)
         }
+        ExprKind::Return(Some(inner)) => expr_tail_has_container_expr(inner),
         _ => false,
     }
 }
@@ -46373,6 +46425,7 @@ fn stmt_tail_has_container_expr(st: &Stmt) -> bool {
     }
     match &st.kind {
         StmtKind::Expr(e) => expr_tail_has_container_expr(e),
+        StmtKind::Labeled { stmt, .. } => stmt_tail_has_container_expr(stmt),
         StmtKind::Block(bs) => block_tail_has_container(bs),
         StmtKind::Modifier { stmt, kind: ModifierKind::If | ModifierKind::Unless, .. } => {
             stmt_tail_has_container_expr(stmt)

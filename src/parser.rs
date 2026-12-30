@@ -51,6 +51,7 @@ pub struct Parser<'a> {
     data_section: Option<String>,
     declared_subs: Rc<HashSet<String>>,
     sub_protos: Rc<HashMap<String, String>>,
+    const_subs: Rc<HashSet<String>>,
     lex_subs: Rc<HashMap<String, LexSubEntry>>,
     current_package: String,
     current_file: String,
@@ -325,6 +326,7 @@ impl<'a> Parser<'a> {
             data_section,
             declared_subs: Rc::new(declared_subs),
             sub_protos: Rc::new(sub_protos),
+            const_subs: Rc::new(HashSet::new()),
             lex_subs: Rc::new(HashMap::new()),
             current_package: initial_pkg.to_owned(),
             current_file: "-".to_owned(),
@@ -529,6 +531,7 @@ impl<'a> Parser<'a> {
             data_section,
             declared_subs: Rc::new(HashSet::new()),
             sub_protos: Rc::new(HashMap::new()),
+            const_subs: Rc::new(HashSet::new()),
             lex_subs: Rc::new(HashMap::new()),
             current_package: "main".to_owned(),
             current_file: "-".to_owned(),
@@ -1356,6 +1359,7 @@ impl<'a> Parser<'a> {
             }
             for cname in begin_const_names {
                 self.register_declared_sub(&cname, Some(""));
+                self.register_const_sub(&cname);
             }
             for es in eval_strs {
                 if let Some(pos) = es.find("qw(") {
@@ -2692,6 +2696,9 @@ impl<'a> Parser<'a> {
         } else {
             user_body
         };
+        if proto.as_deref() == Some("") && is_const_sub_body(&body) {
+            self.register_const_sub(&emit_name);
+        }
         if matches!(body.last().map(|s| &s.kind), Some(StmtKind::Labeled { .. })) {
             patch_trailing_empty_label_sub_body_cold(&mut body);
         }
@@ -3476,6 +3483,7 @@ impl<'a> Parser<'a> {
                 let reg_const_name = |parser: &mut Self, cname: &str| {
                     if !is_core_non_feat_kw(cname) {
                         parser.register_declared_sub(cname, Some(""));
+                        parser.register_const_sub(cname);
                     }
                 };
                 let reg_hash_items = |parser: &mut Self, items: &[Expr]| {
@@ -3600,6 +3608,7 @@ impl<'a> Parser<'a> {
                                         for w in words {
                                             if expect_key {
                                                 self.register_declared_sub(&w, Some(""));
+                                                self.register_const_sub(&w);
                                             }
                                             expect_key = !expect_key;
                                         }
@@ -3611,7 +3620,9 @@ impl<'a> Parser<'a> {
                                             if let TokenKind::Ident(cname) | TokenKind::Str(cname) =
                                                 &self.peek_at(k - 1).kind
                                             {
-                                                self.register_declared_sub(&cname.clone(), Some(""));
+                                                let cname_owned = cname.clone();
+                                                self.register_declared_sub(&cname_owned, Some(""));
+                                                self.register_const_sub(&cname_owned);
                                             }
                                             expect_key = false;
                                         } else {
@@ -3625,16 +3636,20 @@ impl<'a> Parser<'a> {
                         } else if let TokenKind::Qw(words) = self.peek_at(k).kind.clone() {
                             if let Some(cname) = words.first() {
                                 self.register_declared_sub(cname, Some(""));
+                                self.register_const_sub(cname);
                             }
                         } else if let TokenKind::Ident(cname) | TokenKind::Str(cname) =
                             &self.peek_at(k).kind
                         {
-                            self.register_declared_sub(&cname.clone(), Some(""));
+                            let cname_owned = cname.clone();
+                            self.register_declared_sub(&cname_owned, Some(""));
+                            self.register_const_sub(&cname_owned);
                         }
                     }
                     _ => {
                         if let Some(cname) = extract_cname(unpos) {
                             self.register_declared_sub(cname, Some(""));
+                            self.register_const_sub(cname);
                         }
                     }
                 }
@@ -11549,6 +11564,7 @@ impl<'a> Parser<'a> {
             data_section,
             declared_subs: Rc::clone(&self.declared_subs),
             sub_protos: Rc::clone(&self.sub_protos),
+            const_subs: Rc::clone(&self.const_subs),
             lex_subs: Rc::clone(&self.lex_subs),
             current_package: self.current_package.clone(),
             current_file: self.current_file.clone(),
@@ -11644,6 +11660,7 @@ impl<'a> Parser<'a> {
             data_section,
             declared_subs: Rc::clone(&self.declared_subs),
             sub_protos: Rc::clone(&self.sub_protos),
+            const_subs: Rc::clone(&self.const_subs),
             lex_subs: Rc::clone(&self.lex_subs),
             current_package: self.current_package.clone(),
             current_file: self.current_file.clone(),
@@ -11933,6 +11950,7 @@ impl<'a> Parser<'a> {
             data_section,
             declared_subs: Rc::clone(&self.declared_subs),
             sub_protos: Rc::clone(&self.sub_protos),
+            const_subs: Rc::clone(&self.const_subs),
             lex_subs: Rc::clone(&self.lex_subs),
             current_package: self.current_package.clone(),
             current_file: self.current_file.clone(),
@@ -12197,6 +12215,7 @@ impl<'a> Parser<'a> {
             data_section,
             declared_subs: Rc::clone(&self.declared_subs),
             sub_protos: Rc::clone(&self.sub_protos),
+            const_subs: Rc::clone(&self.const_subs),
             lex_subs: Rc::clone(&self.lex_subs),
             current_package: self.current_package.clone(),
             current_file: self.current_file.clone(),
@@ -22801,6 +22820,26 @@ impl<'a> Parser<'a> {
                                 | "__LINE__" | "__FILE__" | "__PACKAGE__" | "__SUB__"
                         )
                     );
+                if self.is_const_sub(&name)
+                    && !(name == "say" && self.feature_say)
+                    && !(name == "state" && self.feature_state)
+                    && !(name == "fc" && self.feature_fc)
+                    && !matches!(self.peek_at(1).kind, TokenKind::LParen)
+                    && self.peek_at_starts_print_arg(1)
+                {
+                    self.bump();
+                    return Some(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(name),
+                                line,
+                            }),
+                            args: Vec::new(),
+                            filehandle: None,
+                        },
+                        line,
+                    });
+                }
                 if ((is_std_fh
                     || (name == "x"
                         && at_end
@@ -24687,6 +24726,7 @@ impl<'a> Parser<'a> {
             data_section,
             declared_subs: Rc::clone(&self.declared_subs),
             sub_protos: Rc::clone(&self.sub_protos),
+            const_subs: Rc::clone(&self.const_subs),
             lex_subs: Rc::clone(&self.lex_subs),
             current_package: self.current_package.clone(),
             current_file: self.current_file.clone(),
@@ -24795,6 +24835,7 @@ impl<'a> Parser<'a> {
             data_section,
             declared_subs: Rc::clone(&self.declared_subs),
             sub_protos: Rc::clone(&self.sub_protos),
+            const_subs: Rc::clone(&self.const_subs),
             lex_subs: Rc::clone(&self.lex_subs),
             current_package: self.current_package.clone(),
             current_file: self.current_file.clone(),
@@ -26718,6 +26759,40 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(out)
+    }
+
+    #[inline(never)]
+    fn register_const_sub(&mut self, name: &str) {
+        let csubs = Rc::make_mut(&mut self.const_subs);
+        if name.contains("::") {
+            csubs.insert(name.to_owned());
+            if let Some(short) = name.strip_prefix("main::") {
+                csubs.insert(short.to_owned());
+            } else if let Some(short) = name.strip_prefix("::") {
+                csubs.insert(short.to_owned());
+                csubs.insert(format!("main::{}", short));
+            }
+        } else if self.current_package == "main" {
+            csubs.insert(name.to_owned());
+            csubs.insert(format!("main::{}", name));
+        } else {
+            csubs.insert(format!("{}::{}", self.current_package, name));
+        }
+    }
+
+    #[inline(never)]
+    fn is_const_sub(&self, name: &str) -> bool {
+        if self.const_subs.is_empty() {
+            return false;
+        }
+        if name.contains("::") {
+            self.const_subs.contains(name)
+        } else if self.current_package == "main" {
+            self.const_subs.contains(name)
+        } else {
+            self.const_subs
+                .contains(&format!("{}::{}", self.current_package, name))
+        }
     }
 
     #[inline(never)]
@@ -31076,6 +31151,26 @@ fn record_lexical_hashes(e: &Expr, out: &mut HashSet<String>) {
 
 #[cold]
 #[inline(never)]
+fn is_const_sub_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Undef
+        | ExprKind::Var { sigil: VarSigil::Glob, .. } => true,
+        ExprKind::Unary { op: UnOp::Pos | UnOp::Neg, operand }
+        | ExprKind::Return(Some(operand)) => is_const_sub_expr(operand),
+        _ => false,
+    }
+}
+
+fn is_const_sub_body(body: &[Stmt]) -> bool {
+    if body.len() != 1 {
+        return false;
+    }
+    matches!(&body[0].kind, StmtKind::Expr(e) if is_const_sub_expr(e))
+}
+
 fn patch_trailing_empty_label_sub_body_cold(body: &mut [Stmt]) {
     if let Some(last) = body.last_mut() {
         let lbl_line = last.line;
