@@ -1,44 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T18:05:11.223Z",
-  "seq": 1979,
-  "clearances": [
-    {
-      "id": "clr-126e94559de5",
-      "flightId": "land-r2-eval-shadow",
-      "flightName": "land-r2-eval-shadow",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T18:05:11.223Z",
-      "initialAcquiredAtMs": 1798653911223,
-      "renewCount": 0,
-      "ownerPid": 60637,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T18:10:11.223Z",
-      "expiresAtMs": 1798654211223,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T18:05:14.315Z",
+  "seq": 1980,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-0ea947e5b6",
-      "ts": "2026-12-27T14:23:57.575Z",
-      "kind": "LANDED",
-      "flightId": "land-sec-plan-r14",
-      "headSha": "f85ce8ed6c12adc0a683b78dc258bd1e48073e87",
-      "zones": [
-        ".spec/tasks.jsonl",
-        "docs/security/MASTER_PLAN.md"
-      ],
-      "summary": "Flight land-sec-plan-r14 landed f85ce8ed touching zones [.spec/tasks.jsonl, docs/security/MASTER_PLAN.md]"
-    },
     {
       "id": "ntm-756124896c",
       "ts": "2026-12-27T14:29:03.684Z",
@@ -2884,6 +2850,18 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r2-g1-g7 landed c036c293 touching zones [src/ast.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-e90d9ee2b5",
+      "ts": "2026-12-30T18:05:14.315Z",
+      "kind": "LANDED",
+      "flightId": "land-r2-eval-shadow",
+      "headSha": "07e8053b6042860aad973338667183afc3810435",
+      "zones": [
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r2-eval-shadow landed 07e8053b touching zones [src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
