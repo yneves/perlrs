@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T14:53:12.275Z",
-  "seq": 1868,
-  "clearances": [
-    {
-      "id": "clr-97e4454afe8a",
-      "flightId": "land-m2-interleaved",
-      "flightName": "land-m2-interleaved",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/ast.rs",
-        "src/cli.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T14:53:12.275Z",
-      "initialAcquiredAtMs": 1798642392275,
-      "renewCount": 0,
-      "ownerPid": 59508,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T14:58:12.275Z",
-      "expiresAtMs": 1798642692275,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T14:53:15.214Z",
+  "seq": 1869,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-0aa9e24bf4",
-      "ts": "2026-12-27T06:53:03.894Z",
-      "kind": "LANDED",
-      "flightId": "land-r9-wasm",
-      "headSha": "4322574d181a8b195cfa8a8849bd59e293514c6c",
-      "zones": [
-        "web/pkg/perlrs.wasm"
-      ],
-      "summary": "Flight land-r9-wasm landed 4322574d touching zones [web/pkg/perlrs.wasm]"
-    },
     {
       "id": "ntm-e56018de01",
       "ts": "2026-12-27T12:24:48.386Z",
@@ -2922,6 +2884,23 @@
         ".gitignore"
       ],
       "summary": "Flight land-clean-dotfbw landed 95544d99 touching zones [.fly/starter-flight.fbw, .gitignore]"
+    },
+    {
+      "id": "ntm-7477a766c1",
+      "ts": "2026-12-30T14:53:15.214Z",
+      "kind": "LANDED",
+      "flightId": "land-m2-interleaved",
+      "headSha": "5af02818ce9c1d93df277e9ebfeca13bd7cd0ba8",
+      "zones": [
+        "src/ast.rs",
+        "src/cli.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs"
+      ],
+      "summary": "Flight land-m2-interleaved landed 5af02818 touching zones [src/ast.rs, src/cli.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs]"
     }
   ],
   "waiters": []
