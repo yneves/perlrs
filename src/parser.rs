@@ -6104,30 +6104,64 @@ impl<'a> Parser<'a> {
                                                                 d_idx + 1,
                                                             )
                                                             .unwrap_or_else(|| act_d.to_string());
-                                                        let hex_clean = hex_raw.replace('_', "");
-                                                        if !hex_clean.is_empty()
-                                                            && hex_clean
-                                                                .bytes()
-                                                                .all(|b| b.is_ascii_hexdigit())
-                                                        {
-                                                            if let Some(hv) = u64::from_str_radix(
-                                                                &hex_clean, 16,
-                                                            )
-                                                            .ok()
-                                                            .and_then(|v| i64::try_from(v).ok())
+                                                        if hex_raw.starts_with("0x") {
+                                                            self.bump(); // 'x'
+                                                            self.bump(); // Int
+                                                            rep_opt = Some(0);
+                                                            act_prepend_ops.push((
+                                                                BinOp::Repeat,
+                                                                51,
+                                                                52,
+                                                                Expr {
+                                                                    kind: ExprKind::Int(act_d),
+                                                                    line,
+                                                                },
+                                                            ));
+                                                        } else if hex_raw.starts_with("0X") {
+                                                            self.bump(); // 'x'
+                                                            self.bump(); // Int
+                                                            rep_opt = None;
+                                                            act_prepend_ops.push((
+                                                                BinOp::Repeat,
+                                                                51,
+                                                                52,
+                                                                Expr {
+                                                                    kind: ExprKind::Int(act_d),
+                                                                    line,
+                                                                },
+                                                            ));
+                                                        } else {
+                                                            let hex_clean =
+                                                                hex_raw.replace('_', "");
+                                                            if !hex_clean.is_empty()
+                                                                && hex_clean
+                                                                    .bytes()
+                                                                    .all(|b| b.is_ascii_hexdigit())
                                                             {
-                                                                self.bump(); // 'x'
-                                                                self.bump(); // Int
-                                                                rep_opt = Some(hv);
-                                                                act_prepend_ops.push((
-                                                                    BinOp::Repeat,
-                                                                    51,
-                                                                    52,
-                                                                    Expr {
-                                                                        kind: ExprKind::Int(act_d),
-                                                                        line,
-                                                                    },
-                                                                ));
+                                                                if let Some(hv) =
+                                                                    u64::from_str_radix(
+                                                                        &hex_clean, 16,
+                                                                    )
+                                                                    .ok()
+                                                                    .and_then(|v| {
+                                                                        i64::try_from(v).ok()
+                                                                    })
+                                                                {
+                                                                    self.bump(); // 'x'
+                                                                    self.bump(); // Int
+                                                                    rep_opt = Some(hv);
+                                                                    act_prepend_ops.push((
+                                                                        BinOp::Repeat,
+                                                                        51,
+                                                                        52,
+                                                                        Expr {
+                                                                            kind: ExprKind::Int(
+                                                                                act_d,
+                                                                            ),
+                                                                            line,
+                                                                        },
+                                                                    ));
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -7652,6 +7686,41 @@ impl<'a> Parser<'a> {
                     };
                     let tight_tail = collect_tail(self)?;
                     let mid_tail = collect_mid_tail(self)?;
+                    if tight_tail.iter().any(|(_, _, _, rhs)| {
+                        matches!(
+                            &rhs.kind,
+                            ExprKind::Unary {
+                                op: UnOp::PostInc | UnOp::PostDec,
+                                operand,
+                            } if matches!(
+                                operand.kind,
+                                ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_)
+                            )
+                        )
+                    }) || matches!(
+                        self.peek().kind,
+                        TokenKind::VarScalar(_)
+                            | TokenKind::VarArray(_)
+                            | TokenKind::VarHash(_)
+                            | TokenKind::VarCode(_)
+                            | TokenKind::VarGlob(_)
+                            | TokenKind::Dollar
+                            | TokenKind::At
+                            | TokenKind::LBrace
+                            | TokenKind::LBracket
+                            | TokenKind::Regex(_)
+                            | TokenKind::Int(_)
+                            | TokenKind::Float(_)
+                            | TokenKind::Str(_)
+                            | TokenKind::InterpStr(_)
+                            | TokenKind::PlusPlus
+                            | TokenKind::MinusMinus
+                    ) {
+                        return Err(format!(
+                            "syntax error at {} line {}, near \"/\"\n",
+                            self.current_file, line
+                        ));
+                    }
                     let mut ovr_all_tail = Vec::with_capacity(tight_tail.len() + mid_tail.len());
                     ovr_all_tail.extend(tight_tail.iter().cloned());
                     ovr_all_tail.extend(mid_tail.iter().cloned());
@@ -12923,8 +12992,14 @@ impl<'a> Parser<'a> {
                     self.current_file, line
                 ));
             }
-            if self.at(&TokenKind::Comma)
-                && matches!(word.as_str(), "fc" | "state" | "say")
+            if matches!(
+                self.peek().kind,
+                TokenKind::Comma
+                    | TokenKind::Semi
+                    | TokenKind::RBrace
+                    | TokenKind::RParen
+                    | TokenKind::Eof
+            ) && matches!(word.as_str(), "fc" | "state" | "say")
             {
                 let feat_on = match word.as_str() {
                     "fc" => self.feature_fc,

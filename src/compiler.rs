@@ -745,6 +745,7 @@ pub struct Compiler<'a> {
     global_mention_order: Vec<(SymId, SymId)>,
     has_once_warn_candidate: bool,
     has_dynamic_constant_use: bool,
+    compiling_use_args: bool,
     seen_mention_nodes: HashSet<usize>,
     phase_lexicals: HashMap<(VarSigil, String), (SymId, SymId)>,
     utf8_const_strs: Vec<(u32, u32, u32)>,
@@ -841,6 +842,7 @@ impl<'a> Compiler<'a> {
             global_mention_order: Vec::new(),
             has_once_warn_candidate: false,
             has_dynamic_constant_use: false,
+            compiling_use_args: false,
             seen_mention_nodes: HashSet::new(),
             phase_lexicals: HashMap::new(),
             utf8_const_strs: Vec::new(),
@@ -4389,7 +4391,11 @@ impl<'a> Compiler<'a> {
                     }
                 } else if let Some(arg_expr) = args {
                     self.cur().sub.emit(Op::ClearList, line);
-                    self.compile_list_expr(arg_expr)?;
+                    let prev_use_args = self.compiling_use_args;
+                    self.compiling_use_args = true;
+                    let arg_res = self.compile_list_expr(arg_expr);
+                    self.compiling_use_args = prev_use_args;
+                    arg_res?;
                     self.cur().sub.emit(
                         Op::UseModule {
                             negated: *negated,
@@ -13156,7 +13162,7 @@ impl<'a> Compiler<'a> {
                 // Treat bareword as string constant or zero-arg sub call if needed
                 let begin_sym = self.interner.intern("BEGIN");
                 if self.has_dynamic_constant_use
-                    && self.cur().sub.name != begin_sym
+                    && !self.compiling_use_args
                     && !self.allow_bareword_expr
                     && !self.bareword_fh_ptrs.contains(&(expr as *const Expr as usize))
                     && !w.contains("::")
@@ -13169,37 +13175,78 @@ impl<'a> Compiler<'a> {
                     )
                 {
                     let wsym = self.interner.intern(w);
-                    let sid = self.cur().sub.id;
-                    let cur_slot = self.active_hint_slot;
-                    let j_defined = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                    self.pragma_bare_feat_pcs.push((
-                        sid,
-                        j_defined as u32,
-                        cur_slot,
-                        cur_pkg,
-                        wsym,
-                    ));
-                    let idx = self.cur().sub.add_const_str(w.clone());
-                    self.cur().sub.emit(Op::LoadStr { dst, idx }, line);
-                    if ctx == Context::List {
+                    if self.cur().sub.name == begin_sym {
+                        let sr = self.cur().alloc_reg();
+                        let dr = self.cur().alloc_reg();
+                        self.cur().sub.emit(
+                            Op::LoadGlobal {
+                                dst: sr,
+                                sigil: GlobalSigil::Code,
+                                pkg: cur_pkg,
+                                name: wsym,
+                            },
+                            line,
+                        );
+                        self.cur().sub.emit(Op::IsDefined { dst: dr, src: sr }, line);
+                        let j_str = self.cur().sub.emit(
+                            Op::JumpIfFalse { cond: dr, target: 0 },
+                            line,
+                        );
+                        self.cur().free_to(sr);
                         self.cur().sub.emit(Op::ClearList, line);
-                        self.cur().sub.emit(Op::PushList { src: dst }, line);
+                        self.cur().sub.emit(
+                            Op::CallNamed {
+                                dst,
+                                name: wsym,
+                                pkg: cur_pkg,
+                                ctx,
+                            },
+                            line,
+                        );
+                        let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                        let str_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_str, str_pc);
+                        let idx = self.cur().sub.add_const_str(w.clone());
+                        self.cur().sub.emit(Op::LoadStr { dst, idx }, line);
+                        if ctx == Context::List {
+                            self.cur().sub.emit(Op::ClearList, line);
+                            self.cur().sub.emit(Op::PushList { src: dst }, line);
+                        }
+                        let end_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_done, end_pc);
+                    } else {
+                        let sid = self.cur().sub.id;
+                        let cur_slot = self.active_hint_slot;
+                        let j_defined = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                        self.pragma_bare_feat_pcs.push((
+                            sid,
+                            j_defined as u32,
+                            cur_slot,
+                            cur_pkg,
+                            wsym,
+                        ));
+                        let idx = self.cur().sub.add_const_str(w.clone());
+                        self.cur().sub.emit(Op::LoadStr { dst, idx }, line);
+                        if ctx == Context::List {
+                            self.cur().sub.emit(Op::ClearList, line);
+                            self.cur().sub.emit(Op::PushList { src: dst }, line);
+                        }
+                        let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                        let sub_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_defined, sub_pc);
+                        self.cur().sub.emit(Op::ClearList, line);
+                        self.cur().sub.emit(
+                            Op::CallNamed {
+                                dst,
+                                name: wsym,
+                                pkg: cur_pkg,
+                                ctx,
+                            },
+                            line,
+                        );
+                        let end_pc = self.cur().sub.ops.len() as u32;
+                        self.cur().sub.patch_jump(j_done, end_pc);
                     }
-                    let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
-                    let sub_pc = self.cur().sub.ops.len() as u32;
-                    self.cur().sub.patch_jump(j_defined, sub_pc);
-                    self.cur().sub.emit(Op::ClearList, line);
-                    self.cur().sub.emit(
-                        Op::CallNamed {
-                            dst,
-                            name: wsym,
-                            pkg: cur_pkg,
-                            ctx,
-                        },
-                        line,
-                    );
-                    let end_pc = self.cur().sub.ops.len() as u32;
-                    self.cur().sub.patch_jump(j_done, end_pc);
                 } else {
                     let idx = self.cur().sub.add_const_str(w.clone());
                     self.cur().sub.emit(Op::LoadStr { dst, idx }, line);
@@ -47290,7 +47337,20 @@ fn expr_has_my_decl(e: &Expr) -> bool {
             expr_has_my_decl(cond) || expr_has_my_decl(then_expr) || expr_has_my_decl(else_expr)
         }
         ExprKind::List(xs) => xs.iter().any(expr_has_my_decl),
-        ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => args.iter().any(expr_has_my_decl),
+        ExprKind::Call { callee, args, .. } => {
+            if matches!(&callee.kind, ExprKind::Bareword(b) if b == "\x00fc_stmt_dual") {
+                args.iter().any(|a| match &a.kind {
+                    ExprKind::DoBlock(stmts) => stmts.iter().any(|s| match &s.kind {
+                        StmtKind::Expr(inner) => expr_has_my_decl(inner),
+                        _ => false,
+                    }),
+                    _ => false,
+                })
+            } else {
+                args.iter().any(expr_has_my_decl)
+            }
+        }
+        ExprKind::MethodCall { args, .. } => args.iter().any(expr_has_my_decl),
         _ => false,
     }
 }

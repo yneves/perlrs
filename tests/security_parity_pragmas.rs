@@ -6142,6 +6142,16 @@ fn final_closure_v19_r1_g24_to_g26_fc_blocks_state_const_strict_star1dot_hex() {
             "y=0",
         ),
         (
+            "g24_if_my_scope_ovr",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} local $_ = "a"; if (my $y = fc / 2) {{ print "in=$y|"; }} print "out=", ($y // "U");"#),
+            "in=6|out=U",
+        ),
+        (
+            "g24_if_my_shadow_ovr",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} my $y = 99; local $_ = "a"; if (my $y = fc / 2) {{ print "in=$y|"; }} print "out=$y";"#),
+            "in=6|out=99",
+        ),
+        (
             "g24_for_act",
             r#"use feature "fc"; sub fc () { 12 } local $_ = "a"; my @out; for my $v (fc / 2, /a/ + 3) { push @out, $v } print join("|", @out);"#.to_owned(),
             "0",
@@ -6181,6 +6191,36 @@ fn final_closure_v19_r1_g24_to_g26_fc_blocks_state_const_strict_star1dot_hex() {
             "g25_predecl_fc_hash_ovr",
             format!(r#"{OVR}use feature "fc"; sub fc () {{ "BAR" }} use constant {{ fc, 12 }}; print BAR;"#),
             "12",
+        ),
+        (
+            "g25_val_nocomma_fc_ovr",
+            format!(r#"{OVR}use feature "fc"; use constant FOO => fc; print FOO;"#),
+            "fc",
+        ),
+        (
+            "g25_val_nocomma_say_ovr",
+            format!(r#"{OVR}use feature "say"; use constant FOO => say; print FOO;"#),
+            "say",
+        ),
+        (
+            "g25_val_nocomma_state_ovr",
+            format!(r#"{OVR}use feature "state"; use constant FOO => state; print FOO;"#),
+            "state",
+        ),
+        (
+            "g25_dyn_bar_in_begin",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ "BAR" }} use constant fc, 12; BEGIN {{ my $x = BAR; print "$x|"; }} print BAR;"#),
+            "12|12",
+        ),
+        (
+            "g26_act_0x0x0b10_no_sub_i",
+            r#"use feature "fc"; sub fc () { 12 } local $_ = "a"; print fc //i *0x0x0b10;"#.to_owned(),
+            "00",
+        ),
+        (
+            "g26_act_0x0_x0x10_no_sub_i",
+            r#"use feature "fc"; sub fc () { 12 } local $_ = "a"; print fc //i *0x0_x0x10;"#.to_owned(),
+            "0000000000000000",
         ),
         // G26(1): `*1.` followed by `++`/`--`, `/a/`, `/a/ + 2`, `//`, `// 9`
         (
@@ -6379,6 +6419,26 @@ fn final_closure_v19_r1_g24_to_g26_fc_blocks_state_const_strict_star1dot_hex() {
         (
             "g26_ovr_0x0x0X10_err",
             format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} print fc //i *0x0x0X10;"#),
+        ),
+        (
+            "g26_no_sub_i_ovr_inc_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} my $n = 4; print fc //i *1. ++$n;"#),
+        ),
+        (
+            "g26_no_sub_i_ovr_bhslice_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} my $h = {{ a => 7 }}; print fc //i *1. %{{$h}}{{a}};"#),
+        ),
+        (
+            "g26_no_sub_i_ovr_m_a_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} local $_ = "a"; print fc //i *1. m/a/;"#),
+        ),
+        (
+            "g26_no_sub_i_ovr_aslice_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} my $a = [7]; print fc //i *1. @$a[0];"#),
+        ),
+        (
+            "g26_no_sub_i_ovr_sref_err",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ 12 }} my $v = 7; my $sr = \$v; print fc //i *1. $$sr;"#),
         ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));

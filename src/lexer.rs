@@ -3466,7 +3466,7 @@ impl Lexer {
                 && !after_sub
                 && word.starts_with('x')
                 && word.len() >= 2
-                && word[1..].bytes().all(|b| b.is_ascii_digit()))
+                && word.as_bytes()[1].is_ascii_digit())
             || (word == "format" && !after_arrow && !after_sub)
             || (!after_arrow
                 && !after_sub
@@ -4014,7 +4014,7 @@ impl Lexer {
             && !after_sub
             && word.starts_with('x')
             && word.len() >= 2
-            && word[1..].bytes().all(|b| b.is_ascii_digit())
+            && word.as_bytes()[1].is_ascii_digit()
         {
             self.pos = word_start + 1;
             self.expect_term = true;
