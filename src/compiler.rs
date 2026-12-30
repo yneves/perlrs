@@ -2247,6 +2247,57 @@ impl<'a> Compiler<'a> {
             .push((cur_sid, shadow_slot, val_sym, child_outer));
     }
 
+    fn propagate_nostate_shadow_upval(
+        &mut self,
+        fn_idx: usize,
+        parent_idx: usize,
+        parent_up: u16,
+        child_up: u16,
+    ) {
+        let parent_sid = self.stack[parent_idx].sub.id;
+        let child_sid = self.stack[fn_idx].sub.id;
+        let Some((shadow_slot, parent_outer)) = self
+            .pragma_nostate_shadow_upvals
+            .iter()
+            .rev()
+            .find(|&&(psid, _, pup, _)| psid == parent_sid && pup == parent_up)
+            .map(|&(_, slot, _, ob)| (slot, ob))
+        else {
+            return;
+        };
+        let child_outer = match parent_outer {
+            StateOuterBinding::Local(reg, is_cell) => StateOuterBinding::Upvalue(
+                self.add_upvalue(
+                    fn_idx,
+                    UpvalDesc {
+                        is_local: true,
+                        index: reg,
+                        is_cell,
+                    },
+                ),
+            ),
+            StateOuterBinding::Upvalue(p_outer_up) => StateOuterBinding::Upvalue(
+                self.add_upvalue(
+                    fn_idx,
+                    UpvalDesc {
+                        is_local: false,
+                        index: p_outer_up,
+                        is_cell: true,
+                    },
+                ),
+            ),
+            StateOuterBinding::Global(gpkg, gsym) => StateOuterBinding::Global(gpkg, gsym),
+        };
+        if !self
+            .pragma_nostate_shadow_upvals
+            .iter()
+            .any(|&(csid, _, cup, _)| csid == child_sid && cup == child_up)
+        {
+            self.pragma_nostate_shadow_upvals
+                .push((child_sid, shadow_slot, child_up, child_outer));
+        }
+    }
+
     #[inline(never)]
     fn resolve_upvalue(&mut self, fn_idx: usize, sigil: VarSigil, name: &str) -> Option<u16> {
         if fn_idx == 0 {
@@ -2256,11 +2307,13 @@ impl<'a> Compiler<'a> {
         if let Some((val_alias, _, _, _)) = self.stack[parent_idx].lookup_closure_state(sigil, name) {
             let val_alias = val_alias.to_owned();
             if let Some(parent_up) = self.resolve_upvalue(parent_idx, sigil, &val_alias) {
-                return Some(self.add_upvalue(fn_idx, UpvalDesc {
+                let child_up = self.add_upvalue(fn_idx, UpvalDesc {
                     is_local: false,
                     index: parent_up,
                     is_cell: true,
-                }));
+                });
+                self.propagate_nostate_shadow_upval(fn_idx, parent_idx, parent_up, child_up);
+                return Some(child_up);
             }
         }
         if let Some(loc) = self.stack[parent_idx].lookup_local(sigil, name).cloned() {
@@ -2280,11 +2333,13 @@ impl<'a> Compiler<'a> {
             }
         }
         if let Some(parent_up) = self.resolve_upvalue(parent_idx, sigil, name) {
-            return Some(self.add_upvalue(fn_idx, UpvalDesc {
+            let child_up = self.add_upvalue(fn_idx, UpvalDesc {
                 is_local: false,
                 index: parent_up,
                 is_cell: true,
-            }));
+            });
+            self.propagate_nostate_shadow_upval(fn_idx, parent_idx, parent_up, child_up);
+            return Some(child_up);
         }
         None
     }

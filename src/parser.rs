@@ -8255,7 +8255,30 @@ impl<'a> Parser<'a> {
                                             kind: ExprKind::Bareword(fname),
                                             line,
                                         };
-                                        let fn_tight = collect_tail(self)?;
+                                        let mut fn_tight = Vec::new();
+                                        if let TokenKind::Regex(rx) = &self.peek().kind {
+                                            if rx.flags.is_empty()
+                                                && !matches!(
+                                                    self.peek_at(1).kind,
+                                                    TokenKind::Semi
+                                                        | TokenKind::RBrace
+                                                        | TokenKind::RParen
+                                                        | TokenKind::Comma
+                                                        | TokenKind::Eof
+                                                )
+                                            {
+                                                let pat = rx.pattern.clone();
+                                                if let Some(div1) =
+                                                    self.try_parse_inline_expr(&pat, line)
+                                                {
+                                                    self.bump(); // Regex
+                                                    let div2 = self.parse_expr(52)?;
+                                                    fn_tight.push((BinOp::Div, 51, 52, div1));
+                                                    fn_tight.push((BinOp::Div, 51, 52, div2));
+                                                }
+                                            }
+                                        }
+                                        fn_tight.extend(collect_tail(self)?);
                                         let rhs_fn = if fn_tight.is_empty() {
                                             base_fn
                                         } else {

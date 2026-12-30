@@ -7507,6 +7507,21 @@ fn final_closure_v19_r4_g36_to_g39_const_ops_slash_amp_begin_state() {
             format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f ($) {{ $_[0] }} print fc //i *1. &f / 2;"#),
             "I:*main::10",
         ),
+        (
+            "g37_ovr_f_proto1_div_div",
+            format!(r#"{OVR}use feature "fc"; sub fc () {{ undef }} sub i {{ "I:@_" }} sub f ($) {{ $_[0] }} print fc //i *1. &f / 2 / 3;"#),
+            "I:*main::10",
+        ),
+        (
+            "g39_closure_state_nested_outer",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} my $x = 99; my $f = sub {{ my $r = (state $x = 7); my $g = sub {{ "$r|$x" }}; $g->() }}; print $f->();"#),
+            "S:7|7",
+        ),
+        (
+            "g39_closure_state_nested_3lvl",
+            format!(r#"{OVR}use feature "state"; sub state {{ "S:@_" }} my $x = 99; my $f = sub {{ my $m = sub {{ my $r = (state $x = 7); my $g = sub {{ "$r|$x" }}; $g->() . "|$x" }}; $m->() }}; print $f->();"#),
+            "S:7|7|7",
+        ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&code), b"", Some(4096));
         assert_eq!(
@@ -7609,6 +7624,18 @@ fn final_closure_v19_r4_g36_to_g39_const_ops_slash_amp_begin_state() {
         (
             "g38_hexfloat_p_us_err",
             r#"print 0x1p_1;"#.to_owned(),
+        ),
+        (
+            "g38_hexfloat_frac_p_plus_us_err",
+            r#"print 0x1.8p+_1;"#.to_owned(),
+        ),
+        (
+            "g38_hexfloat_frac_p_neg_us_err",
+            r#"print 0x1.8p-_1;"#.to_owned(),
+        ),
+        (
+            "g38_hexfloat_frac_p_us_err",
+            r#"print 0x1.0p_2;"#.to_owned(),
         ),
     ] {
         let r = execute_captured_with_config(RunConfig::default().with_eval(&bad), b"", Some(4096));

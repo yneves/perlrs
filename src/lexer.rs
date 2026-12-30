@@ -3070,6 +3070,40 @@ impl Lexer {
                         };
                         return Ok(TokenKind::Float(fval));
                     }
+                    if self.peek() == Some('.') && self.peek_at(1) != Some('.') {
+                        let mut k = 1usize;
+                        let mut saw_frac_hex = false;
+                        while let Some(c) = self.peek_at(k) {
+                            if c.is_ascii_hexdigit() {
+                                saw_frac_hex = true;
+                                k += 1;
+                            } else if c == '_' {
+                                k += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (!hex.is_empty() || saw_frac_hex)
+                            && matches!(self.peek_at(k), Some('p' | 'P'))
+                        {
+                            for _ in 0..k {
+                                self.bump();
+                            }
+                            let mut bad = String::new();
+                            while let Some(c) = self.peek() {
+                                if c.is_ascii_alphanumeric() || c == '_' {
+                                    bad.push(c);
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let l = self.line;
+                            return Err(format!(
+                                "\x01LEXWARN:{l}:Bareword found where operator expected\n\t(Missing operator before {bad}?)\x01syntax error at line {l}, near \"{bad}\""
+                            ));
+                        }
+                    }
                     if matches!(self.peek(), Some('p' | 'P')) {
                         let mut bad = String::new();
                         while let Some(c) = self.peek() {
