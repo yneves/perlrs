@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T01:38:01.177Z",
-  "seq": 1563,
-  "clearances": [],
+  "updatedAt": "2026-12-30T01:40:17.418Z",
+  "seq": 1564,
+  "clearances": [
+    {
+      "id": "clr-ad6fc764908c",
+      "flightId": "v19-r2-helium-polish",
+      "flightName": "v19-r2-helium-polish",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T01:40:17.418Z",
+      "initialAcquiredAtMs": 1798594817418,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T01:45:17.418Z",
+      "expiresAtMs": 1798595117418,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
