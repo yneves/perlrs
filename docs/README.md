@@ -12,6 +12,7 @@ corpus form checked mechanically by `node scripts/check-docs.mjs`.
 |---|---|
 | [`guides/quickstart.md`](guides/quickstart.md) | Install `perlrs`, run one-liners, hardened sandboxing, `--gc-stats`, `--disasm`, and WASM |
 | [`guides/contributing.md`](guides/contributing.md) | Repository map, local verification gates, parity and benchmark runs, law sync rules |
+| [`guides/hardening-playbook.md`](guides/hardening-playbook.md) | End-to-end security, formal-proof, performance, portability, and differential conformance workflow |
 | [`portability.md`](portability.md) | 23 verified OS/architecture targets, static `musl` Linux, big-endian, BSD, Solaris, Windows, WASI |
 | [`../SECURITY.md`](../SECURITY.md) | Vulnerability reporting, capability `SysOps` sandbox boundaries, formal verification scope |
 

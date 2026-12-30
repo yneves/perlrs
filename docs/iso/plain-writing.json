@@ -41,6 +41,7 @@
     "docs/spec/glossary.md",
     "docs/guides/quickstart.md",
     "docs/guides/contributing.md",
+    "docs/guides/hardening-playbook.md",
     "SECURITY.md",
     "AGENTS.md",
     "web/index.html"

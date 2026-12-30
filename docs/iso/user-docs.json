@@ -22,6 +22,7 @@
     "docs/README.md",
     "docs/guides/quickstart.md",
     "docs/guides/contributing.md",
+    "docs/guides/hardening-playbook.md",
     "docs/portability.md",
     "SECURITY.md",
     "AGENTS.md"
