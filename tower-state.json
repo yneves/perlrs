@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T02:39:59.612Z",
-  "seq": 1608,
-  "clearances": [
-    {
-      "id": "clr-17ef228701b7",
-      "flightId": "land-v19-r3-v526-fix",
-      "flightName": "land-v19-r3-v526-fix",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T02:39:59.612Z",
-      "initialAcquiredAtMs": 1798598399612,
-      "renewCount": 0,
-      "ownerPid": 94771,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T02:44:59.612Z",
-      "expiresAtMs": 1798598699612,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T02:40:03.037Z",
+  "seq": 1609,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-a9d47d6a90",
@@ -2749,6 +2728,17 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v19-r3-say-dor landed 5f773af7 touching zones [src/parser.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-598f70a40d",
+      "ts": "2026-12-30T02:40:03.037Z",
+      "kind": "LANDED",
+      "flightId": "land-v19-r3-v526-fix",
+      "headSha": "184d422dd76070ccf1f91ee576e64f4494ca81db",
+      "zones": [
+        "src/compiler.rs"
+      ],
+      "summary": "Flight land-v19-r3-v526-fix landed 184d422d touching zones [src/compiler.rs]"
     }
   ],
   "waiters": []
