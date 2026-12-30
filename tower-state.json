@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T09:21:09.597Z",
-  "seq": 1713,
-  "clearances": [],
+  "updatedAt": "2026-12-30T09:21:20.092Z",
+  "seq": 1714,
+  "clearances": [
+    {
+      "id": "clr-f885ea94ef2a",
+      "flightId": "land-v20-r2-helium-polish",
+      "flightName": "land-v20-r2-helium-polish",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T09:21:20.092Z",
+      "initialAcquiredAtMs": 1798622480092,
+      "renewCount": 0,
+      "ownerPid": 89090,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T09:26:20.092Z",
+      "expiresAtMs": 1798622780092,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-baf5a15c56",
