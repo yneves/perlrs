@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T15:23:26.599Z",
-  "seq": 1905,
-  "clearances": [
-    {
-      "id": "clr-ebf7b06be6c4",
-      "flightId": "m3-wave3d",
-      "flightName": "m3-wave3d",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T15:23:26.599Z",
-      "initialAcquiredAtMs": 1798644206599,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T15:28:26.599Z",
-      "expiresAtMs": 1798644506599,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T15:24:23.220Z",
+  "seq": 1906,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-e56018de01",
