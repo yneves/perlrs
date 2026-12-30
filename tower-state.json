@@ -1,43 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T10:59:40.958Z",
-  "seq": 1748,
-  "clearances": [
-    {
-      "id": "clr-a9806e4fa112",
-      "flightId": "land-v20-r4-print-fh-spans",
-      "flightName": "land-v20-r4-print-fh-spans",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/parser.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T10:59:40.958Z",
-      "initialAcquiredAtMs": 1798628380958,
-      "renewCount": 0,
-      "ownerPid": 50300,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T11:04:40.958Z",
-      "expiresAtMs": 1798628680958,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T10:59:44.472Z",
+  "seq": 1749,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-7c768c96ab",
-      "ts": "2026-12-27T04:47:26.902Z",
-      "kind": "LANDED",
-      "flightId": "land-r8f-vmhot",
-      "headSha": "b848a0a2a709b225e1b3b56d1451623c075450e5",
-      "zones": [
-        "src/vm_hot.rs"
-      ],
-      "summary": "Flight land-r8f-vmhot landed b848a0a2 touching zones [src/vm_hot.rs]"
-    },
     {
       "id": "ntm-b503233047",
       "ts": "2026-12-27T05:01:17.632Z",
@@ -2911,6 +2878,18 @@
         "tests/security_parity_pragmas.rs"
       ],
       "summary": "Flight land-v20-r4-g15-to-g20 landed 407cd9f2 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, tests/security_parity_pragmas.rs]"
+    },
+    {
+      "id": "ntm-c52b2036a0",
+      "ts": "2026-12-30T10:59:44.472Z",
+      "kind": "LANDED",
+      "flightId": "land-v20-r4-print-fh-spans",
+      "headSha": "2da7454f83fba19b76217d29db19f3cce046af3e",
+      "zones": [
+        "src/parser.rs",
+        "tests/security_parity_pragmas.rs"
+      ],
+      "summary": "Flight land-v20-r4-print-fh-spans landed 2da7454f touching zones [src/parser.rs, tests/security_parity_pragmas.rs]"
     }
   ],
   "waiters": []
