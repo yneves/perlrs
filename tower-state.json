@@ -1,43 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:39:22.057Z",
-  "seq": 1783,
-  "clearances": [
-    {
-      "id": "clr-6802d7a6021b",
-      "flightId": "land-clean-dotfbw",
-      "flightName": "land-clean-dotfbw",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".fly/starter-flight.fbw",
-        ".gitignore"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T12:39:22.057Z",
-      "initialAcquiredAtMs": 1798634362057,
-      "renewCount": 0,
-      "ownerPid": 77663,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T12:44:22.057Z",
-      "expiresAtMs": 1798634662057,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T12:39:26.167Z",
+  "seq": 1784,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-aaee2c9c2c",
-      "ts": "2026-12-27T06:42:54.420Z",
-      "kind": "LANDED",
-      "flightId": "land-r9-fix-wb",
-      "headSha": "946b3222fa275188a8a460cd915327b9d6896602",
-      "zones": [
-        "src/regex_engine.rs"
-      ],
-      "summary": "Flight land-r9-fix-wb landed 946b3222 touching zones [src/regex_engine.rs]"
-    },
     {
       "id": "ntm-0aa9e24bf4",
       "ts": "2026-12-27T06:53:03.894Z",
@@ -2916,6 +2883,18 @@
         "src/parser.rs"
       ],
       "summary": "Flight land-m1-g29-g27 landed 6a185c93 touching zones [src/compiler.rs, src/parser.rs]"
+    },
+    {
+      "id": "ntm-3694835960",
+      "ts": "2026-12-30T12:39:26.167Z",
+      "kind": "LANDED",
+      "flightId": "land-clean-dotfbw",
+      "headSha": "95544d99215dc146ad6d81f55122cac2318878e6",
+      "zones": [
+        ".fly/starter-flight.fbw",
+        ".gitignore"
+      ],
+      "summary": "Flight land-clean-dotfbw landed 95544d99 touching zones [.fly/starter-flight.fbw, .gitignore]"
     }
   ],
   "waiters": []
