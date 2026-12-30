@@ -1884,7 +1884,9 @@ impl<'a> Compiler<'a> {
         let phase_refs = collect_phase_refs_in_stmts(tail);
         let unit_id = NEXT_COMPILER_AUX_ID.fetch_add(1, Ordering::Relaxed);
         for (sigil, name) in top_my {
-            if phase_refs.contains(&(sigil, name.clone())) {
+            if phase_refs.contains(&(sigil, name.clone()))
+                && !self.phase_lexicals.contains_key(&(sigil, name.clone()))
+            {
                 let sym = self.interner.intern(&format!("__perlrs_plex_{}_{}", unit_id, name));
                 self.phase_lexicals.insert((sigil, name), (SymId::MAIN, sym));
             }
@@ -4823,10 +4825,14 @@ impl<'a> Compiler<'a> {
                     );
                     let one_idx = self.cur().sub.add_const_str("1".to_owned());
                     self.cur().sub.emit(Op::LoadStr { dst: vr, idx: one_idx }, line);
-                    let feat_rules: [(&str, bool); 4] = [
+                    let feat_rules: [(&str, bool); 8] = [
                         ("feature_say", req_ver >= (5, 9, 5)),
                         ("feature_state", req_ver >= (5, 9, 5)),
+                        ("feature_unicode_strings", req_ver >= (5, 11, 0)),
                         ("feature_fc", req_ver >= (5, 15, 0)),
+                        ("feature_current_sub", req_ver >= (5, 15, 0)),
+                        ("feature_evalbytes", req_ver >= (5, 15, 0)),
+                        ("feature_postderef_qq", req_ver >= (5, 23, 0)),
                         ("feature_bitwise", req_ver >= (5, 27, 0)),
                     ];
                     for (fk, enabled) in feat_rules {
@@ -12166,7 +12172,7 @@ impl<'a> Compiler<'a> {
 
     fn is_top_phase_lexical(&self, sigil: VarSigil, name: &str) -> bool {
         self.stack.len() == 1
-            && self.stack[0].scope_depth == 0
+            && (self.stack[0].scope_depth == 0 || self.pre_snapshotted_hints)
             && self.phase_lexicals.contains_key(&(sigil, name.to_owned()))
     }
 
@@ -16160,6 +16166,7 @@ impl<'a> Compiler<'a> {
                         let el_r = self.cur().alloc_reg();
                         self.cur().sub.emit(Op::IndexGet { dst: el_r, target: tmp, key: last_idx, is_hash: false }, line);
                         self.cur().sub.emit(Op::MakeScalarRef { dst, src: el_r }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: el_r }, line);
                         let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                         let empty_pc = self.cur().sub.ops.len() as u32;
                         self.cur().sub.patch_jump(j_empty, empty_pc);
@@ -16169,6 +16176,7 @@ impl<'a> Compiler<'a> {
                         let done_pc = self.cur().sub.ops.len() as u32;
                         self.cur().sub.patch_jump(j_done, done_pc);
                         self.cur().sub.emit(Op::ClearReg { reg: tmp }, line);
+                        self.cur().sub.emit(Op::ClearReg { reg: r }, line);
                         self.cur().free_to(mark);
                     }
                     _ => {

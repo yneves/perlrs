@@ -22304,7 +22304,10 @@ impl Vm {
         const BIT_SYNTAX: u32 = 1 << 5;
         const BIT_AMBIGUOUS: u32 = 1 << 6;
         const BIT_UTF8: u32 = 1 << 7;
-        const ALL_BITS: u32 = 0xFF;
+        const BIT_SMARTMATCH: u32 = 1 << 8;
+        const BIT_DECLARED_REFS: u32 = 1 << 9;
+        const BIT_REFALIASING: u32 = 1 << 10;
+        const ALL_BITS: u32 = 0x7FF;
 
         let mut warn_off = self
             .get_live_hint_str("__perlrs_warn_off")
@@ -22342,9 +22345,18 @@ impl Vm {
                 for part in s.split(',') {
                     let bits = match part.trim() {
                         "all" => ALL_BITS,
-                        "experimental" => BIT_REGEX_SETS | BIT_UNIPROP_WILDCARDS,
+                        "experimental" => {
+                            BIT_REGEX_SETS
+                                | BIT_UNIPROP_WILDCARDS
+                                | BIT_SMARTMATCH
+                                | BIT_DECLARED_REFS
+                                | BIT_REFALIASING
+                        }
                         "experimental::regex_sets" => BIT_REGEX_SETS,
                         "experimental::uniprop_wildcards" => BIT_UNIPROP_WILDCARDS,
+                        "experimental::smartmatch" => BIT_SMARTMATCH,
+                        "experimental::declared_refs" => BIT_DECLARED_REFS,
+                        "experimental::refaliasing" => BIT_REFALIASING,
                         "regexp" => BIT_REGEXP,
                         "digit" => BIT_DIGIT,
                         "deprecated" => BIT_DEPRECATED,
@@ -39002,6 +39014,9 @@ impl Vm {
     ) -> VmResult<u32> {
         let offset = self.subs.len() as u32;
         for mut sub in subs {
+            if sub.uses_match_vars || sub.regex_specs.iter().any(|s| s.0.is_empty()) {
+                self.uses_match_vars = true;
+            }
             sub.id += offset;
             for p in &mut sub.sub_protos {
                 *p += offset;
@@ -39547,6 +39562,13 @@ impl<'a> VmCompileTimeHost<'a> {
         let cur_pkg_sym = self.vm.interner.intern(current_pkg);
         st.mro_c3 = self.vm.mro_c3_pkgs.contains(&cur_pkg_sym) || self.vm.initial_mro_c3;
 
+        let warn_off_bits = self
+            .vm
+            .get_live_hint_str("__perlrs_warn_off")
+            .and_then(|s| u32::from_str_radix(&s, 16).ok())
+            .unwrap_or(0);
+        st.deprecated_warn_off = (warn_off_bits & (1 << 4)) != 0;
+        st.smartmatch_warn_off = (warn_off_bits & (1 << 8)) != 0;
         let wb_sym = self.vm.interner.intern("^WARNING_BITS");
         let wb_val = self.vm.get_global_scalar(SymId::MAIN, wb_sym);
         let wb_defined = wb_val.is_defined(&self.vm.heap);
@@ -39556,8 +39578,10 @@ impl<'a> VmCompileTimeHost<'a> {
             for (idx, ch) in wb_s.chars().take(19).enumerate() {
                 wb_bytes[idx] = ch as u8;
             }
-            st.no_warn_refaliasing = (wb_bytes[17] & 0x10) == 0;
-            st.no_warn_declared_refs = (wb_bytes[18] & 0x04) == 0;
+            st.no_warn_refaliasing =
+                (wb_bytes[17] & 0x10) == 0 || (warn_off_bits & (1 << 10)) != 0;
+            st.no_warn_declared_refs =
+                (wb_bytes[18] & 0x04) == 0 || (warn_off_bits & (1 << 9)) != 0;
             let live_mask = self.vm.decode_live_warning_bits_mask();
             let mut eff_mask = live_mask;
             if (live_mask & warn_flags::REDEFINE) == 0 {
@@ -39760,8 +39784,333 @@ impl<'a> VmCompileTimeHost<'a> {
     }
 
     #[inline(never)]
-    fn ensure_phase_lexicals(&mut self, lexicals: &[(crate::ast::VarSigil, String)]) {
+    fn ensure_phase_lexicals_for_stmts(
+        &mut self,
+        stmts: &[crate::ast::Stmt],
+        lexicals: &[(crate::ast::VarSigil, String)],
+    ) {
+        if lexicals.is_empty() {
+            return;
+        }
+        fn scan_interp(
+            parts: &[crate::ast::InterpPart],
+            refs: &mut HashSet<(crate::ast::VarSigil, String)>,
+            has_eval: &mut bool,
+        ) {
+            for p in parts {
+                if let crate::ast::InterpPart::Expr(e) = p {
+                    scan_expr(e, refs, has_eval);
+                }
+            }
+        }
+        fn scan_expr(
+            e: &crate::ast::Expr,
+            refs: &mut HashSet<(crate::ast::VarSigil, String)>,
+            has_eval: &mut bool,
+        ) {
+            use crate::ast::{BlockOrExpr, ExprKind, MethodName, SortCmp, VarSigil};
+            if *has_eval {
+                return;
+            }
+            match &e.kind {
+                ExprKind::Var { sigil, name } => {
+                    refs.insert((*sigil, name.clone()));
+                }
+                ExprKind::ArrayLastIdx(name) => {
+                    refs.insert((VarSigil::Array, name.clone()));
+                }
+                ExprKind::Index { target, index, is_hash, is_arrow } => {
+                    if !is_arrow {
+                        if let ExprKind::Var { name, .. } = &target.kind {
+                            refs.insert((
+                                if *is_hash { VarSigil::Hash } else { VarSigil::Array },
+                                name.clone(),
+                            ));
+                        }
+                    }
+                    scan_expr(target, refs, has_eval);
+                    scan_expr(index, refs, has_eval);
+                }
+                ExprKind::Slice { target, indices, is_hash, .. } => {
+                    if let ExprKind::Var { name, .. } = &target.kind {
+                        refs.insert((
+                            if *is_hash { VarSigil::Hash } else { VarSigil::Array },
+                            name.clone(),
+                        ));
+                    }
+                    scan_expr(target, refs, has_eval);
+                    scan_expr(indices, refs, has_eval);
+                }
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    scan_expr(lhs, refs, has_eval);
+                    scan_expr(rhs, refs, has_eval);
+                }
+                ExprKind::Unary { operand, .. }
+                | ExprKind::Deref { operand, .. }
+                | ExprKind::RefLastIdx(operand)
+                | ExprKind::UndefTarget(operand)
+                | ExprKind::Qx(operand)
+                | ExprKind::DoFile(operand)
+                | ExprKind::GotoSub(operand)
+                | ExprKind::Require(operand) => {
+                    scan_expr(operand, refs, has_eval);
+                }
+                ExprKind::Ternary { cond, then_expr, else_expr } => {
+                    scan_expr(cond, refs, has_eval);
+                    scan_expr(then_expr, refs, has_eval);
+                    scan_expr(else_expr, refs, has_eval);
+                }
+                ExprKind::TernaryChain { branches, else_expr } => {
+                    for (c, t, _) in branches {
+                        scan_expr(c, refs, has_eval);
+                        scan_expr(t, refs, has_eval);
+                    }
+                    scan_expr(else_expr, refs, has_eval);
+                }
+                ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
+                    for it in items {
+                        scan_expr(it, refs, has_eval);
+                    }
+                }
+                ExprKind::Call { callee, args, filehandle } => {
+                    scan_expr(callee, refs, has_eval);
+                    for a in args {
+                        scan_expr(a, refs, has_eval);
+                    }
+                    if let Some(f) = filehandle {
+                        scan_expr(f, refs, has_eval);
+                    }
+                }
+                ExprKind::MethodCall { invocant, method, args, .. } => {
+                    scan_expr(invocant, refs, has_eval);
+                    if let MethodName::Dynamic(me) = method {
+                        scan_expr(me, refs, has_eval);
+                    }
+                    for a in args {
+                        scan_expr(a, refs, has_eval);
+                    }
+                }
+                ExprKind::Decl { target, .. } => scan_expr(target, refs, has_eval),
+                ExprKind::Return(Some(inner)) | ExprKind::Readline(Some(inner)) => {
+                    scan_expr(inner, refs, has_eval);
+                }
+                ExprKind::EvalStr(_) | ExprKind::EvalBytes(_) => {
+                    *has_eval = true;
+                }
+                ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) | ExprKind::AnonSub { body: bs, .. } => {
+                    for s in bs {
+                        scan_stmt(s, refs, has_eval);
+                    }
+                }
+                ExprKind::InterpStr(parts) => scan_interp(parts, refs, has_eval),
+                ExprKind::Match { target, regex, .. } => {
+                    if let Some(t) = target {
+                        scan_expr(t, refs, has_eval);
+                    }
+                    if let Some(parts) = &regex.interp_parts {
+                        scan_interp(parts, refs, has_eval);
+                    }
+                    if !regex.code_blocks.is_empty() {
+                        *has_eval = true;
+                    }
+                }
+                ExprKind::Qr(regex) => {
+                    if let Some(parts) = &regex.interp_parts {
+                        scan_interp(parts, refs, has_eval);
+                    }
+                    if !regex.code_blocks.is_empty() {
+                        *has_eval = true;
+                    }
+                }
+                ExprKind::Subst { target, subst, .. } => {
+                    if let Some(t) = target {
+                        scan_expr(t, refs, has_eval);
+                    }
+                    if let Some(parts) = &subst.pattern_interp {
+                        scan_interp(parts, refs, has_eval);
+                    }
+                    if let Some(parts) = &subst.replace_interp {
+                        scan_interp(parts, refs, has_eval);
+                    }
+                    if let Some(re) = &subst.replace_eval {
+                        scan_expr(re, refs, has_eval);
+                    }
+                    if subst.eval_depth > 1 || !subst.code_blocks.is_empty() {
+                        *has_eval = true;
+                    }
+                }
+                ExprKind::Translit { target, .. } => {
+                    if let Some(t) = target {
+                        scan_expr(t, refs, has_eval);
+                    }
+                }
+                ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+                    match block_or_expr {
+                        BlockOrExpr::Block(bs) => {
+                            for s in bs {
+                                scan_stmt(s, refs, has_eval);
+                            }
+                        }
+                        BlockOrExpr::Expr(be) => scan_expr(be, refs, has_eval),
+                    }
+                    for a in list {
+                        scan_expr(a, refs, has_eval);
+                    }
+                }
+                ExprKind::Sort { cmp, list } => {
+                    if let Some(c) = cmp {
+                        match c {
+                            SortCmp::Block(bs) => {
+                                for s in bs {
+                                    scan_stmt(s, refs, has_eval);
+                                }
+                            }
+                            SortCmp::Var(v) => {
+                                refs.insert((VarSigil::Scalar, v.clone()));
+                            }
+                            SortCmp::Name(_) => {}
+                        }
+                    }
+                    for a in list {
+                        scan_expr(a, refs, has_eval);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn scan_stmt(
+            s: &crate::ast::Stmt,
+            refs: &mut HashSet<(crate::ast::VarSigil, String)>,
+            has_eval: &mut bool,
+        ) {
+            use crate::ast::StmtKind;
+            if *has_eval {
+                return;
+            }
+            match &s.kind {
+                StmtKind::Expr(e) => scan_expr(e, refs, has_eval),
+                StmtKind::Block(bs)
+                | StmtKind::PhaseBlock { body: bs, .. }
+                | StmtKind::SubDef { body: bs, .. }
+                | StmtKind::Default { body: bs } => {
+                    for st in bs {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                }
+                StmtKind::BlockContinue { body, continue_block } => {
+                    for st in body {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                    for st in continue_block {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                }
+                StmtKind::If { cond, then_block, elsifs, else_block, .. } => {
+                    scan_expr(cond, refs, has_eval);
+                    for st in then_block {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                    for (c, b) in elsifs {
+                        scan_expr(c, refs, has_eval);
+                        for st in b {
+                            scan_stmt(st, refs, has_eval);
+                        }
+                    }
+                    if let Some(b) = else_block {
+                        for st in b {
+                            scan_stmt(st, refs, has_eval);
+                        }
+                    }
+                }
+                StmtKind::While { cond, body, continue_block, .. } => {
+                    scan_expr(cond, refs, has_eval);
+                    for st in body {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                    if let Some(b) = continue_block {
+                        for st in b {
+                            scan_stmt(st, refs, has_eval);
+                        }
+                    }
+                }
+                StmtKind::Foreach { var, list, body, continue_block, .. } => {
+                    if let Some(v) = var {
+                        scan_expr(v, refs, has_eval);
+                    }
+                    scan_expr(list, refs, has_eval);
+                    for st in body {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                    if let Some(b) = continue_block {
+                        for st in b {
+                            scan_stmt(st, refs, has_eval);
+                        }
+                    }
+                }
+                StmtKind::CFor { init, cond, step, body, .. } => {
+                    if let Some(e) = init {
+                        scan_expr(e, refs, has_eval);
+                    }
+                    if let Some(e) = cond {
+                        scan_expr(e, refs, has_eval);
+                    }
+                    if let Some(e) = step {
+                        scan_expr(e, refs, has_eval);
+                    }
+                    for st in body {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                }
+                StmtKind::Modifier { stmt, expr, .. } => {
+                    scan_stmt(stmt, refs, has_eval);
+                    scan_expr(expr, refs, has_eval);
+                }
+                StmtKind::Labeled { stmt, .. } => scan_stmt(stmt, refs, has_eval),
+                StmtKind::Package { block: Some(bs), .. } => {
+                    for st in bs {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                }
+                StmtKind::Use { args: Some(a), .. } => scan_expr(a, refs, has_eval),
+                StmtKind::Given { topic, body } => {
+                    scan_expr(topic, refs, has_eval);
+                    for st in body {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                }
+                StmtKind::When { cond, body } => {
+                    scan_expr(cond, refs, has_eval);
+                    for st in body {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                }
+                StmtKind::TryCatch { try_body, catch_body, .. } => {
+                    for st in try_body {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                    for st in catch_body {
+                        scan_stmt(st, refs, has_eval);
+                    }
+                }
+                StmtKind::FormatDef { lines, .. } => {
+                    for (_, exprs) in lines {
+                        for e in exprs {
+                            scan_expr(e, refs, has_eval);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut refs: HashSet<(crate::ast::VarSigil, String)> = HashSet::new();
+        let mut has_eval = false;
+        for st in stmts {
+            scan_stmt(st, &mut refs, &mut has_eval);
+        }
         for (sigil, name) in lexicals {
+            if !has_eval && !refs.contains(&(*sigil, name.clone())) {
+                continue;
+            }
             if !self.phase_lexicals.contains_key(&(*sigil, name.clone())) {
                 let sym = self
                     .vm
@@ -40118,7 +40467,32 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         Ok(self.capture_snapshot_ex(current_pkg, None, self.exited, false))
     }
 
-    fn on_package_change(&mut self, new_pkg: &str) -> crate::ast::CompileTimeSnapshot {
+    fn on_package_change(
+        &mut self,
+        new_pkg: &str,
+        version: Option<&str>,
+    ) -> crate::ast::CompileTimeSnapshot {
+        if let Some(ver) = version {
+            let pkg_sym = self.vm.interner.intern(new_pkg);
+            let ver_sym = self.vm.interner.intern("VERSION");
+            let val = self.vm.heap.alloc_str(ver.to_owned());
+            self.vm.set_global_scalar(pkg_sym, ver_sym, val);
+            self.vm.heap.release(val);
+        } else if self.vm.interner.get(new_pkg).is_none()
+            && !self.vm.initial_mro_c3
+            && !self.cur_state.mro_c3
+            && self.last_known_subs.keys().all(|k| k.starts_with("main::"))
+        {
+            // O(1) fast path for fresh empty packages (prevents O(|code|^2) in dense `package P_i;` evals, SE-04).
+            return crate::ast::CompileTimeSnapshot {
+                state: self.cur_state.clone(),
+                added_subs: Vec::new(),
+                removed_subs: Vec::new(),
+                lexer_state_changed: false,
+                filtered_tail: None,
+                exited: self.exited,
+            };
+        }
         self.capture_snapshot_ex(new_pkg, None, self.exited, false)
     }
 
@@ -40180,7 +40554,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         stmt: &crate::ast::Stmt,
         in_scope_lexicals: &[(crate::ast::VarSigil, String)],
     ) -> Result<Option<u32>, String> {
-        self.ensure_phase_lexicals(in_scope_lexicals);
+        self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(stmt), in_scope_lexicals);
         if let crate::ast::StmtKind::SubDef { name, .. } = &stmt.kind {
             let (spkg, sname) = if let Some((pp, nn)) = name.rsplit_once("::") {
                 (
@@ -40345,7 +40719,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         remaining_source: &str,
     ) -> Result<crate::ast::CompileTimeSnapshot, String> {
         self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals)?;
-        self.ensure_phase_lexicals(in_scope_lexicals);
+        self.ensure_phase_lexicals_for_stmts(body, in_scope_lexicals);
         let stmt = crate::ast::Stmt {
             kind: crate::ast::StmtKind::PhaseBlock {
                 phase: "BEGIN".to_owned(),

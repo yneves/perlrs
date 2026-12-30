@@ -3676,6 +3676,11 @@ impl Lexer {
         if ch == ':' && self.peek_at(1) == Some(':') {
             return self.read_qualified_ident();
         }
+        if ch == '\'' && self.peek_at(1).is_some_and(|c| self.is_ident_start(c)) {
+            self.bump();
+            let rest = self.read_qualified_ident();
+            return format!("main::{}", rest);
+        }
         if ch.is_ascii_digit() && sigil == '$' {
             let mut digits = String::new();
             while let Some(d) = self.peek() {
@@ -6763,8 +6768,12 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                     continue;
                 }
             }
-            // $name, $::name, $a[0], $h{k}, $r->[0], $1, $_, etc.
-            let is_leading_colons = next == ':' && chars.get(i + 2) == Some(&':');
+            // $name, $::name, $'name, $a[0], $h{k}, $r->[0], $1, $_, etc.
+            let is_leading_colons = (next == ':' && chars.get(i + 2) == Some(&':'))
+                || (next == '\''
+                    && chars
+                        .get(i + 2)
+                        .is_some_and(|c| c.is_alphabetic() || *c == '_'));
             if next.is_alphanumeric()
                 || next == '_'
                 || is_leading_colons

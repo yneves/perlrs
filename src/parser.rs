@@ -116,6 +116,7 @@ pub struct Parser<'a> {
     consumed_heredoc_ranges: Vec<(usize, usize)>,
     next_heredoc_id: usize,
     top_my_decls: Vec<(VarSigil, String)>,
+    block_my_decls: Vec<(VarSigil, String)>,
     block_local_my_counts: Vec<usize>,
     exited_in_begin: bool,
 }
@@ -374,6 +375,7 @@ impl<'a> Parser<'a> {
             consumed_heredoc_ranges: Vec::new(),
             next_heredoc_id: 0,
             top_my_decls: Vec::new(),
+            block_my_decls: Vec::new(),
             block_local_my_counts: Vec::new(),
             exited_in_begin: false,
         };
@@ -536,6 +538,45 @@ impl<'a> Parser<'a> {
         }
         let mut declared_subs = HashSet::new();
         let mut const_subs = HashSet::new();
+        if source.contains("utf8::") {
+            for s in [
+                "utf8::encode",
+                "utf8::decode",
+                "utf8::upgrade",
+                "utf8::downgrade",
+                "utf8::is_utf8",
+                "utf8::valid",
+                "utf8::native_to_unicode",
+                "utf8::unicode_to_native",
+            ] {
+                declared_subs.insert(s.to_owned());
+            }
+        }
+        if source.contains("Internals::") {
+            for s in [
+                "Internals::SvREADONLY",
+                "Internals::SvREFCNT",
+                "Internals::hv_clear_placeholders",
+                "Internals::getcwd",
+            ] {
+                declared_subs.insert(s.to_owned());
+            }
+        }
+        if source.contains("PerlIO::") {
+            declared_subs.insert("PerlIO::get_layers".to_owned());
+        }
+        if source.contains("overload::") {
+            for s in [
+                "overload::constant",
+                "overload::remove_constant",
+                "overload::Overloaded",
+                "overload::StrVal",
+                "overload::Method",
+                "overload::AddrRef",
+            ] {
+                declared_subs.insert(s.to_owned());
+            }
+        }
         for s in extra_subs {
             declared_subs.insert(s.clone());
             if !s.contains("::") {
@@ -665,6 +706,7 @@ impl<'a> Parser<'a> {
             consumed_heredoc_ranges: hd_ranges,
             next_heredoc_id: next_hd_id,
             top_my_decls: Vec::new(),
+            block_my_decls: Vec::new(),
             block_local_my_counts: Vec::new(),
             exited_in_begin: false,
         };
@@ -798,6 +840,9 @@ impl<'a> Parser<'a> {
                 }
             } else if let Some(top_cnt) = self.block_local_my_counts.last_mut() {
                 *top_cnt = top_cnt.saturating_add(new_my.len());
+                for decl in &new_my {
+                    self.block_my_decls.push(decl.clone());
+                }
             }
         }
         let cur_pkg = self.current_package.clone();
@@ -805,7 +850,18 @@ impl<'a> Parser<'a> {
         match &stmt.kind {
             StmtKind::PhaseBlock { phase, body } if phase == "BEGIN" => {
                 let remaining = self.remaining_source_for_host();
-                let lexicals = self.top_my_decls.clone();
+                let mut lexicals = self.top_my_decls.clone();
+                for decl in &self.block_my_decls {
+                    if !lexicals.contains(decl) {
+                        lexicals.push(decl.clone());
+                    }
+                }
+                let check_stmts: &[Stmt] =
+                    if self.block_depth == 0 && self.sub_parse_depth == 0 {
+                        stmts.as_slice()
+                    } else {
+                        &[]
+                    };
                 let abort_line = self
                     .tokens
                     .get(self.pos.saturating_sub(1))
@@ -816,7 +872,7 @@ impl<'a> Parser<'a> {
                         stmts.push(stmt);
                         return Ok(());
                     };
-                    host.on_begin_block(&cur_pkg, body, abort_line, stmts, &lexicals, &remaining)?
+                    host.on_begin_block(&cur_pkg, body, abort_line, check_stmts, &lexicals, &remaining)?
                 };
                 self.apply_compile_time_snapshot(&snap)?;
                 stmts.push(Stmt {
@@ -833,6 +889,12 @@ impl<'a> Parser<'a> {
             } => {
                 let remaining = self.remaining_source_for_host();
                 let lexicals = self.top_my_decls.clone();
+                let check_stmts: &[Stmt] =
+                    if self.block_depth == 0 && self.sub_parse_depth == 0 {
+                        stmts.as_slice()
+                    } else {
+                        &[]
+                    };
                 let snap = {
                     let Some(host) = self.ct_host.as_deref_mut() else {
                         stmts.push(stmt);
@@ -845,7 +907,7 @@ impl<'a> Parser<'a> {
                         version.as_deref(),
                         args.as_deref(),
                         line,
-                        stmts,
+                        check_stmts,
                         &lexicals,
                         &remaining,
                     )?
@@ -867,8 +929,84 @@ impl<'a> Parser<'a> {
                 stmts.push(stmt);
                 Ok(())
             }
-            StmtKind::SubDef { name, proto, .. } => {
-                if self.sub_parse_depth == 0
+            StmtKind::SubDef { name, proto, body } => {
+                let bare_name = name.rsplit("::").next().unwrap_or(name.as_str());
+                let is_phase_sub = matches!(
+                    bare_name,
+                    "BEGIN" | "END" | "INIT" | "CHECK" | "UNITCHECK"
+                );
+                fn stmts_have_format(bs: &[Stmt]) -> bool {
+                    for s in bs {
+                        match &s.kind {
+                            StmtKind::FormatDef { .. } => return true,
+                            StmtKind::Block(inner)
+                            | StmtKind::PhaseBlock { body: inner, .. }
+                            | StmtKind::SubDef { body: inner, .. }
+                            | StmtKind::Default { body: inner } => {
+                                if stmts_have_format(inner) {
+                                    return true;
+                                }
+                            }
+                            StmtKind::If { then_block, elsifs, else_block, .. } => {
+                                if stmts_have_format(then_block)
+                                    || elsifs.iter().any(|(_, b)| stmts_have_format(b))
+                                    || else_block.as_deref().is_some_and(stmts_have_format)
+                                {
+                                    return true;
+                                }
+                            }
+                            StmtKind::While { body, .. }
+                            | StmtKind::Foreach { body, .. }
+                            | StmtKind::CFor { body, .. } => {
+                                if stmts_have_format(body) {
+                                    return true;
+                                }
+                                if let StmtKind::While { continue_block: Some(cb), .. }
+                                | StmtKind::Foreach { continue_block: Some(cb), .. } = &s.kind
+                                {
+                                    if stmts_have_format(cb) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            StmtKind::Expr(e) => {
+                                if expr_has_format(e) {
+                                    return true;
+                                }
+                            }
+                            StmtKind::Modifier { stmt, .. } | StmtKind::Labeled { stmt, .. } => {
+                                if stmts_have_format(std::slice::from_ref(stmt.as_ref())) {
+                                    return true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    false
+                }
+                fn expr_has_format(e: &Expr) -> bool {
+                    match &e.kind {
+                        ExprKind::AnonSub { body, .. }
+                        | ExprKind::DoBlock(body)
+                        | ExprKind::EvalBlock(body) => stmts_have_format(body),
+                        ExprKind::Binary { lhs, rhs, .. } => {
+                            expr_has_format(lhs) || expr_has_format(rhs)
+                        }
+                        ExprKind::Unary { operand, .. } | ExprKind::Return(Some(operand)) => {
+                            expr_has_format(operand)
+                        }
+                        ExprKind::List(items)
+                        | ExprKind::ArrayRef(items)
+                        | ExprKind::HashRef(items) => items.iter().any(expr_has_format),
+                        ExprKind::Call { callee, args, .. } => {
+                            expr_has_format(callee) || args.iter().any(expr_has_format)
+                        }
+                        _ => false,
+                    }
+                }
+                if !is_phase_sub
+                    && !stmts_have_format(body)
+                    && self.sub_parse_depth == 0
                     && self.block_local_my_counts.iter().all(|&c| c == 0)
                 {
                     let lexicals = self.top_my_decls.clone();
@@ -892,10 +1030,12 @@ impl<'a> Parser<'a> {
                         });
                         return Ok(());
                     }
-                } else if let Some(host) = self.ct_host.as_deref_mut() {
-                    host.on_sub_decl(&cur_pkg, name, proto.as_deref(), line)?;
-                    if !self.at(&TokenKind::Eof) {
-                        self.splice_relex_tail(None)?;
+                } else if !is_phase_sub {
+                    if let Some(host) = self.ct_host.as_deref_mut() {
+                        host.on_sub_decl(&cur_pkg, name, proto.as_deref(), line)?;
+                        if !self.at(&TokenKind::Eof) {
+                            self.splice_relex_tail(None)?;
+                        }
                     }
                 }
                 stmts.push(stmt);
@@ -903,15 +1043,15 @@ impl<'a> Parser<'a> {
             }
             StmtKind::Package {
                 name,
+                version,
                 block: None,
-                ..
             } => {
                 let snap = {
                     let Some(host) = self.ct_host.as_deref_mut() else {
                         stmts.push(stmt);
                         return Ok(());
                     };
-                    host.on_package_change(name)
+                    host.on_package_change(name, version.as_deref())
                 };
                 self.apply_compile_time_snapshot(&snap)?;
                 stmts.push(stmt);
@@ -1122,6 +1262,7 @@ impl<'a> Parser<'a> {
             consumed_heredoc_ranges: Vec::new(),
             next_heredoc_id: 0,
             top_my_decls: Vec::new(),
+            block_my_decls: Vec::new(),
             block_local_my_counts: Vec::new(),
             exited_in_begin: false,
         };
@@ -1519,8 +1660,7 @@ impl<'a> Parser<'a> {
                 return Err(self.missing_right_bracket_eof_err());
             }
             self.expect_token(&TokenKind::RBrace, "'}'")?;
-            if !self.exact_compile_time
-                && stmts.len() > 1
+            if stmts.len() > 1
                 && stmts[1..].iter().any(|s| matches!(s.kind, StmtKind::SubDef { .. }))
                 && !stmts.iter().any(|s| matches!(s.kind, StmtKind::Package { .. }))
             {
@@ -1559,7 +1699,10 @@ impl<'a> Parser<'a> {
         self.re_debug_parse = saved_re_debug_parse;
         self.block_depth -= 1;
         if pushed_ct_scope {
-            self.block_local_my_counts.pop();
+            if let Some(popped_cnt) = self.block_local_my_counts.pop() {
+                let new_len = self.block_my_decls.len().saturating_sub(popped_cnt);
+                self.block_my_decls.truncate(new_len);
+            }
             let pop_snap = if let Some(host) = self.ct_host.as_deref_mut() {
                 Some(host.on_scope_pop(&saved_pkg))
             } else {
@@ -3561,13 +3704,13 @@ impl<'a> Parser<'a> {
         let block = if self.at(&TokenKind::LBrace) {
             let saved_pkg = std::mem::replace(&mut self.current_package, name.clone());
             if let Some(host) = self.ct_host.as_deref_mut() {
-                let snap = host.on_package_change(&name);
+                let snap = host.on_package_change(&name, version.as_deref());
                 let _ = self.apply_compile_time_snapshot(&snap);
             }
             let b = self.parse_block();
             self.current_package = saved_pkg.clone();
             if let Some(host) = self.ct_host.as_deref_mut() {
-                let snap = host.on_package_change(&saved_pkg);
+                let snap = host.on_package_change(&saved_pkg, None);
                 let _ = self.apply_compile_time_snapshot(&snap);
             }
             Some(b?)
@@ -9643,8 +9786,9 @@ impl<'a> Parser<'a> {
         ) {
             return None;
         }
-        // `method { block } args` (e.g. `new {}`, `SUPER::m{@a}`)
-        if (!word.contains("::") || word.starts_with("SUPER::"))
+        // `method { block } args` (e.g. `new {}`, `SUPER::m{@a}`, `Pkg::m { $x } args`)
+        if !word.ends_with("::")
+            && !word.starts_with("CORE::")
             && !(self.exact_compile_time && self.is_declared_sub(word))
             && self.at(&TokenKind::LBrace)
         {
@@ -9857,8 +10001,11 @@ impl<'a> Parser<'a> {
                 })
             })());
         }
-        // `method Class (args)` / `method $obj (args)`
-        if !word.contains("::") && !(self.exact_compile_time && self.is_declared_sub(word)) {
+        // `method Class (args)` / `method $obj (args)` (including `Pkg::method $obj`, `SUPER::method $obj`)
+        if !word.ends_with("::")
+            && !word.starts_with("CORE::")
+            && !(self.exact_compile_time && self.is_declared_sub(word))
+        {
             let indirect_inv = match self.peek().kind.clone() {
                 TokenKind::Ident(cls)
                     if !matches!(
@@ -9896,6 +10043,11 @@ impl<'a> Parser<'a> {
             };
             if let Some(invocant) = indirect_inv {
                 let is_var_inv = matches!(invocant.kind, ExprKind::Var { .. });
+                let (method_name, super_call) = if let Some(rest) = word.strip_prefix("SUPER::") {
+                    (rest.to_owned(), true)
+                } else {
+                    (word.to_owned(), false)
+                };
                 return Some((|| {
                     let args = if self.at(&TokenKind::LParen) {
                         self.parse_paren_args()?
@@ -9910,6 +10062,7 @@ impl<'a> Parser<'a> {
                                     | TokenKind::Percent
                                     | TokenKind::Amp
                                     | TokenKind::Dot
+                                    | TokenKind::LBrace
                             ))
                     {
                         flatten_comma(self.parse_expr(11)?)
@@ -9919,9 +10072,9 @@ impl<'a> Parser<'a> {
                     Ok(Expr {
                         kind: ExprKind::MethodCall {
                             invocant: Box::new(invocant),
-                            method: MethodName::Static(word.to_owned()),
+                            method: MethodName::Static(method_name),
                             args,
-                            super_call: false,
+                            super_call,
                         },
                         line,
                     })
@@ -9936,7 +10089,9 @@ impl<'a> Parser<'a> {
         let line = self.line();
         match &self.peek().kind {
             TokenKind::VarScalar(_) => {
-                if self.peek_at_starts_print_arg(1) {
+                if !matches!(self.peek_at(1).kind, TokenKind::LBrace)
+                    && self.peek_at_starts_print_arg(1)
+                {
                     if let TokenKind::VarScalar(name) = self.bump().kind {
                         return Some(Expr {
                             kind: ExprKind::Var {
@@ -12000,6 +12155,7 @@ impl<'a> Parser<'a> {
             consumed_heredoc_ranges: Vec::new(),
             next_heredoc_id: 0,
             top_my_decls: Vec::new(),
+            block_my_decls: Vec::new(),
             block_local_my_counts: Vec::new(),
             exited_in_begin: false,
         };
@@ -12115,6 +12271,7 @@ impl<'a> Parser<'a> {
             consumed_heredoc_ranges: Vec::new(),
             next_heredoc_id: 0,
             top_my_decls: Vec::new(),
+            block_my_decls: Vec::new(),
             block_local_my_counts: Vec::new(),
             exited_in_begin: false,
         };

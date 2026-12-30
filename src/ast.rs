@@ -531,7 +531,11 @@ pub trait CompileTimeHost {
     fn initial_snapshot(&mut self, current_pkg: &str) -> CompileTimeSnapshot;
     fn on_scope_push(&mut self);
     fn on_scope_pop(&mut self, current_pkg: &str) -> Result<CompileTimeSnapshot, String>;
-    fn on_package_change(&mut self, new_pkg: &str) -> CompileTimeSnapshot;
+    fn on_package_change(
+        &mut self,
+        new_pkg: &str,
+        version: Option<&str>,
+    ) -> CompileTimeSnapshot;
     fn on_top_my_decls(&mut self, decls: &[(VarSigil, String)]);
     fn on_our_decls(&mut self, pkg: &str, decls: &[(VarSigil, String)]);
     fn on_typed_my(&mut self, cls: &str, line: u32) -> Result<(), String>;

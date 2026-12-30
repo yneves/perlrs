@@ -299,6 +299,111 @@ print "$ev_res|", fc("XYZ"), "\n";"#
 print "REPLACE_ME\n";"#
                 .to_owned(),
         ),
+        // print $h{"k"} must parse as hash element access, never indirect fh $h with hashref arg
+        (
+            "print_hash_elem_not_indirect_fh",
+            r#"my %h = (k2 => 4);
+print $h{"k2"}, "\n";
+print $h {"k2"}, "\n";
+my $r = eval 'my $fh = *STDOUT; print $fh {a => 1}, "\n"; 1';
+print "R=$r\n";"#
+                .to_owned(),
+        ),
+        // Qualified indirect method calls (e.g. t/test.pl File::Path::rmtree $_ if -d $_)
+        (
+            "qualified_indirect_method_call",
+            r#"package Q::M;
+sub m1 { return "M1:" . join(",", @_) }
+package main;
+my $o = bless {}, "X";
+print Q::M::m1 $o, "\n";
+my $x = "hello";
+print Q::M::m1 $x, "\n";
+print Q::M::m1 ClassName "arg1", "\n";"#
+                .to_owned(),
+        ),
+        // Unreferenced outer `my` must not be promoted to phase_lexicals by subsequent sub/BEGIN
+        // so its DESTROY runs in RUN phase before END (opbasic/magic_phase.t contract).
+        (
+            "unreferenced_my_destroy_runs_before_end",
+            r#"use strict;
+use warnings;
+BEGIN { print "B:${^GLOBAL_PHASE}\n" }
+sub Moo::DESTROY { print "MOO:${^GLOBAL_PHASE}\n" }
+my $tiger = bless {}, Moo::;
+sub Kooh::DESTROY { print "KOOH:${^GLOBAL_PHASE}\n" }
+our $affe = bless {}, Kooh::;
+END { print "E:${^GLOBAL_PHASE}\n" }"#
+                .to_owned(),
+        ),
+        // Pre-compiled sub using `$&` in `s/$pat/uc($&)/ge` and `no warnings 'experimental::smartmatch'`
+        (
+            "precompiled_sub_match_vars_and_no_warn_smartmatch",
+            r#"use strict;
+use warnings;
+use feature 'switch';
+no warnings 'experimental::smartmatch';
+sub run_it {
+    my $buf = 'foo bar foo';
+    my $sp = 'foo';
+    $buf =~ s/$sp/uc($&)/ge;
+    my $hit = '';
+    given (10) {
+        when (10) { $hit = 'TEN'; }
+    }
+    return "$buf|$hit";
+}
+print run_it(), "\n";"#
+                .to_owned(),
+        ),
+        // Top-level `my` shared across pre-compiled sub and END block (t/test.pl `$test` pattern)
+        (
+            "shared_top_my_sub_and_end_phase_lexical",
+            r#"use strict;
+my $n = 1;
+sub bump { print "N=$n\n"; $n = $n + 1; }
+END { print "END=$n\n"; }
+bump();
+bump();"#
+                .to_owned(),
+        ),
+        // `use 5.016;` enables `evalbytes` and legacy `$'ident` resolves to `$main::ident`
+        (
+            "use_5016_evalbytes_and_legacy_quote_sep",
+            r#"use 5.016;
+my $r = evalbytes '1 + 2';
+{
+    no strict 'vars';
+    package P;
+    $main'v = 77;
+    print "$r|$'v\n";
+}"#
+                .to_owned(),
+        ),
+        // `package Foo VER { ... }` sets `$Foo::VERSION` at compile time, `sub END` runs in END,
+        // and block-local `my` shared with inner `BEGIN` or `sub` works identically to perl 5.
+        (
+            "package_version_sub_end_and_block_local_begin",
+            r#"eval q{
+    print "V=$VerPkg::VERSION\n";
+    package VerPkg 42 { ; }
+};
+{
+    my $res;
+    BEGIN { $^H{99911} = "hi" }
+    BEGIN { $res = ($^H{99911} // "") }
+    print "H=$res\n";
+}
+{
+    my $ok;
+    our $lv = 0;
+    sub LvDest::DESTROY { $ok = !ref($lv); }
+    { local $lv = \bless({}, "LvDest"); 1; }
+    print "LV=", ($ok ? 1 : 0), "\n";
+}
+sub END { print "SUB_END_OK\n"; }"#
+                .to_owned(),
+        ),
         // Parse error after an earlier BEGIN runs BEGIN exactly once
         (
             "parse_error_after_begin_runs_once",
