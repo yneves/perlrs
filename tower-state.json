@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T10:06:04.379Z",
-  "seq": 1728,
-  "clearances": [
-    {
-      "id": "clr-aac1d49630d2",
-      "flightId": "v20-r3-helium-fixes",
-      "flightName": "v20-r3-helium-fixes",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "tests/security_parity_pragmas.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T10:06:04.379Z",
-      "initialAcquiredAtMs": 1798625164379,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T10:11:04.379Z",
-      "expiresAtMs": 1798625464379,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T10:07:36.968Z",
+  "seq": 1729,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-4c7168a486",
