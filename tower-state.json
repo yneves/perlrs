@@ -1,9 +1,34 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T22:11:27.499Z",
-  "seq": 2044,
-  "clearances": [],
+  "updatedAt": "2026-12-30T22:11:53.871Z",
+  "seq": 2045,
+  "clearances": [
+    {
+      "id": "clr-1795c337de8f",
+      "flightId": "land-r5-overridden-builtins",
+      "flightName": "land-r5-overridden-builtins",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/ast.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T22:11:53.871Z",
+      "initialAcquiredAtMs": 1798668713871,
+      "renewCount": 0,
+      "ownerPid": 66214,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T22:16:53.871Z",
+      "expiresAtMs": 1798669013871,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-a4084a9093",
