@@ -120,6 +120,7 @@
       "name": "Core Micro/Macro",
       "total": 50,
       "passed": 11,
+      "parity_exact": 50,
       "min_speedup": 0.726,
       "max_speedup": 33.741,
       "geomean_speedup": 2.755,
@@ -137,6 +138,7 @@
           "perlrs_rss_mb": 4.422,
           "perl_rss_mb": 3.703,
           "rss_ratio": 0.837,
+          "parity": true,
           "pass": false
         },
         {
@@ -148,6 +150,7 @@
           "perlrs_rss_mb": 4.891,
           "perl_rss_mb": 4.453,
           "rss_ratio": 0.911,
+          "parity": true,
           "pass": false
         },
         {
@@ -159,6 +162,7 @@
           "perlrs_rss_mb": 32.078,
           "perl_rss_mb": 32.875,
           "rss_ratio": 1.025,
+          "parity": true,
           "pass": true
         },
         {
@@ -170,6 +174,7 @@
           "perlrs_rss_mb": 4.562,
           "perl_rss_mb": 3.812,
           "rss_ratio": 0.836,
+          "parity": true,
           "pass": false
         },
         {
@@ -181,6 +186,7 @@
           "perlrs_rss_mb": 4.906,
           "perl_rss_mb": 3.953,
           "rss_ratio": 0.806,
+          "parity": true,
           "pass": false
         },
         {
@@ -192,6 +198,7 @@
           "perlrs_rss_mb": 6.688,
           "perl_rss_mb": 195.703,
           "rss_ratio": 29.264,
+          "parity": true,
           "pass": true
         },
         {
@@ -203,6 +210,7 @@
           "perlrs_rss_mb": 4.875,
           "perl_rss_mb": 4.453,
           "rss_ratio": 0.913,
+          "parity": true,
           "pass": false
         },
         {
@@ -214,6 +222,7 @@
           "perlrs_rss_mb": 4.578,
           "perl_rss_mb": 3.812,
           "rss_ratio": 0.833,
+          "parity": true,
           "pass": false
         },
         {
@@ -225,6 +234,7 @@
           "perlrs_rss_mb": 4.938,
           "perl_rss_mb": 3.969,
           "rss_ratio": 0.804,
+          "parity": true,
           "pass": false
         },
         {
@@ -236,6 +246,7 @@
           "perlrs_rss_mb": 6.656,
           "perl_rss_mb": 219.328,
           "rss_ratio": 32.951,
+          "parity": true,
           "pass": true
         },
         {
@@ -247,6 +258,7 @@
           "perlrs_rss_mb": 4.781,
           "perl_rss_mb": 4.484,
           "rss_ratio": 0.938,
+          "parity": true,
           "pass": false
         },
         {
@@ -258,6 +270,7 @@
           "perlrs_rss_mb": 4.656,
           "perl_rss_mb": 3.844,
           "rss_ratio": 0.826,
+          "parity": true,
           "pass": false
         },
         {
@@ -269,6 +282,7 @@
           "perlrs_rss_mb": 4.938,
           "perl_rss_mb": 3.953,
           "rss_ratio": 0.801,
+          "parity": true,
           "pass": false
         },
         {
@@ -280,6 +294,7 @@
           "perlrs_rss_mb": 6.344,
           "perl_rss_mb": 31.641,
           "rss_ratio": 4.988,
+          "parity": true,
           "pass": true
         },
         {
@@ -291,6 +306,7 @@
           "perlrs_rss_mb": 4.719,
           "perl_rss_mb": 4.484,
           "rss_ratio": 0.95,
+          "parity": true,
           "pass": false
         },
         {
@@ -302,6 +318,7 @@
           "perlrs_rss_mb": 4.766,
           "perl_rss_mb": 4.484,
           "rss_ratio": 0.941,
+          "parity": true,
           "pass": false
         },
         {
@@ -313,6 +330,7 @@
           "perlrs_rss_mb": 4.922,
           "perl_rss_mb": 4.516,
           "rss_ratio": 0.917,
+          "parity": true,
           "pass": false
         },
         {
@@ -324,6 +342,7 @@
           "perlrs_rss_mb": 4.625,
           "perl_rss_mb": 4.109,
           "rss_ratio": 0.889,
+          "parity": true,
           "pass": false
         },
         {
@@ -335,6 +354,7 @@
           "perlrs_rss_mb": 4.562,
           "perl_rss_mb": 3.766,
           "rss_ratio": 0.825,
+          "parity": true,
           "pass": false
         },
         {
@@ -346,6 +366,7 @@
           "perlrs_rss_mb": 4.906,
           "perl_rss_mb": 3.953,
           "rss_ratio": 0.806,
+          "parity": true,
           "pass": false
         },
         {
@@ -357,6 +378,7 @@
           "perlrs_rss_mb": 6.75,
           "perl_rss_mb": 38.109,
           "rss_ratio": 5.646,
+          "parity": true,
           "pass": true
         },
         {
@@ -368,6 +390,7 @@
           "perlrs_rss_mb": 4.562,
           "perl_rss_mb": 3.812,
           "rss_ratio": 0.836,
+          "parity": true,
           "pass": false
         },
         {
@@ -379,6 +402,7 @@
           "perlrs_rss_mb": 4.562,
           "perl_rss_mb": 3.797,
           "rss_ratio": 0.832,
+          "parity": true,
           "pass": false
         },
         {
@@ -390,6 +414,7 @@
           "perlrs_rss_mb": 4.5,
           "perl_rss_mb": 3.828,
           "rss_ratio": 0.851,
+          "parity": true,
           "pass": false
         },
         {
@@ -401,6 +426,7 @@
           "perlrs_rss_mb": 4.562,
           "perl_rss_mb": 3.828,
           "rss_ratio": 0.839,
+          "parity": true,
           "pass": false
         },
         {
@@ -412,6 +438,7 @@
           "perlrs_rss_mb": 4.922,
           "perl_rss_mb": 3.953,
           "rss_ratio": 0.803,
+          "parity": true,
           "pass": false
         },
         {
@@ -423,6 +450,7 @@
           "perlrs_rss_mb": 4.922,
           "perl_rss_mb": 3.969,
           "rss_ratio": 0.806,
+          "parity": true,
           "pass": false
         },
         {
@@ -434,6 +462,7 @@
           "perlrs_rss_mb": 5.125,
           "perl_rss_mb": 4.391,
           "rss_ratio": 0.857,
+          "parity": true,
           "pass": false
         },
         {
@@ -445,6 +474,7 @@
           "perlrs_rss_mb": 4.375,
           "perl_rss_mb": 3.766,
           "rss_ratio": 0.861,
+          "parity": true,
           "pass": false
         },
         {
@@ -456,6 +486,7 @@
           "perlrs_rss_mb": 4.75,
           "perl_rss_mb": 4.484,
           "rss_ratio": 0.944,
+          "parity": true,
           "pass": false
         },
         {
@@ -467,6 +498,7 @@
           "perlrs_rss_mb": 6.672,
           "perl_rss_mb": 68.578,
           "rss_ratio": 10.279,
+          "parity": true,
           "pass": true
         },
         {
@@ -478,6 +510,7 @@
           "perlrs_rss_mb": 6.641,
           "perl_rss_mb": 66.219,
           "rss_ratio": 9.972,
+          "parity": true,
           "pass": true
         },
         {
@@ -489,6 +522,7 @@
           "perlrs_rss_mb": 5.5,
           "perl_rss_mb": 41.062,
           "rss_ratio": 7.466,
+          "parity": true,
           "pass": true
         },
         {
@@ -500,6 +534,7 @@
           "perlrs_rss_mb": 4.391,
           "perl_rss_mb": 3.797,
           "rss_ratio": 0.865,
+          "parity": true,
           "pass": false
         },
         {
@@ -511,6 +546,7 @@
           "perlrs_rss_mb": 4.891,
           "perl_rss_mb": 4.453,
           "rss_ratio": 0.911,
+          "parity": true,
           "pass": false
         },
         {
@@ -522,6 +558,7 @@
           "perlrs_rss_mb": 4.562,
           "perl_rss_mb": 3.812,
           "rss_ratio": 0.836,
+          "parity": true,
           "pass": false
         },
         {
@@ -533,6 +570,7 @@
           "perlrs_rss_mb": 4.5,
           "perl_rss_mb": 3.797,
           "rss_ratio": 0.844,
+          "parity": true,
           "pass": false
         },
         {
@@ -544,6 +582,7 @@
           "perlrs_rss_mb": 4.562,
           "perl_rss_mb": 3.812,
           "rss_ratio": 0.836,
+          "parity": true,
           "pass": false
         },
         {
@@ -555,6 +594,7 @@
           "perlrs_rss_mb": 5.219,
           "perl_rss_mb": 4.531,
           "rss_ratio": 0.868,
+          "parity": true,
           "pass": false
         },
         {
@@ -566,6 +606,7 @@
           "perlrs_rss_mb": 4.969,
           "perl_rss_mb": 3.984,
           "rss_ratio": 0.802,
+          "parity": true,
           "pass": false
         },
         {
@@ -577,6 +618,7 @@
           "perlrs_rss_mb": 6.344,
           "perl_rss_mb": 88.75,
           "rss_ratio": 13.99,
+          "parity": true,
           "pass": true
         },
         {
@@ -588,6 +630,7 @@
           "perlrs_rss_mb": 5.938,
           "perl_rss_mb": 57.281,
           "rss_ratio": 9.647,
+          "parity": true,
           "pass": true
         },
         {
@@ -599,6 +642,7 @@
           "perlrs_rss_mb": 4.875,
           "perl_rss_mb": 4.453,
           "rss_ratio": 0.913,
+          "parity": true,
           "pass": false
         },
         {
@@ -610,6 +654,7 @@
           "perlrs_rss_mb": 4.969,
           "perl_rss_mb": 3.922,
           "rss_ratio": 0.789,
+          "parity": true,
           "pass": false
         },
         {
@@ -621,6 +666,7 @@
           "perlrs_rss_mb": 5.203,
           "perl_rss_mb": 4.406,
           "rss_ratio": 0.847,
+          "parity": true,
           "pass": false
         },
         {
@@ -632,6 +678,7 @@
           "perlrs_rss_mb": 4.547,
           "perl_rss_mb": 3.797,
           "rss_ratio": 0.835,
+          "parity": true,
           "pass": false
         },
         {
@@ -643,6 +690,7 @@
           "perlrs_rss_mb": 4.562,
           "perl_rss_mb": 3.828,
           "rss_ratio": 0.839,
+          "parity": true,
           "pass": false
         },
         {
@@ -654,6 +702,7 @@
           "perlrs_rss_mb": 4.562,
           "perl_rss_mb": 3.812,
           "rss_ratio": 0.836,
+          "parity": true,
           "pass": false
         },
         {
@@ -665,6 +714,7 @@
           "perlrs_rss_mb": 5.219,
           "perl_rss_mb": 4.562,
           "rss_ratio": 0.874,
+          "parity": true,
           "pass": false
         },
         {
@@ -676,6 +726,7 @@
           "perlrs_rss_mb": 5.078,
           "perl_rss_mb": 6.859,
           "rss_ratio": 1.351,
+          "parity": true,
           "pass": true
         }
       ]
@@ -1860,6 +1911,7 @@
       "name": "Differential Stress",
       "total": 25,
       "passed": 2,
+      "parity_exact": 23,
       "min_speedup": 0.12,
       "max_speedup": 1.86,
       "geomean_speedup": 0.813,
@@ -1876,6 +1928,7 @@
           "perlrs_rss_mb": 6.58,
           "perl_rss_mb": 4.81,
           "rss_ratio": 0.73,
+          "parity": true,
           "pass": false
         },
         {
@@ -1887,6 +1940,7 @@
           "perlrs_rss_mb": 6.34,
           "perl_rss_mb": 4.95,
           "rss_ratio": 0.78,
+          "parity": true,
           "pass": false
         },
         {
@@ -1898,6 +1952,7 @@
           "perlrs_rss_mb": 6.78,
           "perl_rss_mb": 4.95,
           "rss_ratio": 0.73,
+          "parity": true,
           "pass": false
         },
         {
@@ -1909,6 +1964,7 @@
           "perlrs_rss_mb": 6.02,
           "perl_rss_mb": 4.89,
           "rss_ratio": 0.81,
+          "parity": true,
           "pass": false
         },
         {
@@ -1920,6 +1976,7 @@
           "perlrs_rss_mb": 5.84,
           "perl_rss_mb": 4.89,
           "rss_ratio": 0.84,
+          "parity": true,
           "pass": false
         },
         {
@@ -1931,6 +1988,7 @@
           "perlrs_rss_mb": 6.12,
           "perl_rss_mb": 5.02,
           "rss_ratio": 0.82,
+          "parity": true,
           "pass": false
         },
         {
@@ -1942,6 +2000,7 @@
           "perlrs_rss_mb": 6.14,
           "perl_rss_mb": 4.91,
           "rss_ratio": 0.8,
+          "parity": true,
           "pass": false
         },
         {
@@ -1953,6 +2012,7 @@
           "perlrs_rss_mb": 6.67,
           "perl_rss_mb": 6.3,
           "rss_ratio": 0.94,
+          "parity": true,
           "pass": false
         },
         {
@@ -1964,6 +2024,7 @@
           "perlrs_rss_mb": 13.77,
           "perl_rss_mb": 140.58,
           "rss_ratio": 10.21,
+          "parity": true,
           "pass": true
         },
         {
@@ -1975,6 +2036,7 @@
           "perlrs_rss_mb": 6.66,
           "perl_rss_mb": 4.94,
           "rss_ratio": 0.74,
+          "parity": true,
           "pass": false
         },
         {
@@ -1986,6 +2048,7 @@
           "perlrs_rss_mb": 6.64,
           "perl_rss_mb": 5.12,
           "rss_ratio": 0.77,
+          "parity": true,
           "pass": false
         },
         {
@@ -1997,6 +2060,7 @@
           "perlrs_rss_mb": 6.91,
           "perl_rss_mb": 4.77,
           "rss_ratio": 0.69,
+          "parity": true,
           "pass": false
         },
         {
@@ -2008,6 +2072,7 @@
           "perlrs_rss_mb": 7.27,
           "perl_rss_mb": 5.39,
           "rss_ratio": 0.74,
+          "parity": true,
           "pass": false
         },
         {
@@ -2019,6 +2084,7 @@
           "perlrs_rss_mb": 6.94,
           "perl_rss_mb": 5.05,
           "rss_ratio": 0.73,
+          "parity": true,
           "pass": false
         },
         {
@@ -2030,6 +2096,7 @@
           "perlrs_rss_mb": 7.69,
           "perl_rss_mb": 6.09,
           "rss_ratio": 0.79,
+          "parity": true,
           "pass": false
         },
         {
@@ -2041,6 +2108,7 @@
           "perlrs_rss_mb": 7.19,
           "perl_rss_mb": 5.36,
           "rss_ratio": 0.75,
+          "parity": false,
           "pass": false
         },
         {
@@ -2052,6 +2120,7 @@
           "perlrs_rss_mb": 6.28,
           "perl_rss_mb": 4.89,
           "rss_ratio": 0.78,
+          "parity": true,
           "pass": false
         },
         {
@@ -2063,6 +2132,7 @@
           "perlrs_rss_mb": 6.97,
           "perl_rss_mb": 5.38,
           "rss_ratio": 0.77,
+          "parity": true,
           "pass": false
         },
         {
@@ -2074,6 +2144,7 @@
           "perlrs_rss_mb": 6.98,
           "perl_rss_mb": 5.25,
           "rss_ratio": 0.75,
+          "parity": true,
           "pass": false
         },
         {
@@ -2085,6 +2156,7 @@
           "perlrs_rss_mb": 7.81,
           "perl_rss_mb": 5.47,
           "rss_ratio": 0.7,
+          "parity": false,
           "pass": false
         },
         {
@@ -2096,6 +2168,7 @@
           "perlrs_rss_mb": 6.69,
           "perl_rss_mb": 4.91,
           "rss_ratio": 0.73,
+          "parity": true,
           "pass": false
         },
         {
@@ -2107,6 +2180,7 @@
           "perlrs_rss_mb": 16.84,
           "perl_rss_mb": 22.98,
           "rss_ratio": 1.36,
+          "parity": true,
           "pass": false
         },
         {
@@ -2118,6 +2192,7 @@
           "perlrs_rss_mb": 6.38,
           "perl_rss_mb": 4.91,
           "rss_ratio": 0.77,
+          "parity": true,
           "pass": false
         },
         {
@@ -2129,6 +2204,7 @@
           "perlrs_rss_mb": 7.75,
           "perl_rss_mb": 8.0,
           "rss_ratio": 1.03,
+          "parity": true,
           "pass": true
         },
         {
@@ -2140,6 +2216,7 @@
           "perlrs_rss_mb": 5.08,
           "perl_rss_mb": 4.33,
           "rss_ratio": 0.85,
+          "parity": true,
           "pass": false
         }
       ]
@@ -2562,12 +2639,6 @@
     "files_crash": 0,
     "failed_files": [
       {
-        "file": "japh/abigail.t",
-        "ok": 0,
-        "not_ok": 0,
-        "classification": "Matches /usr/bin/perl v5.34.1 baseline (assertions 127..130)"
-      },
-      {
         "file": "*.t (264 files)",
         "ok": 218,
         "not_ok": 84,
@@ -2580,7 +2651,7 @@
         "classification": "Strict -T shebang enforcement (matches /usr/bin/perl)"
       },
       {
-        "file": "*.t (60 files)",
+        "file": "*.t (61 files)",
         "ok": 76160,
         "not_ok": 5390,
         "classification": "Remaining sparse-checkout library, PerlIO::Layer, and assertion divergences"

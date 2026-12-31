@@ -106,6 +106,7 @@ def main():
             "perlrs_rss_mb": rnd(r["perlrs_rss_mb"], 3),
             "perl_rss_mb": rnd(r["perl_rss_mb"], 3),
             "rss_ratio": rnd(r["rss_lighter_ratio"], 3),
+            "parity": bool(r.get("stdout_match")),
             "pass": bool(r.get("pass_2x_lighter") and r.get("stdout_match")),
         }
         for r in bench_raw["benchmarks"]
@@ -171,6 +172,7 @@ def main():
             "perlrs_rss_mb": rnd(r["perlrs_rss_mb"], 2),
             "perl_rss_mb": rnd(r["perl_rss_mb"], 2),
             "rss_ratio": rnd(r["rss_lighter_ratio"], 3),
+            "parity": r.get("status") != "DIFF",
             "pass": r.get("status") == "PASS" and not r.get("slow") and not r.get("rss_heavy"),
         }
         for r in stress_raw["results"]
@@ -237,17 +239,17 @@ def main():
         abigail_entry = None
         for fn, info in sorted(raw_failed.items()):
             err = info.get("err") or ""
-            if fn == "japh/abigail.t":
+            if "Can't locate " in err and "../lib" in err:
+                inc_files.append(info)
+            elif '"-T" is on the #! line' in err:
+                taint_files.append(info)
+            elif fn == "japh/abigail.t" and info.get("ok", 0) > 0:
                 abigail_entry = {
                     "file": fn,
                     "ok": info.get("ok", 0),
                     "not_ok": info.get("not_ok", 0),
                     "classification": "Matches /usr/bin/perl v5.34.1 baseline (assertions 127..130)",
                 }
-            elif "Can't locate " in err and "../lib" in err:
-                inc_files.append(info)
-            elif '"-T" is on the #! line' in err:
-                taint_files.append(info)
             else:
                 other_files.append(info)
         failed_files_summary = []
@@ -297,11 +299,11 @@ def main():
         },
         "macho": parse_macho_log(macho_text),
         "suites": {
-            "core": {"name": "Core Micro/Macro", "total": len(core_rows), "passed": sum(r["pass"] for r in core_rows), "min_speedup": min(core_spds), "max_speedup": max(core_spds), "geomean_speedup": geomean(core_spds), "min_rss_ratio": min(core_rss), "max_rss_ratio": max(core_rss), "geomean_rss_ratio": geomean(core_rss), "has_rss": True, "rows": core_rows},
+            "core": {"name": "Core Micro/Macro", "total": len(core_rows), "passed": sum(r["pass"] for r in core_rows), "parity_exact": sum(r["parity"] for r in core_rows), "min_speedup": min(core_spds), "max_speedup": max(core_spds), "geomean_speedup": geomean(core_spds), "min_rss_ratio": min(core_rss), "max_rss_ratio": max(core_rss), "geomean_rss_ratio": geomean(core_rss), "has_rss": True, "rows": core_rows},
             "classics": {"name": "Classic Perl 5", "total": len(classic_rows), "passed": sum(r["pass"] for r in classic_rows), "min_speedup": min(r["speedup"] for r in classic_rows), "max_speedup": max(r["speedup"] for r in classic_rows), "geomean_speedup": classics_raw["geomean_speedup"], "geomean_rss_ratio": classics_raw["geomean_rss_ratio"], "has_rss": True, "rows": classic_rows},
             "hardcore": {"name": "Hardcore Systems", "total": len(hardcore_rows), "passed": sum(r["pass"] for r in hardcore_rows), "min_speedup": min(r["speedup"] for r in hardcore_rows), "max_speedup": max(r["speedup"] for r in hardcore_rows), "geomean_speedup": hardcore_raw["geomean_speedup"], "geomean_rss_ratio": hardcore_raw["geomean_mem_ratio"], "has_rss": True, "rows": hardcore_rows},
             "oneliners": {"name": "Verified One-Liners", "total": len(oneliner_rows), "passed": sum(r["pass"] for r in oneliner_rows), "min_speedup": min(r["speedup"] for r in oneliner_rows), "max_speedup": max(r["speedup"] for r in oneliner_rows), "geomean_speedup": oneliners_raw["geomean_speedup"], "geomean_rss_ratio": None, "has_rss": False, "rows": oneliner_rows},
-            "stress": {"name": "Differential Stress", "total": len(stress_rows), "passed": sum(r["pass"] for r in stress_rows), "min_speedup": min(stress_spds), "max_speedup": max(stress_spds), "geomean_speedup": geomean(stress_spds), "min_rss_ratio": min(stress_rss), "geomean_rss_ratio": geomean(stress_rss), "has_rss": True, "rows": stress_rows},
+            "stress": {"name": "Differential Stress", "total": len(stress_rows), "passed": sum(r["pass"] for r in stress_rows), "parity_exact": sum(r["parity"] for r in stress_rows), "min_speedup": min(stress_spds), "max_speedup": max(stress_spds), "geomean_speedup": geomean(stress_spds), "min_rss_ratio": min(stress_rss), "geomean_rss_ratio": geomean(stress_rss), "has_rss": True, "rows": stress_rows},
         },
         "boundaries": {
             "name": "Boundary Cliff Suite",

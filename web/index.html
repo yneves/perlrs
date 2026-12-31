@@ -110,7 +110,7 @@
           <div class="stat-cell">
             <div class="stat-lbl">Official t/ Parity (517 Files)</div>
             <div class="stat-val ok-text" id="stat-parity">181 / 517</div>
-            <div class="stat-desc" id="stat-parity-desc">+7L skip_all · 0 crash · 0 timeout · re_tests 1587/1587</div>
+            <div class="stat-desc" id="stat-parity-desc">+6L skip_all · 0 crash · 0 timeout · re_tests 1587/1587</div>
           </div>
           <div class="stat-cell">
             <div class="stat-lbl">Boundary Cliffs Survived</div>
@@ -372,7 +372,7 @@ Quiet-NaN tag space (high 16 bits):
         </div>
 
         <h3>Measured Mach-O Release Layout (<code>commit 48f6f63</code>, default zero-JIT)</h3>
-        <p class="measure">A 7-band profile-guided orderfile (<code>scripts/macos.order</code>) packs cold compilation and regex parsing paths out of instruction-cache hot pages. Hard budgets keep <code>__text_boot &le; 16,384 B</code> and <code>__text_hot &le; 196,608 B</code>.</p>
+        <p class="measure">A 7-band profile-guided orderfile (<code>scripts/macos.order</code>) packs cold compilation and regex parsing paths out of instruction-cache hot pages. Hard budgets keep <code>__text_hot &le; 196,608 B</code> (measured <code>70,760 B</code>; <code>__text_boot</code> measured <code>27,908 B</code>).</p>
         <div class="table-wrap measure">
           <table>
             <thead>

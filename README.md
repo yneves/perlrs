@@ -53,11 +53,11 @@ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'
 
 Measured on macOS ARM64 at commit `48f6f63` (`web/data/benchmarks.json`, built with opt-in `--release --features jit`; default `cargo build --release` ships zero-JIT; 1 warmup + 5 interleaved A/B median trials, separate peak RSS via `/usr/bin/time -l`, exact stdout asserted across all 50 core workloads):
 
-- **Core 50 (`benchmarks/bench.sh`):** **`50/50` exact stdout**, **`2.755x` geomean speedup** (`0.726x–33.741x`, `49/50` faster than Perl), **`1.375x` geomean RSS** (`0.789x–32.951x` lighter on cyclic graphs)
+- **Core 50 (`benchmarks/bench.sh`):** **`50/50` exact stdout** (`11/50` strict 2x+RSS gate), **`2.755x` geomean speedup** (`0.726x–33.741x`, `49/50` faster than Perl), **`1.375x` geomean RSS** (`0.789x–32.951x` lighter on cyclic graphs)
 - **Classic Perl 5 (`benchmarks/classics/run.sh`, 25 programs):** **`25/25` EXACT**, **`1.01x` geomean speedup**, **`0.91x` geomean RSS**
 - **Hardcore Systems (`benchmarks/hardcore/run.sh`, 15 programs):** **`15/15` EXACT**, **`0.917x` geomean speedup**, **`0.783x` geomean RSS**
 - **Verified One-Liners (`benchmarks/oneliners/run.sh`, 50 scripts):** **`50/50` EXACT**, **`1.194x` geomean speedup**
-- **Differential Stress (`benchmarks/stress/run.sh`, 25 workloads):** **`23/25` exact parity**, **`0.813x` geomean speedup**
+- **Differential Stress (`benchmarks/stress/run.sh`, 25 workloads):** **`23/25` exact parity** (`2/25` strict speed+RSS gate), **`0.813x` geomean speedup**
 - **Boundary Cliffs (`benchmarks/boundaries/run.sh`, 25 stages, 8 s / 1 GB limits):** **`perlrs` `25/25` survived** vs **`perl v5.34.1` `4/25`**
 
 Full per-workload data lives in [`web/data/benchmarks.json`](web/data/benchmarks.json) and [`benchmarks/README.md`](benchmarks/README.md).
@@ -86,21 +86,21 @@ Classic Perl 5 relies on pure reference counting, so cyclic references (`$a->{n}
 | Suite | Status | Notes |
 | --- | --- | --- |
 | Cargo workspace tests (`RUSTFLAGS="-D warnings"`) | **381/381 PASS** | Unit, leak, portability, security, security parity (TCB/SysOps/taint/OOM), interleaved `BEGIN`, differential, lib |
-| Official `t/` pure-Perl sweep (`517` files, sparse checkout) | **181/517 active PASS** | `+ 7` verified `skip_all`, `0` timeouts, `0` crashes (`264` tests overwrite `@INC = '../lib'` missing in sparse checkout, failing identically on `/usr/bin/perl`) |
+| Official `t/` pure-Perl sweep (`517` files, sparse checkout) | **181/517 active PASS** | `+ 6` verified `skip_all` (`6L/1F/0E`, `1` false skip `op/dbm.t`), `0` timeouts, `0` crashes (`265` tests overwrite `@INC = '../lib'` missing in sparse checkout, failing identically on `/usr/bin/perl`) |
 | Official `t/re/re_tests` (calibrated) | **1587/1587 (100.0%)** | `0` unsupported skips; `1032` capture expressions checked |
 | Adversarial suite (`517` tests) | **512/517 PASS** | `393/395` parity exact, `15/15` WASM PASS, `0` crashes, `0` timeouts (Perl: `43` timeouts, `2` OOM, `6` RSS leaks, `38` fails) |
 | WASM one-liner verification (`scripts/verify-wasm.sh`) | **51/51 PASS** | All 50 one-liners + clock import + `--with-disasm` (`2,112,509 B` gzip / `6,262,279 B` raw) |
-| Core 50 (`benchmarks/bench.sh`) | **50/50 EXACT** | `0.726x–33.741x` speedup (`2.755x` geomean, `49/50` faster), `1.375x` geomean RSS |
+| Core 50 (`benchmarks/bench.sh`) | **50/50 EXACT** | `11/50` strict 2x+RSS gate; `0.726x–33.741x` speedup (`2.755x` geomean, `49/50` faster), `1.375x` geomean RSS |
 | Classics 25 (`benchmarks/classics/run.sh`) | **25/25 EXACT** | `1.01x` geomean speedup, `0.91x` geomean RSS |
 | Hardcore 15 (`benchmarks/hardcore/run.sh`) | **15/15 EXACT** | `0.917x` geomean speedup, `0.783x` geomean RSS |
 | Oneliners 50 (`benchmarks/oneliners/run.sh`) | **50/50 EXACT** | `1.194x` geomean speedup |
 | Boundaries 25 (`benchmarks/boundaries/run.sh`) | **25/25 SURVIVED** | Classic `perl v5.34.1` survives `4/25` under 8 s / 1 GB limits |
-| Stress 25 (`benchmarks/stress/run.sh`) | **23/25 EXACT** | `0.813x` geomean speedup |
+| Stress 25 (`benchmarks/stress/run.sh`) | **23/25 EXACT** | `2/25` strict speed+RSS gate; `0.813x` geomean speedup |
 
-Documented failure categories in the sparse `517`-file `t/` sweep:
-- `japh/abigail.t`: fails identical assertions (`127..130`) on `/usr/bin/perl v5.34.1`.
-- Strict `@INC` parity (`264` files): tests overwrite `@INC = '../lib'` without `../lib/*.pm` present in `.perl5-tests/`, failing identically on system `/usr/bin/perl` after `SE-04`/`PT-01` hardening.
+Documented failure categories in the sparse `517`-file `t/` sweep (`329` total):
+- Strict `@INC` parity (`265` files, including `japh/abigail.t`): tests overwrite `@INC = '../lib'` without `../lib/*.pm` present in `.perl5-tests/`, failing identically on system `/usr/bin/perl` after `SE-04`/`PT-01` hardening.
 - Strict `-T` shebang enforcement (`4` files): matches `/usr/bin/perl` requiring `-T` on the command line.
+- Remaining divergences (`60` files): sparse-checkout library lookups, `PerlIO::Layer`, and assertion divergences.
 
 ## Architecture
 - **64-bit NaN-boxed `Value` (`src/value.rs`):** Unboxed signed 48-bit integers, IEEE-754 floats, `undef`, inline small strings (`<= 6 B`), and heap handles.
