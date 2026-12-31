@@ -1436,6 +1436,14 @@ impl<'a> Parser<'a> {
                     host.on_package_change(name, version.as_deref())
                 };
                 self.apply_compile_time_snapshot(&snap, true)?;
+                if !self.lex_subs.is_empty()
+                    && !snap.lexer_state_changed
+                    && snap.filtered_tail.is_none()
+                    && !snap.exited
+                    && !self.at(&TokenKind::Eof)
+                {
+                    self.splice_relex_tail(None, true)?;
+                }
                 if let Some(cur) = self.enclosing_stmts.last_mut() {
                     cur.push(stmt);
                 }
@@ -4379,12 +4387,28 @@ impl<'a> Parser<'a> {
             if let Some(host) = self.ct_host.as_deref_mut() {
                 let snap = host.on_package_change(&name, version.as_deref());
                 let _ = self.apply_compile_time_snapshot(&snap, true);
+                if !self.lex_subs.is_empty()
+                    && !snap.lexer_state_changed
+                    && snap.filtered_tail.is_none()
+                    && !snap.exited
+                    && !self.at(&TokenKind::Eof)
+                {
+                    let _ = self.splice_relex_tail(None, true);
+                }
             }
             let b = self.parse_block();
             self.current_package = saved_pkg.clone();
             if let Some(host) = self.ct_host.as_deref_mut() {
                 let snap = host.on_package_change(&saved_pkg, None);
                 let _ = self.apply_compile_time_snapshot(&snap, true);
+                if !self.lex_subs.is_empty()
+                    && !snap.lexer_state_changed
+                    && snap.filtered_tail.is_none()
+                    && !snap.exited
+                    && !self.at(&TokenKind::Eof)
+                {
+                    let _ = self.splice_relex_tail(None, true);
+                }
             }
             Some(b?)
         } else {

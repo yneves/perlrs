@@ -1634,6 +1634,22 @@ fn diff_round5_audit_g27_to_g32_regressions() {
             "g31_if_cond_my_in_elsif_before_begin",
             r#"use strict; if (my $x = 0) { print "no\n"; } elsif ($x < 1) { print "yes:$x\n"; } BEGIN { 1 }"#,
         ),
+        (
+            "g29_empty_list_const_not_folded_on_undef",
+            r#"use constant E => (); my @a = (1, E, 2); BEGIN { undef &E; } print join(",", @a), "\n";"#,
+        ),
+        (
+            "g30_delete_core_global_evalbytes_restores_builtin",
+            r#"use feature "evalbytes"; BEGIN { *CORE::GLOBAL::evalbytes = sub { "CG" }; } BEGIN { delete $CORE::GLOBAL::{evalbytes}; } print evalbytes("2+3"), "\n";"#,
+        ),
+        (
+            "g30_delete_main_subs_evalbytes_restores_builtin",
+            r#"use feature "evalbytes"; use subs "evalbytes"; BEGIN { delete $main::{evalbytes}; } print evalbytes("2+3"), "\n";"#,
+        ),
+        (
+            "g32_my_sub_proto0_across_package_stmt_and_block",
+            r#"use feature "lexical_subs"; my sub f () { 10 } package Other; print f / 2, "|"; package Third { print f / 2, "|"; } print f / 2, "\n";"#,
+        ),
     ] {
         assert_diff_matches_perl(label, code);
     }

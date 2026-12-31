@@ -39912,6 +39912,7 @@ impl<'a> VmCompileTimeHost<'a> {
         st.cleared_sub_protos.clear();
         st.added_imported_subs.clear();
         st.removed_imported_subs.clear();
+        st.overridden_builtins.clear();
         st.preinstalled_end_ids.clear();
         st.preinstalled_unitcheck_ids.clear();
         st.preinstalled_check_ids.clear();
@@ -41766,7 +41767,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             let nidx = (fid & 0x7FFF_FFFF) as usize;
             match self.vm.native_entries.get(nidx) {
                 Some(SubEntry::Constant(v)) => (true, v.is_undef()),
-                Some(SubEntry::ConstantList(vs)) => (true, vs.is_empty()),
+                Some(SubEntry::ConstantList(vs)) => (!vs.is_empty(), false),
                 _ => (false, false),
             }
         } else {
