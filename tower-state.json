@@ -1,53 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T13:47:21.695Z",
-  "seq": 2236,
-  "clearances": [
-    {
-      "id": "clr-c8323ec62955",
-      "flightId": "land-r12-g5-g7",
-      "flightName": "land-r12-g5-g7",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T13:47:21.695Z",
-      "initialAcquiredAtMs": 1798724841695,
-      "renewCount": 0,
-      "ownerPid": 83384,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T13:52:21.695Z",
-      "expiresAtMs": 1798725141695,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T13:47:26.287Z",
+  "seq": 2237,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-0e75d05341",
-      "ts": "2026-12-27T16:19:00.427Z",
-      "kind": "LANDED",
-      "flightId": "land-research-web-v2",
-      "headSha": "761bf9e99b41a30d96b18f5964ddee00bb09cde5",
-      "zones": [
-        "research/REDACTION_AUDIT.md",
-        "research/data",
-        "research/paper.md",
-        "research/report.md",
-        "research/scripts/build_corpus.py",
-        "web/app.js",
-        "web/data/research.json",
-        "web/index.html",
-        "web/style.css"
-      ],
-      "summary": "Flight land-research-web-v2 landed 761bf9e9 touching zones [research/REDACTION_AUDIT.md, research/data, research/paper.md, research/report.md, research/scripts/build_corpus.py, web/app.js, web/data/research.json, web/index.html, web/style.css]"
-    },
     {
       "id": "ntm-8a97f85158",
       "ts": "2026-12-27T16:22:08.469Z",
@@ -2929,6 +2886,20 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r11-g1-g4 landed 39d6c2d5 touching zones [src/ast.rs, src/compiler.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-0bfc327e7c",
+      "ts": "2026-12-31T13:47:26.287Z",
+      "kind": "LANDED",
+      "flightId": "land-r12-g5-g7",
+      "headSha": "027efa324bf6c67449795c26c30734e3515eb719",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r12-g5-g7 landed 027efa32 touching zones [src/compiler.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
