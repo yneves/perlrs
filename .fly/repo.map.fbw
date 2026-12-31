@@ -5,7 +5,7 @@ map perl_map {
   zone crates ["crates/perlrs-compiler/src/lib.rs", "crates/perlrs-core/src/lib.rs", "crates/perlrs-frontend/src/lib.rs", "crates/perlrs-regex-vm/src/lib.rs", "crates/perlrs-regex-vm/src/unidata.rs", "crates/perlrs-sys/src/lib.rs", "crates/perlrs-vm-hot/src/lib.rs", "crates/perlrs-vm/src/lib.rs", "crates/perlrs-vm/src/stdlib.rs", "crates/perlrs-sys/src/sysops.rs"] tier internal
   zone examples ["examples/bench/baselines/apples_to_apples.mjs", "examples/bench/baselines/apples_to_apples.py", "examples/bench/baselines/node_server.mjs", "examples/bench/baselines/python_server.py", "examples/bench/loadgen.mjs"] tier internal
   zone src_core ["src/ast.rs", "src/builtins.rs", "src/bytecode.rs", "src/cli.rs", "src/compiler.rs", "src/gc.rs", "src/intern.rs", "src/jit.rs", "src/lexer.rs", "src/lib.rs", "src/main.rs", "src/parser.rs", "src/perlfunc_ext.rs", "src/platform.rs", "src/regex_engine.rs", "src/regex_vm.rs", "src/stdlib.rs", "src/value.rs", "src/vm.rs", "src/vm_hot.rs", "src/wasm.rs"] tier contract
-  zone tests ["tests/differential.rs", "tests/memory_leaks.rs", "tests/security.rs", "tests/unit_core.rs", "tests/security_parity.rs", "tests/security_parity_pragmas.rs"] tier internal
+  zone tests ["tests/differential.rs", "tests/interleaved_begin_parity.rs", "tests/memory_leaks.rs", "tests/security.rs", "tests/unit_core.rs", "tests/security_parity.rs", "tests/security_parity_pragmas.rs"] tier internal
   zone web ["web/app.js", "web/data/oneliners.json", "web/worker.js"] tier internal
   zone tooling ["scripts/check-docs.mjs", "scripts/verify-wasm.sh", "scripts/export-web-benchmarks.py", "scripts/verify-wasm/src/main.rs"] tier internal depends [web]
 

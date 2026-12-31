@@ -65,6 +65,7 @@ pub fn ensure_hooks() {
         universal_version,
         expand_user_props,
         filter_util_push_stream,
+        filter_util_set_stream_source,
         filter_util_pop_stream,
         filter_util_has_active_filters,
         filter_util_drain_filtered,
@@ -800,8 +801,8 @@ fn load_module_slow(
                     .filter(|p| vm.sysops.is_file(Path::new(p)))
                     .or_else(|| vm.sysops.is_file(Path::new(&pm_path)).then_some(pm_path));
                 if let Some(path) = chosen {
-                    let code = match vm.sysops.read_file(Path::new(&path)) {
-                        Ok(b) => vm.decode_require_source_bytes(&b),
+                    let (code, mod_raw_l1) = match vm.sysops.read_file(Path::new(&path)) {
+                        Ok(b) => vm.decode_require_source_bytes_ex(&b),
                         Err(e) => {
                             cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                             let display_path = path.strip_prefix("./").unwrap_or(&path);
@@ -823,7 +824,10 @@ fn load_module_slow(
                     }
                     // Perl 5 clears compile-time `$^H` / `%^H` across `require` file boundaries
                     let saved_hints = vm.save_and_clear_live_hints();
+                    let saved_raw_l1 = vm.source_is_raw_latin1;
+                    vm.source_is_raw_latin1 = mod_raw_l1;
                     let run_res = vm.run_source_in_file(&code, &path, SymId::MAIN);
+                    vm.source_is_raw_latin1 = saved_raw_l1;
                     vm.restore_and_release_live_hints(saved_hints);
                     cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                     let rv = run_res?;
@@ -1123,6 +1127,7 @@ fn export_single_symbol(
                     if to_pkg != from_pkg {
                         vm.imported_cvs.insert((to_pkg, sym));
                     }
+                    vm.record_builtin_override_sub(to_pkg, sym);
                 }
                 for e in &mut vm.container_ic4 {
                     e.1 = SymId::EMPTY;
@@ -1155,6 +1160,7 @@ fn export_single_symbol(
         if to_pkg != from_pkg {
             vm.imported_cvs.insert((to_pkg, sym));
         }
+        vm.record_builtin_override_sub(to_pkg, sym);
     }
     Ok(())
 }
@@ -2516,7 +2522,10 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
                     for my $s (@syms) {
                         next unless defined $s;
                         $s =~ s/^&//;
-                        *{"${caller}::$s"} = \&{"threads::shared::$s"} if defined &{"threads::shared::$s"};
+                        if (defined &{"threads::shared::$s"}) {
+                            *{"${caller}::$s"} = \&{"threads::shared::$s"};
+                            threads::shared::_copy_export_proto($caller, $s);
+                        }
                     }
                     return 1;
                 }
@@ -2599,6 +2608,9 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native(vm, ts_pkg, "share", ts_share, false);
             register_native(vm, ts_pkg, "is_shared", ts_is_shared, false);
             register_native(vm, ts_pkg, "lock", ts_lock, false);
+            register_native(vm, ts_pkg, "_copy_export_proto", ts_copy_export_proto, false);
+            let lock_s = vm.interner.intern("lock");
+            vm.set_sub_proto_cache(ts_pkg, lock_s, r"\[$@%&*]".to_owned());
             register_native(vm, ts_pkg, "_lock_acquire", ts_lock_acquire, false);
             register_native(vm, ts_pkg, "_mark_shared", ts_mark_shared, false);
             register_native(vm, ts_pkg, "_lock_release", ts_lock_release, false);
@@ -7501,6 +7513,12 @@ fn warnings_category_bits(cat: &str) -> [u8; 19] {
             b[17] |= 0x51;
             b[18] |= 0x15;
         }
+        "experimental::refaliasing" => {
+            b[17] |= 0x10;
+        }
+        "experimental::declared_refs" => {
+            b[18] |= 0x04;
+        }
         s if s.starts_with("experimental::") => {
             b[12] |= 0x40;
         }
@@ -7754,10 +7772,27 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                         }
                         if matches!(
                             trimmed,
+                            "5.12" | "5.14" | "5.16" | "5.18" | "5.20" | "5.22"
+                                | "5.24" | "5.26" | "5.28" | "5.30" | "5.32" | "5.34"
+                                | "5.36" | "5.38" | "5.40" | "all"
+                        ) {
+                            out.push(("feature_unicode_strings".to_owned(), None));
+                        }
+                        if matches!(
+                            trimmed,
                             "5.16" | "5.18" | "5.20" | "5.22" | "5.24" | "5.26" | "5.28"
                                 | "5.30" | "5.32" | "5.34" | "5.36" | "5.38" | "5.40" | "all"
                         ) {
                             out.push(("feature_fc".to_owned(), None));
+                            out.push(("feature_current_sub".to_owned(), None));
+                            out.push(("feature_evalbytes".to_owned(), None));
+                        }
+                        if matches!(
+                            trimmed,
+                            "5.24" | "5.26" | "5.28" | "5.30" | "5.32" | "5.34"
+                                | "5.36" | "5.38" | "5.40" | "all"
+                        ) {
+                            out.push(("feature_postderef_qq".to_owned(), None));
                         }
                         if matches!(
                             trimmed,
@@ -7767,6 +7802,7 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                             out.push(("feature_bitwise".to_owned(), None));
                         }
                         if trimmed == "all" {
+                            out.push(("feature_switch".to_owned(), None));
                             out.push(("feature_declared_refs".to_owned(), None));
                             out.push(("feature_refaliasing".to_owned(), None));
                         }
@@ -7792,10 +7828,27 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                     }
                     if matches!(
                         trimmed,
+                        "5.12" | "5.14" | "5.16" | "5.18" | "5.20" | "5.22"
+                            | "5.24" | "5.26" | "5.28" | "5.30" | "5.32" | "5.34"
+                            | "5.36" | "5.38" | "5.40" | "all"
+                    ) {
+                        out.push(("feature_unicode_strings".to_owned(), Some("1")));
+                    }
+                    if matches!(
+                        trimmed,
                         "5.16" | "5.18" | "5.20" | "5.22" | "5.24" | "5.26" | "5.28"
                             | "5.30" | "5.32" | "5.34" | "5.36" | "5.38" | "5.40" | "all"
                     ) {
                         out.push(("feature_fc".to_owned(), Some("1")));
+                        out.push(("feature_current_sub".to_owned(), Some("1")));
+                        out.push(("feature_evalbytes".to_owned(), Some("1")));
+                    }
+                    if matches!(
+                        trimmed,
+                        "5.24" | "5.26" | "5.28" | "5.30" | "5.32" | "5.34"
+                            | "5.36" | "5.38" | "5.40" | "all"
+                    ) {
+                        out.push(("feature_postderef_qq".to_owned(), Some("1")));
                     }
                     if matches!(
                         trimmed,
@@ -7811,6 +7864,34 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                 }
                 out
             };
+            let prev_bundle = {
+                let h = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
+                ((h as u64) & 0x3c00_0000) >> 26
+            };
+            let clear_all_features = negated && raw_args.is_empty();
+            let mut bundle_seed: Vec<(&'static str, Option<&'static str>)> = Vec::new();
+            if !clear_all_features && matches!(prev_bundle, 1..=5) {
+                bundle_seed.push(("feature_say", Some("1")));
+                bundle_seed.push(("feature_state", Some("1")));
+                bundle_seed.push(("feature_switch", Some("1")));
+                if prev_bundle >= 2 {
+                    bundle_seed.push(("feature_unicode_strings", Some("1")));
+                }
+                if prev_bundle >= 3 {
+                    bundle_seed.push(("feature_fc", Some("1")));
+                    bundle_seed.push(("feature_current_sub", Some("1")));
+                    bundle_seed.push(("feature_evalbytes", Some("1")));
+                }
+                if prev_bundle >= 4 {
+                    bundle_seed.push(("feature_postderef_qq", Some("1")));
+                }
+                if prev_bundle >= 5 {
+                    bundle_seed.push(("feature_bitwise", Some("1")));
+                }
+            }
+            for (k, _) in &bundle_seed {
+                vm.check_hash_write_allowed(hid, k)?;
+            }
             for (k, v) in &ops {
                 if v.is_some() {
                     vm.check_hash_write_allowed(hid, k)?;
@@ -7818,7 +7899,15 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                     vm.check_hash_delete_allowed(hid, k)?;
                 }
             }
-            pragma_update_hints_bits(vm, 0x0002_0000, 0)?;
+            if clear_all_features {
+                let set_bits = if ops.is_empty() { 0 } else { 0x0002_0000 };
+                pragma_update_hints_bits(vm, set_bits, 0x3c00_0000)?;
+            } else {
+                pragma_update_hints_bits(vm, 0x3c02_0000, 0)?;
+            }
+            for (k, v) in bundle_seed {
+                vm.set_live_hint_str_checked(k, v)?;
+            }
             for (k, v) in ops {
                 vm.set_live_hint_str_checked(&k, v)?;
             }
@@ -8336,6 +8425,7 @@ fn subs_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         vm.check_stash_write_allowed(caller_pkg, &sname)?;
         let sym = vm.interner.intern(&sname);
         vm.declare_perl_sub_stub(caller_pkg, sym);
+        vm.record_builtin_override_sub(caller_pkg, sym);
     }
     Ok(Value::ONE)
 }
@@ -12461,6 +12551,25 @@ pub fn filter_util_push_stream(vm: &mut Vm, remaining_source: String) {
     };
     vm.ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
         .push(stream);
+}
+
+/// Populate the raw remaining source on the topmost filter stream (used when a `BEGIN`
+/// block loads `Filter::Util::Call` and calls `filter_add` dynamically).
+#[cold]
+#[inline(never)]
+pub fn filter_util_set_stream_source(vm: &mut Vm, remaining_source: &str) {
+    let lines = split_lines_deque(remaining_source);
+    let base_eof = lines.is_empty();
+    let inc_residual_flush = lines.len() > 1 && !remaining_source.contains("BEGIN");
+    if let Some(top) = vm
+        .ext_state_mut::<Vec<FilterStream>>(EXT_KEY_FILTER_UTIL_STREAMS)
+        .last_mut()
+    {
+        top.source = FilterSource::RawLines(lines);
+        top.base_pending.clear();
+        top.base_eof = base_eof;
+        top.inc_residual_flush = inc_residual_flush;
+    }
 }
 
 /// Push a new source filter stream backed by `@INC` filehandle lines plus an
@@ -16868,6 +16977,25 @@ fn ts_lock_impl(vm: &mut Vm, args: Vec<Value>, _guarded: bool) -> VmResult<Value
         return Ok(v);
     }
     Ok(vm.heap.alloc_ref(tid))
+}
+
+#[cold]
+#[inline(never)]
+fn ts_copy_export_proto(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    if args.len() >= 2 {
+        let caller = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let sym_name = args[1].to_perl_string(&vm.heap, &vm.interner).into_owned();
+        let proto_opt = match sym_name.as_str() {
+            "share" | "is_shared" | "lock" => Some(r"\[$@%&*]"),
+            _ => None,
+        };
+        if let Some(proto) = proto_opt {
+            let cpkg = vm.interner.intern(&caller);
+            let s = vm.interner.intern(&sym_name);
+            vm.set_sub_proto_cache(cpkg, s, proto.to_owned());
+        }
+    }
+    Ok(Value::ONE)
 }
 
 #[cold]

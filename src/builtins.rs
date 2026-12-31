@@ -6981,7 +6981,16 @@ fn call_builtin_ext(
         BuiltinId::Format => {
             if args.len() >= 2 {
                 let fname = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                let (pkg, sym) = split_pkg_sym(vm, &fname);
+                let (mut pkg, sym) = split_pkg_sym(vm, &fname);
+                if !fname.contains("::")
+                    && !fname.contains('\'')
+                    && matches!(
+                        fname.as_str(),
+                        "STDOUT" | "STDERR" | "STDIN" | "ARGV" | "ARGVOUT" | "ENV" | "INC" | "SIG" | "_"
+                    )
+                {
+                    pkg = SymId::MAIN;
+                }
                 let sks = vm.interner.resolve(sym).to_owned();
                 vm.check_stash_write_allowed(pkg, &sks)?;
                 let closure = args[1];
@@ -19949,8 +19958,13 @@ fn extract_write_glob_name(vm: &Vm, v: Value) -> Option<String> {
 
 #[cold]
 #[inline(never)]
-fn lookup_format_closure(vm: &Vm, pkg: SymId, sym: SymId, cur_pkg: SymId) -> Option<Value> {
-    for p in [pkg, cur_pkg, SymId::MAIN] {
+fn lookup_format_closure(vm: &Vm, pkg: SymId, sym: SymId, cur_pkg: SymId, qualified: bool) -> Option<Value> {
+    let pkgs: &[SymId] = if qualified {
+        &[pkg]
+    } else {
+        &[pkg, cur_pkg, SymId::MAIN]
+    };
+    for &p in pkgs {
         if let Some(&gid) = vm.stashes.get(&(p, sym)) {
             if let Some(HeapObj::Glob(g)) = vm.heap.get(gid) {
                 if let Some(fid) = g.format {
@@ -20030,8 +20044,23 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
             if (fn_s == "STDOUT" || stale_auto) && fh_short_name != fn_s {
                 let (sp, ss) = split_pkg_sym(vm, &fn_s);
                 let (fp, fs) = split_pkg_sym(vm, &fh_short_name);
-                if (stale_auto || lookup_format_closure(vm, sp, ss, vm.current_package()).is_none())
-                    && lookup_format_closure(vm, fp, fs, vm.current_package()).is_some()
+                if (stale_auto
+                    || lookup_format_closure(
+                        vm,
+                        sp,
+                        ss,
+                        vm.current_package(),
+                        fn_s.contains("::") || fn_s.contains('\''),
+                    )
+                    .is_none())
+                    && lookup_format_closure(
+                        vm,
+                        fp,
+                        fs,
+                        vm.current_package(),
+                        fh_short_name.contains("::") || fh_short_name.contains('\''),
+                    )
+                    .is_some()
                 {
                     let nv = vm.heap.alloc_str(fh_short_name.clone());
                     vm.set_global_scalar(SymId::MAIN, tilde, nv);
@@ -20091,7 +20120,16 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
                 .is_some_and(|(k, name)| *k != selected_key && name == &tn);
             if (tn.ends_with("_TOP") || stale_top) && tn != default_top_name {
                 let (tp, ts) = split_pkg_sym(vm, &tn);
-                if stale_top || lookup_format_closure(vm, tp, ts, cur_pkg).is_none() {
+                if stale_top
+                    || lookup_format_closure(
+                        vm,
+                        tp,
+                        ts,
+                        cur_pkg,
+                        tn.contains("::") || tn.contains('\''),
+                    )
+                    .is_none()
+                {
                     let nv = vm.heap.alloc_str(default_top_name.clone());
                     vm.set_global_scalar(SymId::MAIN, caret, nv);
                     vm.heap.release(nv);
@@ -20109,13 +20147,25 @@ fn builtin_write(vm: &mut Vm, args: &[Value], fh_val: Option<Value>) -> VmResult
     };
 
     let (tpkg, tsym) = split_pkg_sym(vm, &top_name);
-    let top_closure_opt = lookup_format_closure(vm, tpkg, tsym, cur_pkg);
+    let top_closure_opt = lookup_format_closure(
+        vm,
+        tpkg,
+        tsym,
+        cur_pkg,
+        top_name.contains("::") || top_name.contains('\''),
+    );
     if top_closure_opt.is_none() && !is_default_top {
         return Err(vm.err_at(&format!("Undefined top format \"{}\" called", top_name)));
     }
 
     let (pkg, sym) = split_pkg_sym(vm, &fmt_name);
-    let closure_opt = lookup_format_closure(vm, pkg, sym, cur_pkg);
+    let closure_opt = lookup_format_closure(
+        vm,
+        pkg,
+        sym,
+        cur_pkg,
+        fmt_name.contains("::") || fmt_name.contains('\''),
+    );
     let Some(closure) = closure_opt else {
         return Err(vm.err_at(&format!("Undefined format \"{}\" called", fmt_name)));
     };
@@ -22066,6 +22116,8 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                         if let Some(oc) = old_code {
                             vm.heap.release(oc);
                         }
+                        vm.builtin_override_subs.remove(&(gp, gn));
+                        vm.const_subs.remove(&(gp, gn));
                         vm.sub_proto_cache.remove(&(gp, gn));
                     }
                 }
@@ -22088,7 +22140,12 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     if let Some(id) = old_s { vm.heap.release_id(id); }
                     if let Some(id) = old_a { vm.heap.release_id(id); }
                     if let Some(id) = old_h { vm.heap.release_id(id); }
-                    if let Some(v) = old_c { vm.heap.release(v); }
+                    if let Some(v) = old_c {
+                        vm.builtin_override_subs.remove(&(gpkg, gname));
+                        vm.const_subs.remove(&(gpkg, gname));
+                        vm.sub_proto_cache.remove(&(gpkg, gname));
+                        vm.heap.release(v);
+                    }
                     if let Some(id) = old_i { vm.heap.release_id(id); }
                     if let Some(id) = old_f { vm.heap.release_id(id); }
                     if gpkg == SymId::MAIN && gname == SymId::UNDERSCORE {

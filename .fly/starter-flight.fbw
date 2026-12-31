@@ -40,6 +40,6 @@ flight starter_flight in repo {
 
     bar 3: ~soak(0s)
       >> land(serial, packet: ast)
-      >> wake(subtract: unused, distill: ".fbw/learnings")
+      >> wake(subtract: unused, distill: ".fly/learnings")
   }
 }

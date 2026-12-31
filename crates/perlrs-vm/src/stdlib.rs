@@ -22,6 +22,7 @@ pub struct StdlibHooks {
     pub universal_version: fn(&mut Vm, Vec<Value>, Context) -> VmResult<Value>,
     pub expand_user_props: fn(&mut Vm, &str, bool, SymId) -> VmResult<Option<String>>,
     pub filter_util_push_stream: fn(&mut Vm, String),
+    pub filter_util_set_stream_source: fn(&mut Vm, &str),
     pub filter_util_pop_stream: fn(&mut Vm),
     pub filter_util_has_active_filters: fn(&Vm) -> bool,
     pub filter_util_drain_filtered: fn(&mut Vm) -> VmResult<String>,
@@ -159,6 +160,14 @@ pub fn expand_user_props(
 pub fn filter_util_push_stream(vm: &mut Vm, remaining_source: String) {
     if let Some(h) = HOOKS.get() {
         (h.filter_util_push_stream)(vm, remaining_source);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn filter_util_set_stream_source(vm: &mut Vm, remaining_source: &str) {
+    if let Some(h) = HOOKS.get() {
+        (h.filter_util_set_stream_source)(vm, remaining_source);
     }
 }
 
