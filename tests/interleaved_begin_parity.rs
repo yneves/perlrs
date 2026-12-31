@@ -2923,6 +2923,87 @@ fn diff_v2_r6_gaps_g28_to_g33() {
             "v3_r2_g7_outer_const_my_sub_with_inner_fwd_my_sub_decl",
             "use feature \"lexical_subs\"; my sub K () { my sub inner (); 42 } BEGIN { print K / 2, \"\\n\"; }",
         ),
+        // V3 R3 residual closures G8-G10 (PT-01).
+        (
+            "v3_r3_g8_top_format_strict_vars_error",
+            "use strict; format STDOUT =\n@<<<\n$undeclared\n.\nBEGIN { print \"B\\n\"; }\nprint \"OK\\n\";\n",
+        ),
+        (
+            "v3_r3_g8_top_format_strict_subs_error",
+            "use strict; format STDOUT =\n@<<<\nBAREWORD\n.\nBEGIN { print \"B\\n\"; }\nprint \"OK\\n\";\n",
+        ),
+        (
+            "v3_r3_g8_top_format_for_my_strict_lexical_binding",
+            "use strict; for my $x (\"A\", \"B\") { format STDOUT =\n@<<<\n$x\n.\nBEGIN { write; } write; }\n",
+        ),
+        (
+            "v3_r3_g8_top_format_try_catch_lexical_binding",
+            "use feature \"try\"; try { die \"BOOM\\n\" } catch ($e) { format STDOUT =\n@<<<<<<\n$e\n.\nwrite; }\n",
+        ),
+        (
+            "v3_r3_g8_top_format_for_my_lexical_binding",
+            "for my $x (\"A\", \"B\") { format STDOUT =\n@<<<\n$x\n.\nwrite; }\n",
+        ),
+        (
+            "v3_r3_g8_top_format_for_my_write_before_format",
+            "for my $x (\"A\", \"B\") { write; format STDOUT =\n@<<<\n$x\n.\n}\n",
+        ),
+        (
+            "v3_r3_g8_top_format_if_my_begin_and_runtime",
+            "if (my $x = \"HI\") { format STDOUT =\n@<<<\n$x\n.\nBEGIN { write; } write; }\n",
+        ),
+        (
+            "v3_r3_g8_top_format_while_my_lexical_binding",
+            "my @a = (\"X\", \"Y\"); while (my $v = shift @a) { format STDOUT =\n@<<<\n$v\n.\nwrite; }\n",
+        ),
+        (
+            "v3_r3_g8_top_format_cfor_my_lexical_binding",
+            "for (my $i = 1; $i <= 2; $i++) { format STDOUT =\n@<<<\n$i\n.\nwrite; }\n",
+        ),
+        (
+            "v3_r3_g8_top_format_eval_for_my_lexical_binding",
+            "eval q{ for my $x (\"E1\", \"E2\") { format STDOUT =\n@<<<\n$x\n.\nwrite; } }; die $@ if $@;\n",
+        ),
+        (
+            "v3_r3_g8_top_format_for_my_redefined_later_no_clobber",
+            "for my $x (\"A\", \"B\") { format STDOUT =\n@<<<\n$x\n.\nwrite; }\nformat STDOUT =\n@<<<\n\"LATER\"\n.\nwrite;\n",
+        ),
+        (
+            "v3_r3_g9_regex_ctrl_j_escape_line_match",
+            "my $x = \"a\" =~ m/\\cJ\\cJ@{[ do { BEGIN { print __LINE__, \",\" } q(a) } ]}/x;",
+        ),
+        (
+            "v3_r3_g9_regex_ctrl_j_plus_literal_nl_line",
+            "my $x = \"a\" =~ m/\\cJ\n\\cJ@{[ do { BEGIN { print __LINE__, \",\" } q(a) } ]}/x;",
+        ),
+        (
+            "v3_r3_g9_regex_ctrl_j_escape_line_subst",
+            "my $s = \"a\"; $s =~ s/\\cJ\\cJ@{[ do { BEGIN { print __LINE__, \",\" } q(a) } ]}/b/x;",
+        ),
+        (
+            "v3_r3_g9_regex_ctrl_j_escape_line_qr",
+            "my $r = qr/\\cJ\\cJ@{[ do { BEGIN { print __LINE__, \",\" } q(a) } ]}/x;",
+        ),
+        (
+            "v3_r3_g9_regex_ctrl_j_escape_line_re_eval",
+            "use re \"eval\"; my $x = \"a\" =~ m/\\cJ\\cJ(?{ 1 })\\cJ@{[ do { BEGIN { print __LINE__, \",\" } q(a) } ]}/x;",
+        ),
+        (
+            "v3_r3_g10_const_my_sub_labeled_expr",
+            "use feature \"lexical_subs\"; my sub K () { LBL: 42 } BEGIN { print K / 2, \"\\n\"; }",
+        ),
+        (
+            "v3_r3_g10_const_my_sub_nested_labeled_expr",
+            "use feature \"lexical_subs\"; my sub K () { LBL1: LBL2: 42 } BEGIN { print K / 2, \"\\n\"; }",
+        ),
+        (
+            "v3_r3_g10_const_my_sub_labeled_empty_then_const",
+            "use feature \"lexical_subs\"; my sub K () { LBL: ; 42 } BEGIN { print K / 2, \"\\n\"; }",
+        ),
+        (
+            "v3_r3_g10_non_const_my_sub_trailing_empty_label",
+            "use feature \"lexical_subs\"; my sub K () { 42; LBL: ; } BEGIN { print K / 2, \"\\n\"; }",
+        ),
     ];
 
     for (name, code) in cases {

@@ -2746,12 +2746,6 @@ impl<'a> Parser<'a> {
                         *decl_id = seq;
                     }
                 }
-                if self.named_sub_depth == 0 && self.anon_sub_depth == 0 {
-                    return Ok(Stmt {
-                        kind: StmtKind::Empty,
-                        line,
-                    });
-                }
             }
             return Ok(stmt);
         }
@@ -4213,11 +4207,11 @@ impl<'a> Parser<'a> {
         } else {
             user_body
         };
-        if proto.as_deref() == Some("") && is_const_sub_body(&body) {
-            self.register_const_sub(&emit_name);
-        }
         if matches!(body.last().map(|s| &s.kind), Some(StmtKind::Labeled { .. })) {
             patch_trailing_empty_label_sub_body_cold(&mut body);
+        }
+        if proto.as_deref() == Some("") && is_const_sub_body(&body) {
+            self.register_const_sub(&emit_name);
         }
         if self.has_line_file_directive && !body.is_empty() {
             let is_const_lit = proto.as_deref() == Some("")
@@ -14337,11 +14331,10 @@ impl<'a> Parser<'a> {
                 break;
             }
             match part {
-                RawInterpPart::Lit(s) => {
-                    cur_line = cur_line.saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
-                    out.push(InterpPart::Lit(s));
+                RawInterpPart::Lit(s) => out.push(InterpPart::Lit(s)),
+                RawInterpPart::LineAdvance(n) => {
+                    cur_line = cur_line.saturating_add(n);
                 }
-                RawInterpPart::LineAdvance(_) => {}
                 RawInterpPart::VarScalar(name) => out.push(InterpPart::Expr(Expr {
                     kind: ExprKind::Var {
                         sigil: VarSigil::Scalar,
@@ -15087,8 +15080,6 @@ impl<'a> Parser<'a> {
                                 break;
                             }
                         }
-                        cur_line = cur_line
-                            .saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
                         out.push(InterpPart::Lit(s));
                     }
                     RawInterpPart::VarScalar(name) => out.push(InterpPart::Expr(Expr {
@@ -15115,7 +15106,10 @@ impl<'a> Parser<'a> {
                     RawInterpPart::CustomCharName(name) => {
                         out.push(InterpPart::Lit(format!("N{{{}}}", name)));
                     }
-                    RawInterpPart::Utf8Mark | RawInterpPart::LineAdvance(_) => {}
+                    RawInterpPart::LineAdvance(n) => {
+                        cur_line = cur_line.saturating_add(n);
+                    }
+                    RawInterpPart::Utf8Mark => {}
                 }
             }
             Some(out)
@@ -20722,7 +20716,11 @@ fn is_const_sub_expr(e: &Expr) -> bool {
 fn is_const_sub_body(body: &[Stmt]) -> bool {
     let mut saw_expr = false;
     for stmt in body {
-        match &stmt.kind {
+        let mut cur = stmt;
+        while let StmtKind::Labeled { stmt: inner, .. } = &cur.kind {
+            cur = inner;
+        }
+        match &cur.kind {
             StmtKind::Empty
             | StmtKind::SetFile(_)
             | StmtKind::PhaseBlock { .. }
@@ -20743,12 +20741,22 @@ fn is_const_sub_body(body: &[Stmt]) -> bool {
 fn patch_trailing_empty_label_sub_body_cold(body: &mut [Stmt]) {
     if let Some(last) = body.last_mut() {
         let lbl_line = last.line;
-        if let StmtKind::Labeled { stmt, .. } = &mut last.kind {
-            if matches!(stmt.kind, StmtKind::Empty) {
-                stmt.kind = StmtKind::Expr(Expr {
-                    kind: ExprKind::Return(None),
-                    line: lbl_line,
-                });
+        let mut cur = last;
+        let mut unwrapped = false;
+        loop {
+            match cur.kind {
+                StmtKind::Labeled { ref mut stmt, .. } => {
+                    unwrapped = true;
+                    cur = stmt;
+                }
+                StmtKind::Empty if unwrapped => {
+                    cur.kind = StmtKind::Expr(Expr {
+                        kind: ExprKind::Return(None),
+                        line: lbl_line,
+                    });
+                    break;
+                }
+                _ => break,
             }
         }
     }

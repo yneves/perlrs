@@ -6692,12 +6692,11 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
         parts: &mut Vec<RawInterpPart>,
         lit: &mut String,
         lit_raw_newlines: &mut u32,
-        in_regex: bool,
     ) {
         if !lit.is_empty() {
             parts.push(RawInterpPart::Lit(std::mem::take(lit)));
         }
-        if !in_regex && *lit_raw_newlines > 0 {
+        if *lit_raw_newlines > 0 {
             parts.push(RawInterpPart::LineAdvance(std::mem::take(lit_raw_newlines)));
         }
     }
@@ -6706,9 +6705,8 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
         parts: &mut Vec<RawInterpPart>,
         prev_len: usize,
         lit_raw_newlines: &mut u32,
-        in_regex: bool,
     ) {
-        if !in_regex && *lit_raw_newlines > 0 && parts.len() > prev_len {
+        if *lit_raw_newlines > 0 && parts.len() > prev_len {
             let ins = if matches!(parts.get(prev_len), Some(RawInterpPart::Lit(_))) {
                 prev_len + 1
             } else {
@@ -6761,6 +6759,9 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 }
                 for &c in &chars[i..j] {
                     lit.push(c);
+                    if c == '\n' {
+                        lit_raw_newlines = lit_raw_newlines.saturating_add(1);
+                    }
                 }
                 i = j;
                 continue;
@@ -6804,16 +6805,19 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                         &mut in_quote_or_case,
                         &mut after_single_case,
                     );
-                    sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines, in_regex);
+                    sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines);
                 }
                 other => {
                     if in_regex {
                         lit.push('\\');
                     }
+                    lit.push(other);
                     if other == '\n' {
                         lit_raw_newlines = lit_raw_newlines.saturating_add(1);
+                        if in_regex {
+                            flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines);
+                        }
                     }
-                    lit.push(other);
                 }
             }
             i += 1;
@@ -6848,7 +6852,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                     }
                 }
                 if let Some(end) = fast_end.or_else(|| scan_interp_brace_end_char(raw, &chars, i + 1)) {
-                    flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
+                    flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines);
                     let inner: String = chars[i + 2..end - 1].iter().collect();
                     let trimmed = inner.trim();
                     let is_caret_scalar = trimmed.starts_with('^')
@@ -6935,14 +6939,14 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
             if next == '^' && i + 2 < chars.len() && chars[i + 2].is_ascii_alphabetic() {
                 let prev_len = parts.len();
                 interp_dollar_caret_cold(&chars, &mut i, &mut lit, &mut parts);
-                sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines, in_regex);
+                sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines);
                 continue;
             }
             // $$ref scalar deref interpolation (including `$$ref{key}`, `$$ref[0]`) vs $$ (PID)
             if next == '$' {
                 let prev_len = parts.len();
                 interp_dollar_dollar_cold(&chars, &mut i, &mut lit, &mut parts);
-                sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines, in_regex);
+                sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines);
                 continue;
             }
             // $#arr, $#-, $#+, $#{^CAPTURE}, $#{arr}, $#{$ref} interpolation
@@ -6955,7 +6959,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
             {
                 let prev_len = parts.len();
                 if interp_dollar_hash_cold(raw, &chars, &mut i, &mut lit, &mut parts) {
-                    sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines, in_regex);
+                    sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines);
                     continue;
                 }
             }
@@ -6975,7 +6979,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                         | '-' | ']' | '~' | '^' | '=' | '%' | ';' | '<' | '>'
                 )
             {
-                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
+                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines);
                 let start = i;
                 i += 1;
                 let mut name = String::new();
@@ -7086,7 +7090,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
         if ch == '@' && i + 1 < chars.len() && chars[i + 1] == '{' {
             let prev_len = parts.len();
             interp_at_brace_cold(raw, &chars, &mut i, in_regex, &mut lit, &mut parts);
-            sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines, in_regex);
+            sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines);
             continue;
         }
 
@@ -7096,7 +7100,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 && i + 2 < chars.len()
                 && (chars[i + 2].is_ascii_alphabetic() || chars[i + 2] == '_' || chars[i + 2] == '{')
             {
-                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
+                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines);
                 let start_a = i;
                 i += 2;
                 if chars[i] == '{' {
@@ -7128,7 +7132,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 || next == '_'
                 || (next == ':' && chars.get(i + 2) == Some(&':'))
             {
-                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
+                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines);
                 let start_a = i;
                 i += 1;
                 let mut name = String::new();
@@ -7173,7 +7177,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 parts.push(RawInterpPart::VarArray(name));
                 continue;
             } else if next.is_ascii_digit() {
-                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
+                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines);
                 i += 1;
                 let mut digits = String::new();
                 while i < chars.len() && chars[i].is_ascii_digit() {
@@ -7183,23 +7187,24 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 parts.push(RawInterpPart::VarArray(digits));
                 continue;
             } else if next == '+' || next == '-' {
-                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
+                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines);
                 i += 2;
                 parts.push(RawInterpPart::VarArray(next.to_string()));
                 continue;
             }
         }
 
+        lit.push(ch);
         if ch == '\n' {
             lit_raw_newlines = lit_raw_newlines.saturating_add(1);
+            if in_regex {
+                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines);
+            }
         }
-        lit.push(ch);
         i += 1;
     }
 
-    if !lit.is_empty() {
-        parts.push(RawInterpPart::Lit(lit));
-    }
+    flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines);
     if parts.is_empty() {
         parts.push(RawInterpPart::Lit(String::new()));
     }

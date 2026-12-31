@@ -41798,8 +41798,39 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
     ) -> Result<u64, String> {
         self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(stmt), in_scope_lexicals, true);
         let pkg_sym = self.vm.interner.intern(pkg);
+        let ct_protos = self.all_vm_sub_protos();
+        let live_imported: Vec<(SymId, SymId)> =
+            self.vm.builtin_override_subs.iter().copied().collect();
+        let active_plex = self.active_phase_lexicals(in_scope_lexicals);
+        let mut fmt_stmts = Vec::with_capacity(1 + in_scope_lexicals.len());
+        let mut seen_hdr = std::collections::HashSet::new();
+        for &(_, _, _, sig, ref name) in in_scope_lexicals {
+            if !active_plex.contains_key(&(sig, name.clone()))
+                && !(self.in_eval && self.eval_env.iter().any(|(es, en)| *es == sig && en == name))
+                && seen_hdr.insert((sig, name.as_str()))
+            {
+                fmt_stmts.push(crate::ast::Stmt {
+                    kind: crate::ast::StmtKind::Expr(crate::ast::Expr {
+                        kind: crate::ast::ExprKind::Decl {
+                            kind: crate::ast::DeclKind::My,
+                            target: Box::new(crate::ast::Expr {
+                                kind: crate::ast::ExprKind::Var {
+                                    sigil: sig,
+                                    name: name.clone(),
+                                },
+                                line: stmt.line,
+                            }),
+                            typed_pkg: None,
+                        },
+                        line: stmt.line,
+                    }),
+                    line: stmt.line,
+                });
+            }
+        }
+        fmt_stmts.push(stmt.clone());
         let prog = crate::ast::Program {
-            stmts: vec![stmt.clone()],
+            stmts: fmt_stmts,
             data_section: None,
             typed_my_classes: Vec::new(),
             typed_field_checks: Vec::new(),
@@ -41810,10 +41841,6 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             pre_snapshotted_hints: true,
             exited_in_begin: false,
         };
-        let ct_protos = self.all_vm_sub_protos();
-        let live_imported: Vec<(SymId, SymId)> =
-            self.vm.builtin_override_subs.iter().copied().collect();
-        let active_plex = self.active_phase_lexicals(in_scope_lexicals);
         let compiled_res = {
             let mut comp = Compiler::new(&mut self.vm.interner, &self.file_name);
             comp.set_suppress_phase_blocks(true);
@@ -41857,9 +41884,36 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 comp.compile_program_with_warnings(&prog, pkg_sym, self.cur_state.uses_warnings)
             }
         };
-        let Ok(compiled) = compiled_res else {
-            return Ok(0);
+        let compiled = match compiled_res {
+            Ok(c) => c,
+            Err(e) => {
+                if e.contains("requires explicit package name")
+                    || e.contains("not allowed while \"strict subs\"")
+                {
+                    return Err(e);
+                }
+                return Ok(0);
+            }
         };
+        for (slot, bit, vars_check, msg) in &compiled.deferred_strict_errors {
+            if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
+                if vsig == b'&' {
+                    if self.vm.find_sub_in_pkg(vpkg, vsym).is_some() {
+                        continue;
+                    }
+                } else if self.vm.vars_imported.contains(&(vpkg, vsig, vsym)) {
+                    continue;
+                }
+            }
+            let h_bits = self
+                .vm
+                .hint_snapshots
+                .get(*slot as usize)
+                .map_or(self.cur_state.hint_bits, |(b, _)| *b);
+            if (h_bits & *bit) != 0 {
+                return Err(msg.clone());
+            }
+        }
         let offset = self.vm.append_compiled_subs_raw(compiled.subs)?;
         self.vm.apply_utf8_const_strs(
             offset,

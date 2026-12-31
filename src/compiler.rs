@@ -3375,7 +3375,7 @@ impl<'a> Compiler<'a> {
             // Hoist any `format NAME =` inside this block before runtime statements once
             // its referenced lexicals are declared (Perl 5 compiles formats at compile time
             // and binds them to enclosing lexicals even if `write` precedes `format`).
-            let has_inner_formats = self.stack.len() > 1
+            let has_inner_formats = (self.stack.len() > 1 || self.cur().scope_stack.len() > 1)
                 && stmts.iter().any(|s| matches!(s.kind, StmtKind::FormatDef { .. }));
             let has_hoistable_lexsubs = stmts.iter().any(|s| {
                 matches!(&s.kind, StmtKind::SubDef { name, .. } if name.starts_with("__perlrs_lexsub_"))
