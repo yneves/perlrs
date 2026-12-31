@@ -2631,6 +2631,48 @@ impl VmHotExt for Vm {
                                     continue;
                                 }
                             }
+                            if dst != a && a != b && va.is_heap() && self.taint_mode == 0 {
+                                if !has_tied_scalars
+                                    && fast_concat_inplace_store_cell(
+                                        heap,
+                                        regs,
+                                        ops,
+                                        &mut ip,
+                                        pos_map,
+                                        ascii_str_cache,
+                                        readonly_ids,
+                                        self.sv_undef_cell,
+                                        self.sv_yes_cell,
+                                        self.sv_no_cell,
+                                        dst,
+                                        a,
+                                        va,
+                                        vb,
+                                        None,
+                                        max_str_bytes,
+                                    )
+                                {
+                                    continue;
+                                }
+                                if fast_concat_inplace_move(
+                                    heap,
+                                    regs,
+                                    ops,
+                                    &mut ip,
+                                    frames[fidx].base_reg,
+                                    pos_map,
+                                    ascii_str_cache,
+                                    readonly_ids,
+                                    dst,
+                                    a,
+                                    va,
+                                    vb,
+                                    None,
+                                    max_str_bytes,
+                                ) {
+                                    continue;
+                                }
+                            }
                             if has_overloads {
                                 break Some(cur_op);
                             }
@@ -2655,25 +2697,6 @@ impl VmHotExt for Vm {
                             {
                                 break Some(cur_op);
                             }
-                            if dst != a && a != b && va.is_heap() {
-                                if fast_concat_inplace_move(
-                                    heap,
-                                    regs,
-                                    ops,
-                                    &mut ip,
-                                    frames[fidx].base_reg,
-                                    pos_map,
-                                    ascii_str_cache,
-                                    dst,
-                                    a,
-                                    va,
-                                    vb,
-                                    None,
-                                    max_str_bytes,
-                                ) {
-                                    continue;
-                                }
-                            }
                             if max_str_bytes >= 64
                                 && fast_concat_stack_buf(heap, regs, ascii_str_cache, dst, a, b, va, vb)
                             {
@@ -2682,10 +2705,52 @@ impl VmHotExt for Vm {
                             break Some(cur_op);
                         }
                         Op::ConcatConst { dst, str_idx, src, is_suffix } => {
+                            let vb = regs[src as usize];
+                            if is_suffix && dst != src && vb.is_heap() && self.taint_mode == 0 {
+                                if !has_tied_scalars
+                                    && fast_concat_inplace_store_cell(
+                                        heap,
+                                        regs,
+                                        ops,
+                                        &mut ip,
+                                        pos_map,
+                                        ascii_str_cache,
+                                        readonly_ids,
+                                        self.sv_undef_cell,
+                                        self.sv_yes_cell,
+                                        self.sv_no_cell,
+                                        dst,
+                                        src,
+                                        vb,
+                                        Value::UNDEF,
+                                        Some(sub.const_strs[str_idx as usize].as_bytes()),
+                                        max_str_bytes,
+                                    )
+                                {
+                                    continue;
+                                }
+                                if fast_concat_inplace_move(
+                                    heap,
+                                    regs,
+                                    ops,
+                                    &mut ip,
+                                    frames[fidx].base_reg,
+                                    pos_map,
+                                    ascii_str_cache,
+                                    readonly_ids,
+                                    dst,
+                                    src,
+                                    vb,
+                                    Value::UNDEF,
+                                    Some(sub.const_strs[str_idx as usize].as_bytes()),
+                                    max_str_bytes,
+                                ) {
+                                    continue;
+                                }
+                            }
                             if has_overloads {
                                 break Some(cur_op);
                             }
-                            let vb = regs[src as usize];
                             if let Some(ib) = vb.as_inline_int() {
                                 if !is_suffix && ib >= 0 {
                                     if let Some((sb, sl)) = sub.const_str_vals[str_idx as usize].as_small_str() {
@@ -2719,25 +2784,6 @@ impl VmHotExt for Vm {
                                 && ((frames[fidx].warnings_mask & warn_flags::UNINITIALIZED) != 0 || warn_flag_on)
                             {
                                 break Some(cur_op);
-                            }
-                            if is_suffix && dst != src && vb.is_heap() {
-                                if fast_concat_inplace_move(
-                                    heap,
-                                    regs,
-                                    ops,
-                                    &mut ip,
-                                    frames[fidx].base_reg,
-                                    pos_map,
-                                    ascii_str_cache,
-                                    dst,
-                                    src,
-                                    vb,
-                                    Value::UNDEF,
-                                    Some(sub.const_strs[str_idx as usize].as_bytes()),
-                                    max_str_bytes,
-                                ) {
-                                    continue;
-                                }
                             }
                             if let Some(nv) = fast_concat_const_str(
                                 heap,
@@ -5812,14 +5858,17 @@ fn fast_concat_inplace_same_dst_heap(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn fast_concat_inplace_move(
+fn fast_concat_inplace_store_cell<S: std::hash::BuildHasher>(
     heap: &mut Heap,
     regs: &mut [Value],
     ops: &[Op],
     ip: &mut usize,
-    base: usize,
     pos_map: &mut PosTable,
     ascii_str_cache: &mut Option<(GcId, u32, usize)>,
+    readonly_ids: &HashMap<GcId, u32, S>,
+    sv_undef_cell: Option<GcId>,
+    sv_yes_cell: Option<GcId>,
+    sv_no_cell: Option<GcId>,
     dst: Reg,
     lhs_reg: Reg,
     va: Value,
@@ -5827,16 +5876,173 @@ fn fast_concat_inplace_move(
     const_rhs: Option<&[u8]>,
     max_str_bytes: usize,
 ) -> bool {
+    let next_ip = *ip;
+    let Some(Op::StoreCell { cell, src }) = ops.get(next_ip).copied() else {
+        return false;
+    };
+    if src != dst || cell == dst || cell == lhs_reg || next_ip < 2 {
+        return false;
+    }
     let Some(aid) = va.as_heap() else {
         return false;
     };
-    if heap.rc_of(aid) != 1 {
+    if vb.as_heap() == Some(aid) {
         return false;
     }
-    let Some(HeapObj::Str(ref cur_s)) = heap.get(aid) else {
+    let Some(cid) = regs[cell as usize].as_heap() else {
         return false;
     };
-    let cur_len = cur_s.len();
+    if Some(cid) == sv_undef_cell || Some(cid) == sv_yes_cell || Some(cid) == sv_no_cell {
+        return false;
+    }
+    if !readonly_ids.is_empty()
+        && (readonly_ids.get(&cid).copied() == Some(heap.slot_gen(cid))
+            || readonly_ids.get(&aid).copied() == Some(heap.slot_gen(aid)))
+    {
+        return false;
+    }
+    let Some(HeapObj::ScalarCell(cell_val)) = heap.get(cid) else {
+        return false;
+    };
+    if *cell_val != va {
+        return false;
+    }
+    let dst_holds_aid = dst != lhs_reg && regs[dst as usize] == va;
+    let expected_rc = 2u32 + u32::from(dst_holds_aid);
+    if heap.rc_of(aid) != expected_rc {
+        return false;
+    }
+    let cur_len = {
+        let Some(aslot) = heap.slot(aid) else {
+            return false;
+        };
+        if aslot.header.blessed().is_some() {
+            return false;
+        }
+        let HeapObj::Str(ref cur_s) = aslot.obj else {
+            return false;
+        };
+        cur_s.len()
+    };
+    // Verify `lhs_reg` is a temporary loaded from `cell` on the straight-line path right before `Concat`.
+    let concat_ip = next_ip - 1;
+    let scan_start = concat_ip.saturating_sub(16);
+    let mut loaded_from_cell = false;
+    for k in (scan_start..concat_ip).rev() {
+        match ops[k] {
+            Op::LoadCell { dst: lc_dst, cell: lc_cell } if lc_dst == lhs_reg && lc_cell == cell => {
+                loaded_from_cell = true;
+                break;
+            }
+            Op::Jump { .. }
+            | Op::JumpIfDefined { .. }
+            | Op::JumpIfFalse { .. }
+            | Op::JumpIfTrue { .. }
+            | Op::JumpUnlessNumCmp { .. }
+            | Op::Return { .. }
+            | Op::CallMethod { .. }
+            | Op::CallMethodDyn { .. }
+            | Op::EvalString { .. } => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    if !loaded_from_cell {
+        return false;
+    }
+    let mut sbuf = [0u8; 64];
+    let owned_rhs: Option<String>;
+    let rhs_str: &str = if let Some(cb) = const_rhs {
+        if !cb.is_ascii() || cur_len.saturating_add(cb.len()) > max_str_bytes {
+            return false;
+        }
+        utf8_str_or_empty(cb)
+    } else if let Some((bb, bl)) = vb.as_small_str() {
+        if !bb[..bl].is_ascii() || cur_len.saturating_add(bl) > max_str_bytes {
+            return false;
+        }
+        sbuf[..bl].copy_from_slice(&bb[..bl]);
+        utf8_str_or_empty(&sbuf[..bl])
+    } else if let Some(bid) = vb.as_heap() {
+        let Some(bslot) = heap.slot(bid) else {
+            return false;
+        };
+        if bslot.header.blessed().is_some() || bslot.header.is_utf8() {
+            return false;
+        }
+        let HeapObj::Str(ref s) = bslot.obj else {
+            return false;
+        };
+        if !s.is_ascii() || cur_len.saturating_add(s.len()) > max_str_bytes {
+            return false;
+        }
+        let blen = s.len();
+        if blen <= sbuf.len() {
+            sbuf[..blen].copy_from_slice(s.as_bytes());
+            utf8_str_or_empty(&sbuf[..blen])
+        } else {
+            owned_rhs = Some(s.clone());
+            owned_rhs.as_deref().unwrap_or("")
+        }
+    } else {
+        return false;
+    };
+    let Some((is_ascii, new_len)) = append_str_preserve_state_hint(heap, aid, rhs_str, 1) else {
+        return false;
+    };
+    // Release the temporary `lhs_reg` reference so `aid` returns to unique ownership in `cell`.
+    regs[lhs_reg as usize] = Value::UNDEF;
+    heap.release(va);
+    if !pos_map.is_empty() {
+        pos_map.remove(&PosKey::Cell(cid, heap.slot_gen(cid)));
+    }
+    if is_ascii {
+        *ascii_str_cache = Some((aid, heap.slot_gen(aid), new_len));
+    } else if ascii_str_cache.is_some_and(|(cid_cache, _, _)| cid_cache == aid) {
+        *ascii_str_cache = None;
+    }
+    if matches!(ops.get(next_ip + 1), Some(Op::ClearReg { reg }) if *reg == dst) {
+        let slot = &mut regs[dst as usize];
+        let old = *slot;
+        if old.is_heap() {
+            *slot = Value::UNDEF;
+            heap.release(old);
+        }
+        *ip = next_ip + 2;
+    } else {
+        if !dst_holds_aid {
+            heap.retain(va);
+            let slot = &mut regs[dst as usize];
+            let old = *slot;
+            *slot = va;
+            if old.is_heap() {
+                heap.release(old);
+            }
+        }
+        *ip = next_ip + 1;
+    }
+    true
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fast_concat_inplace_move<S: std::hash::BuildHasher>(
+    heap: &mut Heap,
+    regs: &mut [Value],
+    ops: &[Op],
+    ip: &mut usize,
+    base: usize,
+    pos_map: &mut PosTable,
+    ascii_str_cache: &mut Option<(GcId, u32, usize)>,
+    readonly_ids: &HashMap<GcId, u32, S>,
+    dst: Reg,
+    lhs_reg: Reg,
+    va: Value,
+    vb: Value,
+    const_rhs: Option<&[u8]>,
+    max_str_bytes: usize,
+) -> bool {
     let next_ip = *ip;
     if !matches!(
         ops.get(next_ip),
@@ -5844,6 +6050,32 @@ fn fast_concat_inplace_move(
     ) {
         return false;
     }
+    let Some(aid) = va.as_heap() else {
+        return false;
+    };
+    if vb.as_heap() == Some(aid) {
+        return false;
+    }
+    if !readonly_ids.is_empty() && readonly_ids.get(&aid).copied() == Some(heap.slot_gen(aid)) {
+        return false;
+    }
+    let dst_holds_aid = dst != lhs_reg && regs[dst as usize] == va;
+    let expected_rc = 1u32 + u32::from(dst_holds_aid);
+    if heap.rc_of(aid) != expected_rc {
+        return false;
+    }
+    let cur_len = {
+        let Some(aslot) = heap.slot(aid) else {
+            return false;
+        };
+        if aslot.header.blessed().is_some() {
+            return false;
+        }
+        let HeapObj::Str(ref cur_s) = aslot.obj else {
+            return false;
+        };
+        cur_s.len()
+    };
     let mut sbuf = [0u8; 8];
     let rhs_str: &str = if let Some(cb) = const_rhs {
         if !cb.is_ascii() || cur_len.saturating_add(cb.len()) > max_str_bytes {
@@ -5857,10 +6089,13 @@ fn fast_concat_inplace_move(
         sbuf[..bl].copy_from_slice(&bb[..bl]);
         utf8_str_or_empty(&sbuf[..bl])
     } else if let Some(bid) = vb.as_heap() {
-        if bid == aid {
+        let Some(bslot) = heap.slot(bid) else {
+            return false;
+        };
+        if bslot.header.blessed().is_some() || bslot.header.is_utf8() {
             return false;
         }
-        let Some(HeapObj::Str(ref s)) = heap.get(bid) else {
+        let HeapObj::Str(ref s) = bslot.obj else {
             return false;
         };
         if !s.is_ascii() || cur_len.saturating_add(s.len()) > max_str_bytes {
@@ -5893,12 +6128,14 @@ fn fast_concat_inplace_move(
             }
             *ip = next_ip + 2;
         } else {
-            heap.retain(va);
-            let slot = &mut regs[dst as usize];
-            let old = *slot;
-            *slot = va;
-            if old.is_heap() {
-                heap.release(old);
+            if !dst_holds_aid {
+                heap.retain(va);
+                let slot = &mut regs[dst as usize];
+                let old = *slot;
+                *slot = va;
+                if old.is_heap() {
+                    heap.release(old);
+                }
             }
             *ip = next_ip + 1;
         }
@@ -5926,12 +6163,14 @@ fn fast_concat_inplace_move(
         }
         *ip = next_ip + 2;
     } else {
-        heap.retain(va);
-        let slot = &mut regs[dst as usize];
-        let old = *slot;
-        *slot = va;
-        if old.is_heap() {
-            heap.release(old);
+        if !dst_holds_aid {
+            heap.retain(va);
+            let slot = &mut regs[dst as usize];
+            let old = *slot;
+            *slot = va;
+            if old.is_heap() {
+                heap.release(old);
+            }
         }
         *ip = next_ip + 1;
     }
