@@ -725,9 +725,11 @@ impl<'a> Parser<'a> {
             warn_misc_on: (init_snap.state.warnings_mask & (1 << 9)) != 0
                 && (init_snap.state.warnings_mask & (1 << 14)) == 0,
             no_warn_smartmatch: init_snap.state.smartmatch_warn_off,
-            warn_redefine_on: false,
-            no_warn_redefine: false,
-            warn_closure_on: false,
+            warn_redefine_on: (init_snap.state.warnings_mask & (1 << 4)) != 0
+                && (init_snap.state.warnings_mask & (1 << 16)) == 0,
+            no_warn_redefine: (init_snap.state.warnings_mask & (1 << 16)) != 0,
+            warn_closure_on: init_snap.state.uses_warnings
+                || (init_snap.state.warnings_mask & (1 << 31)) != 0,
             in_locale: false,
             re_default_charset: None,
             re_debug_parse: false,
@@ -790,8 +792,12 @@ impl<'a> Parser<'a> {
         let mut init_stmts = Vec::new();
         let mut parse_errors: Vec<String> = Vec::new();
         if init_snap.state.hint_slot != u32::MAX {
+            let mut init_state = init_snap.state;
+            if init_state.uses_warnings {
+                init_state.warnings_mask |= 1 << 31;
+            }
             init_stmts.push(Stmt {
-                kind: StmtKind::CompiledHintSync(Box::new(init_snap.state)),
+                kind: StmtKind::CompiledHintSync(Box::new(init_state)),
                 line: 1,
             });
         }
@@ -1467,8 +1473,13 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
+                let mut state = snap.state;
+                if self.warn_closure_on {
+                    state.warnings_mask |= 1 << 31;
+                    state.uses_warnings = true;
+                }
                 let sync_stmt = Stmt {
-                    kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
+                    kind: StmtKind::CompiledHintSync(Box::new(state)),
                     line,
                 };
                 if let Some(key) = ct_span_key {
@@ -1557,8 +1568,18 @@ impl<'a> Parser<'a> {
                     )?
                 };
                 self.apply_compile_time_snapshot(&snap, true)?;
+                if module == "warnings" {
+                    if let Some(toggle) = warnings_args_toggle_closure(*negated, args.as_deref()) {
+                        self.warn_closure_on = toggle;
+                    }
+                }
+                let mut state = snap.state;
+                if self.warn_closure_on {
+                    state.warnings_mask |= 1 << 31;
+                    state.uses_warnings = true;
+                }
                 let sync_stmt = Stmt {
-                    kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
+                    kind: StmtKind::CompiledHintSync(Box::new(state)),
                     line,
                 };
                 if let Some(key) = ct_span_key {
@@ -1625,8 +1646,13 @@ impl<'a> Parser<'a> {
                         )?
                     };
                     self.apply_compile_time_snapshot(&snap, true)?;
+                    let mut state = snap.state;
+                    if self.warn_closure_on {
+                        state.warnings_mask |= 1 << 31;
+                        state.uses_warnings = true;
+                    }
                     let sync_stmt = Stmt {
-                        kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
+                        kind: StmtKind::CompiledHintSync(Box::new(state)),
                         line,
                     };
                     if let Some(key) = ct_span_key {
@@ -1670,12 +1696,40 @@ impl<'a> Parser<'a> {
                     }
                     return Ok(());
                 }
+                let in_enclosing_sub = (self.named_sub_depth > 0 || self.anon_sub_depth > 0)
+                    && (is_lexsub_name || !self.lex_subs.is_empty());
                 let is_my_lexsub = name.starts_with("__perlrs_lexsub_m");
                 let is_const_my_lexsub = is_my_lexsub
                     && (self.const_subs.contains(name)
                         || (proto.as_deref() == Some("") && is_const_sub_body(body)));
-                if !is_phase_sub && (!is_my_lexsub || is_const_my_lexsub) {
+                if !is_phase_sub && !in_enclosing_sub && (!is_my_lexsub || is_const_my_lexsub) {
                     let lexicals = self.build_ct_lexicals();
+                    let host_stmt = if self.warn_closure_on && stmts_contain_subdef(body) {
+                        let mut body_with_warn = Vec::with_capacity(body.len() + 1);
+                        body_with_warn.push(Stmt {
+                            kind: StmtKind::Use {
+                                negated: false,
+                                module: "warnings".to_owned(),
+                                version: None,
+                                args: Some(Box::new(Expr {
+                                    kind: ExprKind::Str("closure".to_owned()),
+                                    line,
+                                })),
+                            },
+                            line,
+                        });
+                        body_with_warn.extend(body.iter().cloned());
+                        Some(Stmt {
+                            kind: StmtKind::SubDef {
+                                name: name.clone(),
+                                proto: proto.clone(),
+                                body: body_with_warn,
+                            },
+                            line,
+                        })
+                    } else {
+                        None
+                    };
                     let installed = {
                         let Some(host) = self.ct_host.as_deref_mut() else {
                             if let Some(cur) = self.enclosing_stmts.last_mut() {
@@ -1683,7 +1737,7 @@ impl<'a> Parser<'a> {
                             }
                             return Ok(());
                         };
-                        host.on_sub_def(&cur_pkg, &stmt, &lexicals)?
+                        host.on_sub_def(&cur_pkg, host_stmt.as_ref().unwrap_or(&stmt), &lexicals)?
                     };
                     if !self.at(&TokenKind::Eof) {
                         self.splice_relex_tail(None, true)?;
@@ -1718,7 +1772,7 @@ impl<'a> Parser<'a> {
                     }
                 } else if !is_phase_sub {
                     if let Some(host) = self.ct_host.as_deref_mut() {
-                        if !is_my_lexsub {
+                        if !is_lexsub_name {
                             host.on_sub_decl(&cur_pkg, name, proto.as_deref(), line)?;
                         }
                         if !self.at(&TokenKind::Eof) {
@@ -1823,6 +1877,13 @@ impl<'a> Parser<'a> {
         self.no_warn_illegalproto = s.no_warn_illegalproto;
         self.warn_illegalproto_on = (s.warnings_mask & (1 << 10)) != 0;
         self.warn_misc_on = (s.warnings_mask & (1 << 9)) != 0 && (s.warnings_mask & (1 << 14)) == 0;
+        self.warn_redefine_on = (s.warnings_mask & (1 << 4)) != 0 && (s.warnings_mask & (1 << 16)) == 0;
+        self.no_warn_redefine = (s.warnings_mask & (1 << 16)) != 0;
+        if (s.warnings_mask & (1 << 31)) != 0 {
+            self.warn_closure_on = true;
+        } else if !s.uses_warnings {
+            self.warn_closure_on = false;
+        }
         if snap.exited {
             self.exited_in_begin = true;
             let resume_char = self
@@ -2699,6 +2760,7 @@ impl<'a> Parser<'a> {
             if let (Ok(_), Some(snap_res)) = (&res, pop_snap) {
                 let snap = snap_res?;
                 self.apply_compile_time_snapshot(&snap, expect_term_after_close)?;
+                self.warn_closure_on = saved_warn_closure_on;
                 if lex_subs_changed
                     && !snap.lexer_state_changed
                     && snap.filtered_tail.is_none()
@@ -2707,8 +2769,13 @@ impl<'a> Parser<'a> {
                 {
                     self.splice_relex_tail(None, expect_term_after_close)?;
                 }
+                let mut pop_state = snap.state;
+                if self.warn_closure_on {
+                    pop_state.warnings_mask |= 1 << 31;
+                    pop_state.uses_warnings = true;
+                }
                 self.pending_after_stmts.push(Stmt {
-                    kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
+                    kind: StmtKind::CompiledHintSync(Box::new(pop_state)),
                     line: self.line(),
                 });
             }
@@ -9073,10 +9140,7 @@ impl<'a> Parser<'a> {
                         line,
                     });
                 }
-                Ok(Expr {
-                    kind: ExprKind::UndefTarget(Box::new(e)),
-                    line,
-                })
+                Ok(self.finish_undef_target(e, line))
             }
         } else if matches!(
             self.peek().kind,
@@ -9170,10 +9234,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            Ok(Expr {
-                kind: ExprKind::UndefTarget(Box::new(target)),
-                line,
-            })
+            Ok(self.finish_undef_target(target, line))
         } else if matches!(&self.peek().kind, TokenKind::Ident(w)
             if !matches!(
                 w.as_str(),
@@ -9182,15 +9243,65 @@ impl<'a> Parser<'a> {
             ) && !matches!(self.peek_at(1).kind, TokenKind::FatArrow))
         {
             let target = self.parse_primary()?;
-            Ok(Expr {
-                kind: ExprKind::UndefTarget(Box::new(target)),
-                line,
-            })
+            Ok(self.finish_undef_target(target, line))
         } else {
             Ok(Expr {
                 kind: ExprKind::Undef,
                 line,
             })
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_undef_target(&self, target: Expr, line: u32) -> Expr {
+        if self.ct_host.is_some()
+            && self.named_sub_depth == 0
+            && self.anon_sub_depth == 0
+            && self.warn_redefine_on
+            && !self.no_warn_redefine
+        {
+            if let ExprKind::Var { sigil: VarSigil::Code, ref name } = target.kind {
+                if name.starts_with("__perlrs_lexsub_") && self.const_subs.contains(name) {
+                    let short = name.rsplit("::").next().unwrap_or(name.as_str());
+                    return Expr {
+                        kind: ExprKind::DoBlock(vec![
+                            Stmt {
+                                kind: StmtKind::Expr(Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Bareword("CORE::warn".to_owned()),
+                                            line,
+                                        }),
+                                        args: vec![Expr {
+                                            kind: ExprKind::Str(format!(
+                                                "Constant subroutine {} undefined",
+                                                short
+                                            )),
+                                            line,
+                                        }],
+                                        filehandle: None,
+                                    },
+                                    line,
+                                }),
+                                line,
+                            },
+                            Stmt {
+                                kind: StmtKind::Expr(Expr {
+                                    kind: ExprKind::UndefTarget(Box::new(target)),
+                                    line,
+                                }),
+                                line,
+                            },
+                        ]),
+                        line,
+                    };
+                }
+            }
+        }
+        Expr {
+            kind: ExprKind::UndefTarget(Box::new(target)),
+            line,
         }
     }
 
@@ -12537,6 +12648,8 @@ impl<'a> Parser<'a> {
     #[cold]
     #[inline(never)]
     fn wrap_eval_with_features(&mut self, expr: Expr, line: u32) -> Expr {
+        let inject_warn_closure = self.warn_closure_on
+            && matches!(&expr.kind, ExprKind::Str(s) if s.contains("sub "));
         if !self.feature_signatures
             && !self.feature_declared_refs
             && !self.feature_refaliasing
@@ -12544,6 +12657,7 @@ impl<'a> Parser<'a> {
             && !self.feature_postderef_qq
             && !self.feature_fc
             && !self.no_warn_illegalproto
+            && !inject_warn_closure
             && self.lex_subs.is_empty()
         {
             return expr;
@@ -12572,6 +12686,9 @@ impl<'a> Parser<'a> {
         } else {
             format!("use feature {}; ", feats.join(", "))
         };
+        if inject_warn_closure {
+            prefix.push_str("use warnings 'closure'; ");
+        }
         if self.feature_declared_refs && self.no_warn_declared_refs {
             prefix.push_str("no warnings 'experimental::declared_refs'; ");
         }
@@ -21356,6 +21473,71 @@ fn is_const_sub_expr(e: &Expr) -> bool {
         }
         ExprKind::List(items) if items.len() == 1 => is_const_sub_expr(&items[0]),
         _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn stmts_contain_subdef(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::SubDef { .. } => return true,
+            StmtKind::Block(b) | StmtKind::Package { block: Some(b), .. } | StmtKind::Default { body: b } => {
+                if stmts_contain_subdef(b) {
+                    return true;
+                }
+            }
+            StmtKind::BlockContinue { body, continue_block } => {
+                if stmts_contain_subdef(body) || stmts_contain_subdef(continue_block) {
+                    return true;
+                }
+            }
+            StmtKind::If { then_block, elsifs, else_block, .. }
+            | StmtKind::Unless { then_block, elsifs, else_block, .. } => {
+                if stmts_contain_subdef(then_block)
+                    || elsifs.iter().any(|(_, b)| stmts_contain_subdef(b))
+                    || else_block.as_deref().is_some_and(stmts_contain_subdef)
+                {
+                    return true;
+                }
+            }
+            StmtKind::While { body, continue_block, .. }
+            | StmtKind::Foreach { body, continue_block, .. }
+            | StmtKind::CFor { body, continue_block, .. } => {
+                if stmts_contain_subdef(body)
+                    || continue_block.as_deref().is_some_and(stmts_contain_subdef)
+                {
+                    return true;
+                }
+            }
+            StmtKind::Labeled { stmt, .. } | StmtKind::Modifier { stmt, .. } => {
+                if stmts_contain_subdef(std::slice::from_ref(stmt.as_ref())) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn warnings_args_toggle_closure(negated: bool, args: Option<&Expr>) -> Option<bool> {
+    fn expr_mentions_closure_or_all(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Str(s) | ExprKind::Bareword(s) => s == "all" || s == "closure",
+            ExprKind::List(items) => items.iter().any(expr_mentions_closure_or_all),
+            ExprKind::Binary { op: BinOp::Comma, lhs, rhs } => {
+                expr_mentions_closure_or_all(lhs) || expr_mentions_closure_or_all(rhs)
+            }
+            _ => false,
+        }
+    }
+    match args {
+        None => Some(!negated),
+        Some(e) if expr_mentions_closure_or_all(e) => Some(!negated),
+        Some(_) => None,
     }
 }
 
