@@ -1,9 +1,34 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T17:50:37.101Z",
-  "seq": 2338,
-  "clearances": [],
+  "updatedAt": "2026-12-31T17:56:05.684Z",
+  "seq": 2339,
+  "clearances": [
+    {
+      "id": "clr-7b5c10f9ac3f",
+      "flightId": "wave5c-compat-sweep",
+      "flightName": "wave5c-compat-sweep",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "crates/perlrs-sys/src/sysops.rs",
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T17:56:05.684Z",
+      "initialAcquiredAtMs": 1798739765684,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T18:01:05.684Z",
+      "expiresAtMs": 1798740065684,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-efc6b5ce3b",
