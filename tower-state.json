@@ -1,9 +1,35 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T10:17:33.644Z",
-  "seq": 2174,
-  "clearances": [],
+  "updatedAt": "2026-12-31T10:18:10.168Z",
+  "seq": 2175,
+  "clearances": [
+    {
+      "id": "clr-d2eea9943331",
+      "flightId": "land-v2-r5-gaps",
+      "flightName": "land-v2-r5-gaps",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/ast.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T10:18:10.168Z",
+      "initialAcquiredAtMs": 1798712290168,
+      "renewCount": 0,
+      "ownerPid": 50226,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T10:23:10.168Z",
+      "expiresAtMs": 1798712590168,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-0065ed392c",
