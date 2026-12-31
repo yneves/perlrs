@@ -1,43 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T04:04:09.766Z",
-  "seq": 2104,
-  "clearances": [
-    {
-      "id": "clr-a3ee1e302cb0",
-      "flightId": "land-r6-g28-utf8",
-      "flightName": "land-r6-g28-utf8",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T04:04:09.766Z",
-      "initialAcquiredAtMs": 1798689849766,
-      "renewCount": 0,
-      "ownerPid": 42723,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T04:09:09.766Z",
-      "expiresAtMs": 1798690149766,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T04:04:13.558Z",
+  "seq": 2105,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-8ef2ad5a09",
-      "ts": "2026-12-27T15:18:02.357Z",
-      "kind": "LANDED",
-      "flightId": "land-gc-wasm-warn",
-      "headSha": "105b936596bfcd094c5fcb9707976f1931b4541f",
-      "zones": [
-        "src/gc.rs"
-      ],
-      "summary": "Flight land-gc-wasm-warn landed 105b9365 touching zones [src/gc.rs]"
-    },
     {
       "id": "ntm-c4980af01f",
       "ts": "2026-12-27T15:23:39.692Z",
@@ -2899,6 +2866,18 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r6-cg-cfold landed 46d9064f touching zones [src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-6f25d66051",
+      "ts": "2026-12-31T04:04:13.558Z",
+      "kind": "LANDED",
+      "flightId": "land-r6-g28-utf8",
+      "headSha": "f56d7df8876fa1686e2c0952f9b179c4aec66188",
+      "zones": [
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r6-g28-utf8 landed f56d7df8 touching zones [src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
