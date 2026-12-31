@@ -1,58 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T16:15:42.975Z",
-  "seq": 2290,
-  "clearances": [
-    {
-      "id": "clr-203c8888f707",
-      "flightId": "land-web-precision-r2",
-      "flightName": "land-web-precision-r2",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "README.md",
-        "scripts/export-web-benchmarks.py",
-        "web/app.js",
-        "web/data/benchmarks.json",
-        "web/index.html"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T16:15:42.975Z",
-      "initialAcquiredAtMs": 1798733742975,
-      "renewCount": 0,
-      "ownerPid": 62157,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T16:20:42.975Z",
-      "expiresAtMs": 1798734042975,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T16:15:52.592Z",
+  "seq": 2291,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-cbdf832116",
-      "ts": "2026-12-27T17:27:26.329Z",
-      "kind": "LANDED",
-      "flightId": "land-repo-structure-tidy",
-      "headSha": "c8a8b0d40dff375d09401669bfb8f0029dac0c5d",
-      "zones": [
-        ".gitignore",
-        ".spec",
-        "README.md",
-        "build.rs",
-        "docs/iso",
-        "docs/security/tasks.jsonl",
-        "fbw/repo.map.fbw",
-        "macos.order",
-        "scripts/macos.order",
-        "scripts/verify-wasm",
-        "scripts/verify-wasm.sh",
-        "tools",
-        "web/index.html"
-      ],
-      "summary": "Flight land-repo-structure-tidy landed c8a8b0d4 touching zones [.gitignore, .spec, README.md, build.rs, docs/iso, docs/security/tasks.jsonl, fbw/repo.map.fbw, macos.order, scripts/macos.order, scripts/verify-wasm, scripts/verify-wasm.sh, tools, web/index.html]"
-    },
     {
       "id": "ntm-774894a81f",
       "ts": "2026-12-27T18:01:59.405Z",
@@ -2899,6 +2851,21 @@
         "web/index.html"
       ],
       "summary": "Flight land-fix-web-audit-p1 landed f09200db touching zones [README.md, scripts/export-web-benchmarks.py, web/data/benchmarks.json, web/index.html]"
+    },
+    {
+      "id": "ntm-2989c4fd1c",
+      "ts": "2026-12-31T16:15:52.592Z",
+      "kind": "LANDED",
+      "flightId": "land-web-precision-r2",
+      "headSha": "3845ed8d64e519d3b14127bc1f083dfb7b90c61e",
+      "zones": [
+        "README.md",
+        "scripts/export-web-benchmarks.py",
+        "web/app.js",
+        "web/data/benchmarks.json",
+        "web/index.html"
+      ],
+      "summary": "Flight land-web-precision-r2 landed 3845ed8d touching zones [README.md, scripts/export-web-benchmarks.py, web/app.js, web/data/benchmarks.json, web/index.html]"
     }
   ],
   "waiters": []
