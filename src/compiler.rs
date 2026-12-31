@@ -2207,7 +2207,8 @@ impl<'a> Compiler<'a> {
         main_fc.patch_gotos();
         shrink_compiled_sub(&mut main_fc.sub);
         self.subs[main_id as usize] = main_fc.sub;
-        if self.has_once_warn_candidate
+        if self.compile_fatal_errors.is_empty()
+            && self.has_once_warn_candidate
             && !self.global_mention_order.is_empty()
             && !self.current_file.ends_with(".pm")
             && !self.current_file.ends_with("/test.pl")
@@ -2588,7 +2589,14 @@ impl<'a> Compiler<'a> {
                 let shadowed_by_my = parent
                     .lookup_local(*s, n)
                     .map(|loc| loc.seq > *oseq)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || parent
+                        .active_scoped_phase_lexicals
+                        .iter()
+                        .rev()
+                        .find(|(ps, pn, _, _, _, _)| *ps == *s && pn == n)
+                        .map(|&(_, _, _, _, _, pseq)| pseq > *oseq)
+                        .unwrap_or(false);
                 if !shadowed_by_my {
                     fc.our_vars.push((*s, n.clone(), *opkg, 0, 0));
                 }
@@ -2597,7 +2605,14 @@ impl<'a> Compiler<'a> {
                 let shadowed_by_my = parent
                     .lookup_local(*s, n)
                     .map(|loc| loc.seq > *sseq)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || parent
+                        .active_scoped_phase_lexicals
+                        .iter()
+                        .rev()
+                        .find(|(ps, pn, _, _, _, _)| *ps == *s && pn == n)
+                        .map(|&(_, _, _, _, _, pseq)| pseq > *sseq)
+                        .unwrap_or(false);
                 if !shadowed_by_my {
                     fc.state_vars.push((*s, n.clone(), *vsym, *isym, 0, 0));
                 }
@@ -7651,19 +7666,23 @@ impl<'a> Compiler<'a> {
                 if is_do {
                     let is_const_bareword = match &expr.kind {
                         ExprKind::Bareword(w) => {
-                            let pkg = self.cur().package;
-                            let sym = self.interner.intern(w);
-                            !self.scalar_const_subs.contains(&(pkg, sym))
-            && (self.pragma_const_subs.contains(&(pkg, sym))
-                || self.known_defined_const_subs.contains(&(pkg, sym)))
+                            let (pkg, sym) = if w.contains("::") {
+                                self.split_qualified(w)
+                            } else {
+                                (self.cur().package, self.interner.intern(w))
+                            };
+                            self.pragma_const_subs.contains(&(pkg, sym))
+                                || self.known_defined_const_subs.contains(&(pkg, sym))
                         }
                         ExprKind::Call { callee, args, filehandle: None } if args.is_empty() => {
                             if let ExprKind::Bareword(w) = &callee.kind {
-                                let pkg = self.cur().package;
-                                let sym = self.interner.intern(w);
-                                !self.scalar_const_subs.contains(&(pkg, sym))
-            && (self.pragma_const_subs.contains(&(pkg, sym))
-                || self.known_defined_const_subs.contains(&(pkg, sym)))
+                                let (pkg, sym) = if w.contains("::") {
+                                    self.split_qualified(w)
+                                } else {
+                                    (self.cur().package, self.interner.intern(w))
+                                };
+                                self.pragma_const_subs.contains(&(pkg, sym))
+                                    || self.known_defined_const_subs.contains(&(pkg, sym))
                             } else {
                                 false
                             }
@@ -7680,7 +7699,7 @@ impl<'a> Compiler<'a> {
                             },
                             line,
                         );
-                        self.compile_expr(expr, Context::Scalar, probe_r)?;
+                        self.compile_while_cond(expr, probe_r, line)?;
                         let _j = self.cur().sub.emit(Op::JumpIfFalse { cond: probe_r, target: 0 }, line);
                         let next_pc = self.cur().sub.ops.len() as u32;
                         self.cur().sub.patch_jump(_j, next_pc);
@@ -23044,15 +23063,6 @@ impl<'a> Compiler<'a> {
         let dst = self.cur().alloc_reg();
         let StmtKind::Expr(e) = &stmt.kind else { unreachable!() };
         let eline = e.line;
-        let lvr = self.cur().alloc_reg();
-        self.cur().sub.emit(Op::LoadLvalueCtx { dst: lvr }, eline);
-        let j_rval = self.cur().sub.emit(Op::JumpIfFalse { cond: lvr, target: 0 }, eline);
-        self.cur().free_to(lvr);
-        self.compile_expr(e, Context::Scalar, dst)?;
-        self.cur().sub.emit(Op::MakeConstRef { dst, kind: 4 }, eline);
-        self.cur().sub.emit(Op::Return { src: dst, has_val: true, from_list: false }, eline);
-        let pc_rval = self.cur().sub.ops.len() as u32;
-        self.cur().sub.patch_jump(j_rval, pc_rval);
         self.compile_expr(e, Context::Scalar, dst)?;
         self.cur().sub.emit(Op::Return { src: dst, has_val: true, from_list: false }, eline);
         let mut fc = self.pop_func()?;
@@ -30764,23 +30774,47 @@ impl<'a> Compiler<'a> {
             let p_no_semi = trimmed.trim_start_matches(';').trim();
             if p_no_semi.starts_with('\\') {
                 if let ExprKind::Binary { op, lhs, rhs } = &arg0.kind {
-                    let rewritten = Expr {
-                        kind: ExprKind::Binary {
-                            op: *op,
-                            lhs: Box::new(Expr {
-                                kind: ExprKind::Call {
-                                    callee: Box::new(callee.clone()),
-                                    args: vec![lhs.as_ref().clone()],
-                                    filehandle: None,
-                                },
-                                line,
-                            }),
-                            rhs: rhs.clone(),
-                        },
-                        line,
-                    };
-                    self.compile_expr(&rewritten, ctx, dst)?;
-                    return Ok(true);
+                    if !matches!(
+                        op,
+                        BinOp::Assign
+                            | BinOp::AddAssign
+                            | BinOp::SubAssign
+                            | BinOp::MulAssign
+                            | BinOp::DivAssign
+                            | BinOp::ModAssign
+                            | BinOp::PowAssign
+                            | BinOp::ConcatAssign
+                            | BinOp::RepeatAssign
+                            | BinOp::BitAndAssign
+                            | BinOp::BitOrAssign
+                            | BinOp::BitXorAssign
+                            | BinOp::ShlAssign
+                            | BinOp::ShrAssign
+                            | BinOp::AndAssign
+                            | BinOp::OrAssign
+                            | BinOp::DefOrAssign
+                            | BinOp::StrBitAndAssign
+                            | BinOp::StrBitOrAssign
+                            | BinOp::StrBitXorAssign
+                    ) {
+                        let rewritten = Expr {
+                            kind: ExprKind::Binary {
+                                op: *op,
+                                lhs: Box::new(Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(callee.clone()),
+                                        args: vec![lhs.as_ref().clone()],
+                                        filehandle: None,
+                                    },
+                                    line,
+                                }),
+                                rhs: rhs.clone(),
+                            },
+                            line,
+                        };
+                        self.compile_expr(&rewritten, ctx, dst)?;
+                        return Ok(true);
+                    }
                 }
             }
         }

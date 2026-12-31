@@ -2092,11 +2092,17 @@ impl Lexer {
                 } else if expect
                     && !after_arrow
                     && matches!(self.peek(), Some(' ' | '\t'))
-                    && (self.peek_after_ws_at(0) == Some('%')
-                        || (self.exact_feature_mode
-                            && self
-                                .peek_after_ws_at(0)
-                                .is_some_and(|c| c.is_ascii_digit() || self.is_ident_start(c))))
+                    && {
+                        let mut k = 0usize;
+                        while matches!(self.peek_at(k), Some(' ' | '\t')) {
+                            k += 1;
+                        }
+                        self.peek_at(k) == Some('%')
+                            || (self.exact_feature_mode
+                                && self
+                                    .peek_at(k)
+                                    .is_some_and(|c| c.is_ascii_digit() || self.is_ident_start(c)))
+                    }
                 {
                     while matches!(self.peek(), Some(' ' | '\t')) {
                         self.bump();

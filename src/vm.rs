@@ -4065,8 +4065,13 @@ impl Vm {
         if exited_in_begin {
             return Ok(());
         }
+        let mut deferred_once_warnings: Vec<String> = Vec::new();
         for w in &compiled.compile_warnings {
-            let _ = self.write_stderr(w.as_bytes());
+            if w.contains(" used only once: possible typo ") {
+                deferred_once_warnings.push(w.clone());
+            } else {
+                let _ = self.write_stderr(w.as_bytes());
+            }
         }
         let check_ids = compiled.check_ids.clone();
         let offset = self.subs.len() as u32;
@@ -4077,6 +4082,9 @@ impl Vm {
         let inst_res = self.install_compiled_program(compiled, SymId::MAIN, file_name, Some(source), true, false);
         self.pending_utf8_source_decoded = saved_utf8_dec;
         let _ = inst_res?;
+        for w in &deferred_once_warnings {
+            let _ = self.write_stderr(w.as_bytes());
+        }
         if self.re_debug {
             self.emit_split_re_debug_compile(offset as usize);
         }
@@ -4463,12 +4471,20 @@ impl Vm {
         if self.taint_mode != 0 && !self.taint_env_seeded {
             self.seed_taint_env_if_needed();
         }
+        let mut deferred_once_warnings: Vec<String> = Vec::new();
         for w in &compiled.compile_warnings {
-            let _ = self.write_stderr(w.as_bytes());
+            if w.contains(" used only once: possible typo ") {
+                deferred_once_warnings.push(w.clone());
+            } else {
+                let _ = self.write_stderr(w.as_bytes());
+            }
         }
 
         let (_, main_id) =
             self.install_compiled_program(compiled, pkg, file_name, Some(source), true, true)?;
+        for w in &deferred_once_warnings {
+            let _ = self.write_stderr(w.as_bytes());
+        }
         if self.require_compile_hints.is_some() {
             self.restore_require_compile_hints_before_run();
         }
@@ -4896,6 +4912,7 @@ impl Vm {
                 ));
             }
         }
+        let parse_proto_warns: Vec<String>;
         let (compiled, eval_exited_in_begin) = {
             let eval_warn_on = warn_flag || (caller_wmask & !warn_flags::SPECIAL_BITS) != 0;
             let caller_unieval = matches!(caller_feat_bundle, 3..=5)
@@ -4921,6 +4938,10 @@ impl Vm {
                 } else {
                     None
                 };
+                let prev_parse_proto_warns = self
+                    .rare_mut()
+                    .recent_compile_proto_warns
+                    .replace(Vec::new());
                 let mut host = VmCompileTimeHost::new(
                     self,
                     &eval_name,
@@ -4957,6 +4978,12 @@ impl Vm {
                     host.committed = true;
                 }
                 drop(host);
+                parse_proto_warns = self
+                    .rare_mut()
+                    .recent_compile_proto_warns
+                    .take()
+                    .unwrap_or_default();
+                self.rare_mut().recent_compile_proto_warns = prev_parse_proto_warns;
                 if let Some((wb_sym, prev)) = saved_eval_wb {
                     self.set_global_scalar(SymId::MAIN, wb_sym, prev);
                     self.heap.release(prev);
@@ -5039,7 +5066,7 @@ impl Vm {
             .iter()
             .filter_map(|&bid| compiled.subs.get(bid as usize).and_then(|s| s.lines.first().copied()))
             .collect();
-        let mut collected_proto_warns: Vec<String> = Vec::new();
+        let mut collected_proto_warns: Vec<String> = parse_proto_warns;
         for w in &compiled.compile_warnings {
             if w.starts_with("Prototype mismatch: sub ") {
                 collected_proto_warns.push(w.clone());
@@ -7561,7 +7588,11 @@ impl Vm {
         };
         if let Some(cell_id) = cell_opt {
             if self.is_readonly(cell_id) {
-                if !(pkg == SymId::MAIN && name == SymId::OS_ERR) {
+                if pkg == SymId::MAIN
+                    && matches!(name, SymId::AMP | SymId::PREMATCH | SymId::POSTMATCH)
+                {
+                    self.heap.cell_set(cell_id, val);
+                } else if !(pkg == SymId::MAIN && name == SymId::OS_ERR) {
                     let new_cell = self.heap.alloc_cell(val);
                     self.set_readonly(new_cell, true);
                     if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
@@ -12092,6 +12123,27 @@ impl Vm {
         {
             for (_, v) in entries {
                 self.heap.release(v);
+            }
+            return;
+        }
+        if !entries.is_empty() || (bits & 0x20000) != 0 {
+            let mut fresh = PerlHash::new();
+            for (k, v) in entries {
+                fresh.insert(k, v);
+            }
+            let new_hid = self.heap.alloc(HeapObj::Hash(Box::new(fresh)));
+            let gid = self.get_or_create_glob(SymId::MAIN, h_sym);
+            let old_hid = if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
+                g.hash.replace(new_hid)
+            } else {
+                self.heap.release_id(new_hid);
+                None
+            };
+            if let Some(oh) = old_hid {
+                self.heap.release_id(oh);
+            }
+            for e in &mut self.container_ic4 {
+                e.1 = SymId::EMPTY;
             }
             return;
         }
@@ -22317,6 +22369,7 @@ impl Vm {
                 self.sync_pos_match_flags(default_utf8);
                 let has_ext_utf8_sentinel = known_ascii != Some(true)
                     && text_owned.is_none()
+                    && (rx.pattern.contains("\\p{") || rx.pattern.contains("\\P{"))
                     && tv.as_heap().is_some_and(|id| match self.heap.get(id) {
                         Some(HeapObj::Str(s)) => crate::regex_vm::contains_ext_utf8_sentinel(s),
                         _ => false,
@@ -40126,17 +40179,7 @@ impl Vm {
                 _ => false,
             };
         }
-        let Some(sub) = self.subs.get(fid as usize) else {
-            return false;
-        };
-        sub.ops.iter().any(|op| match *op {
-            Op::LoadStr { .. } => true,
-            Op::LoadConst { idx, .. } => sub
-                .const_vals
-                .get(idx as usize)
-                .is_some_and(|v| v.is_defined(&self.heap)),
-            _ => false,
-        })
+        false
     }
 
     #[inline(never)]
@@ -41834,6 +41877,22 @@ impl<'a> VmCompileTimeHost<'a> {
                         }
                     } else if self.vm.vars_imported.contains(&(vpkg, vsig, vsym)) {
                         continue;
+                    } else {
+                        let vname = self.vm.interner.resolve(vsym);
+                        let want_sig = match vsig {
+                            b'$' => Some(crate::ast::VarSigil::Scalar),
+                            b'@' => Some(crate::ast::VarSigil::Array),
+                            b'%' => Some(crate::ast::VarSigil::Hash),
+                            _ => None,
+                        };
+                        if let Some(ws) = want_sig {
+                            if in_scope_lexicals
+                                .iter()
+                                .any(|&(sid, _, _, s, ref n)| sid == u32::MAX && s == ws && n == vname)
+                            {
+                                continue;
+                            }
+                        }
                     }
                 }
                 let h_bits = self
@@ -41996,6 +42055,22 @@ impl<'a> VmCompileTimeHost<'a> {
                         }
                     } else if self.vm.vars_imported.contains(&(vpkg, vsig, vsym)) {
                         continue;
+                    } else {
+                        let vname = self.vm.interner.resolve(vsym);
+                        let want_sig = match vsig {
+                            b'$' => Some(crate::ast::VarSigil::Scalar),
+                            b'@' => Some(crate::ast::VarSigil::Array),
+                            b'%' => Some(crate::ast::VarSigil::Hash),
+                            _ => None,
+                        };
+                        if let Some(ws) = want_sig {
+                            if in_scope_lexicals
+                                .iter()
+                                .any(|&(sid, _, _, s, ref n)| sid == u32::MAX && s == ws && n == vname)
+                            {
+                                continue;
+                            }
+                        }
                     }
                 }
                 if (self.cur_state.hint_bits & *bit) != 0 {
@@ -42527,6 +42602,22 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                         }
                     } else if self.vm.vars_imported.contains(&(vpkg, vsig, vsym)) {
                         continue;
+                    } else {
+                        let vname = self.vm.interner.resolve(vsym);
+                        let want_sig = match vsig {
+                            b'$' => Some(crate::ast::VarSigil::Scalar),
+                            b'@' => Some(crate::ast::VarSigil::Array),
+                            b'%' => Some(crate::ast::VarSigil::Hash),
+                            _ => None,
+                        };
+                        if let Some(ws) = want_sig {
+                            if in_scope_lexicals
+                                .iter()
+                                .any(|&(sid, _, _, s, ref n)| sid == u32::MAX && s == ws && n == vname)
+                            {
+                                continue;
+                            }
+                        }
                     }
                 }
                 let h_bits = self
@@ -42945,6 +43036,22 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                         }
                     } else if self.vm.vars_imported.contains(&(vpkg, vsig, vsym)) {
                         continue;
+                    } else {
+                        let vname = self.vm.interner.resolve(vsym);
+                        let want_sig = match vsig {
+                            b'$' => Some(crate::ast::VarSigil::Scalar),
+                            b'@' => Some(crate::ast::VarSigil::Array),
+                            b'%' => Some(crate::ast::VarSigil::Hash),
+                            _ => None,
+                        };
+                        if let Some(ws) = want_sig {
+                            if in_scope_lexicals
+                                .iter()
+                                .any(|&(sid, _, _, s, ref n)| sid == u32::MAX && s == ws && n == vname)
+                            {
+                                continue;
+                            }
+                        }
                     }
                 }
                 let h_bits = self
@@ -43139,7 +43246,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             if !self.undef_const_subs.contains(&(cfold_pkg, alias_sym)) {
                 self.undef_const_subs.push((cfold_pkg, alias_sym));
             }
-        } else if !self.defined_const_subs.contains(&(cfold_pkg, alias_sym)) {
+        } else if (fid & 0x8000_0000) != 0
+            && !self.defined_const_subs.contains(&(cfold_pkg, alias_sym))
+        {
             self.defined_const_subs.push((cfold_pkg, alias_sym));
         }
         Some(format!("__perlrs_cfold::{}", alias_name))
@@ -46157,11 +46266,19 @@ impl Vm {
             self.install_end_blocks_only(compiled)?;
             return Ok(Value::UNDEF);
         }
+        let mut deferred_once_warnings: Vec<String> = Vec::new();
         for w in &compiled.compile_warnings {
-            let _ = self.write_stderr(w.as_bytes());
+            if w.contains(" used only once: possible typo ") {
+                deferred_once_warnings.push(w.clone());
+            } else {
+                let _ = self.write_stderr(w.as_bytes());
+            }
         }
         let (_, main_id) =
             self.install_compiled_program(compiled, pkg, eff_file, Some(source), true, true)?;
+        for w in &deferred_once_warnings {
+            let _ = self.write_stderr(w.as_bytes());
+        }
         if self.require_compile_hints.is_some() {
             self.restore_require_compile_hints_before_run();
         }

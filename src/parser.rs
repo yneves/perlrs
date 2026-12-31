@@ -5455,7 +5455,7 @@ impl<'a> Parser<'a> {
             {
                 self.bump_expr_depth()?;
                 match &lhs.kind {
-                    ExprKind::Var { name, .. } => {
+                    ExprKind::Var { sigil, name } if *sigil != VarSigil::Glob => {
                         let hash_var = Expr {
                             kind: ExprKind::Var {
                                 sigil: VarSigil::Hash,
@@ -5465,6 +5465,7 @@ impl<'a> Parser<'a> {
                         };
                         self.check_expr_strict_if_needed(&hash_var, line);
                     }
+                    ExprKind::Var { sigil: VarSigil::Glob, .. } => {}
                     ExprKind::Deref { operand, .. } => {
                         self.check_expr_strict_if_needed(operand, line);
                     }
@@ -10816,6 +10817,38 @@ impl<'a> Parser<'a> {
                             line,
                         });
                     }
+                    if matches!(word.as_str(), "keys" | "values" | "each")
+                        && !self.is_declared_sub(&word)
+                        && args.len() == 1
+                        && self.starts_term()
+                        && matches!(
+                            args[0].kind,
+                            ExprKind::Var { sigil: VarSigil::Scalar, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
+                                | ExprKind::Undef
+                                | ExprKind::Qr(_)
+                        )
+                    {
+                        let kind_desc = match &args[0].kind {
+                            ExprKind::Undef => "undef operator",
+                            ExprKind::Qr(_) => "quoted regex",
+                            ExprKind::Var { sigil: VarSigil::Scalar, name }
+                                if self.lexical_scalars.contains(name) =>
+                            {
+                                "private variable"
+                            }
+                            _ => "scalar dereference",
+                        };
+                        let suffix = if self.current_file.starts_with("(eval ") {
+                            String::new()
+                        } else {
+                            format!("\nExecution of {} aborted due to compilation errors.", self.current_file)
+                        };
+                        return Err(format!(
+                            "Experimental {} on scalar is now forbidden at {} line {}.\nType of arg 1 to {} must be hash or array (not {}) at {} line {}, near \"{}\"{}\n",
+                            word, self.current_file, line, word, kind_desc, self.current_file, line, expr_short_repr_cold(&args[0]), suffix
+                        ));
+                    }
                     if needs_builtin_arg_check(&word, &args)
                         && (!self.is_declared_sub(&word)
                             || (word == "fc" && self.exact_compile_time && self.feature_fc_builtin()))
@@ -11063,6 +11096,38 @@ impl<'a> Parser<'a> {
                             self.current_file, line, word
                         ));
                     }
+                    if matches!(word.as_str(), "keys" | "values" | "each")
+                        && !self.is_declared_sub(&word)
+                        && args.len() == 1
+                        && self.starts_term()
+                        && matches!(
+                            args[0].kind,
+                            ExprKind::Var { sigil: VarSigil::Scalar, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
+                                | ExprKind::Undef
+                                | ExprKind::Qr(_)
+                        )
+                    {
+                        let kind_desc = match &args[0].kind {
+                            ExprKind::Undef => "undef operator",
+                            ExprKind::Qr(_) => "quoted regex",
+                            ExprKind::Var { sigil: VarSigil::Scalar, name }
+                                if self.lexical_scalars.contains(name) =>
+                            {
+                                "private variable"
+                            }
+                            _ => "scalar dereference",
+                        };
+                        let suffix = if self.current_file.starts_with("(eval ") {
+                            String::new()
+                        } else {
+                            format!("\nExecution of {} aborted due to compilation errors.", self.current_file)
+                        };
+                        return Err(format!(
+                            "Experimental {} on scalar is now forbidden at {} line {}.\nType of arg 1 to {} must be hash or array (not {}) at {} line {}, near \"{}\"{}\n",
+                            word, self.current_file, line, word, kind_desc, self.current_file, line, expr_short_repr_cold(&args[0]), suffix
+                        ));
+                    }
                     if needs_builtin_arg_check(&word, &args)
                         && (!self.is_declared_sub(&word)
                             || (word == "fc" && self.exact_compile_time && self.feature_fc_builtin()))
@@ -11165,6 +11230,38 @@ impl<'a> Parser<'a> {
                     }
                     let arg = self.parse_expr(45)?;
                     let args = vec![arg];
+                    if matches!(word.as_str(), "keys" | "values" | "each")
+                        && !self.is_declared_sub(&word)
+                        && args.len() == 1
+                        && self.starts_term()
+                        && matches!(
+                            args[0].kind,
+                            ExprKind::Var { sigil: VarSigil::Scalar, .. }
+                                | ExprKind::Deref { sigil: VarSigil::Scalar, .. }
+                                | ExprKind::Undef
+                                | ExprKind::Qr(_)
+                        )
+                    {
+                        let kind_desc = match &args[0].kind {
+                            ExprKind::Undef => "undef operator",
+                            ExprKind::Qr(_) => "quoted regex",
+                            ExprKind::Var { sigil: VarSigil::Scalar, name }
+                                if self.lexical_scalars.contains(name) =>
+                            {
+                                "private variable"
+                            }
+                            _ => "scalar dereference",
+                        };
+                        let suffix = if self.current_file.starts_with("(eval ") {
+                            String::new()
+                        } else {
+                            format!("\nExecution of {} aborted due to compilation errors.", self.current_file)
+                        };
+                        return Err(format!(
+                            "Experimental {} on scalar is now forbidden at {} line {}.\nType of arg 1 to {} must be hash or array (not {}) at {} line {}, near \"{}\"{}\n",
+                            word, self.current_file, line, word, kind_desc, self.current_file, line, expr_short_repr_cold(&args[0]), suffix
+                        ));
+                    }
                     if needs_builtin_arg_check(&word, &args) && !self.is_declared_sub(&word) {
                         if let Some(err) =
                             self.check_builtin_call_args_cold(&word, &args, line)
@@ -12023,7 +12120,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Ident(_) | TokenKind::VarScalar(_) | TokenKind::LBrace | TokenKind::Dollar
             ),
             TokenKind::Ident(w) => {
-                self.declared_subs.contains(w)
+                self.is_declared_sub(w)
                     || self.lex_subs.contains_key(w)
                     || (w == "x"
                         && matches!(
@@ -12568,6 +12665,7 @@ impl<'a> Parser<'a> {
         let saved_sig_lex_scalars = self.lexical_scalars.clone();
         let saved_sig_lex_arrays = self.lexical_arrays.clone();
         let saved_sig_lex_hashes = self.lexical_hashes.clone();
+        let saved_sig_block_my_len = self.block_my_decls.len();
         let mut saw_optional = false;
         let mut saw_slurpy = false;
         let mut errors: Vec<String> = Vec::new();
@@ -12886,6 +12984,11 @@ impl<'a> Parser<'a> {
                     }
                     _ => {}
                 }
+                let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
+                let did = self.next_ct_decl_id;
+                self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
+                self.block_my_decls
+                    .push((cur_sid, did, 0, sigil, vname.clone()));
             }
             let kind = match sigil {
                 VarSigil::Scalar => SigParamKind::Scalar {
@@ -12977,6 +13080,7 @@ impl<'a> Parser<'a> {
         self.lexical_scalars = saved_sig_lex_scalars;
         self.lexical_arrays = saved_sig_lex_arrays;
         self.lexical_hashes = saved_sig_lex_hashes;
+        self.block_my_decls.truncate(saved_sig_block_my_len);
         if !closed_by_fused_tok {
             self.expect_token(&TokenKind::RParen, "')'")?;
         }

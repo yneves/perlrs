@@ -4445,6 +4445,7 @@ ccflags=\n\
 useperlio=define\n\
 useithreads=define\n\
 use64bitint=define\n\
+default_inc_excludes_dot=define\n\
 d_quad=define\n\
 d_double_style_ieee=define\n\
 d_double_has_inf=define\n\
