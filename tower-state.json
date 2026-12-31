@@ -1,9 +1,33 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T18:55:51.093Z",
-  "seq": 2376,
-  "clearances": [],
+  "updatedAt": "2026-12-31T18:57:24.947Z",
+  "seq": 2377,
+  "clearances": [
+    {
+      "id": "clr-8f3381df9930",
+      "flightId": "wave9b-parity",
+      "flightName": "wave9b-parity",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/stdlib.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T18:57:24.947Z",
+      "initialAcquiredAtMs": 1798743444947,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T19:02:24.947Z",
+      "expiresAtMs": 1798743744947,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-96cb6d3266",
