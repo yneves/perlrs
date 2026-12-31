@@ -3479,12 +3479,12 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
         "bytes" => {
             register_native_if_absent(vm, pkg, "import", bytes_import, false);
             register_native_if_absent(vm, pkg, "unimport", bytes_unimport, false);
-            register_native(vm, pkg, "length", bytes_length, false);
-            register_native(vm, pkg, "substr", bytes_substr, false);
-            register_native(vm, pkg, "chr", bytes_chr, false);
-            register_native(vm, pkg, "ord", bytes_ord, false);
-            register_native(vm, pkg, "index", bytes_index, false);
-            register_native(vm, pkg, "rindex", bytes_rindex, false);
+            register_native_if_absent(vm, pkg, "length", bytes_length, false);
+            register_native_if_absent(vm, pkg, "substr", bytes_substr, false);
+            register_native_if_absent(vm, pkg, "chr", bytes_chr, false);
+            register_native_if_absent(vm, pkg, "ord", bytes_ord, false);
+            register_native_if_absent(vm, pkg, "index", bytes_index, false);
+            register_native_if_absent(vm, pkg, "rindex", bytes_rindex, false);
             true
         }
         "Symbol" => {

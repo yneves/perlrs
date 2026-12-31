@@ -30236,6 +30236,16 @@ impl<'a> Compiler<'a> {
                     }
                 } else if first_is_tie_target && !args.is_empty() {
                     self.compile_tie_target_args_cold(args, line)?;
+                    if bid == BuiltinId::Untie {
+                        let min_safe = self.cur().locals.last().map_or(0, |l| l.max_end_after);
+                        let start = self.cur().next_reg.max(min_safe);
+                        let end = self.cur().sub.num_regs;
+                        for r in start..end {
+                            if r != dst {
+                                self.cur().sub.emit(Op::ClearReg { reg: r }, line);
+                            }
+                        }
+                    }
                 } else if is_chomp_chop && !args.is_empty() {
                     let all_empty_list = args.iter().all(|a| {
                         let mut inner = a;
