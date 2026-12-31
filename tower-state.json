@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T18:18:00.728Z",
-  "seq": 2354,
-  "clearances": [],
+  "updatedAt": "2026-12-31T18:20:56.457Z",
+  "seq": 2355,
+  "clearances": [
+    {
+      "id": "clr-9cd5b3e0f7a8",
+      "flightId": "wave7-8-major-suites",
+      "flightName": "wave7-8-major-suites",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T18:20:56.457Z",
+      "initialAcquiredAtMs": 1798741256457,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T18:25:56.457Z",
+      "expiresAtMs": 1798741556457,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-79edf7a192",
