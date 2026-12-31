@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T16:44:25.094Z",
-  "seq": 2303,
-  "clearances": [],
+  "updatedAt": "2026-12-31T16:48:07.883Z",
+  "seq": 2304,
+  "clearances": [
+    {
+      "id": "clr-cdf65ba81dda",
+      "flightId": "harness-prep",
+      "flightName": "harness-prep",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "scripts/fetch-perl5-tests.sh",
+        "scripts/parity.sh"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T16:48:07.883Z",
+      "initialAcquiredAtMs": 1798735687883,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T16:53:07.883Z",
+      "expiresAtMs": 1798735987883,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-2d4f225a7b",
