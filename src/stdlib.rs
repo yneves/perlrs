@@ -866,8 +866,43 @@ fn load_module_slow(
             }
         }
         if !loaded {
+            if matches!(
+                mod_name,
+                "PerlIO::encoding" | "PerlIO::via" | "PerlIO::mmap" | "PerlIO::scalar"
+            ) && vm.has_inc("PerlIO.pm")
+            {
+                match try_load_builtin_or_native_module(vm, mod_name, &inc_key) {
+                    Ok(true) => {
+                        cleanup_inc(vm, &mut tied_state, &mut plain_raw);
+                        loaded = true;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        cleanup_inc(vm, &mut tied_state, &mut plain_raw);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if !loaded {
             cleanup_inc(vm, &mut tied_state, &mut plain_raw);
             return Err(format_cant_locate_error_mut(vm, &inc_key));
+        }
+        if mod_name == "Scalar::Util" {
+            let pkg = vm.interner.intern("Scalar::Util");
+            register_native_if_absent(vm, pkg, "blessed", su_blessed, false);
+            register_native_if_absent(vm, pkg, "reftype", su_reftype, false);
+            register_native_if_absent(vm, pkg, "refaddr", su_refaddr, false);
+            register_native_if_absent(vm, pkg, "weaken", su_weaken, false);
+            register_native_if_absent(vm, pkg, "isweak", su_isweak, false);
+            register_native_if_absent(vm, pkg, "unweaken", su_unweaken, false);
+            register_native_if_absent(vm, pkg, "looks_like_number", su_looks_like_number, false);
+            register_native_if_absent(vm, pkg, "dualvar", su_dualvar, false);
+            register_native_if_absent(vm, pkg, "tainted", su_tainted, false);
+            register_native_if_absent(vm, pkg, "isdual", su_isdual, false);
+            register_native_if_absent(vm, pkg, "openhandle", su_openhandle, false);
+            register_native_if_absent(vm, pkg, "readonly", su_readonly, false);
+            register_native_if_absent(vm, pkg, "isvstring", su_isvstring, false);
         }
     }
 
@@ -928,6 +963,24 @@ fn dispatch_module_import_only(
     };
     if let Some((cv, _owner)) = resolve_module_hook_method(vm, mod_sym, method_sym) {
         call_module_hook_method(vm, mod_name, cv, args)?;
+        if mod_name == "open" && !negated {
+            let open_sym = vm.interner.intern("^OPEN");
+            let open_val = vm.get_global_scalar(SymId::MAIN, open_sym);
+            if open_val.is_defined(&vm.heap) {
+                let s = open_val.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                if let Some((in_l, out_l)) = s.split_once('\0') {
+                    pragma_update_hints_bits(vm, 0x0002_0000, 0)?;
+                    vm.set_live_hint_str_checked(
+                        "open<",
+                        if in_l.is_empty() { None } else { Some(in_l) },
+                    )?;
+                    vm.set_live_hint_str_checked(
+                        "open>",
+                        if out_l.is_empty() { None } else { Some(out_l) },
+                    )?;
+                }
+            }
+        }
     } else if let Some(extra) = args {
         for v in extra {
             vm.heap.release(v);
