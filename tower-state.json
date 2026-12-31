@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T18:03:04.670Z",
-  "seq": 2345,
+  "updatedAt": "2026-12-31T18:04:09.976Z",
+  "seq": 2346,
   "clearances": [
     {
       "id": "clr-360e497f0658",
@@ -22,6 +22,25 @@
       "ownerHost": "host-664a173f0b81",
       "expiresAt": "2026-12-31T18:08:04.670Z",
       "expiresAtMs": 1798740484670,
+      "missionId": null
+    },
+    {
+      "id": "clr-183ed1d33c11",
+      "flightId": "wave6a-vm-stdlib-hook",
+      "flightName": "wave6a-vm-stdlib-hook",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "crates/perlrs-vm/src/stdlib.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T18:04:09.976Z",
+      "initialAcquiredAtMs": 1798740249976,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T18:09:09.976Z",
+      "expiresAtMs": 1798740549976,
       "missionId": null
     }
   ],
