@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T17:59:09.563Z",
-  "seq": 2343,
-  "clearances": [
-    {
-      "id": "clr-72b78d1341dd",
-      "flightId": "wave5c-rm-dead",
-      "flightName": "wave5c-rm-dead",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T17:59:09.563Z",
-      "initialAcquiredAtMs": 1798739949563,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T18:04:09.563Z",
-      "expiresAtMs": 1798740249563,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T17:59:29.189Z",
+  "seq": 2344,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-efc6b5ce3b",
