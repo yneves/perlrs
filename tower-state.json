@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T21:00:21.086Z",
-  "seq": 2434,
-  "clearances": [
-    {
-      "id": "clr-75c6ea741416",
-      "flightId": "land-w12",
-      "flightName": "land-w12",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T21:00:21.086Z",
-      "initialAcquiredAtMs": 1798750821086,
-      "renewCount": 0,
-      "ownerPid": 45375,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T21:05:21.086Z",
-      "expiresAtMs": 1798751121086,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T21:00:31.926Z",
+  "seq": 2435,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-d58136c021",
-      "ts": "2026-12-27T19:21:10.718Z",
-      "kind": "LANDED",
-      "flightId": "land-final-r4-substr-unpack",
-      "headSha": "92b78f15d7b657181c211052bd0685134bfc2acc",
-      "zones": [
-        "src/builtins.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-r4-substr-unpack landed 92b78f15 touching zones [src/builtins.rs, src/vm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-cd00dca232",
       "ts": "2026-12-27T20:09:29.901Z",
@@ -2902,6 +2864,21 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight land-w11 landed dcbab907 touching zones [scripts/fetch-perl5-tests.sh, src/ast.rs, src/builtins.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-39aee79996",
+      "ts": "2026-12-31T21:00:31.926Z",
+      "kind": "LANDED",
+      "flightId": "land-w12",
+      "headSha": "66559746dfdcd0721553b615f548bca8cc81dcab",
+      "zones": [
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs"
+      ],
+      "summary": "Flight land-w12 landed 66559746 touching zones [src/builtins.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs]"
     }
   ],
   "waiters": []
