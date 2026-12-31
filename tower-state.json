@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T15:07:21.135Z",
-  "seq": 2258,
-  "clearances": [
-    {
-      "id": "clr-3996c16d0b53",
-      "flightId": "land-ci-perl540-smartmatch",
-      "flightName": "land-ci-perl540-smartmatch",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T15:07:21.135Z",
-      "initialAcquiredAtMs": 1798729641135,
-      "renewCount": 0,
-      "ownerPid": 13511,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T15:12:21.135Z",
-      "expiresAtMs": 1798729941135,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T15:07:29.275Z",
+  "seq": 2259,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-5e3ef82c6c",
-      "ts": "2026-12-27T16:48:45.867Z",
-      "kind": "LANDED",
-      "flightId": "land-r4-g9-g10-g11",
-      "headSha": "3fdc17ee0e24035c063eeb74447a0fe7f65ff4b6",
-      "zones": [
-        "crates/perlrs-sys/src/sysops.rs",
-        "src/builtins.rs",
-        "src/cli.rs",
-        "src/perlfunc_ext.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-r4-g9-g10-g11 landed 3fdc17ee touching zones [crates/perlrs-sys/src/sysops.rs, src/builtins.rs, src/cli.rs, src/perlfunc_ext.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-9d5eac16d0",
       "ts": "2026-12-27T17:03:01.696Z",
@@ -2918,6 +2880,17 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-ci-perl540-try landed 0da87fea touching zones [tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-5187a9da3d",
+      "ts": "2026-12-31T15:07:29.275Z",
+      "kind": "LANDED",
+      "flightId": "land-ci-perl540-smartmatch",
+      "headSha": "d94c6102077e9ca8ca22a9064dc652ac2d578503",
+      "zones": [
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-ci-perl540-smartmatch landed d94c6102 touching zones [tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
