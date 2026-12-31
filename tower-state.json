@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T22:53:24.710Z",
-  "seq": 2469,
-  "clearances": [],
+  "updatedAt": "2026-12-31T22:53:26.989Z",
+  "seq": 2470,
+  "clearances": [
+    {
+      "id": "clr-94e3604a845b",
+      "flightId": "w15-front",
+      "flightName": "w15-front",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "018feed3f714528c58afd78245e328fefb76823d",
+      "zones": [
+        "src/lexer.rs",
+        "src/parser.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T22:53:26.989Z",
+      "initialAcquiredAtMs": 1798757606989,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T22:58:26.989Z",
+      "expiresAtMs": 1798757906989,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-ca2d2e32fd",
