@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T02:51:21.908Z",
-  "seq": 2092,
-  "clearances": [
-    {
-      "id": "clr-5377264437be",
-      "flightId": "land-r6-cfor-elsif-strict",
-      "flightName": "land-r6-cfor-elsif-strict",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/parser.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T02:51:21.908Z",
-      "initialAcquiredAtMs": 1798685481908,
-      "renewCount": 0,
-      "ownerPid": 89251,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T02:56:21.908Z",
-      "expiresAtMs": 1798685781908,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T02:51:26.045Z",
+  "seq": 2093,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-4d1b6574ca",
-      "ts": "2026-12-27T14:52:05.448Z",
-      "kind": "LANDED",
-      "flightId": "sec-08",
-      "headSha": "dcc345a1a42fadbe6aaf63f690317eec0194f7ed",
-      "zones": [
-        "crates/perlrs-regex-vm/Cargo.toml",
-        "crates/perlrs-regex-vm/src/lib.rs",
-        "crates/perlrs-regex-vm/src/unidata.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs"
-      ],
-      "summary": "Flight sec-08 landed dcc345a1 touching zones [crates/perlrs-regex-vm/Cargo.toml, crates/perlrs-regex-vm/src/lib.rs, crates/perlrs-regex-vm/src/unidata.rs, src/regex_engine.rs, src/regex_vm.rs]"
-    },
     {
       "id": "ntm-cd8f962789",
       "ts": "2026-12-27T15:04:33.283Z",
@@ -2900,6 +2863,18 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r6-const-nlv landed fa02a063 touching zones [src/compiler.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-d7a8345afe",
+      "ts": "2026-12-31T02:51:26.045Z",
+      "kind": "LANDED",
+      "flightId": "land-r6-cfor-elsif-strict",
+      "headSha": "831bc484b240d27636e524ba9b00028cdcf9b0f2",
+      "zones": [
+        "src/parser.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r6-cfor-elsif-strict landed 831bc484 touching zones [src/parser.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
