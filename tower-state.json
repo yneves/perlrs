@@ -1,70 +1,11 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T21:29:32.372Z",
-  "seq": 2455,
+  "updatedAt": "2026-12-31T21:51:25.243Z",
+  "seq": 2456,
   "clearances": [
     {
-      "id": "clr-350720704700",
-      "flightId": "w14-vm",
-      "flightName": "w14-vm",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "491bacf98794ed6feb164d1a853c02d8a775df78",
-      "zones": [
-        "src/builtins.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T21:29:16.527Z",
-      "initialAcquiredAtMs": 1798752556527,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T21:34:16.527Z",
-      "expiresAtMs": 1798752856527,
-      "missionId": null
-    },
-    {
-      "id": "clr-dbac85d03ab1",
-      "flightId": "w14-comp",
-      "flightName": "w14-comp",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "491bacf98794ed6feb164d1a853c02d8a775df78",
-      "zones": [
-        "src/compiler.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T21:29:25.051Z",
-      "initialAcquiredAtMs": 1798752565051,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T21:34:25.051Z",
-      "expiresAtMs": 1798752865051,
-      "missionId": null
-    },
-    {
-      "id": "clr-30963872dfe6",
-      "flightId": "w14-front",
-      "flightName": "w14-front",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "491bacf98794ed6feb164d1a853c02d8a775df78",
-      "zones": [
-        "src/lexer.rs",
-        "src/parser.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T21:29:28.608Z",
-      "initialAcquiredAtMs": 1798752568608,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T21:34:28.608Z",
-      "expiresAtMs": 1798752868608,
-      "missionId": null
-    },
-    {
-      "id": "clr-94c58bcd8adc",
+      "id": "clr-e1136dff10ee",
       "flightId": "w14-re-std",
       "flightName": "w14-re-std",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -76,12 +17,12 @@
         "src/stdlib.rs"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-31T21:29:32.372Z",
-      "initialAcquiredAtMs": 1798752572372,
+      "acquiredAt": "2026-12-31T21:51:25.243Z",
+      "initialAcquiredAtMs": 1798753885243,
       "renewCount": 0,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T21:34:32.372Z",
-      "expiresAtMs": 1798752872372,
+      "expiresAt": "2026-12-31T21:56:25.243Z",
+      "expiresAtMs": 1798754185243,
       "missionId": null
     }
   ],
