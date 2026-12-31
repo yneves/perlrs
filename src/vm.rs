@@ -1591,6 +1591,7 @@ pub struct Vm {
     pub default_match_is_utf8: bool,
     pub fast_dot_closed_capture: Option<usize>,
     pub active_re_eval_ptrs: Vec<usize>,
+    pub global_phase: String,
 }
 
 impl Drop for Vm {
@@ -1870,6 +1871,7 @@ impl Vm {
             default_match_is_utf8: true,
             fast_dot_closed_capture: None,
             active_re_eval_ptrs: Vec::new(),
+            global_phase: String::new(),
         };
         vm.heap.set_sysops(Arc::clone(&vm.sysops));
         vm.init_globals();
@@ -3400,13 +3402,18 @@ impl Vm {
     }
 
     pub fn set_global_phase(&mut self, phase: &str) {
-        let sym = self.interner.intern("^GLOBAL_PHASE");
-        if let Some(sv) = Value::from_small_str(phase) {
-            self.set_global_scalar(SymId::MAIN, sym, sv);
-        } else {
-            let sv = self.heap.alloc_str_slice(phase);
-            self.set_global_scalar(SymId::MAIN, sym, sv);
-            self.heap.release(sv);
+        self.global_phase.clear();
+        self.global_phase.push_str(phase);
+        if let Some(sym) = self.interner.get("^GLOBAL_PHASE") {
+            if self.stashes.contains_key(&(SymId::MAIN, sym)) {
+                if let Some(sv) = Value::from_small_str(phase) {
+                    self.set_global_scalar(SymId::MAIN, sym, sv);
+                } else {
+                    let sv = self.heap.alloc_str_slice(phase);
+                    self.set_global_scalar(SymId::MAIN, sym, sv);
+                    self.heap.release(sv);
+                }
+            }
         }
     }
 
@@ -7064,6 +7071,14 @@ impl Vm {
                     "%" => Value::ZERO,
                     "^P" | "^TAINT" | "^UNICODE" => Value::ZERO,
                     "^SAFE_LOCALES" => Value::ONE,
+                    "^GLOBAL_PHASE" => {
+                        if self.global_phase.is_empty() {
+                            Value::UNDEF
+                        } else {
+                            Value::from_small_str(&self.global_phase)
+                                .unwrap_or_else(|| self.heap.alloc_str_slice(&self.global_phase))
+                        }
+                    }
                     _ => Value::UNDEF,
                 },
             }
@@ -7182,6 +7197,11 @@ impl Vm {
                     "%" => return Value::ZERO,
                     "^P" | "^TAINT" | "^UNICODE" => return Value::ZERO,
                     "^SAFE_LOCALES" => return Value::ONE,
+                    "^GLOBAL_PHASE" => {
+                        if let Some(v) = Value::from_small_str(&self.global_phase) {
+                            return v;
+                        }
+                    }
                     _ => {}
                 },
             }
@@ -7221,6 +7241,15 @@ impl Vm {
                     return Ok(v);
                 }
             }
+        }
+        if pkg == SymId::MAIN && self.interner.resolve(name) == "^GLOBAL_PHASE" {
+            if self.global_phase.is_empty() {
+                return Ok(Value::UNDEF);
+            }
+            if let Some(v) = Value::from_small_str(&self.global_phase) {
+                return Ok(v);
+            }
+            return Ok(self.heap.alloc_str_slice(&self.global_phase));
         }
         let v = self.get_global_scalar(pkg, name);
         self.heap.retain(v);
@@ -17072,6 +17101,16 @@ impl Vm {
                             }
                             "^S" => {
                                 let sv = self.compute_caret_s();
+                                self.set_reg_owned(base, dst, sv);
+                                return Ok(());
+                            }
+                            "^GLOBAL_PHASE" => {
+                                let sv = if self.global_phase.is_empty() {
+                                    Value::UNDEF
+                                } else {
+                                    Value::from_small_str(&self.global_phase)
+                                        .unwrap_or_else(|| self.heap.alloc_str_slice(&self.global_phase))
+                                };
                                 self.set_reg_owned(base, dst, sv);
                                 return Ok(());
                             }

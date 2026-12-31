@@ -287,6 +287,7 @@ impl VmHotExt for Vm {
                 let next_call_lvalue = self.next_call_lvalue;
                 let has_deleted_bindings = self.has_deleted_call_bindings();
                 let has_readonly = !self.readonly_ids.is_empty();
+                let has_utf8_flagged = !self.utf8_flagged.is_empty();
                 let has_qr_interp_closures = self.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty());
                 let mut extra_vm_bytes = if max_heap_bytes != 0 {
                     self.extra_vm_bytes()
@@ -377,7 +378,7 @@ impl VmHotExt for Vm {
                     has_tied_scalars,
                     enforce_limits,
                     max_heap_bytes != 0,
-                    max_arr_len != usize::MAX,
+                    max_arr_len < 16 * 1024 * 1024,
                     max_str_bytes < 128 * 1024 * 1024,
                     isa_array_mask != 0,
                     self.taint_mode != 0,
@@ -3109,6 +3110,7 @@ impl VmHotExt for Vm {
                                 && pos_map.is_empty()
                                 && !has_tied_scalars
                                 && !has_readonly
+                                && !has_utf8_flagged
                                 && !has_stash_hashes
                                 && !has_readonly_array_elems
                                 && !has_overloads =>
@@ -6037,7 +6039,7 @@ fn fast_build_range_list(regs: &[Value], list_buf: &mut Vec<Value>, lhs: Reg, rh
             return true;
         }
         let cnt = ib - ia + 1;
-        if cnt <= 4096 {
+        if cnt <= 4096 && list_buf.len().saturating_add(cnt as usize) <= 16 * 1024 * 1024 {
             list_buf.reserve(cnt as usize);
             for n in ia..=ib {
                 list_buf.push(Value::from_i48_unchecked(n));
@@ -14274,6 +14276,9 @@ fn fast_map_const_key_hashref_loop(
                         if let Some(tid) = av.as_ref_target(heap).or_else(|| av.as_heap()) {
                             let count = (lim_n - cur_n + 1) as usize;
                             let is_arr = if let Some(HeapObj::Array(a)) = heap.get_mut(tid) {
+                                if a.len().saturating_add(count) > 16 * 1024 * 1024 {
+                                    return false;
+                                }
                                 a.reserve(count);
                                 true
                             } else {
@@ -14531,6 +14536,17 @@ fn fast_chomp_builtin(
             None
         };
         if let Some(cid) = target_cell {
+            let v = heap.cell_get(cid);
+            if v.as_small_str().is_some_and(|(b, l)| !b[..l].is_ascii())
+                || v.as_heap().is_some_and(|sid| {
+                    heap.slot(sid).is_some_and(|sl| {
+                        sl.header.is_utf8()
+                            || matches!(&sl.obj, HeapObj::Str(s) if !s.is_ascii())
+                    })
+                })
+            {
+                return false;
+            }
             if !list_buf.is_empty() {
                 for av in list_buf.drain(..) {
                     if av.is_heap() {
@@ -14538,7 +14554,6 @@ fn fast_chomp_builtin(
                     }
                 }
             }
-            let v = heap.cell_get(cid);
             let mut chomped = false;
             if let Some((b, l)) = v.as_small_str() {
                 if l > 0 && b[l - 1] == b'\n' {

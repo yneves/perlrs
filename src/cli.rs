@@ -2396,34 +2396,28 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
     if already_has_footer {
         return out;
     }
-    {
-        let phase_sym = vm.interner.intern("^GLOBAL_PHASE");
-        let phase_val = vm.get_global_scalar(SymId::MAIN, phase_sym);
-        if phase_val.is_defined(&vm.heap) {
-            let phase = phase_val
-                .to_perl_string(&vm.heap, &vm.interner)
-                .into_owned();
-            if phase == "START" {
-                if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
-                    return format!(
-                        "{}BEGIN failed--compilation aborted at {} line {}.\n",
-                        out, file_name, line
-                    );
-                }
-                if out.contains("Can't locate ") {
-                    return format!("{}BEGIN failed--compilation aborted.\n", out);
-                }
-            } else if phase == "UNITCHECK" {
-                if let Some(line) = find_phase_abort_line(source, &out, file_name, b"UNITCHECK") {
-                    return format!(
-                        "{}UNITCHECK failed--compilation aborted at {} line {}.\n",
-                        out, file_name, line
-                    );
-                }
-                return format!("{}UNITCHECK failed--compilation aborted.\n", out);
-            } else if phase == "CHECK" {
-                return format!("{}CHECK failed--call queue aborted.\n", out);
+    if !vm.global_phase.is_empty() {
+        let phase = vm.global_phase.as_str();
+        if phase == "START" {
+            if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
+                return format!(
+                    "{}BEGIN failed--compilation aborted at {} line {}.\n",
+                    out, file_name, line
+                );
             }
+            if out.contains("Can't locate ") {
+                return format!("{}BEGIN failed--compilation aborted.\n", out);
+            }
+        } else if phase == "UNITCHECK" {
+            if let Some(line) = find_phase_abort_line(source, &out, file_name, b"UNITCHECK") {
+                return format!(
+                    "{}UNITCHECK failed--compilation aborted at {} line {}.\n",
+                    out, file_name, line
+                );
+            }
+            return format!("{}UNITCHECK failed--compilation aborted.\n", out);
+        } else if phase == "CHECK" {
+            return format!("{}CHECK failed--call queue aborted.\n", out);
         }
     }
     format_check_error(err, file_name)
@@ -2959,42 +2953,35 @@ fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &st
     if already_has_footer {
         return out;
     }
-    {
-        let phase_sym = vm.interner.intern("^GLOBAL_PHASE");
-        let phase_val = vm.get_global_scalar(SymId::MAIN, phase_sym);
-        if phase_val.is_defined(&vm.heap) {
-            let phase = phase_val
-                .to_perl_string(&vm.heap, &vm.interner)
-                .into_owned();
-            match phase.as_str() {
-                "START" => {
-                    if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
-                        out.push_str(&format!(
-                            "BEGIN failed--compilation aborted at {} line {}.\n",
-                            file_name, line
-                        ));
-                    } else {
-                        out.push_str("BEGIN failed--compilation aborted.\n");
-                    }
+    if !vm.global_phase.is_empty() {
+        match vm.global_phase.as_str() {
+            "START" => {
+                if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
+                    out.push_str(&format!(
+                        "BEGIN failed--compilation aborted at {} line {}.\n",
+                        file_name, line
+                    ));
+                } else {
+                    out.push_str("BEGIN failed--compilation aborted.\n");
                 }
-                "UNITCHECK" => {
-                    if let Some(line) = find_phase_abort_line(source, &out, file_name, b"UNITCHECK") {
-                        out.push_str(&format!(
-                            "UNITCHECK failed--compilation aborted at {} line {}.\n",
-                            file_name, line
-                        ));
-                    } else {
-                        out.push_str("UNITCHECK failed--compilation aborted.\n");
-                    }
-                }
-                "CHECK" => {
-                    out.push_str("CHECK failed--call queue aborted.\n");
-                }
-                "INIT" => {
-                    out.push_str("INIT failed--call queue aborted.\n");
-                }
-                _ => {}
             }
+            "UNITCHECK" => {
+                if let Some(line) = find_phase_abort_line(source, &out, file_name, b"UNITCHECK") {
+                    out.push_str(&format!(
+                        "UNITCHECK failed--compilation aborted at {} line {}.\n",
+                        file_name, line
+                    ));
+                } else {
+                    out.push_str("UNITCHECK failed--compilation aborted.\n");
+                }
+            }
+            "CHECK" => {
+                out.push_str("CHECK failed--call queue aborted.\n");
+            }
+            "INIT" => {
+                out.push_str("INIT failed--call queue aborted.\n");
+            }
+            _ => {}
         }
     }
     out
