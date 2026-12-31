@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T17:59:29.189Z",
-  "seq": 2344,
-  "clearances": [],
+  "updatedAt": "2026-12-31T18:03:04.670Z",
+  "seq": 2345,
+  "clearances": [
+    {
+      "id": "clr-360e497f0658",
+      "flightId": "wave6a-features-version-io",
+      "flightName": "wave6a-features-version-io",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/stdlib.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T18:03:04.670Z",
+      "initialAcquiredAtMs": 1798740184670,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T18:08:04.670Z",
+      "expiresAtMs": 1798740484670,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-efc6b5ce3b",
