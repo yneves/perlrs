@@ -1938,7 +1938,7 @@ impl<'a> Compiler<'a> {
             fstmts.push(Stmt {
                 kind: StmtKind::If {
                     cond: Box::new(Expr {
-                        kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "^W".to_owned() },
+                        kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "\x17".to_owned() },
                         line,
                     }),
                     then_block: vec![Stmt {
@@ -5795,6 +5795,31 @@ impl<'a> Compiler<'a> {
                 self.emit_load_container_at(a as *const Expr as usize, VarSigil::Array, aname, ar, line);
                 self.emit_array_elem_lvalues_cold(ar, line);
                 self.cur().free_to(ar);
+            } else if matches!(
+                a.kind,
+                ExprKind::Binary { .. }
+                    | ExprKind::Unary { .. }
+                    | ExprKind::InterpStr(_)
+                    | ExprKind::Ternary { .. }
+            ) {
+                let saved = if self.expr_may_clobber_list(a) {
+                    let s = self.cur().alloc_reg();
+                    self.cur().sub.emit(Op::NewArrayFromList { dst: s }, line);
+                    Some(s)
+                } else {
+                    None
+                };
+                let tmp = self.cur().alloc_reg();
+                self.compile_expr(a, Context::Scalar, tmp)?;
+                let cell = self.cur().alloc_reg();
+                self.cur().sub.emit(Op::NewCell { dst: cell, init: tmp }, line);
+                if let Some(s) = saved {
+                    self.cur().sub.emit(Op::ClearList, line);
+                    self.cur().sub.emit(Op::ArrayToList { arr: s }, line);
+                    self.cur().sub.emit(Op::ClearReg { reg: s }, line);
+                }
+                self.cur().sub.emit(Op::PushList { src: cell }, line);
+                self.cur().free_to(saved.unwrap_or(tmp));
             } else {
                 self.compile_list_expr(a)?;
             }
@@ -36622,7 +36647,7 @@ fn collect_concat_parts<'a>(e: &'a Expr, out: &mut Vec<InterpPartRef<'a>>) -> bo
             true
         }
         ExprKind::InterpStr(parts) => {
-            if parts.iter().any(|p| matches!(p, InterpPart::CaseMode(_))) {
+            if parts.len() == 1 || parts.iter().any(|p| matches!(p, InterpPart::CaseMode(_))) {
                 return false;
             }
             out.extend(parts.iter().map(|p| match p {

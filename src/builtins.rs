@@ -9800,7 +9800,9 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         if trimmed == "-|" || trimmed == "|-" {
             let is_read = trimmed == "-|";
             if vm.taint_mode != 0 {
-                check_taint_env(vm)?;
+                if args.len() > 2 {
+                    check_taint_env(vm)?;
+                }
                 check_taint_args(vm, &args[1..], "dependency in piped open")?;
                 if spec_tainted {
                     vm.check_taint_op("dependency in piped open")?;

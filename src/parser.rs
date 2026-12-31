@@ -14319,13 +14319,9 @@ impl<'a> Parser<'a> {
             )?;
             (toks, data, spans, hdr, nhid, code.chars().collect())
         } else {
-            let (mut toks, data) = Lexer::new_with_utf8(code, self.utf8_mode).tokenize_all()?;
-            let delta = base_line.saturating_sub(1);
-            if delta > 0 {
-                for t in &mut toks {
-                    t.line = t.line.saturating_add(delta);
-                }
-            }
+            let mut lex = Lexer::new_with_utf8(code, self.utf8_mode);
+            lex.set_line(base_line);
+            let (toks, data) = lex.tokenize_all()?;
             (toks, data, Vec::new(), Vec::new(), 0, Vec::new())
         };
         let last_ct_tok_idx = if use_ct {

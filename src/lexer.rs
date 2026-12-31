@@ -244,6 +244,10 @@ impl Lexer {
         Self::new_with_utf8(source, false)
     }
 
+    pub fn set_line(&mut self, line: u32) {
+        self.line = line;
+    }
+
     pub fn new_with_utf8(source: &str, utf8_mode: bool) -> Self {
         let mut s = source;
         // Strip UTF-8 BOM if present
@@ -953,10 +957,8 @@ impl Lexer {
                             } else {
                                 let lit = escape_perl_heredoc_lit(body, *interp);
                                 if *interp && (body.contains("${") || body.contains("@{")) {
-                                    let rel_line = body_line
-                                        .saturating_sub(outer_line)
-                                        .saturating_add(1);
-                                    out.push_str(&format!("(\n#line {}\n{})", rel_line, lit));
+                                    let _ = outer_line;
+                                    out.push_str(&format!("(\n#line {}\n{})", body_line, lit));
                                 } else {
                                     out.push_str(&lit);
                                 }

@@ -1346,6 +1346,9 @@ pub struct VmRareState {
     pub pending_local_err: Option<String>,
     pub recent_compile_proto_warns: Option<Vec<String>>,
     pub stub_sub_names: HashMap<(GcId, u32), (SymId, SymId)>,
+    pub queued_check_ids: Vec<u32>,
+    pub queued_init_ids: Vec<u32>,
+    pub pending_require_frame: Option<(String, Option<String>)>,
 }
 
 pub struct Vm {
@@ -4424,14 +4427,6 @@ impl Vm {
         pkg: SymId,
         req_spec: &str,
     ) -> VmResult<Value> {
-        let file_sym = self.interner.intern(file_name);
-        let req_fid = self.subs.len() as u32;
-        let mut req_sub = CompiledSub::new(req_fid, SymId::MAIN, pkg, file_sym);
-        req_sub.is_eval = true;
-        self.subs.push(req_sub);
-        let base_reg = self.regs.len();
-        let arg_base = self.arg_stack.len();
-        let warnings_mask = self.frames.last().map_or(0, |f| f.warnings_mask);
         let saved_warn_bits = self
             .require_compile_hints
             .as_deref()
@@ -4440,38 +4435,27 @@ impl Vm {
             .map(|(_, _, wb)| *wb)
             .filter(|wb| wb.is_defined(&self.heap))
             .map(|wb| wb.to_perl_string(&self.heap, &self.interner).into_owned());
-        let prev_lw = self.list_written;
-        self.frames.push(CallFrame {
-            func_id: req_fid,
-            ip: 0,
-            base_reg,
-            dst_reg: None,
-            call_ctx: Context::Scalar,
-            arg_base,
-            arg_orig_base: arg_base,
-            arg_len: 0,
-            args_id: None,
-            upvalues: Vec::new(),
-            local_undo_mark: self.local_undo.len(),
-            local_marks_len: self.local_marks.len(),
-            package: pkg,
-            warnings_mask,
-            return_to_host: true,
-            eval_text: Some(req_spec.to_owned()),
-            is_require: true,
-            saved_warn_bits,
-            method_ctx: None,
-            callee_id: None,
-            prev_list_written: prev_lw,
-            expect_lvalue: false,
-        });
-        let res = self.run_source_in_file(source, file_name, pkg);
-        self.frames.pop();
-        res
+        self.run_source_in_file_inner(
+            source,
+            file_name,
+            pkg,
+            Some((req_spec.to_owned(), saved_warn_bits)),
+        )
     }
 
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn run_source_in_file(&mut self, source: &str, file_name: &str, pkg: SymId) -> VmResult<Value> {
+        self.run_source_in_file_inner(source, file_name, pkg, None)
+    }
+
+    #[inline(never)]
+    fn run_source_in_file_inner(
+        &mut self,
+        source: &str,
+        file_name: &str,
+        pkg: SymId,
+        req_meta: Option<(String, Option<String>)>,
+    ) -> VmResult<Value> {
         let override_name = if file_name != "-e"
             && !file_name.starts_with('<')
             && !file_name.starts_with("(eval")
@@ -4497,44 +4481,105 @@ impl Vm {
         let warn_on = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
         let emit_dbg = (debug_flags & 0x02) != 0 && !is_devel_dbg_mod;
-        let compiled = if self.source_is_raw_latin1 || source_needs_compile_time_host(source) {
-            match self.compile_source_interleaved_cold(source, eff_file, file_name, pkg, warn_on, emit_dbg) {
-                Ok(Some(c)) => c,
-                Ok(None) => return Ok(Value::UNDEF),
-                Err(e) => return Err(e),
-            }
+        // Push a temporary compile-time `require` CallFrame so `BEGIN` blocks inside the
+        // required module (e.g. `use deprecate;`) see the enclosing `require` on `caller()`.
+        let pushed_ct_req_frame = if let Some((ref req_spec, ref swb)) = req_meta {
+            let file_sym = self.interner.intern(eff_file);
+            let req_fid = self.subs.len() as u32;
+            let mut req_sub = CompiledSub::new(req_fid, SymId::MAIN, pkg, file_sym);
+            req_sub.is_eval = true;
+            self.subs.push(req_sub);
+            let base_reg = self.regs.len();
+            let arg_base = self.arg_stack.len();
+            let prev_lw = self.list_written;
+            self.frames.push(CallFrame {
+                func_id: req_fid,
+                ip: 0,
+                base_reg,
+                dst_reg: None,
+                call_ctx: Context::Scalar,
+                arg_base,
+                arg_orig_base: arg_base,
+                arg_len: 0,
+                args_id: None,
+                upvalues: Vec::new(),
+                local_undo_mark: self.local_undo.len(),
+                local_marks_len: self.local_marks.len(),
+                package: pkg,
+                warnings_mask: 0,
+                return_to_host: true,
+                eval_text: Some(req_spec.clone()),
+                is_require: true,
+                saved_warn_bits: swb.clone(),
+                method_ctx: None,
+                callee_id: None,
+                prev_list_written: prev_lw,
+                expect_lvalue: false,
+            });
+            true
         } else {
-            let prog = match Parser::parse_source_partial(source) {
-                Ok(p) => p,
+            false
+        };
+        let compiled_res = if self.source_is_raw_latin1 || source_needs_compile_time_host(source) {
+            self.compile_source_interleaved_cold(source, eff_file, file_name, pkg, warn_on, emit_dbg)
+        } else {
+            match Parser::parse_source_partial(source) {
+                Ok(prog) => {
+                    let mut compiler = Compiler::new(&mut self.interner, eff_file);
+                    compiler.emit_debug_lines = emit_dbg;
+                    compiler.set_initial_has_svreadonly(self.has_svreadonly);
+                    compiler.set_initial_pragmas(
+                        self.initial_current_sub,
+                        self.initial_bitwise,
+                        self.initial_mro_c3,
+                    );
+                    match compiler.compile_program_with_warnings(&prog, pkg, warn_on) {
+                        Ok(c) => Ok(Some(c)),
+                        Err(e) => {
+                            self.mark_inc_failed_for_file(file_name);
+                            Err(e)
+                        }
+                    }
+                }
                 Err((err, partial_stmts)) => {
                     let res = self.handle_parse_error_with_begins(err, partial_stmts, eff_file, pkg, warn_on);
+                    if pushed_ct_req_frame {
+                        self.frames.pop();
+                    }
                     if res.is_err() {
                         self.mark_inc_failed_for_file(file_name);
                     }
                     return res;
                 }
-            };
-            let mut compiler = Compiler::new(&mut self.interner, eff_file);
-            compiler.emit_debug_lines = emit_dbg;
-            compiler.set_initial_has_svreadonly(self.has_svreadonly);
-            compiler.set_initial_pragmas(
-                self.initial_current_sub,
-                self.initial_bitwise,
-                self.initial_mro_c3,
-            );
-            match compiler.compile_program_with_warnings(&prog, pkg, warn_on) {
-                Ok(c) => c,
-                Err(e) => {
-                    self.mark_inc_failed_for_file(file_name);
-                    return Err(e);
+            }
+        };
+        let compiled = match compiled_res {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                if pushed_ct_req_frame {
+                    self.frames.pop();
                 }
+                return Ok(Value::UNDEF);
+            }
+            Err(e) => {
+                if pushed_ct_req_frame {
+                    self.frames.pop();
+                }
+                return Err(e);
             }
         };
         let saved_utf8_dec = self.pending_utf8_source_decoded;
         if !source.is_ascii() && !self.source_is_raw_latin1 {
             self.pending_utf8_source_decoded = true;
         }
-        let res = self.exec_compiled_in_file(compiled, source, eff_file, pkg);
+        let res = self.exec_compiled_in_file_inner(
+            compiled,
+            source,
+            eff_file,
+            pkg,
+            req_meta,
+            pushed_ct_req_frame,
+        );
         self.pending_utf8_source_decoded = saved_utf8_dec;
         if res.is_err() {
             self.mark_inc_failed_for_file(file_name);
@@ -4550,6 +4595,20 @@ impl Vm {
         file_name: &str,
         pkg: SymId,
     ) -> VmResult<Value> {
+        self.exec_compiled_in_file_inner(compiled, source, file_name, pkg, None, false)
+    }
+
+    #[inline(never)]
+    fn exec_compiled_in_file_inner(
+        &mut self,
+        compiled: crate::compiler::CompiledProgram,
+        source: &str,
+        file_name: &str,
+        pkg: SymId,
+        req_meta: Option<(String, Option<String>)>,
+        pushed_ct_req_frame: bool,
+    ) -> VmResult<Value> {
+        let is_req = req_meta.is_some();
         if self.taint_mode != 0 && !self.taint_env_seeded {
             self.seed_taint_env_if_needed();
         }
@@ -4562,8 +4621,18 @@ impl Vm {
             }
         }
 
-        let (_, main_id) =
-            self.install_compiled_program(compiled, pkg, file_name, Some(source), true, true)?;
+        let install_res = self.install_compiled_program(
+            compiled,
+            pkg,
+            file_name,
+            Some(source),
+            !is_req,
+            !is_req,
+        );
+        if pushed_ct_req_frame {
+            self.frames.pop();
+        }
+        let (_, main_id) = install_res?;
         for w in &deferred_once_warnings {
             if !self.is_once_warning_imported_cold(w) {
                 let _ = self.write_stderr(w.as_bytes());
@@ -4572,12 +4641,21 @@ impl Vm {
         if self.require_compile_hints.is_some() {
             self.restore_require_compile_hints_before_run();
         }
-        self.set_global_phase("RUN");
+        if !is_req {
+            self.set_global_phase("RUN");
+        }
         if self.frames.is_empty() && (self.db_sub_active || self.interner.get("^P").is_some()) {
             self.init_debugger_before_run_cold();
         }
-
+        if let Some(meta) = req_meta {
+            self.rare_mut().pending_require_frame = Some(meta);
+        }
         let res = self.exec_func(main_id, Vec::new(), Vec::new(), Context::Scalar);
+        if is_req {
+            if let Some(r) = self.rare_state.as_deref_mut() {
+                r.pending_require_frame = None;
+            }
+        }
         if let Err(ref e) = res {
             if e.starts_with("\x00EXIT:") && self.frames.is_empty() {
                 if self.has_pending_inplace() {
@@ -5360,11 +5438,12 @@ impl Vm {
         pat: &str,
         flags: RegexFlags,
     ) -> Result<Rc<CompiledRegex>, String> {
-        if let Some(rx) = self.regex_cache.get_cached(pat, flags) {
+        let loc_u8 = self.is_posix_locale_utf8();
+        if let Some(rx) = self.regex_cache.get_cached_with_locale(pat, flags, loc_u8) {
             return Ok(rx);
         }
         self.charge_regex_compile_steps(pat)?;
-        self.regex_cache.get_or_compile(pat, flags)
+        self.regex_cache.get_or_compile_with_locale(pat, flags, loc_u8)
     }
 
     #[inline(never)]
@@ -7115,11 +7194,27 @@ impl Vm {
                     }
                 }
             }
-            if !compiled.check_ids.is_empty() || !compiled.init_ids.is_empty() {
+            let mut all_checks: Vec<u32> = self
+                .rare_state
+                .as_deref_mut()
+                .map(|r| std::mem::take(&mut r.queued_check_ids))
+                .unwrap_or_default();
+            for cid in compiled.check_ids {
+                all_checks.push(Self::resolve_compiled_fid(cid, offset));
+            }
+            let mut all_inits: Vec<u32> = self
+                .rare_state
+                .as_deref_mut()
+                .map(|r| std::mem::take(&mut r.queued_init_ids))
+                .unwrap_or_default();
+            for iid in compiled.init_ids {
+                all_inits.push(Self::resolve_compiled_fid(iid, offset));
+            }
+            if !all_checks.is_empty() || !all_inits.is_empty() {
                 self.run_check_init_phases_cold(
-                    compiled.check_ids,
-                    compiled.init_ids,
-                    offset,
+                    all_checks,
+                    all_inits,
+                    0,
                     file_name,
                     is_main,
                     &mut pending_phase_abort,
@@ -7127,6 +7222,20 @@ impl Vm {
                 )?;
             }
         } else {
+            if matches!(self.global_phase.as_str(), "" | "CONSTRUCT" | "START") {
+                if !compiled.check_ids.is_empty() {
+                    let q = &mut self.rare_mut().queued_check_ids;
+                    for cid in compiled.check_ids {
+                        q.push(Self::resolve_compiled_fid(cid, offset));
+                    }
+                }
+                if !compiled.init_ids.is_empty() {
+                    let q = &mut self.rare_mut().queued_init_ids;
+                    for iid in compiled.init_ids {
+                        q.push(Self::resolve_compiled_fid(iid, offset));
+                    }
+                }
+            }
             for (gpkg, gname) in compiled.mentioned_globals {
                 if gpkg != SymId::MAIN && gname == SymId::EMPTY {
                     self.check_stash_ancestors_allowed(gpkg)?;
@@ -14507,6 +14616,14 @@ impl Vm {
         let prev_lw = self.list_written;
         self.list_written = false;
         let expect_lvalue = std::mem::take(&mut self.next_call_lvalue);
+        let req_frame_meta = self
+            .rare_state
+            .as_deref_mut()
+            .and_then(|r| r.pending_require_frame.take());
+        let (eval_text, is_require, saved_warn_bits) = match req_frame_meta {
+            Some((spec, swb)) => (Some(spec), true, swb),
+            None => (None, false, None),
+        };
         self.frames.push(CallFrame {
             func_id,
             ip: 0,
@@ -14523,9 +14640,9 @@ impl Vm {
             package: pkg,
             warnings_mask,
             return_to_host,
-            eval_text: None,
-            is_require: false,
-            saved_warn_bits: None,
+            eval_text,
+            is_require,
+            saved_warn_bits,
             method_ctx: None,
             callee_id: None,
             prev_list_written: prev_lw,
@@ -28262,6 +28379,20 @@ impl Vm {
                 return Ok(());
             }
         }
+        if sigil == GlobalSigil::Scalar && v.as_ref_target(&self.heap).is_none() {
+            if let Some(gid) = v.as_heap() {
+                if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                    let cid_opt = g.scalar;
+                    let sv = if let Some(cid) = cid_opt {
+                        self.read_cell_maybe_tied(cid)?
+                    } else {
+                        Value::UNDEF
+                    };
+                    self.set_reg_owned(base, dst, sv);
+                    return Ok(());
+                }
+            }
+        }
         if let Some(tid) = v.as_ref_target(&self.heap).or_else(|| {
             if sigil == GlobalSigil::Scalar {
                 None
@@ -34840,6 +34971,44 @@ impl Vm {
                     return Ok(());
                 }
                 if matches!(self.heap.get(id), Some(HeapObj::Glob(_))) {
+                    let is_direct_glob_scalar_deref = tv.as_ref_target(&self.heap).is_none()
+                        && !self.frames.last().is_some_and(|top| {
+                            let ops = &self.subs[top.func_id as usize].ops;
+                            let cur_ip = top.ip.saturating_sub(1);
+                            let check_prev = |idx: usize| {
+                                matches!(
+                                    ops.get(idx),
+                                    Some(
+                                        Op::Deref { dst: gr, sigil: GlobalSigil::Glob, .. }
+                                        | Op::GetGlobalContainer { dst: gr, sigil: GlobalSigil::Glob, .. }
+                                        | Op::LoadGlobal { dst: gr, sigil: GlobalSigil::Glob, .. }
+                                    ) if *gr == target
+                                )
+                            };
+                            (cur_ip >= 2 && check_prev(cur_ip - 2))
+                                || (cur_ip >= 1 && check_prev(cur_ip - 1))
+                        });
+                    if is_direct_glob_scalar_deref {
+                        let cid = match self.heap.get(id) {
+                            Some(HeapObj::Glob(g)) => g.scalar,
+                            _ => None,
+                        };
+                        let cid = if let Some(c) = cid {
+                            c
+                        } else {
+                            let c = self.heap.alloc_cell(Value::UNDEF);
+                            if let Some(HeapObj::Glob(g)) = self.heap.get_mut(id) {
+                                g.scalar = Some(c);
+                            }
+                            for e in &mut self.scalar_ic4 {
+                                e.0 = SymId::EMPTY;
+                            }
+                            c
+                        };
+                        self.invalidate_pos_cell(cid);
+                        self.write_cell_maybe_tied(cid, vv)?;
+                        return Ok(());
+                    }
                     self.exec_glob_index_set_cold(base, id, key, val, vv)?;
                     return Ok(());
                 }
@@ -36421,7 +36590,6 @@ impl Vm {
                 | BuiltinId::Fc
                 | BuiltinId::Quotemeta
                 | BuiltinId::Reverse
-                | BuiltinId::Sprintf
                 | BuiltinId::Pack
                 | BuiltinId::Unpack
                 | BuiltinId::Crypt
@@ -36448,7 +36616,7 @@ impl Vm {
                 | BuiltinId::Getpgrp
                 | BuiltinId::Getpriority
         );
-        let mut derived_tainted = false;
+        let mut derived_tainted = bid == BuiltinId::Sprintf && ov_arg_tainted;
         let mut substr_arg0: Option<Value> = None;
         if self.taint_mode != 0 {
             self.seed_taint_env_if_needed();
@@ -36711,8 +36879,36 @@ impl Vm {
         if args.is_empty() {
             return Ok(());
         }
+        let taint_on = self.taint_mode != 0;
+        let coerce_str = |this: &mut Self, v: Value| -> VmResult<Value> {
+            let (s, t) = this.overload_to_perl_string_tainted_cold(v)?;
+            let mut nv = this.heap.alloc_str(s);
+            if taint_on && t {
+                let tv = this.taint_value(nv);
+                this.heap.release(nv);
+                nv = tv;
+            }
+            this.heap.release(v);
+            Ok(nv)
+        };
+        let coerce_num = |this: &mut Self, v: Value| -> VmResult<Value> {
+            let (f, t) = this.overload_to_f64_tainted(v)?;
+            let mut nv = this.num_to_value(f);
+            if taint_on && t {
+                let tv = this.taint_value(nv);
+                if nv.is_heap() {
+                    this.heap.release(nv);
+                }
+                nv = tv;
+            }
+            this.heap.release(v);
+            Ok(nv)
+        };
         if self.is_overloaded(args[0]) {
-            let s = self.overload_to_perl_string(args[0])?;
+            let (s, t) = self.overload_to_perl_string_tainted_cold(args[0])?;
+            if t {
+                self.overload_taint_seen = true;
+            }
             let nv = self.heap.alloc_str(s);
             self.heap.release(args[0]);
             args[0] = nv;
@@ -36740,15 +36936,9 @@ impl Vm {
                             // `*v` separator takes string overload; width/precision `*` takes numeric overload.
                             let next_is_v = i + 1 < bytes.len() && bytes[i + 1] == b'v';
                             if next_is_v {
-                                let s = self.overload_to_perl_string(args[idx])?;
-                                let nv = self.heap.alloc_str(s);
-                                self.heap.release(args[idx]);
-                                args[idx] = nv;
+                                args[idx] = coerce_str(self, args[idx])?;
                             } else {
-                                let f = self.overload_to_f64(args[idx])?;
-                                let nv = self.num_to_value(f);
-                                self.heap.release(args[idx]);
-                                args[idx] = nv;
+                                args[idx] = coerce_num(self, args[idx])?;
                             }
                         }
                         idx += 1;
@@ -36766,21 +36956,12 @@ impl Vm {
                                 .and_then(|tid| self.heap.blessed(tid))
                                 .is_some_and(|b| self.interner.resolve(b) == "version");
                             if !is_ver {
-                                let s = self.overload_to_perl_string(args[idx])?;
-                                let nv = self.heap.alloc_str(s);
-                                self.heap.release(args[idx]);
-                                args[idx] = nv;
+                                args[idx] = coerce_str(self, args[idx])?;
                             }
                         } else if matches!(spec, b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'c') {
-                            let f = self.overload_to_f64(args[idx])?;
-                            let nv = self.num_to_value(f);
-                            self.heap.release(args[idx]);
-                            args[idx] = nv;
+                            args[idx] = coerce_num(self, args[idx])?;
                         } else {
-                            let s = self.overload_to_perl_string(args[idx])?;
-                            let nv = self.heap.alloc_str(s);
-                            self.heap.release(args[idx]);
-                            args[idx] = nv;
+                            args[idx] = coerce_str(self, args[idx])?;
                         }
                     }
                     idx += 1;
@@ -36790,10 +36971,7 @@ impl Vm {
         }
         for a in &mut args[idx..] {
             if self.is_overloaded(*a) {
-                let s = self.overload_to_perl_string(*a)?;
-                let nv = self.heap.alloc_str(s);
-                self.heap.release(*a);
-                *a = nv;
+                *a = coerce_str(self, *a)?;
             }
         }
         Ok(())
@@ -41311,6 +41489,14 @@ impl<'a> VmCompileTimeHost<'a> {
         } else {
             (0, Vec::new())
         };
+        snap.1.retain(|(k, v)| {
+            if k == "__perlrs_warn_bits" {
+                self.vm.heap.release(*v);
+                false
+            } else {
+                true
+            }
+        });
         if wb_defined {
             self.vm.heap.retain(wb_val);
             snap.1.push(("__perlrs_warn_bits".to_owned(), wb_val));
