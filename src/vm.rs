@@ -41771,12 +41771,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         let spkg = spkg?;
         let cv = cv?;
         let cid = cv.as_heap()?;
-        let HeapObj::Closure { func_id, upvalues, .. } = self.vm.heap.get(cid)? else {
+        let HeapObj::Closure { func_id, .. } = self.vm.heap.get(cid)? else {
             return None;
         };
-        if !upvalues.is_empty() {
-            return None;
-        }
         let fid = *func_id;
         if fid == u32::MAX {
             return None;
@@ -41812,7 +41809,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             return None;
         }
         let cfold_pkg = self.vm.interner.intern("__perlrs_cfold");
-        let alias_name = format!("__c{}", fid);
+        let alias_name = format!("__c{}", cid.0);
         let alias_sym = self.vm.interner.intern(&alias_name);
         let agid = self.vm.get_or_create_glob(cfold_pkg, alias_sym);
         let needs_set = !matches!(self.vm.heap.get(agid), Some(HeapObj::Glob(g)) if g.code.is_some());

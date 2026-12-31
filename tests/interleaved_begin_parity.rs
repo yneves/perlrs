@@ -1686,3 +1686,195 @@ fn diff_round5_audit_g27_to_g32_regressions() {
         assert_diff_matches_perl(label, code);
     }
 }
+
+#[test]
+fn diff_round6_audit_g33_to_g36_regressions() {
+    let cases: &[(&str, &str)] = &[
+        // G33: single-execution BEGIN/END/use across speculative parser backtracks (PT-01).
+        (
+            "g33_ternary_else_do_begin",
+            r#"my $x = 1 ? 2 : do { BEGIN { print "B\n"; } 3 }; print "$x\n";"#,
+        ),
+        (
+            "g33_ternary_else_eval_begin",
+            r#"my $x = 1 ? 2 : eval { BEGIN { print "B\n"; } 3 }; print "$x\n";"#,
+        ),
+        (
+            "g33_ternary_else_anon_sub_begin",
+            r#"my $x = 1 ? 2 : (sub { BEGIN { print "B\n"; } 3 })->(); print "$x\n";"#,
+        ),
+        (
+            "g33_chained_ternary_else_do_begin",
+            r#"my $x = 0 ? 1 : 0 ? 2 : do { BEGIN { print "B\n"; } 3 }; print "$x\n";"#,
+        ),
+        (
+            "g33_ternary_else_do_begin_const_fold",
+            r#"our $n; my $x = 0 ? 2 : do { BEGIN { $n++; *K = sub () { 10 }; } K / 2 }; print "$n|$x\n";"#,
+        ),
+        (
+            "g33_ternary_else_nested_paren_ternary_begin",
+            r#"my $x = 1 ? 2 : (1 ? do { BEGIN { print "B\n"; } 3 } : 4) + 10; print "$x\n";"#,
+        ),
+        (
+            "g33_ref_paren_do_begin_slice",
+            r#"my $r = \(do { BEGIN { print "B\n"; } (10, 20) })[0]; print "$$r\n";"#,
+        ),
+        (
+            "g33_ref_paren_do_begin_arrow",
+            r#"my $r = \(do { BEGIN { print "B\n"; } [10, 20] })->[0]; print "$$r\n";"#,
+        ),
+        (
+            "g33_say_indirect_block_begin",
+            r#"use feature "say"; say { do { BEGIN { print "B\n"; } "x" } } + 1;"#,
+        ),
+        (
+            "g33_sub_begin_in_ternary_else",
+            r#"my $x = 1 ? 2 : do { sub BEGIN { print "B\n"; } 3 }; print "$x\n";"#,
+        ),
+        // G34: constant-sub folding across fat-arrow parens, sub-expressions, regex/s///e,
+        // indirect print fh, inlinable closures, and pure const-foldable bodies (PT-01).
+        (
+            "g34_const_paren_fat_arrow_undef",
+            r#"use constant K => 10; my %h = (K() => "b"); print "$h{10}\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g34_const_interp_ternary_undef",
+            r#"use constant K => 10; print "@{[ 1 ? K : 0 ]}\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g34_const_interp_do_block_undef",
+            r#"use constant K => 10; print "@{[ do { K } ]}\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g34_const_regex_interp_undef",
+            r#"use constant K => 10; my $s = "10"; print +($s =~ /^@{[K]}$/) ? "Y" : "N", "\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g34_const_subst_eval_undef",
+            r#"use constant K => 10; my $s = "a"; $s =~ s/a/K/e; print "$s\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g34_const_print_fh_undef",
+            r#"use constant FH => *STDOUT; print FH "HI\n"; BEGIN { undef &FH; }"#,
+        ),
+        (
+            "g34_const_inlinable_closure_undef",
+            r#"BEGIN { my $x = 42; *K = sub () { $x }; } print K, "\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g34_const_inlinable_closure_distinct_instances",
+            r#"BEGIN { for my $p ([A => 10], [B => 20]) { my ($n, $v) = @$p; no strict "refs"; *$n = sub () { $v }; } } print A + B, "\n"; BEGIN { undef &A; undef &B; }"#,
+        ),
+        (
+            "g34_const_pure_arith_body_undef",
+            r#"sub f () { 2 + 3 } print f * 2, "\n"; BEGIN { undef &f; }"#,
+        ),
+        (
+            "g34_const_pure_concat_body_undef",
+            r#"sub f () { "a" . "b" } print f, "\n"; BEGIN { undef &f; }"#,
+        ),
+        (
+            "g34_const_div_zero_body_not_folded_at_compile_time",
+            r#"sub f () { 1 / 0 } print "OK\n";"#,
+        ),
+        // G35: strict vars check before BEGIN in statement modifiers and indirect print fh (PT-01, SE-04).
+        (
+            "g35_strict_mod_if_begin",
+            r#"use strict; $undecl if do { BEGIN { print "RAN\n"; exit 0; } 1 };"#,
+        ),
+        (
+            "g35_strict_mod_unless_begin",
+            r#"use strict; $undecl unless do { BEGIN { print "RAN\n"; exit 0; } 0 };"#,
+        ),
+        (
+            "g35_strict_mod_while_begin",
+            r#"use strict; $undecl while do { BEGIN { print "RAN\n"; exit 0; } 0 };"#,
+        ),
+        (
+            "g35_strict_mod_until_begin",
+            r#"use strict; $undecl until do { BEGIN { print "RAN\n"; exit 0; } 1 };"#,
+        ),
+        (
+            "g35_strict_mod_for_begin",
+            r#"use strict; $undecl for do { BEGIN { print "RAN\n"; exit 0; } 1 };"#,
+        ),
+        (
+            "g35_strict_mod_foreach_begin",
+            r#"use strict; $undecl foreach do { BEGIN { print "RAN\n"; exit 0; } 1 };"#,
+        ),
+        (
+            "g35_strict_return_mod_if_begin",
+            r#"use strict; sub g { return $undecl if do { BEGIN { print "RAN\n"; exit 0; } 1 }; }"#,
+        ),
+        (
+            "g35_strict_print_var_fh_begin",
+            r#"use strict; print $undecl do { BEGIN { print "RAN\n"; exit 0; } 1 };"#,
+        ),
+        (
+            "g35_strict_print_paren_var_fh_begin",
+            r#"use strict; print($undecl do { BEGIN { print "RAN\n"; exit 0; } "hi" });"#,
+        ),
+        (
+            "g35_strict_print_block_fh_begin",
+            r#"use strict; print { $undecl } do { BEGIN { print "RAN\n"; exit 0; } "hi" };"#,
+        ),
+        (
+            "g35_strict_print_bareword_fh_begin_ok",
+            r#"use strict; print STDOUT do { BEGIN { print "B|"; } "OK\n" };"#,
+        ),
+        // G36: lexical_subs shadowing package constant subs, my sub state, and state sub feature gate (PT-01).
+        (
+            "g36_lexsub_shadows_pkg_const_arg",
+            r#"use feature "lexical_subs"; sub f () { 10 } { my sub f ($) { "M:$_[0]" } print f 1, "|"; } print f / 2, "\n";"#,
+        ),
+        (
+            "g36_lexsub_shadows_pkg_const_regex",
+            r#"use feature "lexical_subs"; sub f () { 10 } { my sub f ($) { "M:$_[0]" } $_ = "a"; print f /a/, "|"; } print f / 2, "\n";"#,
+        ),
+        (
+            "g36_lexsub_shadows_use_const_interp",
+            r#"use feature "lexical_subs"; use constant K => 10; { my sub K () { 20 } print "@{[K]}|"; } print "@{[K]}\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g36_lexsub_shadows_const_fh",
+            r#"use feature "lexical_subs"; use constant FH => *STDOUT; { my sub FH ($) { "M:$_[0]" } print FH "X\n"; }"#,
+        ),
+        (
+            "g36_my_sub_state_override",
+            r#"use feature "state", "lexical_subs"; my sub state () { 10 } print state / 2, "\n";"#,
+        ),
+        (
+            "g36_state_sub_state_override",
+            r#"use feature "lexical_subs", "state"; state sub state () { 10 } print state / 2, "\n";"#,
+        ),
+        (
+            "g36_state_sub_without_feature_state_error",
+            r#"use feature "lexical_subs"; state sub f () { 10 } print f / 2, "\n";"#,
+        ),
+        // Additional G33/G34 sibling regressions.
+        (
+            "g33_hashref_do_begin",
+            r#"my $h = { do { BEGIN { print "B\n"; } "a" } => 1 }; print "$h->{a}\n";"#,
+        ),
+        (
+            "g33_print_block_fh_do_begin",
+            r#"print { do { BEGIN { print "B|"; } *STDOUT } } "X\n";"#,
+        ),
+        (
+            "g34_qr_interp_const_undef",
+            r#"use constant K => 10; my $s = "10"; my $qr = qr/^@{[K]}$/; print +($s =~ $qr) ? "Y" : "N", "\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g34_charnames_interp_const_undef",
+            r#"use constant K => 10; print qq{@{[K]}\N{SPACE}ok\n}; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g34_closure_const_readonly_ref",
+            r#"BEGIN { my $x = 42; *K = sub () { $x }; } my $r = \K; eval { $$r = 9 }; print +($@ ? "RO" : "MUT"), "|", K, "\n"; BEGIN { undef &K; }"#,
+        ),
+    ];
+
+    for (name, code) in cases {
+        assert_diff_matches_perl(name, code);
+    }
+}

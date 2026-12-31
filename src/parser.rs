@@ -97,6 +97,7 @@ pub struct Parser<'a> {
     begin_count: usize,
     pending_begin_stmts: Vec<Stmt>,
     pending_after_stmts: Vec<Stmt>,
+    executed_ct_spans: HashMap<usize, Stmt>,
     skip_next_lhs_strict: bool,
     lex_warnings: Vec<(u32, String)>,
     lex_warning_chars: Vec<usize>,
@@ -369,6 +370,7 @@ impl<'a> Parser<'a> {
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
+            executed_ct_spans: HashMap::new(),
             skip_next_lhs_strict: false,
             lex_warnings,
             lex_warning_chars: Vec::new(),
@@ -714,6 +716,7 @@ impl<'a> Parser<'a> {
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
+            executed_ct_spans: HashMap::new(),
             skip_next_lhs_strict: false,
             lex_warnings: Vec::new(),
             lex_warning_chars: Vec::new(),
@@ -899,13 +902,18 @@ impl<'a> Parser<'a> {
         self.feature_evalbytes && !self.is_builtin_overridden("evalbytes")
     }
 
+    #[inline]
+    fn feature_state_builtin(&self) -> bool {
+        self.feature_state && !self.lex_subs.contains_key("state")
+    }
+
     #[inline(never)]
-    fn try_fold_const_sub_call(&mut self, word: &str, line: u32) -> Option<Expr> {
+    fn try_fold_const_sub_call(&mut self, word: &str, line: u32, has_parens: bool) -> Option<Expr> {
         if !self.exact_compile_time
             || self.ct_host.is_none()
             || word.starts_with("CORE::")
             || word.ends_with("::")
-            || self.at(&TokenKind::FatArrow)
+            || (!has_parens && self.at(&TokenKind::FatArrow))
             || (!word.contains("::") && self.lex_subs.contains_key(word))
             || !self.is_const_sub(word)
         {
@@ -930,6 +938,171 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
+    fn fold_const_calls_in_regex(&mut self, lit: &mut RegexLit) {
+        if let Some(parts) = &mut lit.interp_parts {
+            for p in parts {
+                if let InterpPart::Expr(e) = p {
+                    self.fold_const_calls_in_expr(e);
+                }
+            }
+        }
+        for cb in &mut lit.code_blocks {
+            for s in &mut cb.stmts {
+                self.fold_const_calls_in_stmt(s);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn fold_const_calls_in_subst(&mut self, lit: &mut SubstLit) {
+        if let Some(parts) = &mut lit.pattern_interp {
+            for p in parts {
+                if let InterpPart::Expr(e) = p {
+                    self.fold_const_calls_in_expr(e);
+                }
+            }
+        }
+        if let Some(parts) = &mut lit.replace_interp {
+            for p in parts {
+                if let InterpPart::Expr(e) = p {
+                    self.fold_const_calls_in_expr(e);
+                }
+            }
+        }
+        if let Some(e) = &mut lit.replace_eval {
+            self.fold_const_calls_in_expr(e);
+        }
+        for cb in &mut lit.code_blocks {
+            for s in &mut cb.stmts {
+                self.fold_const_calls_in_stmt(s);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn fold_const_calls_in_stmt(&mut self, stmt: &mut Stmt) {
+        match &mut stmt.kind {
+            StmtKind::Expr(e) => self.fold_const_calls_in_expr(e),
+            StmtKind::Block(stmts)
+            | StmtKind::PhaseBlock { body: stmts, .. }
+            | StmtKind::SubDef { body: stmts, .. }
+            | StmtKind::Default { body: stmts } => {
+                for s in stmts {
+                    self.fold_const_calls_in_stmt(s);
+                }
+            }
+            StmtKind::BlockContinue { body, continue_block } => {
+                for s in body {
+                    self.fold_const_calls_in_stmt(s);
+                }
+                for s in continue_block {
+                    self.fold_const_calls_in_stmt(s);
+                }
+            }
+            StmtKind::Labeled { stmt: inner, .. } => self.fold_const_calls_in_stmt(inner),
+            StmtKind::If { cond, then_block, elsifs, else_block }
+            | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+                self.fold_const_calls_in_expr(cond);
+                for s in then_block {
+                    self.fold_const_calls_in_stmt(s);
+                }
+                for (ec, eb) in elsifs {
+                    self.fold_const_calls_in_expr(ec);
+                    for s in eb {
+                        self.fold_const_calls_in_stmt(s);
+                    }
+                }
+                if let Some(eb) = else_block {
+                    for s in eb {
+                        self.fold_const_calls_in_stmt(s);
+                    }
+                }
+            }
+            StmtKind::While { cond, body, continue_block, .. } => {
+                self.fold_const_calls_in_expr(cond);
+                for s in body {
+                    self.fold_const_calls_in_stmt(s);
+                }
+                if let Some(cb) = continue_block {
+                    for s in cb {
+                        self.fold_const_calls_in_stmt(s);
+                    }
+                }
+            }
+            StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
+                if let Some(e) = init {
+                    self.fold_const_calls_in_expr(e);
+                }
+                if let Some(e) = cond {
+                    self.fold_const_calls_in_expr(e);
+                }
+                if let Some(e) = step {
+                    self.fold_const_calls_in_expr(e);
+                }
+                for s in body {
+                    self.fold_const_calls_in_stmt(s);
+                }
+                if let Some(cb) = continue_block {
+                    for s in cb {
+                        self.fold_const_calls_in_stmt(s);
+                    }
+                }
+            }
+            StmtKind::Foreach { var, list, body, continue_block, .. } => {
+                if let Some(v) = var {
+                    self.fold_const_calls_in_expr(v);
+                }
+                self.fold_const_calls_in_expr(list);
+                for s in body {
+                    self.fold_const_calls_in_stmt(s);
+                }
+                if let Some(cb) = continue_block {
+                    for s in cb {
+                        self.fold_const_calls_in_stmt(s);
+                    }
+                }
+            }
+            StmtKind::Package { block: Some(stmts), .. } => {
+                for s in stmts {
+                    self.fold_const_calls_in_stmt(s);
+                }
+            }
+            StmtKind::Modifier { stmt: inner, expr, .. } => {
+                self.fold_const_calls_in_stmt(inner);
+                self.fold_const_calls_in_expr(expr);
+            }
+            StmtKind::Given { topic, body } => {
+                self.fold_const_calls_in_expr(topic);
+                for s in body {
+                    self.fold_const_calls_in_stmt(s);
+                }
+            }
+            StmtKind::When { cond, body } => {
+                self.fold_const_calls_in_expr(cond);
+                for s in body {
+                    self.fold_const_calls_in_stmt(s);
+                }
+            }
+            StmtKind::TryCatch { try_body, catch_body, .. } => {
+                for s in try_body {
+                    self.fold_const_calls_in_stmt(s);
+                }
+                for s in catch_body {
+                    self.fold_const_calls_in_stmt(s);
+                }
+            }
+            StmtKind::FormatDef { lines, .. } => {
+                for (_, exprs) in lines {
+                    for e in exprs {
+                        self.fold_const_calls_in_expr(e);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline(never)]
     fn fold_const_calls_in_expr(&mut self, expr: &mut Expr) {
         match &mut expr.kind {
             ExprKind::Call {
@@ -943,7 +1116,7 @@ impl<'a> Parser<'a> {
                         && (!is_zero_arg_builtin(w) || self.is_builtin_overridden(w))
                     {
                         let w_owned = w.clone();
-                        if let Some(folded) = self.try_fold_const_sub_call(&w_owned, expr.line) {
+                        if let Some(folded) = self.try_fold_const_sub_call(&w_owned, expr.line, false) {
                             *expr = folded;
                             return;
                         }
@@ -958,20 +1131,57 @@ impl<'a> Parser<'a> {
                 self.fold_const_calls_in_expr(target);
                 self.fold_const_calls_in_expr(indices);
             }
-            ExprKind::Unary { operand, .. } | ExprKind::Deref { operand, .. } => {
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Deref { operand, .. }
+            | ExprKind::UndefTarget(operand)
+            | ExprKind::Qx(operand)
+            | ExprKind::RefLastIdx(operand)
+            | ExprKind::Decl { target: operand, .. }
+            | ExprKind::DoFile(operand)
+            | ExprKind::EvalStr(operand)
+            | ExprKind::EvalBytes(operand)
+            | ExprKind::GotoSub(operand)
+            | ExprKind::Require(operand) => {
                 self.fold_const_calls_in_expr(operand);
+            }
+            ExprKind::Return(Some(e)) | ExprKind::Readline(Some(e)) => {
+                self.fold_const_calls_in_expr(e);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
                 self.fold_const_calls_in_expr(lhs);
                 self.fold_const_calls_in_expr(rhs);
+            }
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                self.fold_const_calls_in_expr(cond);
+                self.fold_const_calls_in_expr(then_expr);
+                self.fold_const_calls_in_expr(else_expr);
+            }
+            ExprKind::TernaryChain { branches, else_expr } => {
+                for (c, t, _) in branches {
+                    self.fold_const_calls_in_expr(c);
+                    self.fold_const_calls_in_expr(t);
+                }
+                self.fold_const_calls_in_expr(else_expr);
             }
             ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
                 for it in items {
                     self.fold_const_calls_in_expr(it);
                 }
             }
-            ExprKind::Call { callee, args, .. } => {
+            ExprKind::Call { callee, args, filehandle } => {
                 self.fold_const_calls_in_expr(callee);
+                if let Some(fh) = filehandle {
+                    self.fold_const_calls_in_expr(fh);
+                }
+                for a in args {
+                    self.fold_const_calls_in_expr(a);
+                }
+            }
+            ExprKind::MethodCall { invocant, method, args, .. } => {
+                self.fold_const_calls_in_expr(invocant);
+                if let MethodName::Dynamic(m) = method {
+                    self.fold_const_calls_in_expr(m);
+                }
                 for a in args {
                     self.fold_const_calls_in_expr(a);
                 }
@@ -982,6 +1192,54 @@ impl<'a> Parser<'a> {
                         self.fold_const_calls_in_expr(e);
                     }
                 }
+            }
+            ExprKind::DoBlock(stmts)
+            | ExprKind::EvalBlock(stmts)
+            | ExprKind::AnonSub { body: stmts, .. } => {
+                for s in stmts {
+                    self.fold_const_calls_in_stmt(s);
+                }
+            }
+            ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+                match block_or_expr {
+                    BlockOrExpr::Block(stmts) => {
+                        for s in stmts {
+                            self.fold_const_calls_in_stmt(s);
+                        }
+                    }
+                    BlockOrExpr::Expr(e) => self.fold_const_calls_in_expr(e),
+                }
+                for a in list {
+                    self.fold_const_calls_in_expr(a);
+                }
+            }
+            ExprKind::Sort { cmp, list } => {
+                if let Some(SortCmp::Block(stmts)) = cmp {
+                    for s in stmts {
+                        self.fold_const_calls_in_stmt(s);
+                    }
+                }
+                for a in list {
+                    self.fold_const_calls_in_expr(a);
+                }
+            }
+            ExprKind::Match { target, regex, .. } => {
+                if let Some(t) = target {
+                    self.fold_const_calls_in_expr(t);
+                }
+                self.fold_const_calls_in_regex(regex);
+            }
+            ExprKind::Qr(regex) => {
+                self.fold_const_calls_in_regex(regex);
+            }
+            ExprKind::Subst { target, subst, .. } => {
+                if let Some(t) = target {
+                    self.fold_const_calls_in_expr(t);
+                }
+                self.fold_const_calls_in_subst(subst);
+            }
+            ExprKind::Translit { target: Some(t), .. } => {
+                self.fold_const_calls_in_expr(t);
             }
             _ => {}
         }
@@ -1115,8 +1373,20 @@ impl<'a> Parser<'a> {
             }
             Ok(())
         };
+        let ct_span_key = self
+            .token_spans
+            .get(self.pos.saturating_sub(1))
+            .map(|&(_, e)| e);
         match &stmt.kind {
             StmtKind::PhaseBlock { phase, body } if phase == "BEGIN" => {
+                if let Some(key) = ct_span_key {
+                    if let Some(cached) = self.executed_ct_spans.get(&key).cloned() {
+                        if let Some(cur) = self.enclosing_stmts.last_mut() {
+                            cur.push(cached);
+                        }
+                        return Ok(());
+                    }
+                }
                 let abort_line = self
                     .tokens
                     .get(self.pos.saturating_sub(1))
@@ -1140,15 +1410,27 @@ impl<'a> Parser<'a> {
                     host.on_begin_block(&cur_pkg, body, abort_line, check_stmts, &lexicals, &remaining)?
                 };
                 self.apply_compile_time_snapshot(&snap, true)?;
+                let sync_stmt = Stmt {
+                    kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
+                    line,
+                };
+                if let Some(key) = ct_span_key {
+                    self.executed_ct_spans.insert(key, sync_stmt.clone());
+                }
                 if let Some(cur) = self.enclosing_stmts.last_mut() {
-                    cur.push(Stmt {
-                        kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
-                        line,
-                    });
+                    cur.push(sync_stmt);
                 }
                 Ok(())
             }
             StmtKind::PhaseBlock { phase, body } if phase == "END" => {
+                if let Some(key) = ct_span_key {
+                    if let Some(cached) = self.executed_ct_spans.get(&key).cloned() {
+                        if let Some(cur) = self.enclosing_stmts.last_mut() {
+                            cur.push(cached);
+                        }
+                        return Ok(());
+                    }
+                }
                 let lexicals = self.build_ct_lexicals();
                 let installed = {
                     let Some(host) = self.ct_host.as_deref_mut() else {
@@ -1160,11 +1442,15 @@ impl<'a> Parser<'a> {
                     host.on_end_block(&cur_pkg, body, line, &lexicals)?
                 };
                 if let Some(end_state) = installed {
+                    let sync_stmt = Stmt {
+                        kind: StmtKind::CompiledHintSync(Box::new(end_state)),
+                        line,
+                    };
+                    if let Some(key) = ct_span_key {
+                        self.executed_ct_spans.insert(key, sync_stmt.clone());
+                    }
                     if let Some(cur) = self.enclosing_stmts.last_mut() {
-                        cur.push(Stmt {
-                            kind: StmtKind::CompiledHintSync(Box::new(end_state)),
-                            line,
-                        });
+                        cur.push(sync_stmt);
                     }
                 }
                 Ok(())
@@ -1175,6 +1461,14 @@ impl<'a> Parser<'a> {
                 version,
                 args,
             } => {
+                if let Some(key) = ct_span_key {
+                    if let Some(cached) = self.executed_ct_spans.get(&key).cloned() {
+                        if let Some(cur) = self.enclosing_stmts.last_mut() {
+                            cur.push(cached);
+                        }
+                        return Ok(());
+                    }
+                }
                 check_prior_deferred_errors(self, line)?;
                 let remaining = self.remaining_source_for_host();
                 let lexicals = self.build_ct_lexicals();
@@ -1203,11 +1497,15 @@ impl<'a> Parser<'a> {
                     )?
                 };
                 self.apply_compile_time_snapshot(&snap, true)?;
+                let sync_stmt = Stmt {
+                    kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
+                    line,
+                };
+                if let Some(key) = ct_span_key {
+                    self.executed_ct_spans.insert(key, sync_stmt.clone());
+                }
                 if let Some(cur) = self.enclosing_stmts.last_mut() {
-                    cur.push(Stmt {
-                        kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
-                        line,
-                    });
+                    cur.push(sync_stmt);
                 }
                 Ok(())
             }
@@ -1298,6 +1596,14 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if !is_lexsub_name && bare_name == "BEGIN" {
+                    if let Some(key) = ct_span_key {
+                        if let Some(cached) = self.executed_ct_spans.get(&key).cloned() {
+                            if let Some(cur) = self.enclosing_stmts.last_mut() {
+                                cur.push(cached);
+                            }
+                            return Ok(());
+                        }
+                    }
                     let abort_line = self
                         .tokens
                         .get(self.pos.saturating_sub(1))
@@ -1328,15 +1634,27 @@ impl<'a> Parser<'a> {
                         )?
                     };
                     self.apply_compile_time_snapshot(&snap, true)?;
+                    let sync_stmt = Stmt {
+                        kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
+                        line,
+                    };
+                    if let Some(key) = ct_span_key {
+                        self.executed_ct_spans.insert(key, sync_stmt.clone());
+                    }
                     if let Some(cur) = self.enclosing_stmts.last_mut() {
-                        cur.push(Stmt {
-                            kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
-                            line,
-                        });
+                        cur.push(sync_stmt);
                     }
                     return Ok(());
                 }
                 if !is_lexsub_name && bare_name == "END" {
+                    if let Some(key) = ct_span_key {
+                        if let Some(cached) = self.executed_ct_spans.get(&key).cloned() {
+                            if let Some(cur) = self.enclosing_stmts.last_mut() {
+                                cur.push(cached);
+                            }
+                            return Ok(());
+                        }
+                    }
                     let lexicals = self.build_ct_lexicals();
                     let installed = {
                         let Some(host) = self.ct_host.as_deref_mut() else {
@@ -1348,11 +1666,15 @@ impl<'a> Parser<'a> {
                         host.on_end_block(&cur_pkg, body, line, &lexicals)?
                     };
                     if let Some(end_state) = installed {
+                        let sync_stmt = Stmt {
+                            kind: StmtKind::CompiledHintSync(Box::new(end_state)),
+                            line,
+                        };
+                        if let Some(key) = ct_span_key {
+                            self.executed_ct_spans.insert(key, sync_stmt.clone());
+                        }
                         if let Some(cur) = self.enclosing_stmts.last_mut() {
-                            cur.push(Stmt {
-                                kind: StmtKind::CompiledHintSync(Box::new(end_state)),
-                                line,
-                            });
+                            cur.push(sync_stmt);
                         }
                     }
                     return Ok(());
@@ -1624,6 +1946,7 @@ impl<'a> Parser<'a> {
             self.source_chars.extend(tail.chars());
             self.consumed_heredoc_ranges
                 .retain(|&(_, _, he)| he <= resume_char);
+            self.executed_ct_spans.retain(|&k, _| k < resume_char);
         }
         let suffix: String = if resume_char <= self.source_chars.len() {
             self.source_chars[resume_char..].iter().collect()
@@ -1683,7 +2006,7 @@ impl<'a> Parser<'a> {
             self.raw_utf8_source,
             self.feature_fc_builtin(),
             self.feature_say_builtin(),
-            self.feature_state,
+            self.feature_state_builtin(),
             self.feature_signatures,
             &self.current_package,
             lex_decl_ref,
@@ -1763,6 +2086,7 @@ impl<'a> Parser<'a> {
             begin_count: 0,
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
+            executed_ct_spans: HashMap::new(),
             skip_next_lhs_strict: false,
             lex_warnings: Vec::new(),
             lex_warning_chars: Vec::new(),
@@ -2532,7 +2856,14 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_primary_qx(&mut self, raw_parts: Vec<RawInterpPart>, line: u32) -> Result<Expr, String> {
         self.bump();
-        let parts = self.convert_raw_interp(raw_parts, line)?;
+        let mut parts = self.convert_raw_interp(raw_parts, line)?;
+        if self.exact_compile_time && self.ct_host.is_some() && !self.const_subs.is_empty() {
+            for p in &mut parts {
+                if let InterpPart::Expr(e) = p {
+                    self.fold_const_calls_in_expr(e);
+                }
+            }
+        }
         let cmd = Expr {
             kind: ExprKind::InterpStr(parts),
             line,
@@ -3139,7 +3470,9 @@ impl<'a> Parser<'a> {
                 return self.parse_sub_def(None);
             }
         }
-        if (self.is_word("my") || self.is_word("our") || self.is_word("state"))
+        if (self.is_word("my")
+            || self.is_word("our")
+            || (self.feature_state_builtin() && self.is_word("state")))
             && matches!(self.peek_at(1).kind, TokenKind::Ident(ref w) if w == "sub")
             && matches!(self.peek_at(2).kind, TokenKind::Ident(_))
         {
@@ -3212,6 +3545,9 @@ impl<'a> Parser<'a> {
             None
         };
         if let Some(mk) = mod_kind {
+            if let StmtKind::Expr(ref inner_expr) = stmt.kind {
+                self.check_expr_strict_if_needed(inner_expr, line);
+            }
             let cond = self.parse_expr(0)?;
             stmt = Stmt {
                 kind: StmtKind::Modifier {
@@ -5195,32 +5531,154 @@ impl<'a> Parser<'a> {
                 let mut first_paren: Option<(usize, usize)> = None;
                 let mut else_expr = loop {
                     if branches.len() < 100_000 {
-                        let saved_pos = self.pos;
-                        let had_paren = if self.at(&TokenKind::LParen) {
-                            self.bump();
-                            true
-                        } else {
-                            false
-                        };
-                        let next_line = self.peek().line;
-                        if let Ok(next_cond) = self.parse_expr(26) {
-                            if self.at(&TokenKind::Question) {
-                                self.check_expr_strict_if_needed(&next_cond, next_line);
-                                self.bump();
-                                let next_then = self.parse_expr(0)?;
-                                self.check_expr_strict_if_needed(&next_then, next_line);
-                                self.expect_token(&TokenKind::Colon, "':'")?;
-                                if had_paren {
-                                    if first_paren.is_none() {
-                                        first_paren = Some((saved_pos, branches.len()));
+                        let try_chain = if self.at(&TokenKind::LParen) {
+                            let check_safe_paren = self.exact_compile_time
+                                && self.ct_host.is_some()
+                                && self.last_ct_tok_idx.is_some_and(|last| self.pos <= last);
+                            if check_safe_paren {
+                                let mut pd = 0usize;
+                                let mut bd = 0usize;
+                                let mut cd = 0usize;
+                                let mut off = 0usize;
+                                let mut has_q = false;
+                                let mut close_off = None;
+                                loop {
+                                    match &self.peek_at(off).kind {
+                                        TokenKind::LParen => pd += 1,
+                                        TokenKind::RParen => {
+                                            pd = pd.saturating_sub(1);
+                                            if pd == 0 {
+                                                close_off = Some(off);
+                                                break;
+                                            }
+                                        }
+                                        TokenKind::LBracket => bd += 1,
+                                        TokenKind::RBracket => bd = bd.saturating_sub(1),
+                                        TokenKind::LBrace => cd += 1,
+                                        TokenKind::RBrace => cd = cd.saturating_sub(1),
+                                        TokenKind::Question if pd == 1 && bd == 0 && cd == 0 => {
+                                            has_q = true;
+                                        }
+                                        TokenKind::Eof => break,
+                                        _ => {}
                                     }
-                                    open_parens += 1;
+                                    off += 1;
                                 }
-                                branches.push((next_cond, next_then, next_line));
-                                continue;
+                                has_q
+                                    && close_off.is_some_and(|co| {
+                                        let after = &self.peek_at(co + 1).kind;
+                                        matches!(
+                                            after,
+                                            TokenKind::Semi
+                                                | TokenKind::Comma
+                                                | TokenKind::FatArrow
+                                                | TokenKind::RParen
+                                                | TokenKind::RBracket
+                                                | TokenKind::RBrace
+                                                | TokenKind::Colon
+                                                | TokenKind::Eof
+                                        ) || matches!(
+                                            after,
+                                            TokenKind::Ident(w)
+                                                if matches!(
+                                                    w.as_str(),
+                                                    "and" | "or" | "xor" | "if" | "unless" | "while"
+                                                        | "until" | "for" | "foreach" | "when"
+                                                )
+                                        )
+                                    })
+                            } else {
+                                true
                             }
+                        } else {
+                            let mut pd = 0usize;
+                            let mut bd = 0usize;
+                            let mut cd = 0usize;
+                            let mut off = 0usize;
+                            let mut has_q = false;
+                            loop {
+                                match &self.peek_at(off).kind {
+                                    TokenKind::LParen => pd += 1,
+                                    TokenKind::RParen => {
+                                        if pd == 0 {
+                                            break;
+                                        }
+                                        pd -= 1;
+                                    }
+                                    TokenKind::LBracket => bd += 1,
+                                    TokenKind::RBracket => {
+                                        if bd == 0 {
+                                            break;
+                                        }
+                                        bd -= 1;
+                                    }
+                                    TokenKind::LBrace => cd += 1,
+                                    TokenKind::RBrace => {
+                                        if cd == 0 {
+                                            break;
+                                        }
+                                        cd -= 1;
+                                    }
+                                    TokenKind::Question if pd == 0 && bd == 0 && cd == 0 => {
+                                        has_q = true;
+                                        break;
+                                    }
+                                    TokenKind::Semi
+                                    | TokenKind::Comma
+                                    | TokenKind::FatArrow
+                                    | TokenKind::Colon
+                                    | TokenKind::Eof
+                                        if pd == 0 && bd == 0 && cd == 0 =>
+                                    {
+                                        break;
+                                    }
+                                    TokenKind::Ident(w)
+                                        if pd == 0
+                                            && bd == 0
+                                            && cd == 0
+                                            && matches!(
+                                                w.as_str(),
+                                                "and" | "or" | "xor" | "if" | "unless" | "while"
+                                                    | "until" | "for" | "foreach" | "when"
+                                            ) =>
+                                    {
+                                        break;
+                                    }
+                                    TokenKind::Eof => break,
+                                    _ => {}
+                                }
+                                off += 1;
+                            }
+                            has_q
+                        };
+                        if try_chain {
+                            let saved_pos = self.pos;
+                            let had_paren = if self.at(&TokenKind::LParen) {
+                                self.bump();
+                                true
+                            } else {
+                                false
+                            };
+                            let next_line = self.peek().line;
+                            if let Ok(next_cond) = self.parse_expr(26) {
+                                if self.at(&TokenKind::Question) {
+                                    self.check_expr_strict_if_needed(&next_cond, next_line);
+                                    self.bump();
+                                    let next_then = self.parse_expr(0)?;
+                                    self.check_expr_strict_if_needed(&next_then, next_line);
+                                    self.expect_token(&TokenKind::Colon, "':'")?;
+                                    if had_paren {
+                                        if first_paren.is_none() {
+                                            first_paren = Some((saved_pos, branches.len()));
+                                        }
+                                        open_parens += 1;
+                                    }
+                                    branches.push((next_cond, next_then, next_line));
+                                    continue;
+                                }
+                            }
+                            self.pos = saved_pos;
                         }
-                        self.pos = saved_pos;
                     }
                     break self.parse_expr(24)?;
                 };
@@ -6197,7 +6655,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let followed_by_rparen = self.at(&TokenKind::RParen);
-                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
+                let mut lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
+                if self.exact_compile_time && self.ct_host.is_some() && !self.const_subs.is_empty() {
+                    self.fold_const_calls_in_regex(&mut lit);
+                }
                 Ok(Expr {
                     kind: ExprKind::Match {
                         target: Some(Box::new(lhs)),
@@ -6229,7 +6690,7 @@ impl<'a> Parser<'a> {
                         return Err(err);
                     }
                 }
-                let lit = self.make_subst_lit(
+                let mut lit = self.make_subst_lit(
                     st.pattern,
                     st.pattern_interp,
                     st.replace,
@@ -6237,6 +6698,9 @@ impl<'a> Parser<'a> {
                     st.flags,
                     line,
                 )?;
+                if self.exact_compile_time && self.ct_host.is_some() && !self.const_subs.is_empty() {
+                    self.fold_const_calls_in_subst(&mut lit);
+                }
                 Ok(Expr {
                     kind: ExprKind::Subst {
                         target: Some(Box::new(lhs)),
@@ -6658,28 +7122,56 @@ impl<'a> Parser<'a> {
             TokenKind::Backslash => {
                 self.bump();
                 if self.at(&TokenKind::LParen) {
-                    let saved = self.pos;
-                    self.bump();
-                    let items = if self.eat(&TokenKind::RParen) {
-                        Vec::new()
-                    } else {
-                        let inner = self.parse_expr(0)?;
-                        self.expect_token(&TokenKind::RParen, "')'")?;
-                        flatten_comma(inner)
+                    let followed_by_postfix = {
+                        let mut pd = 0usize;
+                        let mut off = 0usize;
+                        let mut post = false;
+                        loop {
+                            match &self.peek_at(off).kind {
+                                TokenKind::LParen => pd += 1,
+                                TokenKind::RParen => {
+                                    pd = pd.saturating_sub(1);
+                                    if pd == 0 {
+                                        post = matches!(
+                                            self.peek_at(off + 1).kind,
+                                            TokenKind::LBracket
+                                                | TokenKind::LBrace
+                                                | TokenKind::Arrow
+                                        );
+                                        break;
+                                    }
+                                }
+                                TokenKind::Eof => break,
+                                _ => {}
+                            }
+                            off += 1;
+                        }
+                        post
                     };
-                    if !matches!(self.peek().kind, TokenKind::LBracket | TokenKind::LBrace | TokenKind::Arrow) {
-                        return Ok(Expr {
-                            kind: ExprKind::Unary {
-                                op: UnOp::Ref,
-                                operand: Box::new(Expr {
-                                    kind: ExprKind::List(items),
-                                    line,
-                                }),
-                            },
-                            line,
-                        });
+                    if !followed_by_postfix {
+                        let saved = self.pos;
+                        self.bump();
+                        let items = if self.eat(&TokenKind::RParen) {
+                            Vec::new()
+                        } else {
+                            let inner = self.parse_expr(0)?;
+                            self.expect_token(&TokenKind::RParen, "')'")?;
+                            flatten_comma(inner)
+                        };
+                        if !matches!(self.peek().kind, TokenKind::LBracket | TokenKind::LBrace | TokenKind::Arrow) {
+                            return Ok(Expr {
+                                kind: ExprKind::Unary {
+                                    op: UnOp::Ref,
+                                    operand: Box::new(Expr {
+                                        kind: ExprKind::List(items),
+                                        line,
+                                    }),
+                                },
+                                line,
+                            });
+                        }
+                        self.pos = saved;
                     }
-                    self.pos = saved;
                 }
                 let operand = self.parse_expr(56)?;
                 if let ExprKind::Decl { kind, target, typed_pkg } = operand.kind {
@@ -6978,7 +7470,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let followed_by_rparen = self.at(&TokenKind::RParen);
-                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
+                let mut lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
+                if self.exact_compile_time && self.ct_host.is_some() && !self.const_subs.is_empty() {
+                    self.fold_const_calls_in_regex(&mut lit);
+                }
                 Ok(Expr {
                     kind: ExprKind::Match {
                         target: None,
@@ -6991,7 +7486,10 @@ impl<'a> Parser<'a> {
             TokenKind::Qr(rt) => {
                 self.bump();
                 let followed_by_rparen = self.at(&TokenKind::RParen);
-                let lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
+                let mut lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
+                if self.exact_compile_time && self.ct_host.is_some() && !self.const_subs.is_empty() {
+                    self.fold_const_calls_in_regex(&mut lit);
+                }
                 Ok(Expr {
                     kind: ExprKind::Qr(Box::new(lit)),
                     line,
@@ -6999,7 +7497,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Subst(st) => {
                 self.bump();
-                let lit = self.make_subst_lit(
+                let mut lit = self.make_subst_lit(
                     st.pattern,
                     st.pattern_interp,
                     st.replace,
@@ -7007,6 +7505,9 @@ impl<'a> Parser<'a> {
                     st.flags,
                     line,
                 )?;
+                if self.exact_compile_time && self.ct_host.is_some() && !self.const_subs.is_empty() {
+                    self.fold_const_calls_in_subst(&mut lit);
+                }
                 Ok(Expr {
                     kind: ExprKind::Subst {
                         target: None,
@@ -8542,7 +9043,7 @@ impl<'a> Parser<'a> {
                 }
             }
         } else if kind == DeclKind::State && ref_count == 0 && self.at(&TokenKind::LBrace) {
-            let blk = if let Some((block_expr, hash_expr)) = self.try_parse_indirect_block_expr(line) {
+            let blk = if let Some((block_expr, hash_expr)) = self.try_parse_indirect_block_expr(line, true) {
                 hash_expr.unwrap_or(block_expr)
             } else {
                 self.parse_primary()?
@@ -9559,7 +10060,7 @@ impl<'a> Parser<'a> {
                 line,
             }),
             "my" | "our" | "local" => self.parse_word_decl(&word, line),
-            "state" if self.feature_state || (!self.in_eval && !self.exact_compile_time) => {
+            "state" if self.feature_state_builtin() || (!self.in_eval && !self.exact_compile_time && !self.lex_subs.contains_key("state")) => {
                 self.parse_word_decl(&word, line)
             }
             "state"
@@ -9690,6 +10191,11 @@ impl<'a> Parser<'a> {
                                 filehandle = Some(Box::new(fh));
                             }
                         }
+                        if let Some(ref fh) = filehandle {
+                            if !matches!(fh.kind, ExprKind::Bareword(_)) {
+                                self.check_expr_strict_if_needed(fh, line);
+                            }
+                        }
                         let args = if self.at(&TokenKind::RParen) {
                             Vec::new()
                         } else {
@@ -9775,7 +10281,7 @@ impl<'a> Parser<'a> {
                         && filehandle.is_none()
                         && self.at(&TokenKind::LBrace)
                     {
-                        if let Some((block_expr, _hash_expr)) = self.try_parse_indirect_block_expr(line)
+                        if let Some((block_expr, _hash_expr)) = self.try_parse_indirect_block_expr(line, false)
                         {
                             if self.starts_list_arg() {
                                 filehandle = Some(Box::new(block_expr));
@@ -9785,6 +10291,11 @@ impl<'a> Parser<'a> {
                                     self.current_file, line
                                 ));
                             }
+                        }
+                    }
+                    if let Some(ref fh) = filehandle {
+                        if !matches!(fh.kind, ExprKind::Bareword(_)) {
+                            self.check_expr_strict_if_needed(fh, line);
                         }
                     }
                     if filehandle.is_some()
@@ -9877,7 +10388,7 @@ impl<'a> Parser<'a> {
                 if self.exact_compile_time
                     && !(word == "fc" && self.feature_fc_builtin())
                     && !(word == "say" && self.feature_say_builtin())
-                    && !(word == "state" && self.feature_state)
+                    && !(word == "state" && self.feature_state_builtin())
                     && !word.contains("::")
                     && self.lookup_sub_proto(&word) != Some("")
                     && !matches!(
@@ -10048,7 +10559,7 @@ impl<'a> Parser<'a> {
                         && !(word == "fc" && self.feature_fc_builtin())
                         && (!is_zero_arg_builtin(&word) || self.is_builtin_overridden(&word))
                     {
-                        if let Some(folded) = self.try_fold_const_sub_call(&word, line) {
+                        if let Some(folded) = self.try_fold_const_sub_call(&word, line, true) {
                             return Ok(folded);
                         }
                     }
@@ -10142,7 +10653,7 @@ impl<'a> Parser<'a> {
                     && !is_zero_arg_builtin(&word)
                     && !(word == "fc" && self.feature_fc_builtin())
                     && !(word == "say" && self.feature_say_builtin())
-                    && !(word == "state" && self.feature_state)
+                    && !(word == "state" && self.feature_state_builtin())
                     && ((matches!(self.peek().kind, TokenKind::Star)
                         && matches!(self.peek_at(1).kind, TokenKind::LParen))
                         || matches!(self.peek().kind, TokenKind::StarStar)
@@ -10168,7 +10679,7 @@ impl<'a> Parser<'a> {
                         && !(word == "fc" && self.feature_fc_builtin())
                         && (!is_zero_arg_builtin(&word) || self.is_builtin_overridden(&word))
                     {
-                        if let Some(folded) = self.try_fold_const_sub_call(&word, line) {
+                        if let Some(folded) = self.try_fold_const_sub_call(&word, line, false) {
                             return Ok(folded);
                         }
                     }
@@ -10406,8 +10917,8 @@ impl<'a> Parser<'a> {
                 if (word == "fc"
                     || (self.exact_compile_time
                         && self.is_declared_sub(&word)
-                        && !(word == "say" && self.feature_say)
-                        && !(word == "state" && self.feature_state)))
+                        && !(word == "say" && self.feature_say_builtin())
+                        && !(word == "state" && self.feature_state_builtin())))
                     && self.lookup_sub_proto(&word) != Some("")
                     && matches!(self.peek().kind, TokenKind::PlusEq | TokenKind::MinusEq)
                 {
@@ -10921,7 +11432,7 @@ impl<'a> Parser<'a> {
                         | "require" | "print" | "printf" | "__LINE__" | "__FILE__"
                         | "__PACKAGE__" | "__SUB__"
                 ) || (name == "say" && self.feature_say_builtin())
-                    || (name == "state" && self.feature_state)
+                    || (name == "state" && self.feature_state_builtin())
                     || (name == "fc" && self.feature_fc_builtin())
                     || self.is_declared_sub(&name)
                     || self.lex_subs.contains_key(&name)
@@ -10954,13 +11465,17 @@ impl<'a> Parser<'a> {
                         && !(self.exact_compile_time && next_w == "x")
                     );
                 if self.is_const_sub(&name)
+                    && !self.lex_subs.contains_key(&name)
                     && !(name == "say" && self.feature_say_builtin())
-                    && !(name == "state" && self.feature_state)
+                    && !(name == "state" && self.feature_state_builtin())
                     && !(name == "fc" && self.feature_fc_builtin())
                     && !matches!(self.peek_at(1).kind, TokenKind::LParen)
                     && self.peek_at_starts_print_arg(1)
                 {
                     self.bump();
+                    if let Some(folded) = self.try_fold_const_sub_call(&name, line, false) {
+                        return Some(folded);
+                    }
                     return Some(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
@@ -11066,7 +11581,7 @@ impl<'a> Parser<'a> {
         None
     }
 
-    fn try_parse_indirect_block_expr(&mut self, line: u32) -> Option<(Expr, Option<Expr>)> {
+    fn try_parse_indirect_block_expr(&mut self, line: u32, need_hash: bool) -> Option<(Expr, Option<Expr>)> {
         if !self.at(&TokenKind::LBrace) {
             return None;
         }
@@ -11115,7 +11630,7 @@ impl<'a> Parser<'a> {
         } else {
             Expr { kind: ExprKind::DoBlock(stmts), line }
         };
-        let hash_expr = if !has_semi {
+        let hash_expr = if need_hash && !has_semi {
             self.pos = saved_pos;
             let hr = self.parse_primary().ok().filter(|_| self.pos == end_pos);
             self.pos = end_pos;
@@ -12953,6 +13468,7 @@ impl<'a> Parser<'a> {
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
+            executed_ct_spans: HashMap::new(),
             skip_next_lhs_strict: false,
             lex_warnings: Vec::new(),
             lex_warning_chars: Vec::new(),
@@ -13080,6 +13596,7 @@ impl<'a> Parser<'a> {
             begin_count: self.begin_count,
             pending_begin_stmts: Vec::new(),
             pending_after_stmts: Vec::new(),
+            executed_ct_spans: HashMap::new(),
             skip_next_lhs_strict: false,
             lex_warnings: Vec::new(),
             lex_warning_chars: Vec::new(),
@@ -13246,6 +13763,13 @@ impl<'a> Parser<'a> {
         }
         if self.in_locale {
             self.strip_locale_fc_sentinel_cold(&mut out);
+        }
+        if self.exact_compile_time && self.ct_host.is_some() && !self.const_subs.is_empty() {
+            for p in &mut out {
+                if let InterpPart::Expr(e) = p {
+                    self.fold_const_calls_in_expr(e);
+                }
+            }
         }
         let inner = if out.len() == 1 {
             match out.into_iter().next().unwrap() {
@@ -14871,6 +15395,11 @@ impl<'a> Parser<'a> {
     fn is_const_sub(&self, name: &str) -> bool {
         if self.const_subs.is_empty() {
             return false;
+        }
+        if !name.contains("::") {
+            if let Some(entry) = self.lex_subs.get(name) {
+                return self.const_subs.contains(&entry.fq_name);
+            }
         }
         if name.contains("::") {
             self.const_subs.contains(name)
@@ -19567,10 +20096,68 @@ fn is_const_sub_expr(e: &Expr) -> bool {
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Str(_)
+        | ExprKind::VStr(_)
         | ExprKind::Undef
         | ExprKind::Var { sigil: VarSigil::Glob, .. } => true,
-        ExprKind::Unary { op: UnOp::Pos | UnOp::Neg, operand }
+        ExprKind::Unary {
+            op: UnOp::Pos | UnOp::Neg | UnOp::Not | UnOp::BitNot | UnOp::StrBitNot,
+            operand,
+        }
         | ExprKind::Return(Some(operand)) => is_const_sub_expr(operand),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let pure_op = matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::Pow
+                    | BinOp::Concat
+                    | BinOp::Repeat
+                    | BinOp::NumEq
+                    | BinOp::NumNe
+                    | BinOp::NumLt
+                    | BinOp::NumLe
+                    | BinOp::NumGt
+                    | BinOp::NumGe
+                    | BinOp::NumCmp
+                    | BinOp::StrEq
+                    | BinOp::StrNe
+                    | BinOp::StrLt
+                    | BinOp::StrLe
+                    | BinOp::StrGt
+                    | BinOp::StrGe
+                    | BinOp::StrCmp
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::StrBitAnd
+                    | BinOp::StrBitOr
+                    | BinOp::StrBitXor
+                    | BinOp::Shl
+                    | BinOp::Shr
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::DefOr
+                    | BinOp::LowAnd
+                    | BinOp::LowOr
+                    | BinOp::LogXor
+            );
+            if !pure_op {
+                return false;
+            }
+            if matches!(op, BinOp::Div | BinOp::Mod)
+                && matches!(rhs.kind, ExprKind::Int(0) | ExprKind::Float(0.0))
+            {
+                return false;
+            }
+            is_const_sub_expr(lhs) && is_const_sub_expr(rhs)
+        }
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            is_const_sub_expr(cond) && is_const_sub_expr(then_expr) && is_const_sub_expr(else_expr)
+        }
+        ExprKind::List(items) if items.len() == 1 => is_const_sub_expr(&items[0]),
         _ => false,
     }
 }

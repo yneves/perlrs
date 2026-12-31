@@ -38697,6 +38697,81 @@ enum ConstOptreeKind<'a> {
 }
 
 #[inline(never)]
+fn is_pure_const_fold_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::VStr(_) => true,
+        ExprKind::Unary {
+            op: UnOp::Pos | UnOp::Neg | UnOp::Not | UnOp::BitNot | UnOp::StrBitNot,
+            operand,
+        } => is_pure_const_fold_expr(operand),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let pure_op = matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::Pow
+                    | BinOp::Concat
+                    | BinOp::Repeat
+                    | BinOp::NumEq
+                    | BinOp::NumNe
+                    | BinOp::NumLt
+                    | BinOp::NumLe
+                    | BinOp::NumGt
+                    | BinOp::NumGe
+                    | BinOp::NumCmp
+                    | BinOp::StrEq
+                    | BinOp::StrNe
+                    | BinOp::StrLt
+                    | BinOp::StrLe
+                    | BinOp::StrGt
+                    | BinOp::StrGe
+                    | BinOp::StrCmp
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::StrBitAnd
+                    | BinOp::StrBitOr
+                    | BinOp::StrBitXor
+                    | BinOp::Shl
+                    | BinOp::Shr
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::DefOr
+                    | BinOp::LowAnd
+                    | BinOp::LowOr
+                    | BinOp::LogXor
+            );
+            if !pure_op {
+                return false;
+            }
+            if matches!(op, BinOp::Div | BinOp::Mod)
+                && matches!(
+                    rhs.kind,
+                    ExprKind::Int(0) | ExprKind::Float(0.0)
+                )
+            {
+                return false;
+            }
+            is_pure_const_fold_expr(lhs) && is_pure_const_fold_expr(rhs)
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            is_pure_const_fold_expr(cond)
+                && is_pure_const_fold_expr(then_expr)
+                && is_pure_const_fold_expr(else_expr)
+        }
+        ExprKind::List(items) if items.len() == 1 => is_pure_const_fold_expr(&items[0]),
+        _ => false,
+    }
+}
+
+#[inline(never)]
 fn classify_const_optree_body<'a>(body: &'a [Stmt]) -> ConstOptreeKind<'a> {
     if body.is_empty() {
         return ConstOptreeKind::None;
@@ -38729,6 +38804,7 @@ fn classify_const_optree_body<'a>(body: &'a [Stmt]) -> ConstOptreeKind<'a> {
                     ConstOptreeKind::SimpleLexical(name.as_str())
                 }
             }
+            _ if is_pure_const_fold_expr(e) => ConstOptreeKind::Literal(&body[last_idx]),
             _ => ConstOptreeKind::None,
         },
         _ => ConstOptreeKind::None,
