@@ -1,53 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T17:32:33.276Z",
-  "seq": 2327,
-  "clearances": [
-    {
-      "id": "clr-84837eb104af",
-      "flightId": "land-compat-waves1-4",
-      "flightName": "land-compat-waves1-4",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "crates/perlrs-vm/src/stdlib.rs",
-        "scripts/fetch-perl5-tests.sh",
-        "scripts/parity.sh",
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T17:32:33.276Z",
-      "initialAcquiredAtMs": 1798738353276,
-      "renewCount": 0,
-      "ownerPid": 63099,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T17:37:33.276Z",
-      "expiresAtMs": 1798738653276,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T17:32:43.652Z",
+  "seq": 2328,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-2d4f225a7b",
-      "ts": "2026-12-27T18:30:14.156Z",
-      "kind": "LANDED",
-      "flightId": "land-video-studio",
-      "headSha": "fe8085853eb8d6276f2de3058d7719e6b4474c95",
-      "zones": [
-        ".gitignore",
-        "research/scripts/render_trajectory.py"
-      ],
-      "summary": "Flight land-video-studio landed fe808585 touching zones [.gitignore, research/scripts/render_trajectory.py]"
-    },
     {
       "id": "ntm-efc6b5ce3b",
       "ts": "2026-12-27T18:30:32.325Z",
@@ -2893,6 +2850,27 @@
         "tests/differential.rs"
       ],
       "summary": "Flight land-compat-1 landed 34c534ae touching zones [src/bytecode.rs, src/compiler.rs, src/parser.rs, src/platform.rs, src/vm.rs, tests/differential.rs]"
+    },
+    {
+      "id": "ntm-417fb0b7a9",
+      "ts": "2026-12-31T17:32:43.652Z",
+      "kind": "LANDED",
+      "flightId": "land-compat-waves1-4",
+      "headSha": "e852c012faed66df0299c139dc08a41190270d5a",
+      "zones": [
+        "crates/perlrs-vm/src/stdlib.rs",
+        "scripts/fetch-perl5-tests.sh",
+        "scripts/parity.sh",
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/gc.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "summary": "Flight land-compat-waves1-4 landed e852c012 touching zones [crates/perlrs-vm/src/stdlib.rs, scripts/fetch-perl5-tests.sh, scripts/parity.sh, src/builtins.rs, src/compiler.rs, src/gc.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs]"
     }
   ],
   "waiters": []
