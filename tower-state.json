@@ -1,44 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T03:37:44.938Z",
-  "seq": 2096,
-  "clearances": [
-    {
-      "id": "clr-2ea824bcf154",
-      "flightId": "land-r6-cross-edges",
-      "flightName": "land-r6-cross-edges",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T03:37:44.938Z",
-      "initialAcquiredAtMs": 1798688264938,
-      "renewCount": 0,
-      "ownerPid": 81155,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T03:42:44.938Z",
-      "expiresAtMs": 1798688564938,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T03:37:48.841Z",
+  "seq": 2097,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-cd8f962789",
-      "ts": "2026-12-27T15:04:33.283Z",
-      "kind": "LANDED",
-      "flightId": "land-z3-unsigned-bv",
-      "headSha": "bcca9db3083b7dd3d4dfb99944030efa7981adc6",
-      "zones": [
-        "proofs/z3/jit_arm64_tv.py"
-      ],
-      "summary": "Flight land-z3-unsigned-bv landed bcca9db3 touching zones [proofs/z3/jit_arm64_tv.py]"
-    },
     {
       "id": "ntm-8055399f87",
       "ts": "2026-12-27T15:12:26.156Z",
@@ -2898,6 +2864,19 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r6-cfor-elsif-strict landed 831bc484 touching zones [src/parser.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-2722ac1f91",
+      "ts": "2026-12-31T03:37:48.841Z",
+      "kind": "LANDED",
+      "flightId": "land-r6-cross-edges",
+      "headSha": "c928cf3a22a92e655e35ede90c421b5fc69ea703",
+      "zones": [
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r6-cross-edges landed c928cf3a touching zones [src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
