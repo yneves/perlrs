@@ -1,46 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T13:24:52.485Z",
-  "seq": 2228,
-  "clearances": [
-    {
-      "id": "clr-39b728a2ef8e",
-      "flightId": "land-r11-g1-g4",
-      "flightName": "land-r11-g1-g4",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/ast.rs",
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T13:24:52.485Z",
-      "initialAcquiredAtMs": 1798723492485,
-      "renewCount": 0,
-      "ownerPid": 41964,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T13:29:52.485Z",
-      "expiresAtMs": 1798723792485,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T13:24:55.365Z",
+  "seq": 2229,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-3a2279af13",
-      "ts": "2026-12-27T16:11:33.420Z",
-      "kind": "LANDED",
-      "flightId": "land-r2-vmhot-cold-budget",
-      "headSha": "3a404f29fa57801469cbe35c0f525af0eeafab6e",
-      "zones": [
-        "src/vm_hot.rs"
-      ],
-      "summary": "Flight land-r2-vmhot-cold-budget landed 3a404f29 touching zones [src/vm_hot.rs]"
-    },
     {
       "id": "ntm-0e75d05341",
       "ts": "2026-12-27T16:19:00.427Z",
@@ -2926,6 +2890,21 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r10-eval-our-vars landed 78f71dde touching zones [src/compiler.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-f126d75577",
+      "ts": "2026-12-31T13:24:55.365Z",
+      "kind": "LANDED",
+      "flightId": "land-r11-g1-g4",
+      "headSha": "39d6c2d5db325c0a038374d7de0dc8a960152ffc",
+      "zones": [
+        "src/ast.rs",
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r11-g1-g4 landed 39d6c2d5 touching zones [src/ast.rs, src/compiler.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
