@@ -1,9 +1,33 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T23:24:34.630Z",
-  "seq": 2490,
-  "clearances": [],
+  "updatedAt": "2026-12-31T23:24:36.755Z",
+  "seq": 2491,
+  "clearances": [
+    {
+      "id": "clr-8d853e0e6452",
+      "flightId": "w17-final",
+      "flightName": "w17-final",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "crates/perlrs-sys/src/sysops.rs",
+        "src/builtins.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T23:24:36.755Z",
+      "initialAcquiredAtMs": 1798759476755,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T23:29:36.755Z",
+      "expiresAtMs": 1798759776755,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-0c7cef3f89",
