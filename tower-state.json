@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T10:18:10.168Z",
-  "seq": 2175,
-  "clearances": [
-    {
-      "id": "clr-d2eea9943331",
-      "flightId": "land-v2-r5-gaps",
-      "flightName": "land-v2-r5-gaps",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/ast.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T10:18:10.168Z",
-      "initialAcquiredAtMs": 1798712290168,
-      "renewCount": 0,
-      "ownerPid": 50226,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T10:23:10.168Z",
-      "expiresAtMs": 1798712590168,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T10:18:13.108Z",
+  "seq": 2176,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-0065ed392c",
-      "ts": "2026-12-27T15:34:46.209Z",
-      "kind": "LANDED",
-      "flightId": "land-stdlib-fn-cast",
-      "headSha": "e0b889f20a7aaeedcbefa9c7a1c9ee265b82d9da",
-      "zones": [
-        "src/stdlib.rs"
-      ],
-      "summary": "Flight land-stdlib-fn-cast landed e0b889f2 touching zones [src/stdlib.rs]"
-    },
     {
       "id": "ntm-ddf8d21e00",
       "ts": "2026-12-27T15:36:38.094Z",
@@ -2923,6 +2886,22 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-v2-r4-gaps landed 98373941 touching zones [src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-c35c579a37",
+      "ts": "2026-12-31T10:18:13.108Z",
+      "kind": "LANDED",
+      "flightId": "land-v2-r5-gaps",
+      "headSha": "19efd33720d643a878d2e6a4d253232418d0aef8",
+      "zones": [
+        "src/ast.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-v2-r5-gaps landed 19efd337 touching zones [src/ast.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
