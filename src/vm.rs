@@ -198,6 +198,12 @@ pub struct PosTable {
     pub max_bt_bytes: usize,
     /// Pending regex backtracking OOM error from hot paths to be propagated to `Vm`.
     pub regex_oom_error: Option<String>,
+    /// Last `(*MARK:NAME)` / `(*ACCEPT:NAME)` mark recorded by a winning match (`$REGMARK`).
+    pub last_regmark: Option<String>,
+    /// Last mark recorded by a failing match (`$REGERROR`).
+    pub last_regerror: Option<String>,
+    /// Most-recently-closed capture slot from the winning match (`$^N`).
+    pub last_closed_capture: Option<usize>,
 }
 
 impl Default for PosTable {
@@ -215,6 +221,9 @@ impl Default for PosTable {
             regex_steps_added: 0,
             max_bt_bytes: 0,
             regex_oom_error: None,
+            last_regmark: None,
+            last_regerror: None,
+            last_closed_capture: None,
         }
     }
 }
@@ -5046,12 +5055,21 @@ impl Vm {
                 .and_then(|(_, v)| u32::from_str_radix(&v.to_perl_string(&self.heap, &self.interner), 16).ok())
                 .unwrap_or(0)
         };
-        let hint_fatal = lookup_hex("__perlrs_warn_fatal");
+        let wb_snap_str = entries
+            .iter()
+            .find(|(k, _)| k == "__perlrs_warn_bits")
+            .filter(|(_, v)| v.is_defined(&self.heap))
+            .map(|(_, v)| v.to_perl_string(&self.heap, &self.interner).into_owned());
+        let (wb_off, wb_on, wb_fatal) = match wb_snap_str.as_deref() {
+            Some(s) => Self::decode_regex_warn_bits_str(s),
+            None => self.decode_live_regex_warn_bits(),
+        };
+        let hint_fatal = lookup_hex("__perlrs_warn_fatal") | wb_fatal;
         if hint_fatal == 0 {
             return None;
         }
-        let hint_off = lookup_hex("__perlrs_warn_off");
-        let hint_on = lookup_hex("__perlrs_warn_on");
+        let hint_off = lookup_hex("__perlrs_warn_off") | wb_off;
+        let hint_on = lookup_hex("__perlrs_warn_on") | wb_on;
         let warnings = crate::regex_engine::collect_regex_compile_warnings(pat, flags);
         for (cat, msg) in warnings {
             let hbit = match cat {
@@ -7772,6 +7790,9 @@ impl Vm {
 
     #[inline(never)]
     pub fn sync_stash_hash(&mut self, pkg: SymId, hid: GcId) {
+        if (pkg == SymId::UNIVERSAL || pkg == SymId::MAIN) && !self.universal_loaded {
+            self.ensure_universal_loaded();
+        }
         let mut entries: Vec<(String, Value)> = Vec::new();
         let pkg_str = self.interner.resolve(pkg).to_owned();
         let pkg_prefix = format!("{}::", pkg_str);
@@ -8780,8 +8801,32 @@ impl Vm {
     }
 
     #[inline(never)]
+    fn cur_callsite_no_amagic_cold(&self) -> bool {
+        let Some(top) = self.frames.last() else {
+            return false;
+        };
+        let fid = top.func_id as usize;
+        let ip = top.ip.saturating_sub(1) as u32;
+        let Some(sub) = self.subs.get(fid) else {
+            return false;
+        };
+        if sub.hint_ranges.is_empty() {
+            return false;
+        }
+        if let Some(&(_, slot)) = sub.hint_ranges.iter().rev().find(|&&(pc, _)| pc <= ip) {
+            if let Some(&(h_bits, ref h_hash)) = self.hint_snapshots.get(slot as usize) {
+                // `HINT_NO_AMAGIC` = `0x01000000` (set by `no overloading;` in `overloading.pm`)
+                if (h_bits & 0x0100_0000) != 0 && !h_hash.iter().any(|(k, _)| k == "overloading") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline(never)]
     pub fn find_overload(&mut self, v: Value, op: &str) -> Option<Value> {
-        if self.overloads.is_empty() {
+        if self.overloads.is_empty() || self.cur_callsite_no_amagic_cold() {
             return None;
         }
         let tid = v.as_blessable_or_target(&self.heap)?;
@@ -8797,7 +8842,7 @@ impl Vm {
 
     #[inline(never)]
     pub fn is_overloaded(&mut self, v: Value) -> bool {
-        if self.overloads.is_empty() {
+        if self.overloads.is_empty() || self.cur_callsite_no_amagic_cold() {
             return false;
         }
         let Some(tid) = v.as_blessable_or_target(&self.heap) else {
@@ -8812,11 +8857,77 @@ impl Vm {
 
     #[inline(never)]
     fn overload_fallback(&mut self, v: Value) -> Option<bool> {
-        let fb = self.find_overload(v, "fallback")?;
-        if !fb.is_defined(&self.heap) {
-            None
+        if let Some(fb) = self.find_overload(v, "fallback") {
+            return if !fb.is_defined(&self.heap) {
+                None
+            } else {
+                Some(fb.is_truthy(&self.heap))
+            };
+        }
+        let tid = v.as_blessable_or_target(&self.heap)?;
+        let pkg = self.heap.blessed(tid)?;
+        let parens_sym = self.interner.intern("()");
+        let mro = self.linear_isa(pkg);
+        for cls in mro {
+            if let Some(&gid) = self.stashes.get(&(cls, parens_sym)) {
+                let sv = match self.heap.get(gid) {
+                    Some(HeapObj::Glob(g)) => g.scalar.and_then(|cid| match self.heap.get(cid) {
+                        Some(HeapObj::ScalarCell(cv)) => Some(*cv),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                if let Some(fb) = sv {
+                    return if !fb.is_defined(&self.heap) {
+                        None
+                    } else {
+                        Some(fb.is_truthy(&self.heap))
+                    };
+                }
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_stash_overload_cold(&mut self, pkg: SymId, name: SymId, cv: Value) {
+        let n = self.interner.resolve(name).to_owned();
+        if !n.starts_with('(') {
+            return;
+        }
+        if n == "()" {
+            let _ = self.set_overload_checked(pkg, "()".to_owned(), cv);
+            let fb = self.get_global_scalar(pkg, name);
+            if fb.is_defined(&self.heap) {
+                let _ = self.set_overload_checked(pkg, "fallback".to_owned(), fb);
+            }
+            return;
+        }
+        if n == "((" {
+            let _ = self.set_overload_checked(pkg, "((".to_owned(), cv);
+            return;
+        }
+        let op = &n[1..];
+        let is_overload_nil = cv
+            .as_heap()
+            .and_then(|id| match self.heap.get(id) {
+                Some(HeapObj::Closure { func_id, .. }) if (*func_id & 0x8000_0000) == 0 => {
+                    self.subs.get(*func_id as usize).map(|s| {
+                        self.interner.resolve(s.package) == "overload"
+                            && self.interner.resolve(s.name) == "nil"
+                    })
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+        if is_overload_nil {
+            let mname = self.get_global_scalar(pkg, name);
+            if mname.is_defined(&self.heap) {
+                let _ = self.set_overload_checked(pkg, op.to_owned(), mname);
+            }
         } else {
-            Some(fb.is_truthy(&self.heap))
+            let _ = self.set_overload_checked(pkg, op.to_owned(), cv);
         }
     }
 
@@ -12996,6 +13107,9 @@ impl Vm {
         {
             self.ensure_universal_loaded();
         }
+        if pkg.0 >= 101 && self.interner.resolve(pkg) == "PerlIO::Layer" {
+            self.ensure_builtin_pkg_loaded(pkg);
+        }
         if !skip_self {
             if self.method_ic16_epoch == self.isa_epoch {
                 let slot = ((pkg.0.wrapping_mul(31) ^ method.0) & 15) as usize;
@@ -13181,6 +13295,58 @@ impl Vm {
             self.ensure_internals_loaded(pkg);
         } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "DynaLoader" {
             self.ensure_dynaloader_loaded(pkg);
+        } else if self.interner.resolve(pkg) == "mro" {
+            let mci = self.interner.intern("method_changed_in");
+            if self.find_sub_in_pkg(pkg, mci).is_none() {
+                let mro_inv: NativeFn = |vm, _args, _ctx| {
+                    vm.bump_isa_epoch();
+                    Ok(Value::ONE)
+                };
+                self.register_native_sub(pkg, mci, mro_inv);
+                let inv = self.interner.intern("invalidate_all_method_caches");
+                self.register_native_sub(pkg, inv, mro_inv);
+            }
+        } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "PerlIO::Layer" {
+            let f_sym = self.interner.intern("find");
+            if self.find_sub_in_pkg(pkg, f_sym).is_none() {
+                self.register_native_sub(pkg, f_sym, |vm, args, _ctx| {
+                    let raw = match args.get(1) {
+                        Some(v) if v.is_defined(&vm.heap) => {
+                            v.to_perl_string(&vm.heap, &vm.interner).into_owned()
+                        }
+                        _ => return Ok(Value::UNDEF),
+                    };
+                    let name = raw.strip_prefix(':').unwrap_or(&raw);
+                    let base = name.split('(').next().unwrap_or(name);
+                    let known = matches!(
+                        base,
+                        "unix"
+                            | "perlio"
+                            | "stdio"
+                            | "crlf"
+                            | "utf8"
+                            | "raw"
+                            | "bytes"
+                            | "encoding"
+                            | "scalar"
+                            | "via"
+                            | "mmap"
+                            | "pop"
+                            | "win32"
+                    );
+                    if !known {
+                        return Ok(Value::UNDEF);
+                    }
+                    let layer_pkg = vm.interner.intern("PerlIO::Layer");
+                    let sv = vm.heap.alloc_str(base.to_owned());
+                    let cid = vm.heap.alloc_cell(sv);
+                    vm.heap.release(sv);
+                    vm.heap.set_blessed(cid, Some(layer_pkg));
+                    let r = vm.heap.alloc_ref(cid);
+                    vm.heap.release_id(cid);
+                    Ok(r)
+                });
+            }
         } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "Tie::Hash::NamedCapture" {
             let _ = crate::stdlib::require_module(self, "Tie::Hash::NamedCapture");
         } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "version" {
@@ -15648,10 +15814,17 @@ impl Vm {
                 }
                 None => Value::UNDEF,
             },
-            "HASH" => match g.4 {
-                Some(hid) => self.heap.alloc_ref(hid),
-                None => Value::UNDEF,
-            },
+            "HASH" => {
+                if g.1 == SymId::EMPTY || self.interner.resolve(g.1).ends_with("::") {
+                    let hid = self.get_global_hash(g.0, g.1);
+                    self.heap.alloc_ref(hid)
+                } else {
+                    match g.4 {
+                        Some(hid) => self.heap.alloc_ref(hid),
+                        None => Value::UNDEF,
+                    }
+                }
+            }
             "CODE" => match g.5 {
                 Some(cv) => {
                     self.heap.retain(cv);
@@ -16277,6 +16450,9 @@ impl Vm {
                     }
                     self.promote_local_glob_to_slot_save(pkg, name);
                     self.set_sub_val(pkg, name, v);
+                    if self.interner.resolve(name).starts_with('(') {
+                        self.sync_stash_overload_cold(pkg, name, v);
+                    }
                     self.record_builtin_override_sub_if_imported(pkg, name);
                 }
                 Some(HeapObj::Glob(src_g)) => {
@@ -22745,20 +22921,32 @@ impl Vm {
                 }
             }
         }
+        let wb_snap_str = if !self.hint_snapshots.is_empty() {
+            self.current_frame_hint_str("__perlrs_warn_bits")
+        } else {
+            None
+        };
+        let (wb_off, wb_on, wb_fatal) = match wb_snap_str.as_deref() {
+            Some(s) => Self::decode_regex_warn_bits_str(s),
+            None => self.decode_live_regex_warn_bits(),
+        };
         let (hint_off, hint_on, hint_fatal) = if !self.hint_snapshots.is_empty() {
             (
                 self.current_frame_hint_str("__perlrs_warn_off")
                     .and_then(|s| u32::from_str_radix(&s, 16).ok())
-                    .unwrap_or(0),
+                    .unwrap_or(0)
+                    | wb_off,
                 self.current_frame_hint_str("__perlrs_warn_on")
                     .and_then(|s| u32::from_str_radix(&s, 16).ok())
-                    .unwrap_or(0),
+                    .unwrap_or(0)
+                    | wb_on,
                 self.current_frame_hint_str("__perlrs_warn_fatal")
                     .and_then(|s| u32::from_str_radix(&s, 16).ok())
-                    .unwrap_or(0),
+                    .unwrap_or(0)
+                    | wb_fatal,
             )
         } else {
-            (0, 0, 0)
+            (wb_off, wb_on, wb_fatal)
         };
         let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let strict_default = flags.strict || pat.contains("(?[");
@@ -23633,6 +23821,15 @@ impl Vm {
                 self.sync_lazy_regex_budget()?;
             }
             self.charge_mctx_steps(steps_delta)?;
+            if let Some(mk) = mctx.regmark.take() {
+                self.pos_map.last_regmark = Some(mk);
+            }
+            if let Some(err) = mctx.failed_regerror.take() {
+                self.pos_map.last_regerror = Some(err);
+            }
+            if let Some(lc) = mctx.last_closed_capture.take() {
+                self.pos_map.last_closed_capture = Some(lc);
+            }
             res
         };
         if let Some(m) = found {
@@ -25367,11 +25564,62 @@ impl Vm {
     }
 
     #[inline(never)]
+    fn decode_regex_warn_bits_str(wb_s: &str) -> (u32, u32, u32) {
+        let mut wb_bytes = [0u8; 20];
+        for (idx, ch) in wb_s.chars().take(20).enumerate() {
+            wb_bytes[idx] = ch as u8;
+        }
+        // Perl 5.34.1 `warnings.pm` `%Offsets` (bit 2k = enabled, bit 2k+1 = fatal):
+        const CATS: [(u32, usize); 8] = [
+            (1 << 0, 106), // experimental::regex_sets
+            (1 << 1, 142), // experimental::uniprop_wildcards
+            (1 << 2, 40),  // regexp
+            (1 << 3, 62),  // digit
+            (1 << 4, 4),   // deprecated
+            (1 << 5, 56),  // syntax
+            (1 << 6, 58),  // ambiguous
+            (1 << 7, 88),  // utf8
+        ];
+        let mut off = 0u32;
+        let mut on = 0u32;
+        let mut fatal = 0u32;
+        for (hbit, bit_off) in CATS {
+            let byte_i = bit_off / 8;
+            let on_mask = 1u8 << (bit_off % 8);
+            let fat_mask = 1u8 << ((bit_off + 1) % 8);
+            let b = wb_bytes[byte_i];
+            if (b & on_mask) != 0 {
+                on |= hbit;
+            } else {
+                off |= hbit;
+            }
+            if (b & fat_mask) != 0 {
+                fatal |= hbit;
+            }
+        }
+        (off, on, fatal)
+    }
+
+    #[inline(never)]
+    fn decode_live_regex_warn_bits(&self) -> (u32, u32, u32) {
+        let Some(wb_sym) = self.interner.get("^WARNING_BITS") else {
+            return (0, 0, 0);
+        };
+        let wb_val = self.get_global_scalar(SymId::MAIN, wb_sym);
+        if !wb_val.is_defined(&self.heap) {
+            return (0, 0, 0);
+        }
+        let wb_s = wb_val.to_perl_string(&self.heap, &self.interner);
+        Self::decode_regex_warn_bits_str(&wb_s)
+    }
+
+    #[inline(never)]
     fn update_match_caret_n_and_regmark(&mut self) -> VmResult<()> {
         let closed_slot = self
             .fast_dot_closed_capture
             .take()
             .or_else(take_fast_dot_closed_capture)
+            .or_else(|| self.pos_map.last_closed_capture.take())
             .or_else(crate::regex_engine::last_closed_capture_slot)
             .or_else(|| self.last_captures.last_closed_slot());
         let mut n_val = if let Some(slot) = closed_slot {
@@ -25394,7 +25642,7 @@ impl Vm {
         if n_val.is_heap() {
             self.heap.release(n_val);
         }
-        if let Some(mk) = crate::regex_engine::last_match_regmark() {
+        if let Some(mk) = self.pos_map.last_regmark.take().or_else(crate::regex_engine::last_match_regmark) {
             self.set_reg_verb_pair("REGMARK", "REGERROR", &mk)?;
         } else if self.last_successful_regex.as_ref().is_some_and(|rx| {
             rx.pattern.len() >= 8
@@ -25410,7 +25658,7 @@ impl Vm {
 
     #[inline(never)]
     fn update_failed_match_regerror(&mut self) -> VmResult<()> {
-        if let Some(err) = crate::regex_engine::last_failed_regerror() {
+        if let Some(err) = self.pos_map.last_regerror.take().or_else(crate::regex_engine::last_failed_regerror) {
             self.set_reg_verb_pair("REGERROR", "REGMARK", &err)?;
         }
         Ok(())
@@ -27403,6 +27651,14 @@ impl Vm {
             None
         };
         let pkg = self.frame_at(fidx).package;
+        // In Classic Perl 5 (`Perl_utilize`), `use`/`no` compiles as a `BEGIN` block in the
+        // current package, creating `*Pkg::BEGIN` so `%Pkg::` is non-empty (e.g. `base.pm`).
+        if pkg != SymId::MAIN {
+            let begin_sym = self.interner.intern("BEGIN");
+            if self.check_stash_new_glob_allowed(pkg, begin_sym).is_ok() {
+                let _ = self.get_or_create_glob(pkg, begin_sym);
+            }
+        }
         stdlib::load_module(self, &mod_name, negated, args, pkg)?;
         Ok(())
     }
@@ -27708,7 +27964,7 @@ impl Vm {
                         Value::from_heap(aid)
                     }
                     GlobalSigil::Hash => {
-                        let hid = if gname == SymId::EMPTY {
+                        let hid = if gname == SymId::EMPTY || self.interner.resolve(gname).ends_with("::") {
                             self.get_global_hash(gpkg, gname)
                         } else {
                             gha.unwrap_or_else(|| self.get_global_hash(gpkg, gname))
@@ -27764,6 +28020,32 @@ impl Vm {
                                 _ => false,
                             };
                             if ok_kind {
+                                self.set_reg(base, dst, Value::from_heap(cid));
+                                self.heap.release(inner);
+                                return Ok(());
+                            }
+                        }
+                        if let Some(gid) = inner
+                            .as_heap()
+                            .filter(|&id| matches!(self.heap.get(id), Some(HeapObj::Glob(_))))
+                        {
+                            if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                                let (gpkg, gname, gar, gha) = (g.package, g.name, g.array, g.hash);
+                                let cid = match sigil {
+                                    GlobalSigil::Array => {
+                                        gar.unwrap_or_else(|| self.get_global_array(gpkg, gname))
+                                    }
+                                    GlobalSigil::Hash => {
+                                        if gname == SymId::EMPTY
+                                            || self.interner.resolve(gname).ends_with("::")
+                                        {
+                                            self.get_global_hash(gpkg, gname)
+                                        } else {
+                                            gha.unwrap_or_else(|| self.get_global_hash(gpkg, gname))
+                                        }
+                                    }
+                                    _ => unreachable!(),
+                                };
                                 self.set_reg(base, dst, Value::from_heap(cid));
                                 self.heap.release(inner);
                                 return Ok(());
@@ -27944,7 +28226,7 @@ impl Vm {
                         Value::from_heap(aid)
                     }
                     GlobalSigil::Hash => {
-                        let hid = if gname == SymId::EMPTY {
+                        let hid = if gname == SymId::EMPTY || self.interner.resolve(gname).ends_with("::") {
                             self.get_global_hash(gpkg, gname)
                         } else {
                             gha.unwrap_or_else(|| self.get_global_hash(gpkg, gname))
@@ -28032,7 +28314,17 @@ impl Vm {
             }
         } else if !v.is_undef() {
             let ns = v.to_perl_string(&self.heap, &self.interner).into_owned();
+            // In Classic Perl 5, `defined &$name` and `goto &$name` are exempt from `strict 'refs'`.
+            let exempt_code_strict_ref = sigil == GlobalSigil::Code && {
+                let cur_fid = self.frame_at(fidx).func_id as usize;
+                let next_ip = self.frame_at(fidx).ip;
+                matches!(
+                    self.subs[cur_fid].ops.get(next_ip),
+                    Some(Op::IsDefined { src: s, .. }) | Some(Op::GotoSub { target_reg: s }) if *s == dst
+                )
+            };
             if matches!(sigil, GlobalSigil::Array | GlobalSigil::Hash | GlobalSigil::Code)
+                && !exempt_code_strict_ref
                 && (self.frame_at(fidx).warnings_mask & warn_flags::STRICT_REFS) != 0
             {
                 let kind = match sigil {
@@ -40435,10 +40727,14 @@ impl<'a> VmCompileTimeHost<'a> {
             for (idx, ch) in wb_s.chars().take(19).enumerate() {
                 wb_bytes[idx] = ch as u8;
             }
+            // Perl 5.34.1 offsets: refaliasing=122 (byte 15, 0x04), declared_refs=132 (byte 16, 0x10).
+            // Also accept legacy perlrs offsets (byte 17 0x10 / byte 18 0x04) when native warnings.pm is used.
             st.no_warn_refaliasing =
-                (wb_bytes[17] & 0x10) == 0 || (warn_off_bits & (1 << 10)) != 0;
+                ((wb_bytes[15] & 0x04) == 0 && (wb_bytes[17] & 0x10) == 0)
+                    || (warn_off_bits & (1 << 10)) != 0;
             st.no_warn_declared_refs =
-                (wb_bytes[18] & 0x04) == 0 || (warn_off_bits & (1 << 9)) != 0;
+                ((wb_bytes[16] & 0x10) == 0 && (wb_bytes[18] & 0x04) == 0)
+                    || (warn_off_bits & (1 << 9)) != 0;
             let live_mask = self.vm.decode_live_warning_bits_mask();
             let mut eff_mask = live_mask;
             if (live_mask & warn_flags::REDEFINE) == 0 {
@@ -40486,11 +40782,15 @@ impl<'a> VmCompileTimeHost<'a> {
             st.uses_warnings = self.warn_on;
         }
 
-        let snap = if self.vm.has_live_h_glob() {
+        let mut snap = if self.vm.has_live_h_glob() {
             self.vm.snapshot_live_hints()
         } else {
             (0, Vec::new())
         };
+        if wb_defined {
+            self.vm.heap.retain(wb_val);
+            snap.1.push(("__perlrs_warn_bits".to_owned(), wb_val));
+        }
         let slot = self.vm.hint_snapshots.len() as u32;
         self.vm.hint_snapshots.push((0, Vec::new()));
         self.vm.set_hint_snapshot(slot as usize, snap);

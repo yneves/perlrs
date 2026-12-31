@@ -13290,6 +13290,15 @@ fn exec_match_scalar_borrowed_hot_inner(
                     .lazy_regex_bytes_added
                     .saturating_add(mctx.fallback_bytes_added);
             }
+            if let Some(mk) = mctx.regmark.take() {
+                pos_map.last_regmark = Some(mk);
+            }
+            if let Some(err) = mctx.failed_regerror.take() {
+                pos_map.last_regerror = Some(err);
+            }
+            if let Some(lc) = mctx.last_closed_capture.take() {
+                pos_map.last_closed_capture = Some(lc);
+            }
             res
         };
         if let Some(m) = m_opt {
@@ -13820,6 +13829,15 @@ fn exec_match_scalar_borrowed_hot_inner(
                 pos_map.lazy_regex_bytes_added = pos_map
                     .lazy_regex_bytes_added
                     .saturating_add(mctx.fallback_bytes_added);
+            }
+            if let Some(mk) = mctx.regmark.take() {
+                pos_map.last_regmark = Some(mk);
+            }
+            if let Some(err) = mctx.failed_regerror.take() {
+                pos_map.last_regerror = Some(err);
+            }
+            if let Some(lc) = mctx.last_closed_capture.take() {
+                pos_map.last_closed_capture = Some(lc);
             }
             res
         };

@@ -82,6 +82,12 @@ pub fn ensure_hooks() {
         shared_array_len,
         shared_sync_array_readonly_elem,
         shared_is_array_elem_readonly,
+        bytes_length,
+        bytes_substr,
+        bytes_index,
+        bytes_rindex,
+        bytes_chr,
+        bytes_ord,
     });
 }
 
@@ -1874,6 +1880,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             register_native_if_absent(vm, pkg, "_enabled_at", warnings_enabled_at, false);
             register_native_if_absent(vm, pkg, "warn", warnings_warn, false);
             register_native_if_absent(vm, pkg, "warnif", warnings_warnif, false);
+            register_native_if_absent(vm, pkg, "register_categories", warnings_register_categories, false);
             populate_warnings_bits_hash(vm);
             let ver_sym = vm.interner.intern("VERSION");
             if !vm.get_global_scalar(pkg, ver_sym).is_defined(&vm.heap) {
@@ -3294,6 +3301,7 @@ fn is_native_module(name: &str) -> bool {
             | "Test::More"
             | "Unicode::UCD"
             | "Encode"
+            | "Storable"
     )
 }
 
@@ -3375,6 +3383,12 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
             register_native(vm, pkg, "_enabled_at", warnings_enabled_at, false);
             register_native(vm, pkg, "warn", warnings_warn, false);
             register_native(vm, pkg, "warnif", warnings_warnif, false);
+            register_native(vm, pkg, "register_categories", warnings_register_categories, false);
+            let ver_sym = vm.interner.intern("VERSION");
+            if !vm.get_global_scalar(pkg, ver_sym).is_defined(&vm.heap) {
+                let ver_val = vm.heap.alloc_str("1.51".to_owned());
+                vm.set_global_scalar(pkg, ver_sym, ver_val);
+            }
             populate_warnings_bits_hash(vm);
             true
         }
@@ -3752,8 +3766,31 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
                 sub fileno { my ($fh) = @_; fileno($fh) }
                 sub binmode { my $fh = shift; @_ ? binmode($fh, $_[0]) : binmode($fh) }
                 sub opened { my ($fh) = @_; defined fileno($fh) }
-                package IO::File;
+                sub DESTROY { }
+                sub new_from_fd { my $c = shift; my $fh = $c->new(); $fh->fdopen(@_) ? $fh : undef }
+                sub fdopen { my ($fh, $fd, $mode) = @_; $mode //= '<'; open($fh, $mode . '&=', $fd) }
+                sub getc { my ($fh) = @_; getc($fh) }
+                sub ungetc { my ($fh, $c) = @_; 1 }
+                sub gets { my ($fh) = @_; scalar <$fh> }
+                sub error { 0 }
+                sub clearerr { 0 }
+                sub setbuf { }
+                sub setvbuf { 0 }
+                sub _open_mode_string { my $m = shift; defined $m ? $m : '<' }
+                package IO::Seekable;
                 our @ISA = ('IO::Handle');
+                sub seek { my ($fh, $pos, $whence) = @_; seek($fh, $pos, $whence) }
+                sub tell { my ($fh) = @_; tell($fh) }
+                sub getpos { my ($fh) = @_; tell($fh) }
+                sub setpos { my ($fh, $pos) = @_; seek($fh, $pos, 0) }
+                package IO::File;
+                our @ISA = ('IO::Seekable', 'IO::Handle');
+                sub new_tmpfile {
+                    my $c = shift;
+                    require File::Temp;
+                    my $fh = File::Temp::tempfile();
+                    return defined $fh ? bless($fh, $c) : undef;
+                }
                 sub _is_numeric_mode {
                     my $m = shift;
                     return 0 unless defined $m;
@@ -4533,6 +4570,53 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
                 }
             }
             register_export_ok(vm, pkg, &["UnicodeVersion", "prop_invmap", "all_casefolds"]);
+            true
+        }
+        "Storable" => {
+            run_embedded_module_source(
+                vm,
+                r#"
+                package Storable;
+                require Exporter;
+                our @ISA = ('Exporter');
+                our @EXPORT_OK = qw(dclone);
+                our $VERSION = '3.23';
+                sub _dc {
+                    my ($v, $seen) = @_;
+                    return $v unless ref $v;
+                    my $addr = "$v";
+                    return $seen->{$addr} if exists $seen->{$addr};
+                    require Scalar::Util;
+                    my $rt = Scalar::Util::reftype($v);
+                    my $cls = Scalar::Util::blessed($v);
+                    my $out;
+                    if ($rt eq 'ARRAY') {
+                        $out = [];
+                        $seen->{$addr} = $out;
+                        @$out = map { _dc($_, $seen) } @$v;
+                    } elsif ($rt eq 'HASH') {
+                        $out = {};
+                        $seen->{$addr} = $out;
+                        for my $k (keys %$v) {
+                            $out->{$k} = _dc($v->{$k}, $seen);
+                        }
+                    } elsif ($rt eq 'SCALAR' || $rt eq 'REF') {
+                        my $sv = _dc($$v, $seen);
+                        $out = \$sv;
+                        $seen->{$addr} = $out;
+                    } else {
+                        return $v;
+                    }
+                    bless $out, $cls if defined $cls;
+                    return $out;
+                }
+                sub dclone ($) { _dc($_[0], {}) }
+                1;
+                "#,
+                "<Storable.pm>",
+                SymId::MAIN,
+            );
+            register_native_if_absent(vm, pkg, "import", exporter_import, false);
             true
         }
         "Encode" => {
@@ -7376,6 +7460,7 @@ fn ensure_core_pragma_registered(vm: &mut Vm, mod_name: &str) -> VmResult<()> {
             register_native_if_absent(vm, pkg, "_enabled_at", warnings_enabled_at, false);
             register_native_if_absent(vm, pkg, "warn", warnings_warn, false);
             register_native_if_absent(vm, pkg, "warnif", warnings_warnif, false);
+            register_native_if_absent(vm, pkg, "register_categories", warnings_register_categories, false);
             populate_warnings_bits_hash(vm);
             let ver_sym = vm.interner.intern("VERSION");
             if !vm.get_global_scalar(pkg, ver_sym).is_defined(&vm.heap) {
@@ -7573,6 +7658,69 @@ fn populate_warnings_bits_hash(vm: &mut Vm) {
     for ov in old_vals {
         vm.heap.release(ov);
     }
+    let last_sym = vm.interner.intern("LAST_BIT");
+    if !vm.get_global_scalar(SymId::WARNINGS, last_sym).is_defined(&vm.heap) {
+        vm.set_global_scalar(SymId::WARNINGS, last_sym, Value::from_i48_unchecked(168));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn warnings_register_categories(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    populate_warnings_bits_hash(vm);
+    let bits_sym = vm.interner.intern("Bits");
+    let dead_sym = vm.interner.intern("DeadBits");
+    let offs_sym = vm.interner.intern("Offsets");
+    let last_sym = vm.interner.intern("LAST_BIT");
+    let bits_hid = vm.get_global_hash(SymId::WARNINGS, bits_sym);
+    let dead_hid = vm.get_global_hash(SymId::WARNINGS, dead_sym);
+    let offs_hid = vm.get_global_hash(SymId::WARNINGS, offs_sym);
+    let mut last_bit = vm.get_global_scalar(SymId::WARNINGS, last_sym).to_i64(&vm.heap).max(168) as usize;
+    for arg in args {
+        let cat = arg.to_perl_string(&vm.heap, &vm.interner).into_owned();
+        if cat.is_empty() {
+            continue;
+        }
+        let exists = matches!(vm.heap.get(bits_hid), Some(HeapObj::Hash(m)) if m.get(&cat).is_some());
+        if exists {
+            continue;
+        }
+        let byte_idx = last_bit / 8;
+        let bit_mask = 1u8 << (last_bit % 8);
+        let mut bvec = vec![0u8; byte_idx + 1];
+        bvec[byte_idx] = bit_mask;
+        let bstr: String = bvec.iter().map(|&b| b as char).collect();
+        let bv = vm.heap.alloc_str(bstr);
+        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(bits_hid) {
+            if let Some(old) = m.insert(cat.clone(), bv) {
+                vm.heap.release(old);
+            }
+        } else {
+            vm.heap.release(bv);
+        }
+        let dead_bit = last_bit + 1;
+        let dbyte = dead_bit / 8;
+        let dmask = 1u8 << (dead_bit % 8);
+        let mut dvec = vec![0u8; dbyte + 1];
+        dvec[dbyte] = dmask;
+        let dstr: String = dvec.iter().map(|&b| b as char).collect();
+        let dv = vm.heap.alloc_str(dstr);
+        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(dead_hid) {
+            if let Some(old) = m.insert(cat.clone(), dv) {
+                vm.heap.release(old);
+            }
+        } else {
+            vm.heap.release(dv);
+        }
+        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(offs_hid) {
+            if let Some(old) = m.insert(cat, Value::from_i48_unchecked(last_bit as i64)) {
+                vm.heap.release(old);
+            }
+        }
+        last_bit += 2;
+    }
+    vm.set_global_scalar(SymId::WARNINGS, last_sym, Value::from_i48_unchecked(last_bit as i64));
+    Ok(Value::ONE)
 }
 
 #[cold]
@@ -8800,7 +8948,7 @@ fn val_bytes_for_bytes_pragma(vm: &mut Vm, v: Value) -> VmResult<Vec<u8>> {
 }
 
 #[inline(never)]
-fn bytes_length(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub(crate) fn bytes_length(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let (v, owned) = if let Some(&a) = args.first() {
         (a, false)
     } else {
@@ -8818,7 +8966,7 @@ fn bytes_length(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
 }
 
 #[inline(never)]
-fn bytes_substr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub(crate) fn bytes_substr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::UNDEF);
     }
@@ -8941,7 +9089,7 @@ fn bytes_substr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     Ok(utf8_alloc_maybe_tainted_str(vm, slice_s, any_tainted))
 }
 
-fn bytes_chr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub(crate) fn bytes_chr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let (v, owned) = if let Some(&a) = args.first() {
         (a, false)
     } else {
@@ -8957,7 +9105,7 @@ fn bytes_chr(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     res
 }
 
-fn bytes_ord(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub(crate) fn bytes_ord(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     let (v, owned) = if let Some(&a) = args.first() {
         (a, false)
     } else {
@@ -8976,7 +9124,7 @@ fn bytes_ord(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 }
 
 #[inline(never)]
-fn bytes_index(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub(crate) fn bytes_index(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::from_i48_unchecked(-1));
     }
@@ -8996,7 +9144,7 @@ fn bytes_index(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     }
 }
 
-fn bytes_rindex(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+pub(crate) fn bytes_rindex(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.len() < 2 {
         return Ok(Value::from_i48_unchecked(-1));
     }

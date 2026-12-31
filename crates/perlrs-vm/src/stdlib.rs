@@ -39,6 +39,12 @@ pub struct StdlibHooks {
     pub shared_array_len: fn(&Vm, GcId) -> Option<usize>,
     pub shared_sync_array_readonly_elem: fn(&mut Vm, GcId, usize, bool) -> VmResult<()>,
     pub shared_is_array_elem_readonly: fn(&Vm, GcId, usize) -> bool,
+    pub bytes_length: fn(&mut Vm, Vec<Value>, Context) -> VmResult<Value>,
+    pub bytes_substr: fn(&mut Vm, Vec<Value>, Context) -> VmResult<Value>,
+    pub bytes_index: fn(&mut Vm, Vec<Value>, Context) -> VmResult<Value>,
+    pub bytes_rindex: fn(&mut Vm, Vec<Value>, Context) -> VmResult<Value>,
+    pub bytes_chr: fn(&mut Vm, Vec<Value>, Context) -> VmResult<Value>,
+    pub bytes_ord: fn(&mut Vm, Vec<Value>, Context) -> VmResult<Value>,
 }
 
 static HOOKS: OnceLock<StdlibHooks> = OnceLock::new();
@@ -333,4 +339,40 @@ pub fn shared_check_hash_clear_allowed(vm: &Vm, hid: GcId) -> VmResult<()> {
         Some(h) => (h.shared_check_hash_clear_allowed)(vm, hid),
         None => Ok(()),
     }
+}
+
+#[cold]
+#[inline(never)]
+pub fn bytes_length(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    (hooks().bytes_length)(vm, args, ctx)
+}
+
+#[cold]
+#[inline(never)]
+pub fn bytes_substr(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    (hooks().bytes_substr)(vm, args, ctx)
+}
+
+#[cold]
+#[inline(never)]
+pub fn bytes_index(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    (hooks().bytes_index)(vm, args, ctx)
+}
+
+#[cold]
+#[inline(never)]
+pub fn bytes_rindex(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    (hooks().bytes_rindex)(vm, args, ctx)
+}
+
+#[cold]
+#[inline(never)]
+pub fn bytes_chr(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    (hooks().bytes_chr)(vm, args, ctx)
+}
+
+#[cold]
+#[inline(never)]
+pub fn bytes_ord(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    (hooks().bytes_ord)(vm, args, ctx)
 }

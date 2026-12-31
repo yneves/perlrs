@@ -6603,6 +6603,26 @@ pub fn tokenize_interp_regex(raw: &str) -> Vec<RawInterpPart> {
 
 #[cold]
 #[inline(never)]
+fn looks_like_regex_quantifier(inner: &[char]) -> bool {
+    if inner.is_empty() {
+        return false;
+    }
+    let mut saw_comma = false;
+    let mut saw_digit = false;
+    for &c in inner {
+        if c.is_ascii_digit() {
+            saw_digit = true;
+        } else if c == ',' && !saw_comma {
+            saw_comma = true;
+        } else {
+            return false;
+        }
+    }
+    saw_digit
+}
+
+#[cold]
+#[inline(never)]
 fn looks_like_regex_char_class(inner: &[char]) -> bool {
     if inner.is_empty() {
         return true;
@@ -7045,6 +7065,16 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                                 scan
                             };
                             if depth != 0 || looks_like_regex_char_class(&chars[sub_start + 1..inner_end]) {
+                                break;
+                            }
+                        }
+                        if in_regex && open == '{' {
+                            let inner_end = if scan > sub_start + 1 && chars[scan - 1] == '}' {
+                                scan - 1
+                            } else {
+                                scan
+                            };
+                            if depth != 0 || looks_like_regex_quantifier(&chars[sub_start + 1..inner_end]) {
                                 break;
                             }
                         }

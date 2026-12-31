@@ -28282,6 +28282,20 @@ impl<'a> Compiler<'a> {
                     || self.known_bareword_subs.get(&cg_pkg).is_some_and(|s| s.contains(name));
                 if !overridden {
                     match name.as_str() {
+                        "CORE::glob" => {
+                            self.next_call_is_lvalue = false;
+                            self.compile_list_args(args, line)?;
+                            self.cur().sub.emit(
+                                Op::CallBuiltin {
+                                    dst,
+                                    id: BuiltinId::Glob as u16,
+                                    fh_reg: u16::MAX,
+                                    ctx,
+                                },
+                                line,
+                            );
+                            return Ok(());
+                        }
                         "print" if !args.is_empty() => {
                             self.next_call_is_lvalue = false;
                             self.compile_list_args(args, line)?;
@@ -28862,7 +28876,9 @@ impl<'a> Compiler<'a> {
             }
 
             // Lexical `use bytes;` routes length/substr/index/rindex/chr/ord to `bytes::*`
+            // (except inside `package bytes` itself, where `bytes_heavy.pl` delegates to `CORE::*`).
             if self.cur().bytes_mode
+                && self.cur().package != SymId::BYTES
                 && filehandle.is_none()
                 && matches!(
                     name.as_str(),

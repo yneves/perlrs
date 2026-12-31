@@ -101,6 +101,7 @@ pub struct Parser<'a> {
     pending_after_stmts: Vec<Stmt>,
     executed_ct_spans: HashMap<usize, Stmt>,
     skip_next_lhs_strict: bool,
+    in_decl_target: bool,
     lex_warnings: Vec<(u32, String)>,
     lex_warning_chars: Vec<usize>,
     deferred_errors: Vec<(u32, String)>,
@@ -375,6 +376,7 @@ impl<'a> Parser<'a> {
             pending_after_stmts: Vec::new(),
             executed_ct_spans: HashMap::new(),
             skip_next_lhs_strict: false,
+            in_decl_target: false,
             lex_warnings,
             lex_warning_chars: Vec::new(),
             deferred_errors,
@@ -728,6 +730,7 @@ impl<'a> Parser<'a> {
             pending_after_stmts: Vec::new(),
             executed_ct_spans: HashMap::new(),
             skip_next_lhs_strict: false,
+            in_decl_target: false,
             lex_warnings: Vec::new(),
             lex_warning_chars: Vec::new(),
             deferred_errors: Vec::new(),
@@ -1298,7 +1301,7 @@ impl<'a> Parser<'a> {
     }
 
     fn check_expr_strict_if_needed(&mut self, expr: &Expr, line: u32) {
-        if self.ct_host.is_none() || !self.has_pending_ct_tok() {
+        if self.in_decl_target || self.ct_host.is_none() || !self.has_pending_ct_tok() {
             return;
         }
         let lexicals = self.build_ct_lexicals();
@@ -2041,6 +2044,7 @@ impl<'a> Parser<'a> {
             pending_after_stmts: Vec::new(),
             executed_ct_spans: HashMap::new(),
             skip_next_lhs_strict: false,
+            in_decl_target: false,
             lex_warnings: Vec::new(),
             lex_warning_chars: Vec::new(),
             deferred_errors: Vec::new(),
@@ -2483,6 +2487,7 @@ impl<'a> Parser<'a> {
         let saved_in_use_constant_args = self.in_use_constant_args;
         self.in_use_constant_args = false;
         let block_start_line = self.line();
+        let saved_pending_after = std::mem::take(&mut self.pending_after_stmts);
         let mut pushed_ct_scope = false;
         let mut pushed_ct_scope_id = 0u32;
         let mut res = (|| {
@@ -2605,6 +2610,7 @@ impl<'a> Parser<'a> {
                     );
                 }
             }
+            self.pending_after_stmts = saved_pending_after;
             if let (Ok(_), Some(snap_res)) = (&res, pop_snap) {
                 let snap = snap_res?;
                 self.apply_compile_time_snapshot(&snap, expect_term_after_close)?;
@@ -2621,6 +2627,8 @@ impl<'a> Parser<'a> {
                     line: self.line(),
                 });
             }
+        } else {
+            self.pending_after_stmts = saved_pending_after;
         }
         res
     }
@@ -8615,6 +8623,7 @@ impl<'a> Parser<'a> {
                     || word == "CORE::say"
                     || word == "CORE::dump"
                     || word == "CORE::not"
+                    || word == "CORE::glob"
                 {
                     word
                 } else if let Some(rest) = word.strip_prefix("CORE::") {
@@ -9195,7 +9204,13 @@ impl<'a> Parser<'a> {
                     line,
                 }
             } else {
-                let inner = self.parse_expr(0)?;
+                let prev_in_decl = self.in_decl_target;
+                if matches!(kind, DeclKind::My | DeclKind::Our | DeclKind::State) {
+                    self.in_decl_target = true;
+                }
+                let inner_res = self.parse_expr(0);
+                self.in_decl_target = prev_in_decl;
+                let inner = inner_res?;
                 self.expect_token(&TokenKind::RParen, "')'")?;
                 Expr {
                     kind: ExprKind::List(flatten_comma(inner)),
@@ -11589,7 +11604,7 @@ impl<'a> Parser<'a> {
                         | "redo" | "goto" | "map" | "grep" | "sort" | "scalar" | "ref" | "defined"
                         | "exists" | "delete" | "keys" | "values" | "each" | "q" | "qq" | "qw"
                         | "qx" | "qr" | "m" | "s" | "tr" | "y" | "package" | "use" | "no"
-                        | "require" | "print" | "printf" | "__LINE__" | "__FILE__"
+                        | "require" | "print" | "printf" | "readline" | "__LINE__" | "__FILE__"
                         | "__PACKAGE__" | "__SUB__"
                 ) || (name == "say" && self.feature_say_builtin())
                     || (name == "state" && self.feature_state_builtin())
@@ -13741,6 +13756,7 @@ impl<'a> Parser<'a> {
             pending_after_stmts: Vec::new(),
             executed_ct_spans: HashMap::new(),
             skip_next_lhs_strict: false,
+            in_decl_target: false,
             lex_warnings: Vec::new(),
             lex_warning_chars: Vec::new(),
             deferred_errors: Vec::new(),
@@ -14046,6 +14062,7 @@ impl<'a> Parser<'a> {
             pending_after_stmts: Vec::new(),
             executed_ct_spans: HashMap::new(),
             skip_next_lhs_strict: false,
+            in_decl_target: false,
             lex_warnings: Vec::new(),
             lex_warning_chars: Vec::new(),
             deferred_errors: Vec::new(),

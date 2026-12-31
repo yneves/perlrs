@@ -2465,6 +2465,9 @@ fn call_builtin_rest(
             Ok(last_ch)
         }
         BuiltinId::Length => {
+            if is_cur_bytes_mode(vm) {
+                return crate::stdlib::bytes_length(vm, args, ctx);
+            }
             let (v, owned) = read_arg0_or_underscore(vm, &args)?;
             let res = (|| -> VmResult<Value> {
                 if !v.is_defined(&vm.heap) {
@@ -2517,6 +2520,9 @@ fn call_builtin_rest(
             res
         }
         BuiltinId::Substr => {
+            if is_cur_bytes_mode(vm) {
+                return crate::stdlib::bytes_substr(vm, args, ctx);
+            }
             if args.len() < 2 {
                 return Ok(Value::UNDEF);
             }
@@ -2918,6 +2924,9 @@ fn call_builtin_rest(
             Ok(slice_val)
         }
         BuiltinId::Index => {
+            if is_cur_bytes_mode(vm) {
+                return crate::stdlib::bytes_index(vm, args, ctx);
+            }
             if args.len() < 2 {
                 return Ok(Value::from_i48_unchecked(-1));
             }
@@ -2990,6 +2999,9 @@ fn call_builtin_rest(
             }
         }
         BuiltinId::Rindex => {
+            if is_cur_bytes_mode(vm) {
+                return crate::stdlib::bytes_rindex(vm, args, ctx);
+            }
             if args.len() < 2 {
                 return Ok(Value::from_i48_unchecked(-1));
             }
@@ -3118,6 +3130,9 @@ fn call_builtin_rest(
             res
         }
         BuiltinId::Chr => {
+            if is_cur_bytes_mode(vm) {
+                return crate::stdlib::bytes_chr(vm, args, ctx);
+            }
             let (v, owned) = read_arg0_or_underscore(vm, &args)?;
             let out = (|| -> VmResult<Value> {
                 let res = if let Some(n) = v.as_inline_int() {
@@ -3180,6 +3195,9 @@ fn call_builtin_rest(
             out
         }
         BuiltinId::Ord => {
+            if is_cur_bytes_mode(vm) {
+                return crate::stdlib::bytes_ord(vm, args, ctx);
+            }
             let (v, owned) = read_arg0_or_underscore(vm, &args)?;
             let out = (|| -> VmResult<Value> {
                 if let Some((b, l)) = v.as_small_str() {
@@ -4884,7 +4902,7 @@ fn call_builtin_rest(
             let Some(arr_id) = vm.resolve_array_id(args[0]) else {
                 return Ok(Value::ZERO);
             };
-            if args.len() > 1 && (vm.is_readonly(arr_id) || vm.is_readonly_match_array(arr_id)) {
+            if vm.is_readonly(arr_id) || vm.is_readonly_match_array(arr_id) {
                 return Err(vm.err_at("Modification of a read-only value attempted"));
             }
             if !vm.tied_arrays.is_empty() {

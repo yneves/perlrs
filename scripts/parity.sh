@@ -99,11 +99,22 @@ atexit.register(_cleanup_on_exit)
 cleanup_stale_tmp()
 set_t_perl_symlink(bin_path)
 
+def extract_taint_switches(path):
+    """Mirror Perl/perl5 t/TEST `_scan_test`: pass -T or -t on CLI when present on `#!`."""
+    try:
+        with open(path, "r", errors="replace") as fh:
+            first = fh.readline()
+    except OSError:
+        return []
+    m = re.search(r"#!.*\bperl\S*\s-\w*([tT])", first)
+    return [f"-{m.group(1)}"] if m else []
+
 def run_tap_file(exe, path, cwd):
     t0 = time.monotonic()
+    switches = extract_taint_switches(path)
     try:
         proc = subprocess.run(
-            [exe, "-I.", path],
+            [exe] + switches + ["-I.", path],
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -502,8 +513,9 @@ def run_tap_fast(path, exe=bin_path):
             import pty
             pty_master, pty_slave = pty.openpty()
             extra_kw["stdin"] = pty_slave
+        switches = extract_taint_switches(path)
         proc = subprocess.run(
-            [exe, "-I.", path],
+            [exe] + switches + ["-I.", path],
             cwd=t_dir,
             capture_output=True,
             text=True,
@@ -666,7 +678,7 @@ def _run_perl_inc_wrapped(rel, timeout_s=5):
     code_part = body[:m_end.start()] if m_end else body
     tail_part = body[m_end.start():] if m_end else ""
     patched_code = _inc_pat.sub(r"\1; push @INC, @main::__SYS_INC", code_part)
-    flags = ["-I."]
+    flags = extract_taint_switches(p) + ["-I."]
     if shebang and re.search(r"(?:^|\s)-w\b", shebang):
         flags.append("-w")
     inc_shim = (

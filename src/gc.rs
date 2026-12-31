@@ -2109,6 +2109,9 @@ impl IoObj {
             IoInner::Stdout => host.write_stdout(data, self.autoflush),
             IoInner::Stderr => host.write_stderr(data, true),
             IoInner::File(f) => {
+                if self.mode == ">>" || self.mode == "+>>" {
+                    let _ = f.seek(std::io::SeekFrom::End(0));
+                }
                 f.write_all(data)?;
                 if self.autoflush {
                     f.flush()?;
