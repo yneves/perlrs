@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T05:11:06.582Z",
-  "seq": 2110,
-  "clearances": [],
+  "updatedAt": "2026-12-31T05:11:55.612Z",
+  "seq": 2111,
+  "clearances": [
+    {
+      "id": "clr-2d517f5ca2d2",
+      "flightId": "fix-g35-paren-fh",
+      "flightName": "fix-g35-paren-fh",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/parser.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T05:11:55.612Z",
+      "initialAcquiredAtMs": 1798693915612,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T05:16:55.612Z",
+      "expiresAtMs": 1798694215612,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-c4980af01f",
