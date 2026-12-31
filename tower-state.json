@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T23:18:47.200Z",
-  "seq": 2486,
-  "clearances": [
-    {
-      "id": "clr-0809af720bc8",
-      "flightId": "w16-vm",
-      "flightName": "w16-vm",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "2d082644ec8b3958fd7c5c0a6f45b2eccf9d8ea6",
-      "zones": [
-        "src/builtins.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T23:18:47.200Z",
-      "initialAcquiredAtMs": 1798759127200,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T23:23:47.200Z",
-      "expiresAtMs": 1798759427200,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T23:18:51.519Z",
+  "seq": 2487,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-297eeb608a",
-      "ts": "2026-12-28T01:37:50.051Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v3-r2-g49-g54",
-      "headSha": "b79ff160dc01eb82754ad0edcb840affb111ba8f",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v3-r2-g49-g54 landed b79ff160 touching zones [src/builtins.rs, src/compiler.rs, src/gc.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-0c7cef3f89",
       "ts": "2026-12-28T02:08:18.886Z",
@@ -2859,6 +2821,18 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight w16-hot landed 54fa091c touching zones [src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-30ff4611ba",
+      "ts": "2026-12-31T23:18:51.519Z",
+      "kind": "LANDED",
+      "flightId": "w16-vm",
+      "headSha": "aa55693c9c7b9d7116d2b366a41ae9082cb6d277",
+      "zones": [
+        "src/builtins.rs",
+        "src/vm.rs"
+      ],
+      "summary": "Flight w16-vm landed aa55693c touching zones [src/builtins.rs, src/vm.rs]"
     }
   ],
   "waiters": []
