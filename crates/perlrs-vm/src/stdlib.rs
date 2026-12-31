@@ -16,6 +16,7 @@ pub struct StdlibHooks {
     pub native_skips_taint_propagation: fn(NativeFn) -> bool,
     pub native_reads_implicit_underscore: fn(NativeFn) -> bool,
     pub ensure_perlio_layer_nowarnings: fn(&mut Vm),
+    pub ensure_core_version_loaded: fn(&mut Vm),
     pub find_file_in_inc: fn(&Vm, &str) -> Option<String>,
     pub format_cant_locate_error: fn(&Vm, &str) -> String,
     pub titlecase_char_string: fn(char) -> String,
@@ -121,6 +122,12 @@ pub fn native_reads_implicit_underscore(f: NativeFn) -> bool {
 #[inline(never)]
 pub fn ensure_perlio_layer_nowarnings(vm: &mut Vm) {
     (hooks().ensure_perlio_layer_nowarnings)(vm)
+}
+
+#[cold]
+#[inline(never)]
+pub fn ensure_core_version_loaded(vm: &mut Vm) {
+    (hooks().ensure_core_version_loaded)(vm)
 }
 
 #[cold]

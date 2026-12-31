@@ -23654,7 +23654,7 @@ fn is_cur_bytes_mode(vm: &Vm) -> bool {
         return false;
     }
     if !sub.hint_ranges.is_empty() {
-        let ip_u32 = ip_op as u32;
+        let ip_u32 = ip_op.saturating_sub(1) as u32;
         if let Some(&(_, slot)) = sub.hint_ranges.iter().rev().find(|&&(pc, _)| pc <= ip_u32) {
             if let Some(&(h_bits, _)) = vm.hint_snapshots.get(slot as usize) {
                 return (h_bits & 0x0008) != 0;
@@ -23667,6 +23667,13 @@ fn is_cur_bytes_mode(vm: &Vm) -> bool {
 #[cold]
 #[inline(never)]
 fn is_internal_warnings_off(vm: &Vm) -> bool {
+    if let Some(wb) = vm.current_frame_hint_str("__perlrs_warn_bits") {
+        let bytes = wb.as_bytes();
+        // In Perl 5.34.1 warnings.pm, 'internal' is bit offset 48 (byte 6, bit 0 = 0x01).
+        if !bytes.is_empty() && (bytes.get(6).copied().unwrap_or(0) & 0x01) == 0 {
+            return true;
+        }
+    }
     let warn_sym = vm.interner.get("warnings");
     let Some(wsym) = warn_sym else {
         return false;

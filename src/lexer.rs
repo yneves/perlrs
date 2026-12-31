@@ -3766,7 +3766,20 @@ impl Lexer {
         while matches!(self.peek(), Some(' ') | Some('\t')) {
             self.bump();
         }
-        let fmt_name = if self.peek().map(|c| self.is_ident_start(c)).unwrap_or(false) {
+        let fmt_name = if self.peek() == Some('\'')
+            && self.peek_at(1).is_some_and(|c| self.is_ident_start(c))
+        {
+            self.bump();
+            format!("main::{}", self.read_qualified_ident())
+        } else if self.peek() == Some(':') && self.peek_at(1) == Some(':') {
+            self.bump();
+            self.bump();
+            if self.peek().is_some_and(|c| self.is_ident_start(c)) {
+                format!("main::{}", self.read_qualified_ident())
+            } else {
+                "main::".to_owned()
+            }
+        } else if self.peek().map(|c| self.is_ident_start(c)).unwrap_or(false) {
             self.read_qualified_ident()
         } else {
             "STDOUT".to_owned()

@@ -309,6 +309,9 @@ pub trait SysOps: Send + Sync {
     fn alarm(&self, secs: u32) -> SysResult<u32>;
     fn umask(&self, mask: Option<u32>) -> SysResult<u32>;
     fn command_spawn(&self, req: CommandSpawnRequest) -> SysResult<Child>;
+    fn command_spawn_bytes(&self, req: CommandSpawnRequest, _raw_args: &[Vec<u8>]) -> SysResult<Child> {
+        self.command_spawn(req)
+    }
     fn setpgrp(&self, pid: i32, pgrp: i32) -> SysResult<()>;
     fn setpriority(&self, which: i32, who: u32, prio: i32) -> SysResult<()>;
     fn getlogin(&self) -> SysResult<Option<String>>;
@@ -802,6 +805,40 @@ impl SysOps for HostSysOps {
             }
         }
         cmd.spawn().map_err(SysError::from)
+    }
+
+    fn command_spawn_bytes(&self, req: CommandSpawnRequest, raw_args: &[Vec<u8>]) -> SysResult<Child> {
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let mut cmd = Command::new(&req.program);
+            for a in raw_args {
+                cmd.arg(OsStr::from_bytes(a));
+            }
+            cmd.stdin(stdio_from_mode(req.stdin))
+                .stdout(stdio_from_mode(req.stdout))
+                .stderr(stdio_from_mode(req.stderr));
+            if let Some(cwd) = &req.cwd {
+                cmd.current_dir(cwd);
+            }
+            for (k, v) in &req.env_overrides {
+                match v {
+                    Some(val) => {
+                        cmd.env(k, val);
+                    }
+                    None => {
+                        cmd.env_remove(k);
+                    }
+                }
+            }
+            cmd.spawn().map_err(SysError::from)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = raw_args;
+            self.command_spawn(req)
+        }
     }
 
     fn setpgrp(&self, pid: i32, pgrp: i32) -> SysResult<()> {

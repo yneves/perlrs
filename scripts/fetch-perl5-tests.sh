@@ -113,6 +113,7 @@ XS_CORE_KEYS=(
     "SDBM_File.pm"
     "Digest/MD5.pm"
     "MIME/Base64.pm"
+    "Unicode/Normalize.pm"
 )
 
 for key in "${XS_CORE_KEYS[@]}"; do

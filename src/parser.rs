@@ -11562,8 +11562,18 @@ impl<'a> Parser<'a> {
         let line = self.line();
         match &self.peek().kind {
             TokenKind::VarScalar(_) => {
+                let next_is_unary_plus_group = matches!(self.peek_at(1).kind, TokenKind::Plus)
+                    && matches!(
+                        self.peek_at(2).kind,
+                        TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace
+                    )
+                    && self
+                        .token_spans
+                        .get(self.pos + 1)
+                        .zip(self.token_spans.get(self.pos + 2))
+                        .is_some_and(|(a, b)| a.1 == b.0);
                 if !matches!(self.peek_at(1).kind, TokenKind::LBrace)
-                    && self.peek_at_starts_print_arg(1)
+                    && (self.peek_at_starts_print_arg(1) || next_is_unary_plus_group)
                 {
                     if let TokenKind::VarScalar(name) = self.bump().kind {
                         return Some(Expr {
@@ -19628,14 +19638,19 @@ fn hoist_block_subdefs(stmts: Vec<Stmt>) -> Vec<Stmt> {
 fn stmt_mentions_sub(stmt: &Stmt, name: &str, short: &str) -> bool {
     match &stmt.kind {
         StmtKind::Expr(e) => expr_mentions_sub(e, name, short),
-        StmtKind::Block(bs) | StmtKind::PhaseBlock { body: bs, .. } | StmtKind::SubDef { body: bs, .. } => {
+        StmtKind::Block(bs)
+        | StmtKind::PhaseBlock { body: bs, .. }
+        | StmtKind::SubDef { body: bs, .. }
+        | StmtKind::Default { body: bs }
+        | StmtKind::Package { block: Some(bs), .. } => {
             bs.iter().any(|s| stmt_mentions_sub(s, name, short))
         }
         StmtKind::BlockContinue { body, continue_block } => {
             body.iter().any(|s| stmt_mentions_sub(s, name, short))
                 || continue_block.iter().any(|s| stmt_mentions_sub(s, name, short))
         }
-        StmtKind::If { cond, then_block, elsifs, else_block, .. } => {
+        StmtKind::If { cond, then_block, elsifs, else_block, .. }
+        | StmtKind::Unless { cond, then_block, elsifs, else_block, .. } => {
             expr_mentions_sub(cond, name, short)
                 || then_block.iter().any(|s| stmt_mentions_sub(s, name, short))
                 || elsifs.iter().any(|(c, b)| {
@@ -19645,6 +19660,18 @@ fn stmt_mentions_sub(stmt: &Stmt, name: &str, short: &str) -> bool {
                 || else_block
                     .as_ref()
                     .is_some_and(|b| b.iter().any(|s| stmt_mentions_sub(s, name, short)))
+        }
+        StmtKind::Given { topic, body } => {
+            expr_mentions_sub(topic, name, short)
+                || body.iter().any(|s| stmt_mentions_sub(s, name, short))
+        }
+        StmtKind::When { cond, body } => {
+            expr_mentions_sub(cond, name, short)
+                || body.iter().any(|s| stmt_mentions_sub(s, name, short))
+        }
+        StmtKind::TryCatch { try_body, catch_body, .. } => {
+            try_body.iter().any(|s| stmt_mentions_sub(s, name, short))
+                || catch_body.iter().any(|s| stmt_mentions_sub(s, name, short))
         }
         StmtKind::While { cond, body, continue_block, .. } => {
             expr_mentions_sub(cond, name, short)
@@ -19732,7 +19759,11 @@ fn expr_mentions_sub(expr: &Expr, name: &str, short: &str) -> bool {
 fn collect_stmt_vars(stmt: &Stmt, out: &mut HashSet<(VarSigil, String)>) {
     match &stmt.kind {
         StmtKind::Expr(e) => collect_expr_vars(e, out),
-        StmtKind::Block(bs) | StmtKind::PhaseBlock { body: bs, .. } | StmtKind::SubDef { body: bs, .. } => {
+        StmtKind::Block(bs)
+        | StmtKind::PhaseBlock { body: bs, .. }
+        | StmtKind::SubDef { body: bs, .. }
+        | StmtKind::Default { body: bs }
+        | StmtKind::Package { block: Some(bs), .. } => {
             for s in bs {
                 collect_stmt_vars(s, out);
             }
@@ -19745,7 +19776,8 @@ fn collect_stmt_vars(stmt: &Stmt, out: &mut HashSet<(VarSigil, String)>) {
                 collect_stmt_vars(s, out);
             }
         }
-        StmtKind::If { cond, then_block, elsifs, else_block, .. } => {
+        StmtKind::If { cond, then_block, elsifs, else_block, .. }
+        | StmtKind::Unless { cond, then_block, elsifs, else_block, .. } => {
             collect_expr_vars(cond, out);
             for s in then_block {
                 collect_stmt_vars(s, out);
@@ -19760,6 +19792,26 @@ fn collect_stmt_vars(stmt: &Stmt, out: &mut HashSet<(VarSigil, String)>) {
                 for s in b {
                     collect_stmt_vars(s, out);
                 }
+            }
+        }
+        StmtKind::Given { topic, body } => {
+            collect_expr_vars(topic, out);
+            for s in body {
+                collect_stmt_vars(s, out);
+            }
+        }
+        StmtKind::When { cond, body } => {
+            collect_expr_vars(cond, out);
+            for s in body {
+                collect_stmt_vars(s, out);
+            }
+        }
+        StmtKind::TryCatch { try_body, catch_body, .. } => {
+            for s in try_body {
+                collect_stmt_vars(s, out);
+            }
+            for s in catch_body {
+                collect_stmt_vars(s, out);
             }
         }
         StmtKind::While { cond, body, continue_block, .. } => {
@@ -20879,6 +20931,12 @@ fn collect_stmt_local_decls_cold(stmts: &[Stmt], out: &mut HashSet<(VarSigil, St
             StmtKind::Expr(e) => walk_expr(e, out),
             StmtKind::Block(bs) => collect_stmt_local_decls_cold(bs, out),
             StmtKind::If {
+                cond,
+                then_block,
+                elsifs,
+                else_block,
+            }
+            | StmtKind::Unless {
                 cond,
                 then_block,
                 elsifs,

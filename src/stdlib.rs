@@ -59,6 +59,7 @@ pub fn ensure_hooks() {
         native_skips_taint_propagation,
         native_reads_implicit_underscore,
         ensure_perlio_layer_nowarnings,
+        ensure_core_version_loaded,
         find_file_in_inc,
         format_cant_locate_error,
         titlecase_char_string,
@@ -100,6 +101,7 @@ struct ThreadSnapshot {
 }
 
 const EXT_KEY_CHARNAMES_CACHE: &str = "stdlib.charnames_cache";
+const EXT_KEY_UNI_NORM_CACHE: &str = "stdlib.uni_norm_cache";
 const EXT_KEY_THREAD_SNAPS: &str = "stdlib.thread_snaps";
 const EXT_KEY_THREAD_LOCK_STACK: &str = "stdlib.thread_lock_stack";
 const EXT_KEY_THREAD_TID_STACK: &str = "stdlib.thread_tid_stack";
@@ -1720,7 +1722,9 @@ fn check_single_stash_writable(vm: &Vm, pkg: SymId) -> VmResult<()> {
 #[inline(never)]
 fn check_module_stashes_writable(vm: &mut Vm, mod_name: &str) -> VmResult<()> {
     let pkgs: &[&str] = match mod_name {
-        "IO::Handle" | "IO::File" | "FileHandle" => &["IO::Handle", "IO::File", "FileHandle"],
+        "IO::Handle" | "IO::File" | "IO::Seekable" | "FileHandle" => {
+            &["IO::Handle", "IO::File", "IO::Seekable", "FileHandle"]
+        }
         "Config" | "Config_heavy.pl" => &["Config"],
         "Tie::RefHash" | "Tie::RefHash::Nestable" => &["Tie::RefHash", "Tie::RefHash::Nestable"],
         "Tie::Array" | "Tie::StdArray" => &["Tie::Array", "Tie::StdArray"],
@@ -2847,64 +2851,7 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             );
         }
         "version" => {
-            run_embedded_module_source(vm, 
-                r#"
-                package version::regex;
-                our $STRICT_DECIMAL_VERSION = qr/(?:0|[1-9][0-9]*)(?:\.[0-9]+)?/;
-                our $STRICT_DOTTED_DECIMAL_VERSION = qr/v(?:0|[1-9][0-9]*)(?:\.[0-9]{1,3}){2,}/;
-                our $STRICT = qr/\A(?:$STRICT_DECIMAL_VERSION|$STRICT_DOTTED_DECIMAL_VERSION)\z/;
-                our $LAX_DECIMAL_VERSION = qr/(?:[0-9]+(?:\.[0-9]*)?(?:_[0-9]+)?|\.[0-9]+(?:_[0-9]+)?)/;
-                our $LAX_DOTTED_DECIMAL_VERSION = qr/(?:v[0-9]+(?:\.[0-9]+)*(?:_[0-9]+)?|[0-9]*(?:\.[0-9]+){2,}(?:_[0-9]+)?)/;
-                our $LAX = qr/\A(?:undef|$LAX_DECIMAL_VERSION|$LAX_DOTTED_DECIMAL_VERSION)\z/;
-
-                package version;
-                use overload '""' => 'stringify', '0+' => 'numify', fallback => 1;
-                sub is_strict {
-                    my $v = @_ > 1 ? $_[1] : $_[0];
-                    return 0 unless defined $v;
-                    return ($v =~ /\A(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\z/
-                         || $v =~ /\Av(?:0|[1-9][0-9]*)(?:\.[0-9]{1,3}){2,}\z/) ? 1 : 0;
-                }
-                sub is_lax {
-                    my $v = @_ > 1 ? $_[1] : $_[0];
-                    return 0 unless defined $v;
-                    return 1 if $v eq 'undef';
-                    return ($v =~ /\A[0-9]+(?:\.[0-9]*)?(?:_[0-9]+)?\z/
-                         || $v =~ /\A\.[0-9]+(?:_[0-9]+)?\z/
-                         || $v =~ /\Av[0-9]+(?:\.[0-9]+)*(?:_[0-9]+)?\z/
-                         || $v =~ /\A[0-9]*(?:\.[0-9]+){2,}(?:_[0-9]+)?\z/) ? 1 : 0;
-                }
-                sub _validate_lax {
-                    my ($v) = @_;
-                    return '0' unless defined $v;
-                    return "$v" if ref($v) && eval { $v->isa('version') };
-                    my $s = "$v";
-                    return $s if is_lax($s);
-                    if (length($s) && $s =~ /[^\x20-\x7e]/) {
-                        return 'v' . join('.', map { ord($_) } split(//, $s));
-                    }
-                    if ($s =~ /\A[0-9]+\.[^0-9]/) {
-                        die "Invalid version format (fractional part required)\n";
-                    }
-                    if ($s =~ /\Av(?:\.|\z)/) {
-                        die "Invalid version format (dotted-decimal versions require at least three parts)\n";
-                    }
-                    if ($s =~ /\A(?:v?[0-9]+(?:\.[0-9]*)*_)/) {
-                        die "Invalid version format (underscore)\n";
-                    }
-                    die "Invalid version format (non-numeric data)\n";
-                }
-                sub parse { my ($c, $v) = @_; my $s = _validate_lax($v); bless { v => $s }, ref($c) || $c }
-                sub new { my ($c, $v) = @_; my $s = _validate_lax($v); bless { v => $s }, ref($c) || $c }
-                sub declare { my ($c, $v) = @_; my $s = _validate_lax($v); bless { v => $s }, ref($c) || $c }
-                sub qv { my $v = @_ > 1 ? $_[1] : $_[0]; my $s = _validate_lax($v); bless { v => $s }, 'version' }
-                sub numify { my $v = $_[0]->{v}; return $v eq 'undef' ? 0 : $v }
-                sub stringify { $_[0]->{v} }
-                1;
-                "#,
-                "<version.pm>",
-                SymId::MAIN,
-            );
+            ensure_core_version_loaded(vm);
         }
         "PerlIO" => {
             run_embedded_module_source(vm, 
@@ -3270,6 +3217,7 @@ fn is_native_module(name: &str) -> bool {
             | "Text::ParseWords"
             | "IO::Handle"
             | "IO::File"
+            | "IO::Seekable"
             | "FileHandle"
             | "Tie::Hash::NamedCapture"
             | "Scalar::Util"
@@ -3300,6 +3248,7 @@ fn is_native_module(name: &str) -> bool {
             | "Config_heavy.pl"
             | "Test::More"
             | "Unicode::UCD"
+            | "Unicode::Normalize"
             | "Encode"
             | "Storable"
     )
@@ -3313,8 +3262,8 @@ fn try_load_native_module(vm: &mut Vm, mod_name: &str, inc_key: &str) -> VmResul
     }
     check_module_stashes_writable(vm, mod_name)?;
     let extra_keys: &[&str] = match mod_name {
-        "IO::Handle" | "IO::File" | "FileHandle" => {
-            &["IO/Handle.pm", "IO/File.pm", "FileHandle.pm"]
+        "IO::Handle" | "IO::File" | "IO::Seekable" | "FileHandle" => {
+            &["IO/Handle.pm", "IO/File.pm", "IO/Seekable.pm", "FileHandle.pm"]
         }
         _ => &[],
     };
@@ -3352,6 +3301,60 @@ fn try_load_native_module(vm: &mut Vm, mod_name: &str, inc_key: &str) -> VmResul
     }
     vm.module_reg_err = None;
     let registered = register_native_module(vm, mod_name);
+    if registered && vm.module_reg_err.is_none() {
+        let default_ver = match mod_name {
+            "Fcntl" => Some("1.14"),
+            "POSIX" => Some("1.97"),
+            "Cwd" => Some("3.80"),
+            "File::Spec" | "File::Spec::Functions" => Some("3.80"),
+            "File::Path" => Some("2.18"),
+            "File::Basename" => Some("2.85"),
+            "File::Copy" => Some("2.35"),
+            "File::Glob" => Some("1.33"),
+            "Scalar::Util" | "List::Util" => Some("1.55"),
+            "IO" | "IO::Handle" | "IO::File" | "IO::Seekable" | "IO::Select" => Some("1.46"),
+            "IO::Socket" | "IO::Socket::INET" | "IO::Socket::UNIX" => Some("1.46"),
+            "Socket" => Some("2.031"),
+            "Errno" => Some("1.33"),
+            "B" => Some("1.82"),
+            "Data::Dumper" => Some("2.179"),
+            "Devel::Peek" => Some("1.30"),
+            "Encode" => Some("3.08"),
+            "Hash::Util" => Some("0.25"),
+            "Time::HiRes" => Some("1.9767"),
+            "Digest::MD5" => Some("2.58"),
+            "Digest::SHA" => Some("6.02"),
+            "MIME::Base64" => Some("3.16"),
+            "Filter::Util::Call" => Some("1.60"),
+            "IPC::SysV" => Some("2.09"),
+            "XSLoader" => Some("0.30"),
+            "DynaLoader" => Some("1.50"),
+            "SDBM_File" => Some("1.15"),
+            "Tie::Hash::NamedCapture" => Some("0.13"),
+            "PerlIO::scalar" => Some("0.31"),
+            "attributes" => Some("0.33"),
+            "mro" => Some("1.25_001"),
+            "re" => Some("0.41"),
+            "threads" => Some("2.26"),
+            "threads::shared" => Some("1.62"),
+            "Unicode::UCD" => Some("0.75"),
+            "Unicode::Normalize" => Some("1.28"),
+            "Storable" => Some("3.23"),
+            _ => None,
+        };
+        if let Some(ver_str) = default_ver {
+            let pkg = vm.interner.intern(mod_name);
+            let ver_sym = vm.interner.intern("VERSION");
+            let cur = vm.get_global_scalar(pkg, ver_sym);
+            if cur.is_undef() {
+                let ver_val = vm.heap.alloc_str_slice(ver_str);
+                if let Err(e) = vm.set_global_scalar_checked(pkg, ver_sym, ver_val) {
+                    vm.module_reg_err = Some(e);
+                }
+                vm.heap.release(ver_val);
+            }
+        }
+    }
     if let Some(e) = vm.module_reg_err.take() {
         for k in &inserted_keys {
             let _ = vm.remove_inc_checked(k);
@@ -3738,8 +3741,10 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             );
             true
         }
-        "IO::Handle" | "IO::File" | "FileHandle" => {
+        "IO::Handle" | "IO::File" | "IO::Seekable" | "FileHandle" => {
             clear_bootstrap_io_file_autoload(vm);
+            let seek_pkg = vm.interner.intern("IO::Seekable");
+            register_native_if_absent(vm, seek_pkg, "import", exporter_import, false);
             run_embedded_module_source(vm, 
                 &r#"
                 package IO::Handle;
@@ -3779,7 +3784,12 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
                 sub _open_mode_string { my $m = shift; defined $m ? $m : '<' }
                 package IO::Seekable;
                 our @ISA = ('IO::Handle');
+                our @EXPORT = qw(SEEK_SET SEEK_CUR SEEK_END);
+                sub SEEK_SET () { 0 }
+                sub SEEK_CUR () { 1 }
+                sub SEEK_END () { 2 }
                 sub seek { my ($fh, $pos, $whence) = @_; seek($fh, $pos, $whence) }
+                sub sysseek { my ($fh, $pos, $whence) = @_; sysseek($fh, $pos, $whence) }
                 sub tell { my ($fh) = @_; tell($fh) }
                 sub getpos { my ($fh) = @_; tell($fh) }
                 sub setpos { my ($fh, $pos) = @_; seek($fh, $pos, 0) }
@@ -4214,6 +4224,14 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "canonpath", fs_canonpath, false);
             register_native(vm, pkg, "rel2abs", fs_rel2abs, false);
             register_native(vm, pkg, "abs2rel", fs_abs2rel, false);
+            if vm.module_reg_err.is_none() {
+                let ver_sym = vm.interner.intern("VERSION");
+                let ver_val = vm.heap.alloc_str_slice("3.80");
+                if let Err(e) = vm.set_global_scalar_checked(pkg, ver_sym, ver_val) {
+                    vm.module_reg_err = Some(e);
+                }
+                vm.heap.release(ver_val);
+            }
             true
         }
         "File::Spec::Functions" => {
@@ -4230,6 +4248,14 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "canonpath", fs_canonpath, true);
             register_native(vm, pkg, "rel2abs", fs_rel2abs, true);
             register_native(vm, pkg, "abs2rel", fs_abs2rel, true);
+            if vm.module_reg_err.is_none() {
+                let ver_sym = vm.interner.intern("VERSION");
+                let ver_val = vm.heap.alloc_str_slice("3.80");
+                if let Err(e) = vm.set_global_scalar_checked(pkg, ver_sym, ver_val) {
+                    vm.module_reg_err = Some(e);
+                }
+                vm.heap.release(ver_val);
+            }
             register_export_tag(
                 vm,
                 pkg,
@@ -4468,7 +4494,7 @@ ivtype=long\n\
 uvtype=unsigned long\n\
 nvtype=double\n\
 version=5.34.1\n\
-extensions=B Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket IPC/SysV Devel/Peek Filter/Util/Call threads threads/shared\n\
+extensions=B Fcntl IO File/Glob POSIX List/Util Scalar/Util Time/HiRes Cwd Digest/MD5 Digest/SHA MIME/Base64 Storable Encode Data/Dumper Socket IPC/SysV Devel/Peek Filter/Util/Call Unicode/Normalize threads threads/shared\n\
 static_ext=\n\
 sig_name=ZERO HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM IOT\n\
 sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
@@ -4570,6 +4596,72 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
                 }
             }
             register_export_ok(vm, pkg, &["UnicodeVersion", "prop_invmap", "all_casefolds"]);
+            true
+        }
+        "Unicode::Normalize" => {
+            register_native(vm, pkg, "NFD", uni_norm_nfd, true);
+            register_native(vm, pkg, "NFC", uni_norm_nfc, true);
+            register_native(vm, pkg, "NFKD", uni_norm_nfkd, true);
+            register_native(vm, pkg, "NFKC", uni_norm_nfkc, true);
+            register_native(vm, pkg, "FCD", uni_norm_fcd, false);
+            register_native(vm, pkg, "FCC", uni_norm_fcc, false);
+            register_native(vm, pkg, "normalize", uni_norm_normalize, false);
+            register_native(vm, pkg, "decompose", uni_norm_decompose, false);
+            register_native(vm, pkg, "reorder", uni_norm_reorder, false);
+            register_native(vm, pkg, "compose", uni_norm_compose, false);
+            register_native(vm, pkg, "composeContiguous", uni_norm_compose_contiguous, false);
+            register_native(vm, pkg, "getCombinClass", uni_norm_get_combin_class, false);
+            register_native(vm, pkg, "checkNFD", uni_norm_check_nfd, false);
+            register_native(vm, pkg, "checkNFC", uni_norm_check_nfc, false);
+            register_native(vm, pkg, "checkNFKD", uni_norm_check_nfkd, false);
+            register_native(vm, pkg, "checkNFKC", uni_norm_check_nfkc, false);
+            register_native(vm, pkg, "checkFCD", uni_norm_check_fcd, false);
+            register_native(vm, pkg, "checkFCC", uni_norm_check_fcc, false);
+            register_native(vm, pkg, "check", uni_norm_check, false);
+            register_native(vm, pkg, "getCanon", uni_norm_get_canon, false);
+            register_native(vm, pkg, "getCompat", uni_norm_get_compat, false);
+            register_native(vm, pkg, "getComposite", uni_norm_get_composite, false);
+            register_native(vm, pkg, "isExclusion", uni_norm_is_exclusion, false);
+            register_native(vm, pkg, "isSingleton", uni_norm_is_singleton, false);
+            register_native(vm, pkg, "isNonStDecomp", uni_norm_is_non_st_decomp, false);
+            register_native(vm, pkg, "isComp2nd", uni_norm_is_comp_2nd, false);
+            if vm.module_reg_err.is_none() {
+                let ver_sym = vm.interner.intern("VERSION");
+                let ver_val = vm.heap.alloc_str_slice("1.28");
+                if let Err(e) = vm.set_global_scalar_checked(pkg, ver_sym, ver_val) {
+                    vm.module_reg_err = Some(e);
+                }
+                vm.heap.release(ver_val);
+            }
+            register_export_ok(
+                vm,
+                pkg,
+                &[
+                    "normalize",
+                    "FCD",
+                    "FCC",
+                    "decompose",
+                    "reorder",
+                    "compose",
+                    "composeContiguous",
+                    "getCombinClass",
+                    "check",
+                    "checkNFD",
+                    "checkNFC",
+                    "checkNFKD",
+                    "checkNFKC",
+                    "checkFCD",
+                    "checkFCC",
+                    "getCanon",
+                    "getCompat",
+                    "getComposite",
+                    "isExclusion",
+                    "isSingleton",
+                    "isNonStDecomp",
+                    "isComp2nd",
+                ],
+            );
+            register_native_if_absent(vm, pkg, "import", exporter_import, false);
             true
         }
         "Storable" => {
@@ -7598,11 +7690,26 @@ fn warnings_category_bits(cat: &str) -> [u8; 19] {
             b[17] |= 0x51;
             b[18] |= 0x15;
         }
+        "experimental::smartmatch" => {
+            b[13] |= 0x10;
+        }
+        "experimental::signatures" => {
+            b[14] |= 0x01;
+        }
+        "experimental::bitwise" => {
+            b[14] |= 0x10;
+        }
         "experimental::refaliasing" => {
-            b[17] |= 0x10;
+            b[15] |= 0x04;
         }
         "experimental::declared_refs" => {
+            b[16] |= 0x10;
+        }
+        "experimental::isa" => {
             b[18] |= 0x04;
+        }
+        "experimental::try" => {
+            b[18] |= 0x10;
         }
         s if s.starts_with("experimental::") => {
             b[12] |= 0x40;
@@ -10180,6 +10287,139 @@ fn file_temp_tempfile(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<V
     }
 }
 
+pub fn ensure_core_version_loaded(vm: &mut Vm) {
+    run_embedded_module_source(
+        vm,
+        r#"
+        package version::regex;
+        our $STRICT_DECIMAL_VERSION = qr/(?:0|[1-9][0-9]*)(?:\.[0-9]+)?/;
+        our $STRICT_DOTTED_DECIMAL_VERSION = qr/v(?:0|[1-9][0-9]*)(?:\.[0-9]{1,3}){2,}/;
+        our $STRICT = qr/\A(?:$STRICT_DECIMAL_VERSION|$STRICT_DOTTED_DECIMAL_VERSION)\z/;
+        our $LAX_DECIMAL_VERSION = qr/(?:[0-9]+(?:\.[0-9]*)?(?:_[0-9]+)?|\.[0-9]+(?:_[0-9]+)?)/;
+        our $LAX_DOTTED_DECIMAL_VERSION = qr/(?:v[0-9]+(?:\.[0-9]+)*(?:_[0-9]+)?|[0-9]*(?:\.[0-9]+){2,}(?:_[0-9]+)?)/;
+        our $LAX = qr/\A(?:undef|$LAX_DECIMAL_VERSION|$LAX_DOTTED_DECIMAL_VERSION)\z/;
+
+        package version;
+        use overload '""' => 'stringify', '0+' => 'numify', '<=>' => 'vcmp', 'cmp' => 'vcmp', 'bool' => 'boolean', fallback => 1;
+        sub is_strict {
+            my $v = @_ > 1 ? $_[1] : $_[0];
+            return 0 unless defined $v;
+            return ($v =~ /\A(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\z/
+                 || $v =~ /\Av(?:0|[1-9][0-9]*)(?:\.[0-9]{1,3}){2,}\z/) ? 1 : 0;
+        }
+        sub is_lax {
+            my $v = @_ > 1 ? $_[1] : $_[0];
+            return 0 unless defined $v;
+            return 1 if $v eq 'undef';
+            return ($v =~ /\A[0-9]+(?:\.[0-9]*)?(?:_[0-9]+)?\z/
+                 || $v =~ /\A\.[0-9]+(?:_[0-9]+)?\z/
+                 || $v =~ /\Av[0-9]+(?:\.[0-9]+)*(?:_[0-9]+)?\z/
+                 || $v =~ /\A[0-9]*(?:\.[0-9]+){2,}(?:_[0-9]+)?\z/) ? 1 : 0;
+        }
+        sub _validate_lax {
+            my ($v) = @_;
+            return '0' unless defined $v;
+            return "$v" if ref($v) && eval { $v->isa('version') };
+            my $s = "$v";
+            return $s if is_lax($s);
+            if (length($s) && $s =~ /[^\x20-\x7e]/) {
+                return 'v' . join('.', map { ord($_) } split(//, $s));
+            }
+            if ($s =~ /\A[0-9]+\.[^0-9]/) {
+                die "Invalid version format (fractional part required)\n";
+            }
+            if ($s =~ /\Av(?:\.|\z)/) {
+                die "Invalid version format (dotted-decimal versions require at least three parts)\n";
+            }
+            if ($s =~ /\A(?:v?[0-9]+(?:\.[0-9]*)*_)/) {
+                die "Invalid version format (underscore)\n";
+            }
+            die "Invalid version format (non-numeric data)\n";
+        }
+        sub _parts {
+            my ($s) = @_;
+            return (0, 0, 0) if !defined($s) || $s eq 'undef';
+            $s =~ s/_//g;
+            if ($s =~ /\Av([0-9]+(?:\.[0-9]+)*)\z/ || $s =~ /\A([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)*)\z/) {
+                my @p = map { 0 + $_ } split(/\./, $1);
+                push @p, 0 while @p < 3;
+                return @p;
+            }
+            if ($s =~ /\A([0-9]*)(?:\.([0-9]*))?\z/) {
+                my $maj = length($1) ? 0 + $1 : 0;
+                my $frac = defined($2) ? $2 : '';
+                my @p = ($maj);
+                while (length($frac)) {
+                    my $chunk = substr($frac, 0, 3, '');
+                    $chunk .= '0' while length($chunk) < 3;
+                    push @p, 0 + $chunk;
+                }
+                push @p, 0 while @p < 3;
+                return @p;
+            }
+            return (0, 0, 0);
+        }
+        sub parse {
+            my ($c, $v) = @_;
+            my $s = _validate_lax($v);
+            my $qv = ($s =~ /\Av/ || $s =~ /\..*\./) ? 1 : 0;
+            bless { v => $s, qv => $qv, alpha => ($s =~ /_/ ? 1 : 0) }, ref($c) || $c;
+        }
+        sub new {
+            my ($c, $v) = @_;
+            my $s = _validate_lax($v);
+            my $qv = ($s =~ /\Av/ || $s =~ /\..*\./) ? 1 : 0;
+            bless { v => $s, qv => $qv, alpha => ($s =~ /_/ ? 1 : 0) }, ref($c) || $c;
+        }
+        sub declare {
+            my ($c, $v) = @_;
+            my $s = _validate_lax($v);
+            $s = "v$s" unless $s =~ /\Av/ || $s eq 'undef';
+            bless { v => $s, qv => 1, alpha => ($s =~ /_/ ? 1 : 0) }, ref($c) || $c;
+        }
+        sub qv {
+            my $v = @_ > 1 ? $_[1] : $_[0];
+            my $s = _validate_lax($v);
+            $s = "v$s" unless $s =~ /\Av/ || $s eq 'undef';
+            bless { v => $s, qv => 1, alpha => ($s =~ /_/ ? 1 : 0) }, 'version';
+        }
+        sub is_qv { $_[0]->{qv} ? 1 : '' }
+        sub is_alpha { $_[0]->{alpha} ? 1 : '' }
+        sub normal { 'v' . join('.', _parts($_[0]->{v})) }
+        sub numify {
+            my $v = $_[0]->{v};
+            return 0 if !defined($v) || $v eq 'undef';
+            if ($v =~ /\Av/ || $v =~ /\..*\./) {
+                my @p = _parts($v);
+                my $maj = shift @p;
+                return sprintf('%d.%s', $maj, join('', map { sprintf('%03d', $_) } @p));
+            }
+            $v =~ s/_//g;
+            return $v;
+        }
+        sub stringify { $_[0]->{v} }
+        sub boolean { my @p = _parts($_[0]->{v}); for (@p) { return 1 if $_ != 0 } return '' }
+        sub vcmp {
+            my ($a, $b, $swap) = @_;
+            my $av = ref($a) && eval { $a->isa('version') } ? $a->{v} : _validate_lax($a);
+            my $bv = ref($b) && eval { $b->isa('version') } ? $b->{v} : _validate_lax($b);
+            my @pa = _parts($av);
+            my @pb = _parts($bv);
+            my $n = @pa > @pb ? @pa : @pb;
+            my $cmp = 0;
+            for (my $i = 0; $i < $n; $i++) {
+                $cmp = ($pa[$i] // 0) <=> ($pb[$i] // 0);
+                last if $cmp;
+            }
+            return $swap ? -$cmp : $cmp;
+        }
+        1;
+        "#,
+        "<version.pm>",
+        SymId::MAIN,
+    );
+}
+
 pub fn ensure_perlio_layer_nowarnings(vm: &mut Vm) {
     let p = vm.interner.intern("PerlIO::Layer");
     let s = vm.interner.intern("NoWarnings");
@@ -11390,10 +11630,47 @@ fn encode_utf8_off(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Val
 #[inline(never)]
 pub(crate) fn titlecase_char_string(c: char) -> String {
     match c {
+        '\u{00DF}' => "Ss".to_owned(),
         '\u{01C4}' | '\u{01C5}' | '\u{01C6}' => "\u{01C5}".to_owned(),
         '\u{01C7}' | '\u{01C8}' | '\u{01C9}' => "\u{01C8}".to_owned(),
         '\u{01CA}' | '\u{01CB}' | '\u{01CC}' => "\u{01CB}".to_owned(),
         '\u{01F1}' | '\u{01F2}' | '\u{01F3}' => "\u{01F2}".to_owned(),
+        '\u{0587}' => "\u{0535}\u{0582}".to_owned(),
+        '\u{1F80}'..='\u{1F87}' => {
+            char::from_u32(0x1F88 + (c as u32 - 0x1F80)).unwrap_or(c).to_string()
+        }
+        '\u{1F88}'..='\u{1F8F}' => c.to_string(),
+        '\u{1F90}'..='\u{1F97}' => {
+            char::from_u32(0x1F98 + (c as u32 - 0x1F90)).unwrap_or(c).to_string()
+        }
+        '\u{1F98}'..='\u{1F9F}' => c.to_string(),
+        '\u{1FA0}'..='\u{1FA7}' => {
+            char::from_u32(0x1FA8 + (c as u32 - 0x1FA0)).unwrap_or(c).to_string()
+        }
+        '\u{1FA8}'..='\u{1FAF}' => c.to_string(),
+        '\u{1FB2}' => "\u{1FBA}\u{0345}".to_owned(),
+        '\u{1FB3}' | '\u{1FBC}' => "\u{1FBC}".to_owned(),
+        '\u{1FB4}' => "\u{0386}\u{0345}".to_owned(),
+        '\u{1FB7}' => "\u{0391}\u{0342}\u{0345}".to_owned(),
+        '\u{1FC2}' => "\u{1FCA}\u{0345}".to_owned(),
+        '\u{1FC3}' | '\u{1FCC}' => "\u{1FCC}".to_owned(),
+        '\u{1FC4}' => "\u{0389}\u{0345}".to_owned(),
+        '\u{1FC7}' => "\u{0397}\u{0342}\u{0345}".to_owned(),
+        '\u{1FF2}' => "\u{1FFA}\u{0345}".to_owned(),
+        '\u{1FF3}' | '\u{1FFC}' => "\u{1FFC}".to_owned(),
+        '\u{1FF4}' => "\u{038F}\u{0345}".to_owned(),
+        '\u{1FF7}' => "\u{03A9}\u{0342}\u{0345}".to_owned(),
+        '\u{FB00}' => "Ff".to_owned(),
+        '\u{FB01}' => "Fi".to_owned(),
+        '\u{FB02}' => "Fl".to_owned(),
+        '\u{FB03}' => "Ffi".to_owned(),
+        '\u{FB04}' => "Ffl".to_owned(),
+        '\u{FB05}' | '\u{FB06}' => "St".to_owned(),
+        '\u{FB13}' => "\u{0544}\u{0576}".to_owned(),
+        '\u{FB14}' => "\u{0544}\u{0565}".to_owned(),
+        '\u{FB15}' => "\u{0544}\u{056B}".to_owned(),
+        '\u{FB16}' => "\u{054E}\u{0576}".to_owned(),
+        '\u{FB17}' => "\u{0544}\u{056D}".to_owned(),
         _ => c.to_uppercase().to_string(),
     }
 }
@@ -13718,6 +13995,728 @@ fn charnames_vianame(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<V
         }
     }
     Ok(Value::UNDEF)
+}
+
+#[derive(Default)]
+struct UniNormTable {
+    ccc: HashMap<u32, u8>,
+    canon_decomp: HashMap<u32, Vec<u32>>,
+    compat_decomp: HashMap<u32, Vec<u32>>,
+    exclusions: HashSet<u32>,
+    singletons: HashSet<u32>,
+    non_st_decomp: HashSet<u32>,
+    comp_2nd: HashSet<u32>,
+    composites: HashMap<(u32, u32), u32>,
+}
+
+const HANGUL_SBASE: u32 = 0xAC00;
+const HANGUL_LBASE: u32 = 0x1100;
+const HANGUL_VBASE: u32 = 0x1161;
+const HANGUL_TBASE: u32 = 0x11A7;
+const HANGUL_LCOUNT: u32 = 19;
+const HANGUL_VCOUNT: u32 = 21;
+const HANGUL_TCOUNT: u32 = 28;
+const HANGUL_NCOUNT: u32 = HANGUL_VCOUNT * HANGUL_TCOUNT;
+const HANGUL_SCOUNT: u32 = HANGUL_LCOUNT * HANGUL_NCOUNT;
+
+#[cold]
+#[inline(never)]
+fn ensure_uni_norm_table(vm: &mut Vm) {
+    if vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .is_some_and(|c| c.is_some())
+    {
+        return;
+    }
+    let mut tbl = UniNormTable::default();
+    let mut inc_dirs: Vec<String> = Vec::new();
+    if let Some(inc_id) = vm.get_global_array_opt(SymId::MAIN, SymId::INC) {
+        if let Some(HeapObj::Array(arr)) = vm.heap.get(inc_id) {
+            for &v in arr {
+                let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                if !s.is_empty() && !s.starts_with("CODE(") && !s.starts_with("ARRAY(") {
+                    inc_dirs.push(s);
+                }
+            }
+        }
+    }
+    for dir in &inc_dirs {
+        let cc_path = Path::new(dir).join("unicore").join("CombiningClass.pl");
+        let Some(cc_raw) = vm
+            .sysops
+            .read_file(&cc_path)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+        else {
+            continue;
+        };
+        let mut in_table = false;
+        for line in cc_raw.lines() {
+            if !in_table {
+                if line.starts_with("return <<") {
+                    in_table = true;
+                }
+                continue;
+            }
+            if line == "END" {
+                break;
+            }
+            let mut cols = line.split('\t');
+            let Some(s_hex) = cols.next() else { continue };
+            let Some(e_hex) = cols.next() else { continue };
+            let Some(val_s) = cols.next() else { continue };
+            let Ok(start) = u32::from_str_radix(s_hex.trim(), 16) else { continue };
+            let end = if e_hex.trim().is_empty() {
+                start
+            } else {
+                u32::from_str_radix(e_hex.trim(), 16).unwrap_or(start)
+            };
+            let Ok(cc) = val_s.trim().parse::<u8>() else { continue };
+            if cc != 0 {
+                for cp in start..=end {
+                    tbl.ccc.insert(cp, cc);
+                }
+            }
+        }
+        let ex_path = Path::new(dir)
+            .join("unicore")
+            .join("CompositionExclusions.txt");
+        if let Some(ex_raw) = vm
+            .sysops
+            .read_file(&ex_path)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+        {
+            for line in ex_raw.lines() {
+                let head = line.split('#').next().unwrap_or("").trim();
+                if head.is_empty() {
+                    continue;
+                }
+                if let Ok(cp) = u32::from_str_radix(head, 16) {
+                    tbl.exclusions.insert(cp);
+                }
+            }
+        }
+        let dec_path = Path::new(dir).join("unicore").join("Decomposition.pl");
+        if let Some(dec_raw) = vm
+            .sysops
+            .read_file(&dec_path)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+        {
+            let mut in_dec = false;
+            for line in dec_raw.lines() {
+                if !in_dec {
+                    if line.starts_with("return <<") {
+                        in_dec = true;
+                    }
+                    continue;
+                }
+                if line == "END" {
+                    break;
+                }
+                let mut cols = line.split('\t');
+                let Some(s_hex) = cols.next() else { continue };
+                let Some(_e_hex) = cols.next() else { continue };
+                let Some(rhs) = cols.next() else { continue };
+                let Ok(cp) = u32::from_str_radix(s_hex.trim(), 16) else { continue };
+                let rhs = rhs.trim();
+                let (is_compat, hex_part) = if rhs.starts_with('<') {
+                    if let Some((_, rest)) = rhs.split_once('>') {
+                        (true, rest.trim())
+                    } else {
+                        continue;
+                    }
+                } else {
+                    (false, rhs)
+                };
+                let seq: Vec<u32> = hex_part
+                    .split_whitespace()
+                    .filter_map(|h| u32::from_str_radix(h, 16).ok())
+                    .collect();
+                if seq.is_empty() {
+                    continue;
+                }
+                if is_compat {
+                    tbl.compat_decomp.insert(cp, seq);
+                } else {
+                    if seq.len() == 1 {
+                        tbl.singletons.insert(cp);
+                    } else if seq.len() == 2 {
+                        let first_cc = tbl.ccc.get(&seq[0]).copied().unwrap_or(0);
+                        if first_cc != 0 {
+                            tbl.non_st_decomp.insert(cp);
+                        } else if !tbl.exclusions.contains(&cp) {
+                            tbl.composites.insert((seq[0], seq[1]), cp);
+                            tbl.comp_2nd.insert(seq[1]);
+                        }
+                    }
+                    tbl.canon_decomp.insert(cp, seq);
+                }
+            }
+        }
+        break;
+    }
+    *vm.ext_state_mut::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE) = Some(tbl);
+}
+
+fn uni_norm_decompose_cp(tbl: &UniNormTable, cp: u32, compat: bool, out: &mut Vec<u32>) {
+    if cp >= HANGUL_SBASE && cp < HANGUL_SBASE + HANGUL_SCOUNT {
+        let s_idx = cp - HANGUL_SBASE;
+        let l = HANGUL_LBASE + s_idx / HANGUL_NCOUNT;
+        let v = HANGUL_VBASE + (s_idx % HANGUL_NCOUNT) / HANGUL_TCOUNT;
+        let t = HANGUL_TBASE + s_idx % HANGUL_TCOUNT;
+        out.push(l);
+        out.push(v);
+        if t != HANGUL_TBASE {
+            out.push(t);
+        }
+        return;
+    }
+    let mapping = tbl
+        .canon_decomp
+        .get(&cp)
+        .or_else(|| if compat { tbl.compat_decomp.get(&cp) } else { None });
+    if let Some(seq) = mapping {
+        for &sub in seq {
+            uni_norm_decompose_cp(tbl, sub, compat, out);
+        }
+    } else {
+        out.push(cp);
+    }
+}
+
+fn uni_norm_reorder_cps(tbl: &UniNormTable, cps: &mut [u32]) {
+    let mut i = 0;
+    while i < cps.len() {
+        let cc = tbl.ccc.get(&cps[i]).copied().unwrap_or(0);
+        if cc == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < cps.len() && tbl.ccc.get(&cps[i]).copied().unwrap_or(0) != 0 {
+            i += 1;
+        }
+        // Stable sort of non-starter sequence by canonical combining class.
+        for a in (start + 1)..i {
+            let cur = cps[a];
+            let cur_cc = tbl.ccc.get(&cur).copied().unwrap_or(0);
+            let mut b = a;
+            while b > start && tbl.ccc.get(&cps[b - 1]).copied().unwrap_or(0) > cur_cc {
+                cps[b] = cps[b - 1];
+                b -= 1;
+            }
+            cps[b] = cur;
+        }
+    }
+}
+
+fn uni_norm_compose_pair(tbl: &UniNormTable, a: u32, b: u32) -> Option<u32> {
+    if a >= HANGUL_LBASE
+        && a < HANGUL_LBASE + HANGUL_LCOUNT
+        && b >= HANGUL_VBASE
+        && b < HANGUL_VBASE + HANGUL_VCOUNT
+    {
+        let l_idx = a - HANGUL_LBASE;
+        let v_idx = b - HANGUL_VBASE;
+        return Some(HANGUL_SBASE + (l_idx * HANGUL_VCOUNT + v_idx) * HANGUL_TCOUNT);
+    }
+    if a >= HANGUL_SBASE
+        && a < HANGUL_SBASE + HANGUL_SCOUNT
+        && (a - HANGUL_SBASE) % HANGUL_TCOUNT == 0
+        && b > HANGUL_TBASE
+        && b < HANGUL_TBASE + HANGUL_TCOUNT
+    {
+        return Some(a + (b - HANGUL_TBASE));
+    }
+    tbl.composites.get(&(a, b)).copied()
+}
+
+fn uni_norm_compose_cps(tbl: &UniNormTable, cps: &mut Vec<u32>, contiguous: bool) {
+    if cps.len() < 2 {
+        return;
+    }
+    let mut out: Vec<u32> = Vec::with_capacity(cps.len());
+    let mut starter_pos: Option<usize> = None;
+    let mut last_cc: u8 = 0;
+    for &ch in cps.iter() {
+        let cc = tbl.ccc.get(&ch).copied().unwrap_or(0);
+        if let Some(sp) = starter_pos {
+            let can_combine = if contiguous {
+                out.len() == sp + 1 && (last_cc == 0 || last_cc < cc)
+            } else {
+                last_cc == 0 || last_cc < cc
+            };
+            if can_combine {
+                if let Some(comp) = uni_norm_compose_pair(tbl, out[sp], ch) {
+                    out[sp] = comp;
+                    continue;
+                }
+            }
+        }
+        if cc == 0 {
+            starter_pos = Some(out.len());
+            last_cc = 0;
+        } else {
+            last_cc = cc;
+        }
+        out.push(ch);
+    }
+    *cps = out;
+}
+
+fn uni_norm_str_to_cps(s: &str) -> Vec<u32> {
+    s.chars().map(|c| c as u32).collect()
+}
+
+fn uni_norm_cps_to_string(cps: &[u32]) -> String {
+    let mut out = String::with_capacity(cps.len());
+    for &cp in cps {
+        if let Some(c) = char::from_u32(cp) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn uni_norm_apply(vm: &mut Vm, form: &str, input: &str) -> String {
+    ensure_uni_norm_table(vm);
+    let tbl = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .unwrap();
+    let in_cps = uni_norm_str_to_cps(input);
+    let mut cps = Vec::with_capacity(in_cps.len());
+    match form {
+        "NFD" | "D" => {
+            for &cp in &in_cps {
+                uni_norm_decompose_cp(tbl, cp, false, &mut cps);
+            }
+            uni_norm_reorder_cps(tbl, &mut cps);
+        }
+        "NFKD" | "KD" => {
+            for &cp in &in_cps {
+                uni_norm_decompose_cp(tbl, cp, true, &mut cps);
+            }
+            uni_norm_reorder_cps(tbl, &mut cps);
+        }
+        "NFC" | "C" => {
+            for &cp in &in_cps {
+                uni_norm_decompose_cp(tbl, cp, false, &mut cps);
+            }
+            uni_norm_reorder_cps(tbl, &mut cps);
+            uni_norm_compose_cps(tbl, &mut cps, false);
+        }
+        "NFKC" | "KC" => {
+            for &cp in &in_cps {
+                uni_norm_decompose_cp(tbl, cp, true, &mut cps);
+            }
+            uni_norm_reorder_cps(tbl, &mut cps);
+            uni_norm_compose_cps(tbl, &mut cps, false);
+        }
+        "FCD" => {
+            for &cp in &in_cps {
+                uni_norm_decompose_cp(tbl, cp, false, &mut cps);
+            }
+            uni_norm_reorder_cps(tbl, &mut cps);
+        }
+        "FCC" => {
+            for &cp in &in_cps {
+                uni_norm_decompose_cp(tbl, cp, false, &mut cps);
+            }
+            uni_norm_reorder_cps(tbl, &mut cps);
+            uni_norm_compose_cps(tbl, &mut cps, true);
+        }
+        _ => cps = in_cps,
+    }
+    uni_norm_cps_to_string(&cps)
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_nfd(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let out = uni_norm_apply(vm, "NFD", &s);
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_nfc(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let out = uni_norm_apply(vm, "NFC", &s);
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_nfkd(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let out = uni_norm_apply(vm, "NFKD", &s);
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_nfkc(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let out = uni_norm_apply(vm, "NFKC", &s);
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_fcd(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let out = uni_norm_apply(vm, "FCD", &s);
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_fcc(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let out = uni_norm_apply(vm, "FCC", &s);
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_normalize(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let form = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let s = args
+        .get(1)
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let out = uni_norm_apply(vm, &form, &s);
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_decompose(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let compat = args.get(1).is_some_and(|v| v.is_truthy(&vm.heap));
+    ensure_uni_norm_table(vm);
+    let tbl = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .unwrap();
+    let mut cps = Vec::new();
+    for cp in uni_norm_str_to_cps(&s) {
+        uni_norm_decompose_cp(tbl, cp, compat, &mut cps);
+    }
+    let out = uni_norm_cps_to_string(&cps);
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_reorder(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    ensure_uni_norm_table(vm);
+    let tbl = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .unwrap();
+    let mut cps = uni_norm_str_to_cps(&s);
+    uni_norm_reorder_cps(tbl, &mut cps);
+    let out = uni_norm_cps_to_string(&cps);
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_compose(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    ensure_uni_norm_table(vm);
+    let tbl = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .unwrap();
+    let mut cps = uni_norm_str_to_cps(&s);
+    uni_norm_compose_cps(tbl, &mut cps, false);
+    let out = uni_norm_cps_to_string(&cps);
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_compose_contiguous(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    ensure_uni_norm_table(vm);
+    let tbl = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .unwrap();
+    let mut cps = uni_norm_str_to_cps(&s);
+    uni_norm_compose_cps(tbl, &mut cps, true);
+    let out = uni_norm_cps_to_string(&cps);
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_get_combin_class(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cp = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    if cp < 0 || cp > 0x10FFFF {
+        return Ok(Value::ZERO);
+    }
+    ensure_uni_norm_table(vm);
+    let cc = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .and_then(|t| t.ccc.get(&(cp as u32)).copied())
+        .unwrap_or(0);
+    Ok(Value::from_i48_unchecked(cc as i64))
+}
+
+fn uni_norm_check_form(vm: &mut Vm, form: &str, s: &str) -> Value {
+    let norm = uni_norm_apply(vm, form, s);
+    if norm == s {
+        Value::ONE
+    } else {
+        vm.heap.alloc_str_slice("")
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_check_nfd(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    Ok(uni_norm_check_form(vm, "NFD", &s))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_check_nfc(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    Ok(uni_norm_check_form(vm, "NFC", &s))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_check_nfkd(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    Ok(uni_norm_check_form(vm, "NFKD", &s))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_check_nfkc(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    Ok(uni_norm_check_form(vm, "NFKC", &s))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_check_fcd(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    Ok(uni_norm_check_form(vm, "FCD", &s))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_check_fcc(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let s = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    Ok(uni_norm_check_form(vm, "FCC", &s))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_check(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let form = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let s = args
+        .get(1)
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    Ok(uni_norm_check_form(vm, &form, &s))
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_get_canon(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cp = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(-1);
+    if cp < 0 || cp > 0x10FFFF {
+        return Ok(Value::UNDEF);
+    }
+    let cp = cp as u32;
+    ensure_uni_norm_table(vm);
+    let tbl = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .unwrap();
+    if cp >= HANGUL_SBASE && cp < HANGUL_SBASE + HANGUL_SCOUNT {
+        let mut cps = Vec::new();
+        uni_norm_decompose_cp(tbl, cp, false, &mut cps);
+        let out = uni_norm_cps_to_string(&cps);
+        return Ok(vm.heap.alloc_str(out));
+    }
+    if let Some(seq) = tbl.canon_decomp.get(&cp) {
+        let out = uni_norm_cps_to_string(seq);
+        return Ok(vm.heap.alloc_str(out));
+    }
+    Ok(Value::UNDEF)
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_get_compat(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cp = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(-1);
+    if cp < 0 || cp > 0x10FFFF {
+        return Ok(Value::UNDEF);
+    }
+    let cp = cp as u32;
+    ensure_uni_norm_table(vm);
+    let tbl = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .unwrap();
+    if cp >= HANGUL_SBASE && cp < HANGUL_SBASE + HANGUL_SCOUNT {
+        let mut cps = Vec::new();
+        uni_norm_decompose_cp(tbl, cp, true, &mut cps);
+        let out = uni_norm_cps_to_string(&cps);
+        return Ok(vm.heap.alloc_str(out));
+    }
+    if let Some(seq) = tbl.canon_decomp.get(&cp).or_else(|| tbl.compat_decomp.get(&cp)) {
+        let out = uni_norm_cps_to_string(seq);
+        return Ok(vm.heap.alloc_str(out));
+    }
+    Ok(Value::UNDEF)
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_get_composite(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let a = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(-1);
+    let b = args.get(1).map(|v| v.to_i64(&vm.heap)).unwrap_or(-1);
+    if a < 0 || a > 0x10FFFF || b < 0 || b > 0x10FFFF {
+        return Ok(Value::UNDEF);
+    }
+    ensure_uni_norm_table(vm);
+    let tbl = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .unwrap();
+    if let Some(c) = uni_norm_compose_pair(tbl, a as u32, b as u32) {
+        return Ok(Value::from_i48_unchecked(c as i64));
+    }
+    Ok(Value::UNDEF)
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_is_exclusion(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cp = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(-1);
+    if cp < 0 || cp > 0x10FFFF {
+        return Ok(vm.heap.alloc_str_slice(""));
+    }
+    ensure_uni_norm_table(vm);
+    let hit = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .is_some_and(|t| t.exclusions.contains(&(cp as u32)));
+    Ok(if hit { Value::ONE } else { vm.heap.alloc_str_slice("") })
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_is_singleton(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cp = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(-1);
+    if cp < 0 || cp > 0x10FFFF {
+        return Ok(vm.heap.alloc_str_slice(""));
+    }
+    ensure_uni_norm_table(vm);
+    let hit = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .is_some_and(|t| t.singletons.contains(&(cp as u32)));
+    Ok(if hit { Value::ONE } else { vm.heap.alloc_str_slice("") })
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_is_non_st_decomp(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cp = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(-1);
+    if cp < 0 || cp > 0x10FFFF {
+        return Ok(vm.heap.alloc_str_slice(""));
+    }
+    ensure_uni_norm_table(vm);
+    let hit = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .is_some_and(|t| t.non_st_decomp.contains(&(cp as u32)));
+    Ok(if hit { Value::ONE } else { vm.heap.alloc_str_slice("") })
+}
+
+#[cold]
+#[inline(never)]
+fn uni_norm_is_comp_2nd(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let cp = args.first().map(|v| v.to_i64(&vm.heap)).unwrap_or(-1);
+    if cp < 0 || cp > 0x10FFFF {
+        return Ok(vm.heap.alloc_str_slice(""));
+    }
+    ensure_uni_norm_table(vm);
+    let hit = vm
+        .ext_state::<Option<UniNormTable>>(EXT_KEY_UNI_NORM_CACHE)
+        .and_then(|c| c.as_ref())
+        .is_some_and(|t| t.comp_2nd.contains(&(cp as u32)));
+    Ok(if hit { Value::ONE } else { vm.heap.alloc_str_slice("") })
 }
 
 #[cold]

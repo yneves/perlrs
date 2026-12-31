@@ -1413,6 +1413,7 @@ pub struct Vm {
     pub universal_loaded: bool,
     pub exec_name_loaded: bool,
     pub perl_ver_loaded: bool,
+    pub perl_ver_unlocked: bool,
     pub isa_epoch: u64,
     pub pkg_gens: HashMap<SymId, u64>,
     pub isa_array_pkgs: HashMap<GcId, Vec<SymId>>,
@@ -1706,6 +1707,7 @@ impl Vm {
             universal_loaded: false,
             exec_name_loaded: false,
             perl_ver_loaded: false,
+            perl_ver_unlocked: false,
             isa_epoch: 1,
             pkg_gens: HashMap::default(),
             isa_array_pkgs: HashMap::default(),
@@ -4872,6 +4874,16 @@ impl Vm {
                     .as_deref()
                     .map(|r| r.eval_our_vars.clone())
                     .unwrap_or_default();
+                let caller_wb_val = self.current_frame_hint_val("__perlrs_warn_bits");
+                let saved_eval_wb = if let Some(wb_v) = caller_wb_val {
+                    let wb_sym = self.interner.intern("^WARNING_BITS");
+                    let prev = self.get_global_scalar(SymId::MAIN, wb_sym);
+                    self.heap.retain(prev);
+                    self.set_global_scalar(SymId::MAIN, wb_sym, wb_v);
+                    Some((wb_sym, prev))
+                } else {
+                    None
+                };
                 let mut host = VmCompileTimeHost::new(
                     self,
                     &eval_name,
@@ -4908,6 +4920,10 @@ impl Vm {
                     host.committed = true;
                 }
                 drop(host);
+                if let Some((wb_sym, prev)) = saved_eval_wb {
+                    self.set_global_scalar(SymId::MAIN, wb_sym, prev);
+                    self.heap.release(prev);
+                }
                 match prog_res {
                     Ok(p) => (p, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, init_eval_ours),
                     Err((e, _)) => {
@@ -9457,8 +9473,7 @@ impl Vm {
                 | SymId::PREMATCH
                 | SymId::POSTMATCH
                 | SymId::LAST_PAREN
-                | SymId::PERL_VER
-        ) {
+        ) || (name == SymId::PERL_VER && !self.perl_ver_unlocked) {
             return true;
         }
         let s = self.interner.resolve(name);
@@ -13306,6 +13321,11 @@ impl Vm {
                 let inv = self.interner.intern("invalidate_all_method_caches");
                 self.register_native_sub(pkg, inv, mro_inv);
             }
+        } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "version" {
+            let qv_sym = self.interner.intern("qv");
+            if self.find_sub_in_pkg(pkg, qv_sym).is_none() {
+                crate::stdlib::ensure_core_version_loaded(self);
+            }
         } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "PerlIO::Layer" {
             let f_sym = self.interner.intern("find");
             if self.find_sub_in_pkg(pkg, f_sym).is_none() {
@@ -13568,6 +13588,11 @@ impl Vm {
                 if !is_const_protected || want_ro {
                     vm.set_readonly(id, want_ro);
                     crate::stdlib::shared_sync_readonly(vm, id, want_ro);
+                    if let Some(&gid) = vm.stashes.get(&(SymId::MAIN, SymId::PERL_VER)) {
+                        if matches!(vm.heap.get(gid), Some(HeapObj::Glob(g)) if g.scalar == Some(id)) {
+                            vm.perl_ver_unlocked = !want_ro;
+                        }
+                    }
                 }
             }
             Ok(
@@ -19018,7 +19043,9 @@ impl Vm {
                 }
                 if is_hash {
                     if let Some(id) = tv.as_heap() {
-                        if matches!(self.heap.get(id), Some(HeapObj::Glob(_))) {
+                        if matches!(self.heap.get(id), Some(HeapObj::Glob(_)))
+                            && self.is_glob_slot_access(fidx, ip, target)
+                        {
                             let k = kv.to_perl_string(&self.heap, &self.interner).into_owned();
                             let rv = self.read_glob_slot_at_cold(fidx, ip, target, id, &k);
                             self.set_reg_owned(base, dst, rv);
@@ -19031,10 +19058,18 @@ impl Vm {
                 let mut cell_inner_opt: Option<Value> = None;
                 if is_hash {
                     if let Some(cid) = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap()) {
-                        if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
-                            let inner = self.read_cell_maybe_tied(cid)?;
-                            cell_inner_opt = Some(inner);
-                            tgt = inner;
+                        match self.heap.get(cid) {
+                            Some(HeapObj::ScalarCell(_)) => {
+                                let inner = self.read_cell_maybe_tied(cid)?;
+                                cell_inner_opt = Some(inner);
+                                tgt = inner;
+                            }
+                            Some(HeapObj::LvalueElem { .. }) => {
+                                let inner = self.deref_lvalue_elem_maybe_tied(tgt, cid)?;
+                                cell_inner_opt = Some(inner);
+                                tgt = inner;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -21049,12 +21084,33 @@ impl Vm {
                         self.set_reg_owned(base, target, rv);
                         tv = rv;
                     }
-                    let raw_cid = tv.as_ref_target(&self.heap).or_else(|| tv.as_heap());
+                    let mut lv_inner_opt: Option<Value> = None;
+                    let mut eff_tv = tv;
+                    if let Some(id) = eff_tv.as_ref_target(&self.heap).or_else(|| eff_tv.as_heap()) {
+                        match self.heap.get(id) {
+                            Some(HeapObj::ScalarCell(_)) if is_hash => {
+                                let inner = self.read_cell_maybe_tied(id)?;
+                                lv_inner_opt = Some(inner);
+                                eff_tv = inner;
+                            }
+                            Some(HeapObj::LvalueElem { .. }) if is_hash => {
+                                let inner = self.deref_lvalue_elem_maybe_tied(eff_tv, id)?;
+                                lv_inner_opt = Some(inner);
+                                eff_tv = inner;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let raw_cid = eff_tv.as_ref_target(&self.heap).or_else(|| eff_tv.as_heap());
                     let resolved_cid = if is_hash {
-                        self.resolve_sym_hash_target(tv, raw_cid)?
+                        self.resolve_sym_hash_target(eff_tv, raw_cid)
                     } else {
-                        self.resolve_sym_array_target(tv, raw_cid)?
+                        self.resolve_sym_array_target(eff_tv, raw_cid)
                     };
+                    if let Some(iv) = lv_inner_opt {
+                        self.heap.release(iv);
+                    }
+                    let resolved_cid = resolved_cid?;
                     if let Some(cid) = resolved_cid {
                         if !is_hash {
                             let idx = kv.to_i64(&self.heap);
@@ -28070,6 +28126,116 @@ impl Vm {
                         self.set_reg_owned(base, dst, sv);
                         return Ok(());
                     }
+                    Some(HeapObj::LvalueElem { .. })
+                        if matches!(
+                            sigil,
+                            GlobalSigil::Array | GlobalSigil::Hash | GlobalSigil::Glob
+                        ) && !(sigil == GlobalSigil::Glob
+                            && dst != src
+                            && (self
+                                .reg_at(base + dst as usize)
+                                .as_heap()
+                                .is_some_and(|did| {
+                                    matches!(
+                                        self.heap.get(did),
+                                        Some(HeapObj::ScalarCell(_) | HeapObj::LvalueElem { .. })
+                                    )
+                                })
+                                || matches!(
+                                    self.subs
+                                        .get(self.frame_at(fidx).func_id as usize)
+                                        .and_then(|s| s.ops.get(self.frame_at(fidx).ip)),
+                                    Some(
+                                        Op::IndexSet { val, .. }
+                                            | Op::ArraySetImm { val, .. }
+                                            | Op::HashSetConst { val, .. }
+                                    ) if *val == dst
+                                )
+                                || matches!(
+                                    self.subs
+                                        .get(self.frame_at(fidx).func_id as usize)
+                                        .and_then(|s| s.ops.get(self.frame_at(fidx).ip)),
+                                    Some(
+                                        Op::StoreGlobal { src: s, .. }
+                                            | Op::StoreCell { src: s, .. }
+                                            | Op::StoreUpval { src: s, .. }
+                                    ) if *s == dst
+                                ))) =>
+                    {
+                        let inner = self.deref_lvalue_elem_maybe_tied(Value::from_heap(tid), tid)?;
+                        let out_res: VmResult<Value> = if let Some(gid) = inner
+                            .as_heap()
+                            .filter(|&id| matches!(self.heap.get(id), Some(HeapObj::Glob(_))))
+                        {
+                            if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                                let (gpkg, gname, gar, gha, gco) =
+                                    (g.package, g.name, g.array, g.hash, g.code);
+                                let v_out = match sigil {
+                                    GlobalSigil::Glob => Value::from_heap(gid),
+                                    GlobalSigil::Array => {
+                                        let aid = gar.unwrap_or_else(|| self.get_global_array(gpkg, gname));
+                                        Value::from_heap(aid)
+                                    }
+                                    GlobalSigil::Hash => {
+                                        let hid = if gname == SymId::EMPTY
+                                            || self.interner.resolve(gname).ends_with("::")
+                                        {
+                                            self.get_global_hash(gpkg, gname)
+                                        } else {
+                                            gha.unwrap_or_else(|| self.get_global_hash(gpkg, gname))
+                                        };
+                                        Value::from_heap(hid)
+                                    }
+                                    GlobalSigil::Code => {
+                                        gco.or_else(|| self.maybe_autovivify_core_sub(gpkg, gname))
+                                            .unwrap_or(Value::UNDEF)
+                                    }
+                                    GlobalSigil::Scalar => unreachable!(),
+                                };
+                                Ok(v_out)
+                            } else {
+                                Err(self.err_at("Not a GLOB reference"))
+                            }
+                        } else if let Some(cid) = inner.as_ref_target(&self.heap) {
+                            let ok_kind = match (sigil, self.heap.get(cid)) {
+                                (GlobalSigil::Array, Some(HeapObj::Array(_))) => true,
+                                (GlobalSigil::Hash, Some(HeapObj::Hash(_))) => true,
+                                (GlobalSigil::Glob, Some(HeapObj::Glob(_))) => true,
+                                (GlobalSigil::Code, Some(HeapObj::Closure { .. })) => true,
+                                _ => false,
+                            };
+                            if ok_kind {
+                                Ok(Value::from_heap(cid))
+                            } else {
+                                Err(self.err_at(match sigil {
+                                    GlobalSigil::Array => "Not an ARRAY reference",
+                                    GlobalSigil::Hash => "Not a HASH reference",
+                                    GlobalSigil::Code => "Not a CODE reference",
+                                    GlobalSigil::Glob => "Not a GLOB reference",
+                                    GlobalSigil::Scalar => "Not a SCALAR reference",
+                                }))
+                            }
+                        } else {
+                            Err(self.err_at(match sigil {
+                                GlobalSigil::Array => "Not an ARRAY reference",
+                                GlobalSigil::Hash => "Not a HASH reference",
+                                GlobalSigil::Code => "Not a CODE reference",
+                                GlobalSigil::Glob => "Not a GLOB reference",
+                                GlobalSigil::Scalar => "Not a SCALAR reference",
+                            }))
+                        };
+                        match out_res {
+                            Ok(ov) => {
+                                self.set_reg(base, dst, ov);
+                                self.heap.release(inner);
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                self.heap.release(inner);
+                                return Err(e);
+                            }
+                        }
+                    }
                     Some(HeapObj::Regex(_)) if sigil == GlobalSigil::Scalar => {
                         self.regex_scalars.get(&tid).copied().unwrap_or(Value::from_heap(tid))
                     }
@@ -28748,7 +28914,10 @@ impl Vm {
     fn resolve_sym_array_target(&mut self, tgt: Value, raw_tid: Option<GcId>) -> VmResult<Option<GcId>> {
         if let Some(id) = raw_tid {
             match self.heap.get(id) {
-                Some(HeapObj::Glob(g)) => return Ok(g.array),
+                Some(HeapObj::Glob(g)) => {
+                    let (gpkg, gname, gar) = (g.package, g.name, g.array);
+                    return Ok(Some(gar.unwrap_or_else(|| self.get_global_array(gpkg, gname))));
+                }
                 Some(HeapObj::Array(_)) => return Ok(Some(id)),
                 Some(HeapObj::Closure { .. }) => return Err(self.err_at("Not an ARRAY reference")),
                 Some(HeapObj::Str(_)) => {}
@@ -29129,7 +29298,13 @@ impl Vm {
     fn resolve_sym_hash_target(&mut self, tgt: Value, raw_tid: Option<GcId>) -> VmResult<Option<GcId>> {
         if let Some(id) = raw_tid {
             match self.heap.get(id) {
-                Some(HeapObj::Glob(g)) => return Ok(g.hash),
+                Some(HeapObj::Glob(g)) => {
+                    let (gpkg, gname, gha) = (g.package, g.name, g.hash);
+                    if gname == SymId::EMPTY || self.interner.resolve(gname).ends_with("::") {
+                        return Ok(Some(self.get_global_hash(gpkg, gname)));
+                    }
+                    return Ok(Some(gha.unwrap_or_else(|| self.get_global_hash(gpkg, gname))));
+                }
                 Some(HeapObj::Hash(_)) => return Ok(Some(id)),
                 Some(HeapObj::Str(_)) => {}
                 _ => {
@@ -29818,6 +29993,23 @@ impl Vm {
                 break;
             }
         }
+    }
+
+    #[inline(never)]
+    fn is_glob_slot_access(&self, fidx: usize, ip: usize, target: Reg) -> bool {
+        let cur_ip = ip.saturating_sub(1);
+        let fid = self.frame_at(fidx).func_id as usize;
+        let ops = &self.subs[fid].ops;
+        for k in (0..cur_ip.min(ops.len())).rev() {
+            if Self::op_writes_reg(&ops[k], target) {
+                return matches!(
+                    ops[k],
+                    Op::LoadGlobal { sigil: GlobalSigil::Glob, .. }
+                        | Op::Deref { sigil: GlobalSigil::Glob, .. }
+                );
+            }
+        }
+        false
     }
 
     #[inline(never)]
@@ -37259,6 +37451,15 @@ impl Vm {
             self.check_taint_op("dependency in ``")?;
         }
         #[cfg(all(unix, not(target_arch = "wasm32")))]
+        let cmd_raw_bytes: Option<Vec<u8>> = {
+            let cmd_is_utf8 = cmd_val.as_heap().is_some_and(|id| self.heap.is_utf8_flag(id));
+            if !cmd_is_utf8 && !cmd.is_ascii() && cmd.chars().all(|c| (c as u32) <= 0xFF) {
+                Some(cmd.chars().map(|c| c as u8).collect())
+            } else {
+                None
+            }
+        };
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
         let output: std::io::Result<(i32, Vec<u8>)> = (|| {
             use std::io::Read;
             // Fast path: bypass /bin/sh for simple direct-executable commands (e.g. fresh_perl / runperl)
@@ -37376,30 +37577,43 @@ impl Vm {
 
             let env_overrides = self.perl_env_overrides();
             let mut child: std::process::Child =
-                if let Some((prog, args, false)) = parse_simple_cmd(&cmd, self.sysops.as_ref()) {
-                    let req = CommandSpawnRequest {
-                        program: prog,
-                        args,
-                        cwd: None,
-                        env_overrides: env_overrides.clone(),
-                        stdin: StdioMode::Inherit,
-                        stdout: StdioMode::Piped,
-                        stderr: StdioMode::Inherit,
-                    };
-                    match self.sysops.command_spawn(req) {
-                        Ok(ch) => ch,
-                        Err(_) => {
-                            let sh_req = CommandSpawnRequest {
-                                program: "/bin/sh".to_owned(),
-                                args: vec!["-c".to_owned(), cmd.clone()],
-                                cwd: None,
-                                env_overrides,
-                                stdin: StdioMode::Inherit,
-                                stdout: StdioMode::Piped,
-                                stderr: StdioMode::Inherit,
-                            };
-                            self.sysops.command_spawn(sh_req).map_err(|e| e.to_io_error())?
+                if cmd_raw_bytes.is_none() {
+                    if let Some((prog, args, false)) = parse_simple_cmd(&cmd, self.sysops.as_ref()) {
+                        let req = CommandSpawnRequest {
+                            program: prog,
+                            args,
+                            cwd: None,
+                            env_overrides: env_overrides.clone(),
+                            stdin: StdioMode::Inherit,
+                            stdout: StdioMode::Piped,
+                            stderr: StdioMode::Inherit,
+                        };
+                        match self.sysops.command_spawn(req) {
+                            Ok(ch) => ch,
+                            Err(_) => {
+                                let sh_req = CommandSpawnRequest {
+                                    program: "/bin/sh".to_owned(),
+                                    args: vec!["-c".to_owned(), cmd.clone()],
+                                    cwd: None,
+                                    env_overrides,
+                                    stdin: StdioMode::Inherit,
+                                    stdout: StdioMode::Piped,
+                                    stderr: StdioMode::Inherit,
+                                };
+                                self.sysops.command_spawn(sh_req).map_err(|e| e.to_io_error())?
+                            }
                         }
+                    } else {
+                        let sh_req = CommandSpawnRequest {
+                            program: "/bin/sh".to_owned(),
+                            args: vec!["-c".to_owned(), cmd.clone()],
+                            cwd: None,
+                            env_overrides,
+                            stdin: StdioMode::Inherit,
+                            stdout: StdioMode::Piped,
+                            stderr: StdioMode::Inherit,
+                        };
+                        self.sysops.command_spawn(sh_req).map_err(|e| e.to_io_error())?
                     }
                 } else {
                     let sh_req = CommandSpawnRequest {
@@ -37411,7 +37625,10 @@ impl Vm {
                         stdout: StdioMode::Piped,
                         stderr: StdioMode::Inherit,
                     };
-                    self.sysops.command_spawn(sh_req).map_err(|e| e.to_io_error())?
+                    let raw_c = cmd_raw_bytes.unwrap_or_else(|| cmd.as_bytes().to_vec());
+                    self.sysops
+                        .command_spawn_bytes(sh_req, &[b"-c".to_vec(), raw_c])
+                        .map_err(|e| e.to_io_error())?
                 };
             let cpid = child.id() as i32;
             let mut out_bytes = Vec::new();
@@ -40695,15 +40912,19 @@ impl<'a> VmCompileTimeHost<'a> {
         st.feature_state = bundle_state || hh_feat(self.vm, "feature_state");
         st.feature_bitwise =
             bundle_bitwise || hh_feat(self.vm, "feature_bitwise") || self.vm.initial_bitwise;
-        st.feature_unicode_strings =
-            bundle_unicode_strings || hh_feat(self.vm, "feature_unicode_strings");
+        st.feature_unicode_strings = bundle_unicode_strings
+            || (h_bits & 0x0000_0800) != 0
+            || hh_feat(self.vm, "feature_unicode")
+            || hh_feat(self.vm, "feature_unicode_strings");
         st.feature_current_sub = bundle_current_sub
+            || hh_feat(self.vm, "feature___SUB__")
             || hh_feat(self.vm, "feature_current_sub")
             || self.vm.initial_current_sub;
         st.feature_evalbytes = bundle_evalbytes || hh_feat(self.vm, "feature_evalbytes");
         st.feature_try = hh_feat(self.vm, "feature_try");
         st.feature_signatures = hh_feat(self.vm, "feature_signatures");
-        st.feature_declared_refs = hh_feat(self.vm, "feature_declared_refs");
+        st.feature_declared_refs =
+            hh_feat(self.vm, "feature_myref") || hh_feat(self.vm, "feature_declared_refs");
         st.feature_refaliasing = hh_feat(self.vm, "feature_refaliasing");
         st.feature_postderef_qq =
             bundle_postderef_qq || hh_feat(self.vm, "feature_postderef_qq");
@@ -40727,14 +40948,18 @@ impl<'a> VmCompileTimeHost<'a> {
             for (idx, ch) in wb_s.chars().take(19).enumerate() {
                 wb_bytes[idx] = ch as u8;
             }
-            // Perl 5.34.1 offsets: refaliasing=122 (byte 15, 0x04), declared_refs=132 (byte 16, 0x10).
-            // Also accept legacy perlrs offsets (byte 17 0x10 / byte 18 0x04) when native warnings.pm is used.
+            // Perl 5.34.1 offsets: deprecated=4 (b[0] 0x10), experimental::smartmatch=108 (b[13] 0x10),
+            // experimental::refaliasing=122 (b[15] 0x04), experimental::declared_refs=132 (b[16] 0x10).
+            if (wb_bytes[0] & 0x10) == 0 {
+                st.deprecated_warn_off = true;
+            }
+            if (wb_bytes[13] & 0x10) == 0 {
+                st.smartmatch_warn_off = true;
+            }
             st.no_warn_refaliasing =
-                ((wb_bytes[15] & 0x04) == 0 && (wb_bytes[17] & 0x10) == 0)
-                    || (warn_off_bits & (1 << 10)) != 0;
+                (wb_bytes[15] & 0x04) == 0 || (warn_off_bits & (1 << 10)) != 0;
             st.no_warn_declared_refs =
-                ((wb_bytes[16] & 0x10) == 0 && (wb_bytes[18] & 0x04) == 0)
-                    || (warn_off_bits & (1 << 9)) != 0;
+                (wb_bytes[16] & 0x10) == 0 || (warn_off_bits & (1 << 9)) != 0;
             let live_mask = self.vm.decode_live_warning_bits_mask();
             let mut eff_mask = live_mask;
             if (live_mask & warn_flags::REDEFINE) == 0 {
@@ -41221,7 +41446,8 @@ impl<'a> VmCompileTimeHost<'a> {
                         scan_stmt(st, refs, has_eval);
                     }
                 }
-                StmtKind::If { cond, then_block, elsifs, else_block, .. } => {
+                StmtKind::If { cond, then_block, elsifs, else_block, .. }
+                | StmtKind::Unless { cond, then_block, elsifs, else_block, .. } => {
                     scan_expr(cond, refs, has_eval);
                     for st in then_block {
                         scan_stmt(st, refs, has_eval);
@@ -47690,17 +47916,6 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub fn decode_require_source_bytes_ex(&mut self, bytes: &[u8]) -> (String, bool) {
-        if !bytes.is_ascii()
-            && !bytes.starts_with(&[0xEF, 0xBB, 0xBF])
-            && !source_bytes_has_use_utf8(bytes)
-        {
-            let open_sym = self.interner.intern("^OPEN");
-            let open_val = self.get_global_scalar(SymId::MAIN, open_sym);
-            let open_str = open_val.to_perl_string(&self.heap, &self.interner);
-            if open_str.contains(":utf8") {
-                return (bytes.iter().map(|&b| b as char).collect(), true);
-            }
-        }
         decode_perl_source_bytes_ex(bytes)
     }
 
@@ -48225,22 +48440,32 @@ impl Vm {
         }
         if let Some(id) = tv.as_heap() {
             if matches!(self.heap.get(id), Some(HeapObj::Glob(_))) {
-                let k = self.sub_at(fid).const_strs[key_idx as usize].clone();
                 let fidx = self.frames.len() - 1;
                 let cur_ip = self.frames[fidx].ip;
-                let rv = self.read_glob_slot_at_cold(fidx, cur_ip, target, id, &k);
-                self.set_reg_owned(base, dst, rv);
-                return Ok(());
+                if self.is_glob_slot_access(fidx, cur_ip, target) {
+                    let k = self.sub_at(fid).const_strs[key_idx as usize].clone();
+                    let rv = self.read_glob_slot_at_cold(fidx, cur_ip, target, id, &k);
+                    self.set_reg_owned(base, dst, rv);
+                    return Ok(());
+                }
             }
         }
         let ov_opt = self.resolve_overload_container(tv, true)?;
         let mut tgt = ov_opt.unwrap_or(tv);
         let mut cell_inner_opt: Option<Value> = None;
         if let Some(cid) = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap()) {
-            if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
-                let inner = self.read_cell_maybe_tied(cid)?;
-                cell_inner_opt = Some(inner);
-                tgt = inner;
+            match self.heap.get(cid) {
+                Some(HeapObj::ScalarCell(_)) => {
+                    let inner = self.read_cell_maybe_tied(cid)?;
+                    cell_inner_opt = Some(inner);
+                    tgt = inner;
+                }
+                Some(HeapObj::LvalueElem { .. }) => {
+                    let inner = self.deref_lvalue_elem_maybe_tied(tgt, cid)?;
+                    cell_inner_opt = Some(inner);
+                    tgt = inner;
+                }
+                _ => {}
             }
         }
         let raw_tid = tgt.as_ref_target(&self.heap).or_else(|| tgt.as_heap());
@@ -51880,24 +52105,6 @@ pub fn decode_perl_source_bytes_ex(bytes: &[u8]) -> (String, bool) {
         Ok(s) => (s.to_owned(), false),
         Err(_) => (bytes.iter().map(|&b| b as char).collect(), true),
     }
-}
-
-#[cold]
-#[inline(never)]
-fn source_bytes_has_use_utf8(bytes: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 4 <= bytes.len() {
-        if &bytes[i..i + 4] == b"utf8" {
-            let before = bytes[..i].iter().rposition(|&b| !b.is_ascii_whitespace());
-            if let Some(end) = before {
-                if end >= 2 && &bytes[end - 2..=end] == b"use" {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
 }
 
 #[cold]
