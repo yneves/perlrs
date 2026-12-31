@@ -53845,7 +53845,23 @@ impl Vm {
     }
 
     #[inline]
-    fn val_has_qr_closures(&self, v: Value) -> bool {
+    pub(crate) fn is_current_call_regex_interp_dst(&self) -> bool {
+        let Some(f) = self.frames.last() else {
+            return false;
+        };
+        let fid = f.func_id as usize;
+        let ip = f.ip as usize;
+        if ip == 0 {
+            return false;
+        }
+        let Some(Op::CallBuiltin { dst, .. }) = self.subs.get(fid).and_then(|s| s.ops.get(ip - 1)) else {
+            return false;
+        };
+        self.is_regex_interp_dst(fid, ip, *dst)
+    }
+
+    #[inline]
+    pub(crate) fn val_has_qr_closures(&self, v: Value) -> bool {
         if let Some(id) = v.as_blessable_or_target(&self.heap) {
             if self.heap.qr_code_closures.contains_key(&id) {
                 return true;
@@ -54234,7 +54250,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn concat_with_qr_closures_cold(&mut self, vals: &[Value]) -> VmResult<Value> {
+    pub(crate) fn concat_with_qr_closures_cold(&mut self, vals: &[Value]) -> VmResult<Value> {
         if self.qr_interp_closures.as_ref().is_some_and(|m| m.len() > 32) {
             self.sweep_dead_qr_interp_closures();
         }

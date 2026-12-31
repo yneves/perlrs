@@ -3599,6 +3599,52 @@ fn call_builtin_rest(
                 let res = maybe_taint_result(vm, res, &args);
                 return Ok(if sep_tainted { taint_fresh_str(vm, res) } else { res });
             }
+            if (!vm.heap.qr_code_closures.is_empty()
+                || vm.qr_interp_closures.as_ref().is_some_and(|m| !m.is_empty()))
+                && vm.is_current_call_regex_interp_dst()
+                && elems.iter().any(|&v| {
+                    if vm.val_has_qr_closures(v) {
+                        return true;
+                    }
+                    if let Some(cid) = v.as_heap() {
+                        if let Some(HeapObj::ScalarCell(inner)) = vm.heap.get(cid) {
+                            return vm.val_has_qr_closures(*inner);
+                        }
+                    }
+                    false
+                })
+            {
+                let sep_v = vm.heap.alloc_str(sep);
+                let mut parts: Vec<Value> = Vec::with_capacity(elems.len() * 2);
+                let mut owned_parts: Vec<Value> = Vec::new();
+                for (idx, &v) in elems.iter().enumerate() {
+                    if idx > 0 {
+                        parts.push(sep_v);
+                    }
+                    let (ev, ev_owned) = match read_lvalue_arg_maybe_tied(vm, v) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            vm.heap.release(sep_v);
+                            for ov in owned_parts {
+                                vm.heap.release(ov);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if ev_owned {
+                        owned_parts.push(ev);
+                    }
+                    parts.push(ev);
+                }
+                let res = vm.concat_with_qr_closures_cold(&parts);
+                vm.heap.release(sep_v);
+                for ov in owned_parts {
+                    vm.heap.release(ov);
+                }
+                let res = res?;
+                let res = maybe_taint_result(vm, res, &args);
+                return Ok(if sep_tainted { taint_fresh_str(vm, res) } else { res });
+            }
             let mut est = elems
                 .len()
                 .saturating_sub(1)
