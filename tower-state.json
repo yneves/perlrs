@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T11:15:09.871Z",
-  "seq": 2189,
-  "clearances": [],
+  "updatedAt": "2026-12-31T11:19:26.841Z",
+  "seq": 2190,
+  "clearances": [
+    {
+      "id": "clr-ad73b1310a1d",
+      "flightId": "r7-g31-otherpkg",
+      "flightName": "r7-g31-otherpkg",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T11:19:26.841Z",
+      "initialAcquiredAtMs": 1798715966841,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T11:24:26.841Z",
+      "expiresAtMs": 1798716266841,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-6fab6106f3",
