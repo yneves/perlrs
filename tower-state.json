@@ -1,45 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T22:53:33.540Z",
-  "seq": 2472,
-  "clearances": [
-    {
-      "id": "clr-604d0657950f",
-      "flightId": "w15-comp",
-      "flightName": "w15-comp",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "018feed3f714528c58afd78245e328fefb76823d",
-      "zones": [
-        "src/compiler.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T22:53:33.540Z",
-      "initialAcquiredAtMs": 1798757613540,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T22:58:33.540Z",
-      "expiresAtMs": 1798757913540,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T22:53:37.864Z",
+  "seq": 2473,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-290c57844c",
-      "ts": "2026-12-27T23:32:37.514Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v2-r2-g30-g34",
-      "headSha": "09bb8571ce0bb400baf47e75a931ba973a29fcd9",
-      "zones": [
-        "src/builtins.rs",
-        "src/regex_engine.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v2-r2-g30-g34 landed 09bb8571 touching zones [src/builtins.rs, src/regex_engine.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-ef7d4b4a78",
       "ts": "2026-12-28T00:01:15.439Z",
@@ -2878,6 +2843,17 @@
         "src/parser.rs"
       ],
       "summary": "Flight w15-front landed 32682e65 touching zones [src/lexer.rs, src/parser.rs]"
+    },
+    {
+      "id": "ntm-1bb132d8a0",
+      "ts": "2026-12-31T22:53:37.864Z",
+      "kind": "LANDED",
+      "flightId": "w15-comp",
+      "headSha": "0e82e4b144799c01734be9113338d05b77c0dd32",
+      "zones": [
+        "src/compiler.rs"
+      ],
+      "summary": "Flight w15-comp landed 0e82e4b1 touching zones [src/compiler.rs]"
     }
   ],
   "waiters": []
