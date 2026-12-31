@@ -41739,13 +41739,34 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         } else {
             (pkg, name)
         };
-        let spkg = self.vm.interner.get(pkg_str)?;
         let sname = self.vm.interner.get(short_str)?;
-        let &gid = self.vm.stashes.get(&(spkg, sname))?;
-        let HeapObj::Glob(g) = self.vm.heap.get(gid)? else {
-            return None;
-        };
-        let cv = g.code?;
+        let mut spkg = self.vm.interner.get(pkg_str);
+        let mut cv = spkg
+            .and_then(|p| self.vm.stashes.get(&(p, sname)).copied())
+            .and_then(|gid| match self.vm.heap.get(gid) {
+                Some(HeapObj::Glob(g)) => g.code,
+                _ => None,
+            });
+        if cv.is_none() && !name.contains("::") {
+            if let Some(cg_pkg) = self.vm.interner.get("CORE::GLOBAL") {
+                if self.vm.builtin_override_subs.contains(&(cg_pkg, sname)) {
+                    cv = self
+                        .vm
+                        .stashes
+                        .get(&(cg_pkg, sname))
+                        .copied()
+                        .and_then(|gid| match self.vm.heap.get(gid) {
+                            Some(HeapObj::Glob(g)) => g.code,
+                            _ => None,
+                        });
+                    if cv.is_some() {
+                        spkg = Some(cg_pkg);
+                    }
+                }
+            }
+        }
+        let spkg = spkg?;
+        let cv = cv?;
         let cid = cv.as_heap()?;
         let HeapObj::Closure { func_id, upvalues, .. } = self.vm.heap.get(cid)? else {
             return None;

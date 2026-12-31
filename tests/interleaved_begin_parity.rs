@@ -1650,6 +1650,10 @@ fn diff_round5_audit_g27_to_g32_regressions() {
             "g32_my_sub_proto0_across_package_stmt_and_block",
             r#"use feature "lexical_subs"; my sub f () { 10 } package Other; print f / 2, "|"; package Third { print f / 2, "|"; } print f / 2, "\n";"#,
         ),
+        (
+            "g29_g30_core_global_const_sub_cycle",
+            r#"use feature "evalbytes", "fc"; BEGIN { *CORE::GLOBAL::evalbytes = sub () { 10 }; *CORE::GLOBAL::fc = sub () { 10 }; } print evalbytes / 2, "|", fc / 2, "|"; BEGIN { delete $CORE::GLOBAL::{evalbytes}; delete $CORE::GLOBAL::{fc}; } print evalbytes("3+4"), "|", fc("AB"), "|"; BEGIN { *CORE::GLOBAL::evalbytes = sub () { 20 }; *CORE::GLOBAL::fc = sub () { 20 }; } print evalbytes / 2, "|", fc / 2, "\n";"#,
+        ),
     ] {
         assert_diff_matches_perl(label, code);
     }
