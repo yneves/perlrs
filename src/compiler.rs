@@ -2132,12 +2132,12 @@ impl<'a> Compiler<'a> {
         // Perl 5 applies sub prototypes strictly in declaration order (registered when
         // compiling `StmtKind::SubDef`, `use constant`, or `use subs`), never retroactively
         // to calls appearing earlier in the source (e.g. `test.pl`'s `like` -> `like_yn`).
-        if prog.has_tie_or_overload {
+        if prog.has_tie_or_overload || prog.pre_snapshotted_hints {
             let (has_tie, tied_vars, has_concat_ov, has_qr_ov) = collect_tie_and_overload_in_stmts(&prog.stmts);
             self.has_tie = has_tie;
             self.tied_scalar_vars = tied_vars;
             self.has_concat_overload = has_concat_ov;
-            self.has_qr_overload = has_qr_ov;
+            self.has_qr_overload = has_qr_ov || (prog.pre_snapshotted_hints && self.interner.get("_resolve_qr").is_some());
         }
         self.pre_snapshotted_hints = prog.pre_snapshotted_hints;
         self.promote_phase_lexicals(&prog.stmts, prog.has_tie_or_overload);
@@ -2363,12 +2363,12 @@ impl<'a> Compiler<'a> {
             self.emit_debug_lines = true;
         }
         // Prototypes are registered in declaration order inside `StmtKind::SubDef`.
-        if prog.has_tie_or_overload {
+        if prog.has_tie_or_overload || prog.pre_snapshotted_hints {
             let (has_tie, tied_vars, has_concat_ov, has_qr_ov) = collect_tie_and_overload_in_stmts(&prog.stmts);
             self.has_tie = has_tie;
             self.tied_scalar_vars = tied_vars;
             self.has_concat_overload = has_concat_ov;
-            self.has_qr_overload = has_qr_ov;
+            self.has_qr_overload = has_qr_ov || (prog.pre_snapshotted_hints && self.interner.get("_resolve_qr").is_some());
         }
         self.pre_snapshotted_hints = prog.pre_snapshotted_hints;
         self.promote_phase_lexicals(&prog.stmts, prog.has_tie_or_overload);
@@ -2955,8 +2955,15 @@ impl<'a> Compiler<'a> {
             let short_str = &name[pos + 2..];
             loop {
                 if let Some(rest) = pkg_str.strip_prefix("main::") {
+                    if rest.is_empty() {
+                        break;
+                    }
                     pkg_str = rest;
                 } else if let Some(rest) = pkg_str.strip_prefix("::") {
+                    if rest.is_empty() {
+                        pkg_str = "main::";
+                        break;
+                    }
                     pkg_str = rest;
                 } else {
                     break;
@@ -4525,10 +4532,12 @@ impl<'a> Compiler<'a> {
                     }
                 }
             } else {
-                self.named_subs.push((pkg, short, fid, self.begin_ids.len(), line));
+                let bidx = if self.pre_snapshotted_hints { 0 } else { self.begin_ids.len() };
+                self.named_subs.push((pkg, short, fid, bidx, line));
             }
         } else {
-            self.named_subs.push((pkg, short, fid, self.begin_ids.len(), line));
+            let bidx = if self.pre_snapshotted_hints { 0 } else { self.begin_ids.len() };
+            self.named_subs.push((pkg, short, fid, bidx, line));
         }
         let closure_lexsub_alias = if is_lexsub_def {
             self.find_closure_lexsub_alias(pkg, short)
@@ -16050,7 +16059,15 @@ impl<'a> Compiler<'a> {
                             },
                             line,
                         );
-                        if sigil == VarSigil::Scalar && !(pkg == SymId::MAIN && sym == SymId::INPUT_LINE_NO) {
+                        let is_ro_capture = sigil == VarSigil::Scalar
+                            && pkg == SymId::MAIN
+                            && (matches!(name.as_str(), "&" | "`" | "'" | "+")
+                                || (!name.is_empty()
+                                    && name != "0"
+                                    && name.bytes().all(|b| b.is_ascii_digit())));
+                        let skip_undef_store = sigil == VarSigil::Scalar
+                            && ((pkg == SymId::MAIN && sym == SymId::INPUT_LINE_NO) || is_ro_capture);
+                        if sigil == VarSigil::Scalar && !skip_undef_store {
                             let u = self.cur().alloc_reg();
                             self.cur().sub.emit(Op::LoadUndef { dst: u }, line);
                             self.cur().sub.emit(
@@ -16064,7 +16081,7 @@ impl<'a> Compiler<'a> {
                             );
                             self.cur().free_to(u);
                         }
-                        if sigil == VarSigil::Scalar && pkg == SymId::MAIN && sym == SymId::INPUT_LINE_NO {
+                        if skip_undef_store {
                             self.cur().sub.emit(
                                 Op::LoadGlobal {
                                     dst,
@@ -20899,7 +20916,7 @@ impl<'a> Compiler<'a> {
             if items.iter().all(|it| matches!(it.kind, ExprKind::Undef)) {
                 return Ok(false);
             }
-            return Err(self.err_at("Initialization of state variables in list currently forbidden", line));
+            return Err(self.format_state_list_init_err(rhs, line));
         }
         let t_ptr = target as *const Expr as usize;
         match &target.kind {
@@ -21488,7 +21505,7 @@ impl<'a> Compiler<'a> {
                 return self.compile_assign(&items[0], rhs, ctx, dst, line);
             }
             if list_contains_state_decl(items) {
-                return Err(self.err_at("Initialization of state variables in list currently forbidden", line));
+                return Err(self.format_state_list_init_err(rhs, line));
             }
         }
         match &lhs.kind {
@@ -25144,6 +25161,30 @@ impl<'a> Compiler<'a> {
         shrink_compiled_sub(&mut fc.sub);
         self.subs[fid as usize] = fc.sub;
         self.unitcheck_ids.push(fid);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn format_state_list_init_err(&self, rhs: &Expr, line: u32) -> String {
+        let file = self.interner.resolve(self.file);
+        if self.stack[0].sub.is_eval {
+            format!(
+                "Initialization of state variables in list currently forbidden at {} line {}, at EOF\n",
+                file, line
+            )
+        } else {
+            let near = match &rhs.kind {
+                ExprKind::List(_) => ");".to_owned(),
+                ExprKind::Int(n) => format!("{};", n),
+                ExprKind::Float(f) => format!("{};", f),
+                ExprKind::Str(s) => format!("\"{}\";", s),
+                _ => ");".to_owned(),
+            };
+            format!(
+                "Initialization of state variables in list currently forbidden at {} line {}, near \"{}\"\nExecution of {} aborted due to compilation errors.\n",
+                file, line, near, file
+            )
+        }
     }
 
     #[cold]
@@ -38425,7 +38466,7 @@ fn collect_tie_and_overload_in_stmts(stmts: &[Stmt]) -> (bool, HashSet<String>, 
                     if items.iter().any(|it| it == "." || it == ".=") {
                         *has_concat_ov = true;
                     }
-                    if items.iter().any(|it| it == "qr") {
+                    if items.iter().any(|it| it == "qr" || it == "\"\"") {
                         *has_qr_ov = true;
                     }
                     walk_expr(arg_expr, has_tie, tied_vars, has_concat_ov, has_qr_ov);
@@ -39057,6 +39098,7 @@ impl Compiler<'_> {
             (self.cur().package, self.interner.intern(name))
         };
         let is_const = self.scalar_const_subs.contains(&(pkg, sym))
+            || self.known_defined_const_subs.contains(&(pkg, sym))
             || self.named_subs.iter().any(|&(p, s, fid, _, _)| {
                 p == pkg
                     && s == sym
@@ -39144,7 +39186,9 @@ impl Compiler<'_> {
                         let bs_ptr = bs as *const Stmt as usize;
                         let hoist_state_in_for =
                             name.starts_with("__perlrs_lexsub_s") && !var_is_decl;
-                        if (self.sub_decl_protos.contains_key(&(lpkg, lsym)) || hoist_state_in_for)
+                        if (self.sub_decl_protos.contains_key(&(lpkg, lsym))
+                            || self.lexsub_decl_site.contains_key(&(lpkg, lsym))
+                            || hoist_state_in_for)
                             && !self.hoisted_lexsub_defs.contains(&bs_ptr)
                         {
                             self.compile_stmt(bs, Context::Void, dst)?;
@@ -39159,7 +39203,8 @@ impl Compiler<'_> {
                 if name.starts_with("__perlrs_lexsub_") {
                     let (lpkg, lsym) = self.split_qualified(name);
                     let fptr = &stmts[fi] as *const Stmt as usize;
-                    if self.sub_decl_protos.contains_key(&(lpkg, lsym))
+                    if (self.sub_decl_protos.contains_key(&(lpkg, lsym))
+                        || self.lexsub_decl_site.contains_key(&(lpkg, lsym)))
                         && !self.hoisted_lexsub_defs.contains(&fptr)
                     {
                         let later_decl = stmts[cur_idx..fi].iter().any(|s| {
