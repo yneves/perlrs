@@ -1,45 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T23:36:46.188Z",
-  "seq": 2503,
-  "clearances": [
-    {
-      "id": "clr-ef535cf542a2",
-      "flightId": "land-w18",
-      "flightName": "land-w18",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T23:36:46.188Z",
-      "initialAcquiredAtMs": 1798760206188,
-      "renewCount": 0,
-      "ownerPid": 52664,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T23:41:46.188Z",
-      "expiresAtMs": 1798760506188,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T23:36:56.978Z",
+  "seq": 2504,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-526e914506",
-      "ts": "2026-12-28T02:34:24.281Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v3-r4-g60-g62",
-      "headSha": "d261316fe40ec64383deb0757b35717df721b896",
-      "zones": [
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v3-r4-g60-g62 landed d261316f touching zones [src/parser.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-76975b6d43",
       "ts": "2026-12-28T03:09:37.885Z",
@@ -2853,6 +2818,17 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight land-w17 landed 6e4695f8 touching zones [crates/perlrs-sys/src/sysops.rs, src/builtins.rs, src/parser.rs, src/vm.rs, src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-db16dd8ffe",
+      "ts": "2026-12-31T23:36:56.978Z",
+      "kind": "LANDED",
+      "flightId": "land-w18",
+      "headSha": "8730201fe197297ca4237456ecf4dbd812849415",
+      "zones": [
+        "src/vm.rs"
+      ],
+      "summary": "Flight land-w18 landed 8730201f touching zones [src/vm.rs]"
     }
   ],
   "waiters": []
