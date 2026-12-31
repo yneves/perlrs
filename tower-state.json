@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T21:05:17.816Z",
-  "seq": 2436,
+  "updatedAt": "2026-12-31T21:06:36.475Z",
+  "seq": 2437,
   "clearances": [
     {
       "id": "clr-0306374c09ef",
@@ -24,6 +24,25 @@
       "ownerHost": "host-664a173f0b81",
       "expiresAt": "2026-12-31T21:10:17.816Z",
       "expiresAtMs": 1798751417816,
+      "missionId": null
+    },
+    {
+      "id": "clr-5e4338a39d42",
+      "flightId": "w13a-rxlib",
+      "flightName": "w13a-rxlib",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "crates/perlrs-regex-vm/src/lib.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T21:06:36.475Z",
+      "initialAcquiredAtMs": 1798751196475,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T21:11:36.475Z",
+      "expiresAtMs": 1798751496475,
       "missionId": null
     }
   ],
