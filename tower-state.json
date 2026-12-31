@@ -1,44 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T15:38:48.008Z",
-  "seq": 2274,
-  "clearances": [
-    {
-      "id": "clr-777c576b7303",
-      "flightId": "land-perf-hot-guards",
-      "flightName": "land-perf-hot-guards",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/cli.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T15:38:48.008Z",
-      "initialAcquiredAtMs": 1798731528008,
-      "renewCount": 0,
-      "ownerPid": 3689,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T15:43:48.008Z",
-      "expiresAtMs": 1798731828008,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T15:38:56.516Z",
+  "seq": 2275,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-f3858ebb1a",
-      "ts": "2026-12-27T17:08:54.144Z",
-      "kind": "LANDED",
-      "flightId": "land-fix-linux-diff-tests",
-      "headSha": "d4afeca8db79561a1121c571b34db2d3fc0a5063",
-      "zones": [
-        "tests/differential.rs"
-      ],
-      "summary": "Flight land-fix-linux-diff-tests landed d4afeca8 touching zones [tests/differential.rs]"
-    },
     {
       "id": "ntm-0136c7a0db",
       "ts": "2026-12-27T17:23:21.609Z",
@@ -2895,6 +2861,19 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-ci-perl542-smartmatch landed 52374565 touching zones [tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-a678f8f891",
+      "ts": "2026-12-31T15:38:56.516Z",
+      "kind": "LANDED",
+      "flightId": "land-perf-hot-guards",
+      "headSha": "48f6f631684e0ef58bc7c961f23a706145f48ea2",
+      "zones": [
+        "src/cli.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "summary": "Flight land-perf-hot-guards landed 48f6f631 touching zones [src/cli.rs, src/vm.rs, src/vm_hot.rs]"
     }
   ],
   "waiters": []
