@@ -3947,7 +3947,7 @@ impl Vm {
                     true,
                     false,
                     Vec::new(),
-                    source.contains("SvREADONLY") || source.contains("eval"),
+                    source_may_mention_svreadonly(source),
                 );
                 let init_protos = host.all_vm_sub_protos();
                 let prog_res = Parser::parse_source_with_host(
@@ -4817,7 +4817,7 @@ impl Vm {
                     false,
                     true,
                     eval_env.to_vec(),
-                    code.contains("SvREADONLY") || code.contains("eval"),
+                    source_may_mention_svreadonly(code),
                 );
                 let init_protos = host.all_vm_sub_protos();
                 let prog_res = Parser::parse_source_with_host(
@@ -39111,7 +39111,7 @@ impl Vm {
                 true,
                 false,
                 Vec::new(),
-                source.contains("SvREADONLY") || source.contains("eval"),
+                source_may_mention_svreadonly(source),
             );
             let init_protos = host.all_vm_sub_protos();
             let prog_res = Parser::parse_source_with_host(
@@ -39336,6 +39336,57 @@ struct VmCompileTimeHost<'a> {
     unit_installed_subs: Vec<(SymId, SymId)>,
     start_hint_slot: usize,
     committed: bool,
+}
+
+/// Conservative check for whether `source` might invoke `Internals::SvREADONLY`
+/// dynamically via string `eval`/`evalbytes` or direct `Internals`/`SvREADONLY`
+/// references, without false-positiving on comments or substrings like `"evaluations"`.
+#[cold]
+#[inline(never)]
+fn source_may_mention_svreadonly(src: &str) -> bool {
+    if src.contains("SvREADONLY") || src.contains("Internals") {
+        return true;
+    }
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'e'
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let kw_len = if bytes[i..].starts_with(b"evalbytes") {
+                9
+            } else if bytes[i..].starts_with(b"eval") {
+                4
+            } else {
+                0
+            };
+            if kw_len > 0 {
+                let end = i + kw_len;
+                let after_ok = end == bytes.len()
+                    || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                if after_ok {
+                    let mut j = end;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                        j += 1;
+                    }
+                    if j >= bytes.len() || bytes[j] != b'{' {
+                        return true;
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 impl<'a> Drop for VmCompileTimeHost<'a> {
@@ -44549,7 +44600,7 @@ impl Vm {
                     true,
                     false,
                     Vec::new(),
-                    source.contains("SvREADONLY") || source.contains("eval"),
+                    source_may_mention_svreadonly(source),
                 );
                 let init_protos = host.all_vm_sub_protos();
                 let prog_res = Parser::parse_source_with_host(

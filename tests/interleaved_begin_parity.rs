@@ -1295,6 +1295,14 @@ fn diff_round5_g20_to_g26_interleaved_regressions() {
             "r8_say_print_special_line_file_pkg_tokens",
             "use feature 'say';\nuse feature 'fc';\nsay __LINE__;\nsay __PACKAGE__;\nprint __LINE__;\nprint \"\\n\";",
         ),
+        (
+            "r9_svreadonly_in_string_eval_after_preinstalled_sub",
+            r#"use strict; sub mk_ref { my $x = 1; return \$x; } my $r = mk_ref(); eval q{ Internals::SvREADONLY($$r, 1) }; eval { $$r = 2 }; print(($@ ? "RO" : "RW"), "\n");"#,
+        ),
+        (
+            "r9_comment_evaluations_substring_preserves_preinstalled_sub_parity",
+            "# polynomial evaluations comment\nuse strict; use warnings;\nsub run_small { my ($acc,$x,$i)=(0.0,0.0001,0.0); while ($i < 100.0) { $acc += $x; $x += 0.01; $i += 1.0; } return ($acc, $i); }\nmy ($a, $n) = run_small();\nprintf \"%.2f|%.0f|evaluations\\n\", $a, $n;\n",
+        ),
     ];
 
     for (name, code) in cases {
