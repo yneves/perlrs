@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T23:18:34.161Z",
-  "seq": 2482,
-  "clearances": [
-    {
-      "id": "clr-2397d6c5c743",
-      "flightId": "w16-front",
-      "flightName": "w16-front",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "2d082644ec8b3958fd7c5c0a6f45b2eccf9d8ea6",
-      "zones": [
-        "src/lexer.rs",
-        "src/parser.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T23:18:34.161Z",
-      "initialAcquiredAtMs": 1798759114161,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T23:23:34.161Z",
-      "expiresAtMs": 1798759414161,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T23:18:38.322Z",
+  "seq": 2483,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-49c55f3576",
-      "ts": "2026-12-28T00:52:29.925Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v2-r5-g42-g44",
-      "headSha": "3588d0eb6fab1e87ae4809be34fe32a880f86884",
-      "zones": [
-        "src/builtins.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v2-r5-g42-g44 landed 3588d0eb touching zones [src/builtins.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-1784a3e2bc",
       "ts": "2026-12-28T01:13:27.246Z",
@@ -2868,6 +2831,18 @@
         "src/stdlib.rs"
       ],
       "summary": "Flight w16-comp-std landed af09e123 touching zones [src/compiler.rs, src/stdlib.rs]"
+    },
+    {
+      "id": "ntm-a833cf0066",
+      "ts": "2026-12-31T23:18:38.322Z",
+      "kind": "LANDED",
+      "flightId": "w16-front",
+      "headSha": "1a61e8be8356de1c9eeb429d26fdaca7ddaa3f0f",
+      "zones": [
+        "src/lexer.rs",
+        "src/parser.rs"
+      ],
+      "summary": "Flight w16-front landed 1a61e8be touching zones [src/lexer.rs, src/parser.rs]"
     }
   ],
   "waiters": []
