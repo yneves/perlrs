@@ -1349,6 +1349,7 @@ pub struct VmRareState {
     pub queued_check_ids: Vec<u32>,
     pub queued_init_ids: Vec<u32>,
     pub pending_require_frame: Option<(String, Option<String>)>,
+    pub active_tied_store_cids: Vec<GcId>,
 }
 
 pub struct Vm {
@@ -3451,6 +3452,9 @@ impl Vm {
         let phase_sym = self.interner.intern("^GLOBAL_PHASE");
         let entries: Vec<((SymId, SymId), GcId)> = self.stashes.iter().map(|(&k, &v)| (k, v)).collect();
         for ((pkg, name), gid) in entries {
+            if pkg == SymId::MAIN && name == SymId::INC {
+                continue;
+            }
             let preserve_scalar = pkg == SymId::MAIN
                 && (name == phase_sym
                     || name == SymId::IRS
@@ -3588,13 +3592,7 @@ impl Vm {
             })
             .collect();
         for &(sc, ar, ha) in &targets {
-            if let Some(cid) = sc {
-                if !matches!(self.heap.get(cid), Some(HeapObj::Glob(_)))
-                    && (self.is_readonly(cid) || crate::stdlib::shared_is_readonly(self, cid))
-                {
-                    return Err(self.err_at("Modification of a read-only value attempted"));
-                }
-            }
+            let _ = sc;
             if let Some(aid) = ar {
                 let agen = self.heap.gen_of(aid);
                 let has_ro_elem = !self.readonly_array_elems.is_empty()
@@ -3656,7 +3654,10 @@ impl Vm {
         }
         for (sc, ar, ha) in targets {
             if let Some(cid) = sc {
-                if !matches!(self.heap.get(cid), Some(HeapObj::Glob(_))) {
+                if !matches!(self.heap.get(cid), Some(HeapObj::Glob(_)))
+                    && !self.is_readonly(cid)
+                    && !crate::stdlib::shared_is_readonly(self, cid)
+                {
                     self.write_cell_maybe_tied(cid, Value::UNDEF)?;
                 }
             }
@@ -5076,7 +5077,13 @@ impl Vm {
         }
         let parse_proto_warns: Vec<String>;
         let (compiled, eval_exited_in_begin) = {
-            let eval_warn_on = warn_flag || (caller_wmask & !warn_flags::SPECIAL_BITS) != 0;
+            let caller_wb_val = self.current_frame_hint_val("__perlrs_warn_bits");
+            let eff_caller_wmask = if caller_wb_val.is_none() && !warn_flag {
+                caller_wmask & warn_flags::SPECIAL_BITS
+            } else {
+                caller_wmask
+            };
+            let eval_warn_on = warn_flag || (eff_caller_wmask & !warn_flags::SPECIAL_BITS) != 0;
             let caller_unieval = matches!(caller_feat_bundle, 3..=5)
                 || self.get_live_hint_str("feature_unieval").is_some()
                 || self.get_live_hint_str("feature_unicode_eval").is_some();
@@ -5090,7 +5097,6 @@ impl Vm {
                     .as_deref()
                     .map(|r| r.eval_our_vars.clone())
                     .unwrap_or_default();
-                let caller_wb_val = self.current_frame_hint_val("__perlrs_warn_bits");
                 let saved_eval_wb = if let Some(wb_v) = caller_wb_val {
                     let wb_sym = self.interner.intern("^WARNING_BITS");
                     let prev = self.get_global_scalar(SymId::MAIN, wb_sym);
@@ -5195,7 +5201,7 @@ impl Vm {
                 self.initial_bitwise,
                 self.initial_mro_c3,
             );
-            compiler.set_initial_warnings(eval_warn_on, caller_wmask);
+            compiler.set_initial_warnings(eval_warn_on, eff_caller_wmask);
             if caller_strict != 0 {
                 compiler.set_initial_strict(caller_strict);
             }
@@ -9801,6 +9807,14 @@ impl Vm {
             return Err(self.err_at("Modification of a read-only value attempted"));
         }
         if let Some(tie_obj) = self.tied_scalars.get_live(cid, &self.heap) {
+            let already_storing = self
+                .rare_state
+                .as_deref()
+                .is_some_and(|r| r.active_tied_store_cids.contains(&cid));
+            if already_storing {
+                self.heap.cell_set(cid, val);
+                return Ok(());
+            }
             let eff_obj = tie_obj.deref_cell(&self.heap);
             let store_sym = self.interner.intern("STORE");
             let pkg = eff_obj.as_blessable_or_target(&self.heap).and_then(|id| self.heap.blessed(id));
@@ -9811,7 +9825,11 @@ impl Vm {
                     let saved_lw = self.list_written;
                     self.heap.retain(eff_obj);
                     self.heap.retain(val);
+                    self.rare_mut().active_tied_store_cids.push(cid);
                     let res = self.call_value(mval, vec![eff_obj, val], Context::Void);
+                    if let Some(r) = self.rare_state.as_deref_mut() {
+                        r.active_tied_store_cids.pop();
+                    }
                     for v in self.list_buf.drain(..) {
                         self.heap.release(v);
                     }
@@ -13606,6 +13624,18 @@ impl Vm {
 
     #[inline(never)]
     pub fn ensure_builtin_pkg_loaded(&mut self, pkg: SymId) {
+        let saved_list = std::mem::take(&mut self.list_buf);
+        let saved_lw = self.list_written;
+        self.ensure_builtin_pkg_loaded_inner(pkg);
+        for v in self.list_buf.drain(..) {
+            self.heap.release(v);
+        }
+        self.list_buf = saved_list;
+        self.list_written = saved_lw;
+    }
+
+    #[inline(never)]
+    fn ensure_builtin_pkg_loaded_inner(&mut self, pkg: SymId) {
         if pkg == self.utf8_sym && !self.utf8_loaded {
             self.utf8_loaded = true;
             self.bootstrapping_core_utf8 = true;
@@ -22291,8 +22321,17 @@ impl Vm {
                 };
                 let found_code = if bound_code.is_some() {
                     bound_code
+                } else if let Some(cv) = self.find_sub_in_pkg(pkg, name) {
+                    Some(cv)
                 } else {
+                    let saved_list = std::mem::take(&mut self.list_buf);
+                    let saved_lw = self.list_written;
                     self.ensure_builtin_pkg_loaded(pkg);
+                    for v in self.list_buf.drain(..) {
+                        self.heap.release(v);
+                    }
+                    self.list_buf = saved_list;
+                    self.list_written = saved_lw;
                     self.find_sub_in_pkg(pkg, name)
                 };
                 if let Some(code_val) = found_code {
@@ -42345,7 +42384,9 @@ impl<'a> VmCompileTimeHost<'a> {
             }
         };
         for w in &compiled.compile_warnings {
-            if self.vm.is_once_warning_imported_cold(w) {
+            if w.contains(" used only once: possible typo ")
+                || self.vm.is_once_warning_imported_cold(w)
+            {
                 continue;
             }
             if let Err(e) = self.vm.emit_runtime_warning(w.clone()) {
@@ -42900,7 +42941,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             }
         };
         for w in &compiled.compile_warnings {
-            if self.vm.is_once_warning_imported_cold(w) {
+            if w.contains(" used only once: possible typo ")
+                || self.vm.is_once_warning_imported_cold(w)
+            {
                 continue;
             }
             self.vm.emit_runtime_warning(w.clone())?;
@@ -43337,7 +43380,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             }
         };
         for w in &compiled.compile_warnings {
-            if self.vm.is_once_warning_imported_cold(w) {
+            if w.contains(" used only once: possible typo ")
+                || self.vm.is_once_warning_imported_cold(w)
+            {
                 continue;
             }
             self.vm.emit_runtime_warning(w.clone())?;
@@ -47088,6 +47133,14 @@ impl Vm {
                         Err(e) => {
                             self.heap.release(entry);
                             cleanup(self, tied_state, plain_raw);
+                            if !set_in_hook
+                                && !Self::is_fatal_budget_err(&e)
+                                && !e.starts_with("\x00EXIT:")
+                                && !e.contains("while running with -T switch")
+                                && !e.contains("while running with -t switch")
+                            {
+                                return Err(format!("\x00DO_FILTER_ERR:{}", e));
+                            }
                             return Err(e);
                         }
                     };
@@ -47229,27 +47282,41 @@ impl Vm {
             return Ok(());
         }
         let is_explicit = !is_ref && (p.starts_with('/') || p.starts_with("./") || p.starts_with("../"));
-        let found: Result<(String, String, Option<Value>, bool), i32> = if is_explicit {
+        let found_res: VmResult<Result<(String, String, Option<Value>, bool), i32>> = if is_explicit {
             let path = std::path::Path::new(&p);
             if self.sysops.is_dir(path) {
-                Err(21) // EISDIR
+                Ok(Err(21)) // EISDIR
             } else {
                 match self.sysops.read_file(path) {
                     Ok(bytes) => {
                         let (decoded, raw_l1) = decode_perl_source_bytes_ex(&bytes);
-                        Ok((decoded, p.clone(), None, raw_l1))
+                        Ok(Ok((decoded, p.clone(), None, raw_l1)))
                     }
                     Err(e) => {
                         let direct_eno = e.errno();
-                        match self.search_inc_for_file(path_val, &p, false, false, "dependency in do")? {
-                            Ok(hit) => Ok(hit),
-                            Err(_) => Err(direct_eno),
+                        match self.search_inc_for_file(path_val, &p, false, false, "dependency in do") {
+                            Ok(Ok(hit)) => Ok(Ok(hit)),
+                            Ok(Err(_)) => Ok(Err(direct_eno)),
+                            Err(err) => Err(err),
                         }
                     }
                 }
             }
         } else {
-            self.search_inc_for_file(path_val, &p, !is_ref, false, "dependency in do")?
+            self.search_inc_for_file(path_val, &p, !is_ref, false, "dependency in do")
+        };
+        let found = match found_res {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(inner) = e.strip_prefix("\x00DO_FILTER_ERR:") {
+                    let ev = self.heap.alloc_str(inner.to_owned());
+                    self.set_eval_err_val(ev);
+                    self.heap.release(ev);
+                    self.set_reg_owned(base, dst, Value::UNDEF);
+                    return Ok(());
+                }
+                return Err(e);
+            }
         };
         match found {
             Ok((src, file_name, hook_entry, file_raw_l1)) => {

@@ -48,6 +48,18 @@ fn perl_fc_unicode(s: &str) -> String {
             '\u{03F4}' => out.push('\u{03B8}'),            // ϴ -> θ
             '\u{03F5}' => out.push('\u{03B5}'),            // ϵ -> ε
             '\u{0587}' => out.push_str("\u{0565}\u{0582}"), // և -> եւ
+            // Cherokee folds to uppercase per Unicode CaseFolding.txt (C)
+            '\u{13A0}'..='\u{13F5}' => out.push(c),
+            '\u{13F8}'..='\u{13FD}' => {
+                if let Some(ch) = char::from_u32(c as u32 - 8) {
+                    out.push(ch);
+                }
+            }
+            '\u{AB70}'..='\u{ABBF}' => {
+                if let Some(ch) = char::from_u32(c as u32 - 0x97D0) {
+                    out.push(ch);
+                }
+            }
             // Historic Cyrillic lowercase variants
             '\u{1C80}' => out.push('\u{0432}'),
             '\u{1C81}' => out.push('\u{0434}'),

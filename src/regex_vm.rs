@@ -1266,6 +1266,16 @@ fn full_casefold_char(ch: char, out: &mut Vec<char>) {
         0x0390 | 0x1FD3 => out.extend_from_slice(&['\u{03B9}', '\u{0308}', '\u{0301}']),
         0x03B0 | 0x1FE3 => out.extend_from_slice(&['\u{03C5}', '\u{0308}', '\u{0301}']),
         0x0587 => out.extend_from_slice(&['\u{0565}', '\u{0582}']),
+        0x13F8..=0x13FD => {
+            if let Some(c) = char::from_u32(ch as u32 - 8) {
+                out.push(c);
+            }
+        }
+        0xAB70..=0xABBF => {
+            if let Some(c) = char::from_u32(ch as u32 - 0x97D0) {
+                out.push(c);
+            }
+        }
         0x1E96 => out.extend_from_slice(&['h', '\u{0331}']),
         0x1E97 => out.extend_from_slice(&['t', '\u{0308}']),
         0x1E98 => out.extend_from_slice(&['w', '\u{030A}']),

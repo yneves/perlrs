@@ -5797,8 +5797,13 @@ impl<'a> Compiler<'a> {
                 self.cur().free_to(ar);
             } else if matches!(
                 a.kind,
-                ExprKind::Binary { .. }
-                    | ExprKind::Unary { .. }
+                ExprKind::Binary {
+                    op: op_b,
+                    ..
+                } if !matches!(op_b, BinOp::Repeat | BinOp::Comma | BinOp::Range)
+            ) || matches!(
+                a.kind,
+                ExprKind::Unary { .. }
                     | ExprKind::InterpStr(_)
                     | ExprKind::Ternary { .. }
             ) {
@@ -30119,6 +30124,27 @@ impl<'a> Compiler<'a> {
                 } else if first_is_tie_target && !args.is_empty() {
                     self.compile_tie_target_args_cold(args, line)?;
                 } else if is_chomp_chop && !args.is_empty() {
+                    let all_empty_list = args.iter().all(|a| {
+                        let mut inner = a;
+                        while let ExprKind::Unary { op: UnOp::Pos, operand } = &inner.kind {
+                            inner = operand;
+                        }
+                        matches!(&inner.kind, ExprKind::List(items) if items.is_empty())
+                    });
+                    if all_empty_list {
+                        if bid == BuiltinId::Chop {
+                            let sidx = self.add_str_const(String::new());
+                            self.cur().sub.emit(Op::LoadStr { dst, idx: sidx }, line);
+                        } else {
+                            let zidx = self.cur().sub.add_const_val(Value::ZERO);
+                            self.cur().sub.emit(Op::LoadConst { dst, idx: zidx }, line);
+                        }
+                        if ctx == Context::List {
+                            self.cur().sub.emit(Op::ClearList, line);
+                            self.cur().sub.emit(Op::PushList { src: dst }, line);
+                        }
+                        return Ok(());
+                    }
                     self.cur().sub.emit(Op::ClearList, line);
                     for a in args {
                         match &a.kind {
@@ -30152,6 +30178,9 @@ impl<'a> Compiler<'a> {
                                 self.compile_lvalue_container(operand, *sig == VarSigil::Hash, cr, line)?;
                                 self.cur().sub.emit(Op::PushList { src: cr }, line);
                                 self.cur().free_to(cr);
+                            }
+                            ExprKind::Slice { is_kv: false, target, indices, is_hash } => {
+                                self.compile_slice_lvalue_list_cold(target, indices, *is_hash, line)?;
                             }
                             ExprKind::Str(_)
                             | ExprKind::Int(_)

@@ -598,6 +598,14 @@ fn load_module_slow(
             if vm.find_sub_in_pkg(vpkg, new_sym).is_none() {
                 ensure_core_version_loaded(vm);
             }
+        } else if mod_name == "bytes" {
+            let bpkg = SymId::BYTES;
+            register_native_if_absent(vm, bpkg, "length", bytes_length, false);
+            register_native_if_absent(vm, bpkg, "substr", bytes_substr, false);
+            register_native_if_absent(vm, bpkg, "chr", bytes_chr, false);
+            register_native_if_absent(vm, bpkg, "ord", bytes_ord, false);
+            register_native_if_absent(vm, bpkg, "index", bytes_index, false);
+            register_native_if_absent(vm, bpkg, "rindex", bytes_rindex, false);
         }
         // Walk `@INC` in exact array order per Perl 5 `require` semantics:
         // - Supports tied `@INC` (FETCHSIZE/FETCH) and tied scalar elements inside `@INC`.
@@ -884,17 +892,15 @@ fn try_load_builtin_or_native_module(vm: &mut Vm, mod_name: &str, inc_key: &str)
     if register_builtin_pragma_module(vm, mod_name, inc_key)? {
         return Ok(true);
     }
-    if mod_name == "AnyDBM_File" {
-        check_module_stashes_writable(vm, "AnyDBM_File")?;
-        let val = vm.heap.alloc_str("<native:AnyDBM_File>".to_owned());
+    if mod_name == "AnyDBM_File" || mod_name == "SDBM_File" {
+        check_module_stashes_writable(vm, mod_name)?;
+        let val = vm.heap.alloc_str(format!("<native:{}>", mod_name));
         let set_res = vm.set_inc_checked(inc_key, val);
         vm.heap.release(val);
         set_res?;
-        match vm.run_source_in_file(
-            "package AnyDBM_File; our @ISA = ('PerlRS::DBM'); 1;",
-            "<AnyDBM_File.pm>",
-            SymId::MAIN,
-        ) {
+        let src = format!("package {}; our @ISA = ('PerlRS::DBM'); 1;", mod_name);
+        let fname = format!("<{}.pm>", mod_name);
+        match vm.run_source_in_file(&src, &fname, SymId::MAIN) {
             Ok(v) => vm.heap.release(v),
             Err(e) => {
                 let _ = vm.remove_inc_checked(inc_key);
@@ -22431,6 +22437,20 @@ fn re_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
                     return Err(vm.err_at("Modification of a read-only value attempted"));
                 }
                 hint_ops.push(("re/strict", Some("1".to_owned())));
+                // Perl 5 re.pm: `use re 'strict'` enables `regexp` warnings if not already on.
+                let wb_sym = vm.interner.intern("^WARNING_BITS");
+                let cur_wb = vm.get_global_scalar(SymId::MAIN, wb_sym);
+                let regexp_already_on = cur_wb.is_defined(&vm.heap) && {
+                    let s = cur_wb.to_perl_string(&vm.heap, &vm.interner);
+                    s.chars().nth(5).is_some_and(|ch| ((ch as u8) & 0x01) != 0)
+                };
+                if !regexp_already_on {
+                    let rv = vm.heap.alloc_str_slice("regexp");
+                    let res = pragma_update_warning_bits(vm, false, Some(&[rv]));
+                    vm.heap.release(rv);
+                    res?;
+                    hint_ops.push(("re_strict", Some("1".to_owned())));
+                }
                 h_bits |= 0x0002_0000;
                 h_changed = true;
             }
@@ -22514,6 +22534,13 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         hint_ops.push(("re/debug", None));
         hint_ops.push(("re/debug_mode", None));
         hint_ops.push(("re/strict", None));
+        if vm.get_live_hint_str("re_strict").is_some() {
+            let rv = vm.heap.alloc_str_slice("regexp");
+            let res = pragma_update_warning_bits(vm, true, Some(&[rv]));
+            vm.heap.release(rv);
+            res?;
+            hint_ops.push(("re_strict", None));
+        }
         hint_ops.push(("re/flags", None));
         hint_ops.push(("reflags", None));
         new_re_debug = Some(false);
@@ -22552,6 +22579,13 @@ fn re_unimport(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
                         return Err(vm.err_at("Modification of a read-only value attempted"));
                     }
                     hint_ops.push(("re/strict", None));
+                    if vm.get_live_hint_str("re_strict").is_some() {
+                        let rv = vm.heap.alloc_str_slice("regexp");
+                        let res = pragma_update_warning_bits(vm, true, Some(&[rv]));
+                        vm.heap.release(rv);
+                        res?;
+                        hint_ops.push(("re_strict", None));
+                    }
                     h_bits |= 0x0002_0000;
                     h_changed = true;
                 }

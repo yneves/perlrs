@@ -10963,6 +10963,11 @@ fn is_untie_warning_enabled(vm: &Vm) -> bool {
     let wflag = vm
         .get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG)
         .is_truthy(&vm.heap);
+    if let Some(wb_s) = vm.current_frame_hint_str("__perlrs_warn_bits") {
+        // Perl 5.34.1 `warnings.pm`: `untie` offset = 86 (byte 10, bit 6 = 0x40).
+        let b10 = wb_s.chars().nth(10).map_or(0u8, |c| c as u8);
+        return (b10 & 0x40) != 0;
+    }
     let Some(wsym) = vm.interner.get("warnings") else {
         return wflag;
     };
@@ -23771,8 +23776,9 @@ fn is_cur_bytes_mode(vm: &Vm) -> bool {
                 return (h_bits & 0x0008) != 0;
             }
         }
+        return false;
     }
-    false
+    true
 }
 
 #[cold]
