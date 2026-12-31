@@ -1033,7 +1033,8 @@ fn diff_round4_g14_to_g19_interleaved_regressions() {
     assert_eq!(r_out, p_out, "[g14_check_in_sub_dash_c] stdout mismatch");
 
     // G14 (experimental warnings inside sub and BEGIN match perl5 stderr byte-for-byte;
-    // Perl 5.40+ graduated `try/catch` from experimental so host `perl` emits no warning.)
+    // Perl 5.40+ graduated `try/catch` from experimental and reworded smartmatch from
+    // "experimental" to "deprecated".)
     for (label, code) in [
         (
             "g14_try_in_sub_warn",
@@ -1058,7 +1059,8 @@ fn diff_round4_g14_to_g19_interleaved_regressions() {
                 "[{label}] expected experimental try warning on stderr, got {r_err:?}"
             );
         } else {
-            assert_eq!(r_err, p_err, "[{label}] stderr mismatch");
+            let norm_p_err = p_err.replace("Smartmatch is deprecated", "Smartmatch is experimental");
+            assert_eq!(r_err, norm_p_err, "[{label}] stderr mismatch");
         }
     }
 
