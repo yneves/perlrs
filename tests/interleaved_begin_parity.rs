@@ -2130,6 +2130,14 @@ fn diff_v2_round2_g7_to_g13_regressions() {
             "v2_g13_caret_h_bundle_528_bitwise",
             r#"BEGIN { $^H |= 0x14000000; } print unpack("H*", "A" &. "C"), "\n";"#,
         ),
+        (
+            "v2_g13_caret_h_bundle_528_then_no_feature_clears_all",
+            r#"BEGIN { $^H |= 0x14000000; } no feature; sub say () { 10 } sub fc () { 12 } print say / 2, ":", fc / 2, "\n";"#,
+        ),
+        (
+            "v2_g13_caret_h_bundle_510_then_no_feature_clears_say",
+            r#"BEGIN { $^H |= 0x04000000; } no feature; sub say () { 10 } print say / 2, "\n";"#,
+        ),
     ];
 
     for (name, code) in cases {

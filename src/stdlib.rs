@@ -7802,6 +7802,7 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                             out.push(("feature_bitwise".to_owned(), None));
                         }
                         if trimmed == "all" {
+                            out.push(("feature_switch".to_owned(), None));
                             out.push(("feature_declared_refs".to_owned(), None));
                             out.push(("feature_refaliasing".to_owned(), None));
                         }
@@ -7867,8 +7868,9 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                 let h = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
                 ((h as u64) & 0x3c00_0000) >> 26
             };
+            let clear_all_features = negated && raw_args.is_empty();
             let mut bundle_seed: Vec<(&'static str, Option<&'static str>)> = Vec::new();
-            if matches!(prev_bundle, 1..=5) {
+            if !clear_all_features && matches!(prev_bundle, 1..=5) {
                 bundle_seed.push(("feature_say", Some("1")));
                 bundle_seed.push(("feature_state", Some("1")));
                 bundle_seed.push(("feature_switch", Some("1")));
@@ -7897,7 +7899,12 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                     vm.check_hash_delete_allowed(hid, k)?;
                 }
             }
-            pragma_update_hints_bits(vm, 0x3c02_0000, 0)?;
+            if clear_all_features {
+                let set_bits = if ops.is_empty() { 0 } else { 0x0002_0000 };
+                pragma_update_hints_bits(vm, set_bits, 0x3c00_0000)?;
+            } else {
+                pragma_update_hints_bits(vm, 0x3c02_0000, 0)?;
+            }
             for (k, v) in bundle_seed {
                 vm.set_live_hint_str_checked(k, v)?;
             }
