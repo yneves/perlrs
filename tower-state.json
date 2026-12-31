@@ -1,9 +1,35 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T16:41:44.696Z",
-  "seq": 2301,
-  "clearances": [],
+  "updatedAt": "2026-12-31T16:44:15.664Z",
+  "seq": 2302,
+  "clearances": [
+    {
+      "id": "clr-435378d871f3",
+      "flightId": "land-compat-1",
+      "flightName": "land-compat-1",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/bytecode.rs",
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/platform.rs",
+        "src/vm.rs",
+        "tests/differential.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T16:44:15.664Z",
+      "initialAcquiredAtMs": 1798735455664,
+      "renewCount": 0,
+      "ownerPid": 99171,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T16:49:15.664Z",
+      "expiresAtMs": 1798735755664,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-774894a81f",
