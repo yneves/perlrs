@@ -1,46 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T22:53:26.989Z",
-  "seq": 2470,
-  "clearances": [
-    {
-      "id": "clr-94e3604a845b",
-      "flightId": "w15-front",
-      "flightName": "w15-front",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "018feed3f714528c58afd78245e328fefb76823d",
-      "zones": [
-        "src/lexer.rs",
-        "src/parser.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T22:53:26.989Z",
-      "initialAcquiredAtMs": 1798757606989,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T22:58:26.989Z",
-      "expiresAtMs": 1798757906989,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T22:53:31.060Z",
+  "seq": 2471,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-ca2d2e32fd",
-      "ts": "2026-12-27T23:07:20.929Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v2-g24-g27-g28-g29",
-      "headSha": "87a2ca71cb64ecfd934152588a17c82c2f533dcf",
-      "zones": [
-        "src/builtins.rs",
-        "src/gc.rs",
-        "src/regex_engine.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v2-g24-g27-g28-g29 landed 87a2ca71 touching zones [src/builtins.rs, src/gc.rs, src/regex_engine.rs, src/vm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-290c57844c",
       "ts": "2026-12-27T23:32:37.514Z",
@@ -2882,6 +2846,18 @@
         "src/stdlib.rs"
       ],
       "summary": "Flight w15-re-std landed 558af567 touching zones [src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs]"
+    },
+    {
+      "id": "ntm-27dfb87db7",
+      "ts": "2026-12-31T22:53:31.060Z",
+      "kind": "LANDED",
+      "flightId": "w15-front",
+      "headSha": "32682e656878126014cb192abc0defda9710059c",
+      "zones": [
+        "src/lexer.rs",
+        "src/parser.rs"
+      ],
+      "summary": "Flight w15-front landed 32682e65 touching zones [src/lexer.rs, src/parser.rs]"
     }
   ],
   "waiters": []
