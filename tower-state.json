@@ -1,50 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T19:46:22.541Z",
-  "seq": 2401,
-  "clearances": [
-    {
-      "id": "clr-950d429cd0bc",
-      "flightId": "land-w10",
-      "flightName": "land-w10",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T19:46:22.541Z",
-      "initialAcquiredAtMs": 1798746382541,
-      "renewCount": 0,
-      "ownerPid": 65949,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T19:51:22.541Z",
-      "expiresAtMs": 1798746682541,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T19:46:35.084Z",
+  "seq": 2402,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-b4afa30099",
-      "ts": "2026-12-27T19:13:59.527Z",
-      "kind": "LANDED",
-      "flightId": "land-final-r4-g5-g8-g9",
-      "headSha": "539f4066fc99d56091003a67168f7ccae1ccf496",
-      "zones": [
-        "src/builtins.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-r4-g5-g8-g9 landed 539f4066 touching zones [src/builtins.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-56638a25a2",
       "ts": "2026-12-27T19:18:47.889Z",
@@ -2907,6 +2867,21 @@
         "src/vm.rs"
       ],
       "summary": "Flight land-wave9 landed cb2d59a8 touching zones [src/builtins.rs, src/compiler.rs, src/lexer.rs, src/stdlib.rs, src/vm.rs]"
+    },
+    {
+      "id": "ntm-f002a162b9",
+      "ts": "2026-12-31T19:46:35.084Z",
+      "kind": "LANDED",
+      "flightId": "land-w10",
+      "headSha": "c5de9f00132ef23e9088ca46070a602ee634a79e",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs"
+      ],
+      "summary": "Flight land-w10 landed c5de9f00 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs]"
     }
   ],
   "waiters": []
