@@ -1,9 +1,34 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T19:04:12.434Z",
-  "seq": 2386,
-  "clearances": [],
+  "updatedAt": "2026-12-31T19:05:22.912Z",
+  "seq": 2387,
+  "clearances": [
+    {
+      "id": "clr-9909d764787e",
+      "flightId": "land-wave9",
+      "flightName": "land-wave9",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/stdlib.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T19:05:22.912Z",
+      "initialAcquiredAtMs": 1798743922912,
+      "renewCount": 0,
+      "ownerPid": 17474,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T19:10:22.912Z",
+      "expiresAtMs": 1798744222912,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-96cb6d3266",
