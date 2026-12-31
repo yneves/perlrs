@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T22:58:29.331Z",
-  "seq": 2477,
+  "updatedAt": "2026-12-31T22:58:31.743Z",
+  "seq": 2478,
   "clearances": [
     {
       "id": "clr-86a93faf0596",
@@ -41,6 +41,26 @@
       "ownerHost": "host-664a173f0b81",
       "expiresAt": "2026-12-31T23:03:29.331Z",
       "expiresAtMs": 1798758209331,
+      "missionId": null
+    },
+    {
+      "id": "clr-901ef6f36fa0",
+      "flightId": "w16-front",
+      "flightName": "w16-front",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "2d082644ec8b3958fd7c5c0a6f45b2eccf9d8ea6",
+      "zones": [
+        "src/lexer.rs",
+        "src/parser.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T22:58:31.743Z",
+      "initialAcquiredAtMs": 1798757911743,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T23:03:31.743Z",
+      "expiresAtMs": 1798758211743,
       "missionId": null
     }
   ],
