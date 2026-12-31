@@ -22324,8 +22324,8 @@ impl Vm {
             Op::FileTest { dst, flag, operand } => {
                 self.exec_file_test_op(base, dst, flag, operand);
             }
-            Op::PushTry { catch_target, dst } => {
-                self.exec_push_try_op(fidx, fid, ip, catch_target, dst);
+            Op::PushTry { catch_target, dst, ctx } => {
+                self.exec_push_try_op(fidx, fid, ip, catch_target, dst, ctx);
             }
             Op::PopTry => {
                 if !self.heap.pending_destroys.is_empty() {
@@ -44217,8 +44217,40 @@ impl Vm {
             BuiltinId::Abs => "abs",
             _ => return Ok(None),
         };
-        if let Some(res) = self.call_unary_overload(v, op) {
-            return Ok(Some(res?));
+        if let Some(h) = self.find_overload(v, op) {
+            self.heap.retain(v);
+            return Ok(Some(self.call_overload_handler(v, h, vec![v, Value::UNDEF, Value::UNDEF])?));
+        }
+        let fb = self.overload_fallback(v);
+        // In Perl 5 `overload.pm`, `int` autogenerates via `0+` (or `""`/`bool`) BEFORE
+        // consulting `nomethod` unless `fallback => 0` explicitly disables autogeneration.
+        if bid == BuiltinId::Int
+            && fb != Some(false)
+            && (self.find_overload(v, "0+").is_some()
+                || self.find_overload(v, "\"\"").is_some()
+                || self.find_overload(v, "bool").is_some())
+        {
+            return Ok(None);
+        }
+        if let Some(h) = self.find_overload(v, "nomethod") {
+            self.heap.retain(v);
+            let ops_v = self.heap.alloc_str(op.to_owned());
+            return Ok(Some(self.call_overload_handler(
+                v,
+                h,
+                vec![v, Value::UNDEF, Value::FALSE, ops_v],
+            )?));
+        }
+        if fb == Some(false) {
+            let pkg = v
+                .as_blessable_or_target(&self.heap)
+                .and_then(|id| self.heap.blessed(id))
+                .map(|s| self.interner.resolve(s).to_owned())
+                .unwrap_or_else(|| "main".to_owned());
+            return Err(format!(
+                "Operation \"{}\": no method found, argument in overloaded package {}",
+                op, pkg
+            ));
         }
         Ok(None)
     }
@@ -47801,7 +47833,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn exec_push_try_op(&mut self, fidx: usize, fid: usize, ip: usize, catch_target: u32, dst: Reg) {
+    fn exec_push_try_op(&mut self, fidx: usize, fid: usize, ip: usize, catch_target: u32, dst: Reg, ctx: Context) {
         let empty = Value::from_small_str("").unwrap();
         self.set_eval_err_val(empty);
         if let Some(obj) = self.pending_die_obj.take() {
@@ -47809,7 +47841,11 @@ impl Vm {
         }
         let push_ip = ip.saturating_sub(1);
         let catch_ip = catch_target as usize;
-        let eval_ctx = self.eval_block_ctx(fidx, catch_ip, dst);
+        let eval_ctx = match ctx {
+            Context::List => Context::List,
+            Context::Void => Context::Void,
+            Context::Scalar => self.eval_block_ctx(fidx, catch_ip, dst),
+        };
         let line = self.subs[fid].lines.get(push_ip).copied().unwrap_or(0);
         self.try_stack.push(TryFrame {
             frame_depth: self.frames.len(),

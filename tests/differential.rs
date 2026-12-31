@@ -4439,3 +4439,74 @@ fn r16_vstr_debugline_final_parity_tests() {
         "#,
     );
 }
+
+#[test]
+fn diff_compat_stress_and_adversarial_fixes() {
+    assert_matches_perl_with_stderr(
+        "compat_stress_and_adversarial_fixes",
+        r#"
+            use strict;
+            use warnings;
+
+            # 1. Flat large arrayref / hashref / binary '+' chains (057, 058, 087)
+            my $arr = eval "[" . join(", ", 1 .. 1000) . "]";
+            my $hsh = eval "{" . join(", ", map { "k$_ => $_" } 1 .. 500) . "}";
+            my $sum_code = join(" + ", map { "($_ * 2)" } 1 .. 220);
+            my $sum = eval $sum_code;
+            my $p_ok = (ref($arr) eq 'ARRAY' && @$arr == 1000 && $arr->[999] == 1000
+                && ref($hsh) eq 'HASH' && scalar(keys %$hsh) == 500 && $hsh->{k500} == 500
+                && $sum == 48620) ? 1 : 0;
+
+            # 2. Foreach aliasing mixing scalar lexicals with hash elements (486)
+            my $s1 = "a";
+            my $s2 = "b";
+            my %hh = (k => "c");
+            my @seen;
+            for my $v ($s1, $s2, $hh{k}) {
+                push @seen, $v;
+                $v .= "!";
+            }
+            my $fe_ok = (join(",", @seen) eq "a,b,c" && "$s1,$s2,$hh{k}" eq "a!,b!,c!") ? 1 : 0;
+
+            # 3. IANA zoneinfo TZ winter/summer DST & Tokyo (360)
+            local $ENV{TZ} = 'America/New_York';
+            my @ny_w = localtime(1704067200); # 2024-01-01 00:00:00 UTC -> 2023-12-31 19:00 EST
+            my @ny_s = localtime(1720785600); # 2024-07-12 12:00:00 UTC -> 2024-07-12 08:00 EDT
+            local $ENV{TZ} = 'Asia/Tokyo';
+            my @tyo  = localtime(1704067200); # 2024-01-01 09:00 JST
+            my $tz_ok = ($ny_w[5] + 1900 == 2023 && $ny_w[4] == 11 && $ny_w[3] == 31 && $ny_w[2] == 19 && $ny_w[8] == 0
+                && $ny_s[2] == 8 && $ny_s[8] == 1
+                && $tyo[5] + 1900 == 2024 && $tyo[2] == 9 && $tyo[8] == 0) ? 1 : 0;
+
+            # 4. Overload int() autogeneration via 0+ before nomethod unless fallback=>0 (Stress 21)
+            {
+                package OvIntFb1;
+                use overload '0+' => sub { 7.9 }, nomethod => sub { "NO:$_[3]" }, fallback => 1;
+                package OvIntFb0;
+                use overload '0+' => sub { 7.9 }, nomethod => sub { "NO:$_[3]" }, fallback => 0;
+            }
+            my $ov1 = bless {}, 'OvIntFb1';
+            my $ov0 = bless {}, 'OvIntFb0';
+            my $ov_ok = (int($ov1) == 7 && abs($ov1) eq 'NO:abs' && int($ov0) eq 'NO:int') ? 1 : 0;
+
+            # 5. caller() wantarray for eval {} in list context + our variable no spurious once warning (Stress 17)
+            our $cross_pkg_val = "";
+            {
+                package EvalCtxProbe;
+                sub inner {
+                    my @c = caller(1);
+                    return "$c[3]:" . ($c[5] ? "L" : defined($c[5]) ? "S" : "V");
+                }
+                sub wrap { return eval { inner() }; }
+                sub set_main { $main::cross_pkg_val = "ok"; }
+            }
+            my @el = EvalCtxProbe::wrap();
+            my $es = EvalCtxProbe::wrap();
+            EvalCtxProbe::set_main();
+            my $ev_ok = ($el[0] eq '(eval):L' && $es eq '(eval):S' && $cross_pkg_val eq 'ok') ? 1 : 0;
+
+            print "P=$p_ok FE=$fe_ok TZ=$tz_ok OV=$ov_ok EV=$ev_ok\n";
+        "#,
+    );
+}
+

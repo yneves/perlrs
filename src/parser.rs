@@ -5165,6 +5165,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr_rest_inner(&mut self, mut lhs: Expr, min_bp: u8) -> Result<Expr, String> {
+        let mut flat_bin_ops: usize = 0;
 
         loop {
             let line = self.line();
@@ -5892,7 +5893,37 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            self.bump_expr_depth()?;
+            // Allow flat left-associative binary chains (e.g. `($v1*2) + ... + ($v220*2)`)
+            // up to 450 ops (safely below `compile_depth` 512) while keeping true recursive
+            // nesting and prefix/postfix chains capped at 200.
+            if matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::Concat
+                    | BinOp::BitOr
+                    | BinOp::BitAnd
+                    | BinOp::BitXor
+                    | BinOp::StrBitOr
+                    | BinOp::StrBitAnd
+                    | BinOp::StrBitXor
+                    | BinOp::Or
+                    | BinOp::And
+                    | BinOp::DefOr
+                    | BinOp::LowOr
+                    | BinOp::LowAnd
+                    | BinOp::LogXor
+            ) {
+                flat_bin_ops += 1;
+                if self.expr_depth + flat_bin_ops > 450 {
+                    return Err(self.expr_depth_overflow_err());
+                }
+            } else {
+                self.bump_expr_depth()?;
+            }
             if std::mem::take(&mut self.skip_next_lhs_strict) {
                 // `my $x :attr = ...` hoisted `Decl` into `pending_begin_stmts` and returned `$x` as LHS.
             } else {
@@ -6180,6 +6211,52 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
+    fn parse_delimited_list_iter(
+        &mut self,
+        first: Expr,
+        closing: &TokenKind,
+        closing_desc: &str,
+        line: u32,
+    ) -> Result<Vec<Expr>, String> {
+        let mut items: Vec<Expr> = vec![first];
+        loop {
+            if self.eat(&TokenKind::Comma) {
+                if let Some(last) = items.last() {
+                    self.check_expr_strict_if_needed(last, line);
+                }
+            } else if self.eat(&TokenKind::FatArrow) {
+                if let Some(last) = items.last_mut() {
+                    autoquote_fat_arrow_lhs(last);
+                }
+                if let Some(last) = items.last() {
+                    self.check_expr_strict_if_needed(last, line);
+                }
+            } else {
+                break;
+            }
+            while self.eat(&TokenKind::Comma) {}
+            if self.at(closing) {
+                break;
+            }
+            if self.at(&TokenKind::Eof) {
+                return Err(self.missing_right_bracket_eof_err());
+            }
+            let item = self.parse_expr(16)?;
+            items.push(item);
+        }
+        if self.eat(closing) {
+            return Ok(items);
+        }
+        // Fallback if a looser operator (`or`/`and`/`xor`) appears inside the delimited list:
+        // fold the last parsed item through `parse_expr_rest(..., 0)` so precedence stays exact.
+        if let Some(last) = items.pop() {
+            let tail = self.parse_expr_rest(last, 0)?;
+            items.extend(flatten_comma(tail));
+        }
+        self.expect_token(closing, closing_desc)?;
+        Ok(items)
+    }
+
     fn parse_paren_list_iter(&mut self, first: Expr, line: u32) -> Result<Expr, String> {
         let mut items: Vec<Expr> = vec![first];
         let mut frames: Vec<(usize, u32)> = Vec::new();
@@ -8448,7 +8525,21 @@ impl<'a> Parser<'a> {
                 if self.at(&TokenKind::Eof) {
                     return Err(self.missing_right_bracket_eof_err());
                 }
-                let inner = self.parse_expr(0)?;
+                let first = self.parse_expr(16)?;
+                if self.eat(&TokenKind::RBracket) {
+                    return Ok(Expr {
+                        kind: ExprKind::ArrayRef(vec![first]),
+                        line,
+                    });
+                }
+                if self.at(&TokenKind::Comma) || self.at(&TokenKind::FatArrow) {
+                    let items = self.parse_delimited_list_iter(first, &TokenKind::RBracket, "']'", line)?;
+                    return Ok(Expr {
+                        kind: ExprKind::ArrayRef(items),
+                        line,
+                    });
+                }
+                let inner = self.parse_expr_rest(first, 0)?;
                 self.expect_token(&TokenKind::RBracket, "']'")?;
                 Ok(Expr {
                     kind: ExprKind::ArrayRef(flatten_comma(inner)),
@@ -8467,7 +8558,21 @@ impl<'a> Parser<'a> {
                 if self.at(&TokenKind::Eof) {
                     return Err(self.missing_right_bracket_eof_err());
                 }
-                let inner = self.parse_expr(0)?;
+                let first = self.parse_expr(16)?;
+                if self.eat(&TokenKind::RBrace) {
+                    return Ok(Expr {
+                        kind: ExprKind::HashRef(vec![first]),
+                        line,
+                    });
+                }
+                if self.at(&TokenKind::Comma) || self.at(&TokenKind::FatArrow) {
+                    let items = self.parse_delimited_list_iter(first, &TokenKind::RBrace, "'}'", line)?;
+                    return Ok(Expr {
+                        kind: ExprKind::HashRef(items),
+                        line,
+                    });
+                }
+                let inner = self.parse_expr_rest(first, 0)?;
                 if self.eat(&TokenKind::RBrace) {
                     Ok(Expr {
                         kind: ExprKind::HashRef(flatten_comma(inner)),

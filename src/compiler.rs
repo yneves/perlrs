@@ -2136,8 +2136,11 @@ impl<'a> Compiler<'a> {
         let sub_cap = 1 + prog.stmts.iter().filter(|s| matches!(s.kind, StmtKind::SubDef { .. })).count();
         self.subs.reserve(sub_cap);
         let main_id = self.alloc_sub(SymId::MAIN, initial_pkg, false);
-        for (opkg, osig, oname) in &self.initial_our_vars {
-            self.stack[0].our_vars.push((*osig, oname.clone(), *opkg, 0, 0));
+        let initial_ours = self.initial_our_vars.clone();
+        for (opkg, osig, oname) in initial_ours {
+            self.stack[0].our_vars.push((osig, oname.clone(), opkg, 0, 0));
+            let sym = self.interner.intern(&oname);
+            self.record_our_mention(opkg, sym, 0);
         }
         self.stack[0].current_sub_mode = self.initial_current_sub;
         self.stack[0].bitwise_mode = self.initial_bitwise;
@@ -2357,8 +2360,11 @@ impl<'a> Compiler<'a> {
         self.pre_snapshotted_hints = prog.pre_snapshotted_hints;
         self.promote_phase_lexicals(&prog.stmts, prog.has_tie_or_overload);
         let main_id = self.alloc_sub(SymId::EMPTY, pkg, false);
-        for (opkg, osig, oname) in &self.initial_our_vars {
-            self.stack[0].our_vars.push((*osig, oname.clone(), *opkg, 0, 0));
+        let initial_ours = self.initial_our_vars.clone();
+        for (opkg, osig, oname) in initial_ours {
+            self.stack[0].our_vars.push((osig, oname.clone(), opkg, 0, 0));
+            let sym = self.interner.intern(&oname);
+            self.record_our_mention(opkg, sym, 0);
         }
         self.stack[0].current_sub_mode = self.initial_current_sub;
         self.stack[0].bitwise_mode = self.initial_bitwise;
@@ -7635,6 +7641,7 @@ impl<'a> Compiler<'a> {
                             Op::PushTry {
                                 catch_target: 0,
                                 dst: probe_r,
+                                ctx: Context::Scalar,
                             },
                             line,
                         );
@@ -7931,7 +7938,7 @@ impl<'a> Compiler<'a> {
                     line,
                 );
                 let catch_jmp = self.cur().sub.emit(
-                    Op::PushTry { catch_target: 0, dst: Reg::MAX },
+                    Op::PushTry { catch_target: 0, dst: Reg::MAX, ctx },
                     line,
                 );
                 if ctx == Context::List && !stmts_is_list_capable(try_body) {
@@ -9733,7 +9740,7 @@ impl<'a> Compiler<'a> {
             } else if let Some((alhs, arhs)) = list_assign_lvalue_pair {
                 self.compile_foreach_lvalue_assign_cold(alhs, arhs, line)?;
             } else if let Some(sv_expr) = list_single_scalar_var {
-                self.compile_foreach_scalar_var_lvalue_cold(sv_expr, line)?;
+                self.compile_foreach_scalar_var_lvalue_cold(sv_expr, false, line)?;
             } else if let Some(vh_arg) = list_values_hash_arg {
                 self.compile_values_lvalue_list(vh_arg, line)?;
             } else if list_is_kv_slice {
@@ -11714,7 +11721,7 @@ impl<'a> Compiler<'a> {
         dst: Reg,
         line: u32,
     ) -> Result<(), String> {
-        let catch_jmp = self.cur().sub.emit(Op::PushTry { catch_target: 0, dst }, line);
+        let catch_jmp = self.cur().sub.emit(Op::PushTry { catch_target: 0, dst, ctx }, line);
         let eval_depth = self.cur().scope_depth;
         self.cur().eval_returns.push((eval_depth, ctx, Vec::new()));
         self.cur().eval_loop_exits.push(Vec::new());
@@ -25398,11 +25405,21 @@ impl<'a> Compiler<'a> {
 
     #[cold]
     #[inline(never)]
-    fn compile_foreach_scalar_var_lvalue_cold(&mut self, sv_expr: &Expr, line: u32) -> Result<(), String> {
+    fn compile_foreach_scalar_var_lvalue_cold(
+        &mut self,
+        sv_expr: &Expr,
+        wrap_plain_in_cell: bool,
+        line: u32,
+    ) -> Result<(), String> {
         if let ExprKind::Var { sigil: VarSigil::Scalar, name } = &sv_expr.kind {
             let res = self.resolve_and_record(sv_expr as *const Expr as usize, VarSigil::Scalar, name, line);
             let cell_opt = match res {
                 VarResolution::Local(lr, true) => Some((lr, false)),
+                VarResolution::Local(lr, false) if wrap_plain_in_cell => {
+                    let cr = self.cur().alloc_reg();
+                    self.cur().sub.emit(Op::MakeScalarRef { dst: cr, src: lr }, line);
+                    Some((cr, true))
+                }
                 VarResolution::Global(pkg, sym) => {
                     let cr = self.cur().alloc_reg();
                     self.cur().sub.emit(
@@ -25482,7 +25499,7 @@ impl<'a> Compiler<'a> {
                         if matches!(it.kind, ExprKind::Undef) {
                             if let Some(re) = rflat.get(i) {
                                 if matches!(re.kind, ExprKind::Var { sigil: VarSigil::Scalar, .. }) {
-                                    self.compile_foreach_scalar_var_lvalue_cold(re, line)?;
+                                    self.compile_foreach_scalar_var_lvalue_cold(re, false, line)?;
                                     continue;
                                 }
                             }
@@ -32374,7 +32391,7 @@ impl<'a> Compiler<'a> {
                     self.compile_slice_lvalue_list_cold(target, indices, *is_hash, line)?;
                 }
                 ExprKind::Var { sigil: VarSigil::Scalar, .. } => {
-                    self.compile_foreach_scalar_var_lvalue_cold(it, line)?;
+                    self.compile_foreach_scalar_var_lvalue_cold(it, wrap_plain_in_cell, line)?;
                 }
                 ExprKind::Var { sigil: VarSigil::Array, name } => {
                     let ar = self.cur().alloc_reg();
@@ -33996,7 +34013,7 @@ fn scan_stmt_for_closures(s: &Stmt, captured: &mut HashSet<(VarSigil, String)>) 
                     }
                 }
             }
-            if list_has_substr {
+            if list_has_substr || flat_items.len() > 1 {
                 for it in &flat_items {
                     if matches!(it.kind, ExprKind::Var { sigil: VarSigil::Scalar, .. }) {
                         mark_scalar_cell_lvalue(it, captured);

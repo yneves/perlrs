@@ -352,6 +352,313 @@ fn epoch_to_tm_with_offset(
     (sec, min, hour, mday, mon, year, wday, yday, 0)
 }
 
+fn epoch_to_tm_with_offset_and_dst(
+    secs: i64,
+    offset_secs: i64,
+    is_dst: i64,
+) -> (i64, i64, i64, i64, i64, i64, i64, i64, i64) {
+    let (sec, min, hour, mday, mon, year, wday, yday, _) = epoch_to_tm_with_offset(secs, offset_secs);
+    (sec, min, hour, mday, mon, year, wday, yday, is_dst)
+}
+
+fn civil_to_days_from_epoch(year_full: i64, month_1based: i64, mday: i64) -> i64 {
+    let y = if month_1based <= 2 { year_full - 1 } else { year_full };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = (if month_1based > 2 { month_1based - 3 } else { month_1based + 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + (mday - 1) as u64;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_posix_tz_rule_date(spec: &str, year_full: i64) -> Option<i64> {
+    let (date_part, time_part) = match spec.split_once('/') {
+        Some((d, t)) => (d, Some(t)),
+        None => (spec, None),
+    };
+    let time_secs: i64 = if let Some(tp) = time_part {
+        let (neg, rest) = if let Some(r) = tp.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = tp.strip_prefix('+') {
+            (false, r)
+        } else {
+            (false, tp)
+        };
+        let mut parts = rest.split(':');
+        let hh: i64 = parts.next()?.parse().ok()?;
+        let mm: i64 = parts.next().map(|s| s.parse().ok()).unwrap_or(Some(0))?;
+        let ss: i64 = parts.next().map(|s| s.parse().ok()).unwrap_or(Some(0))?;
+        let mag = hh * 3_600 + mm * 60 + ss;
+        if neg { -mag } else { mag }
+    } else {
+        2 * 3_600
+    };
+    let is_leap = (year_full % 4 == 0 && year_full % 100 != 0) || (year_full % 400 == 0);
+    let days = if let Some(m_spec) = date_part.strip_prefix('M') {
+        let mut it = m_spec.split('.');
+        let month: i64 = it.next()?.parse().ok()?;
+        let week: i64 = it.next()?.parse().ok()?;
+        let dow: i64 = it.next()?.parse().ok()?;
+        if !(1..=12).contains(&month) || !(1..=5).contains(&week) || !(0..=6).contains(&dow) {
+            return None;
+        }
+        let month_len = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => if is_leap { 29 } else { 28 },
+            _ => return None,
+        };
+        let first_day = civil_to_days_from_epoch(year_full, month, 1);
+        let first_dow = (first_day + 4).rem_euclid(7);
+        let mut mday = 1 + (dow - first_dow).rem_euclid(7) + (week - 1) * 7;
+        if mday > month_len {
+            mday -= 7;
+        }
+        civil_to_days_from_epoch(year_full, month, mday)
+    } else if let Some(j_spec) = date_part.strip_prefix('J') {
+        let j: i64 = j_spec.parse().ok()?;
+        if !(1..=365).contains(&j) {
+            return None;
+        }
+        let jan1 = civil_to_days_from_epoch(year_full, 1, 1);
+        jan1 + (j - 1) + if is_leap && j >= 60 { 1 } else { 0 }
+    } else {
+        let n: i64 = date_part.parse().ok()?;
+        if !(0..=365).contains(&n) {
+            return None;
+        }
+        civil_to_days_from_epoch(year_full, 1, 1) + n
+    };
+    Some(days * 86_400 + time_secs)
+}
+
+fn parse_posix_tz_name_and_offset(s: &str) -> Option<(Option<i64>, &str)> {
+    let rest = if let Some(after_lt) = s.strip_prefix('<') {
+        let close = after_lt.find('>')?;
+        &after_lt[close + 1..]
+    } else {
+        let idx = s.bytes().position(|b| !b.is_ascii_alphabetic()).unwrap_or(s.len());
+        if idx == 0 {
+            return None;
+        }
+        &s[idx..]
+    };
+    if rest.is_empty() || rest.starts_with(',') {
+        return Some((None, rest));
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let neg_posix = match bytes[0] {
+        b'+' => { i += 1; false }
+        b'-' => { i += 1; true }
+        b'0'..=b'9' => false,
+        _ => return Some((None, rest)),
+    };
+    let read_u32 = |pos: &mut usize| -> Option<i64> {
+        let start = *pos;
+        let mut val = 0i64;
+        let mut digits = 0usize;
+        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() && digits < 2 {
+            val = val * 10 + (bytes[*pos] - b'0') as i64;
+            *pos += 1;
+            digits += 1;
+        }
+        if *pos == start { None } else { Some(val) }
+    };
+    let hh = read_u32(&mut i)?;
+    if hh > 24 {
+        return None;
+    }
+    let mm = if i < bytes.len() && bytes[i] == b':' {
+        i += 1;
+        let m = read_u32(&mut i)?;
+        if m >= 60 { return None; }
+        m
+    } else { 0 };
+    let ss = if i < bytes.len() && bytes[i] == b':' {
+        i += 1;
+        let sec = read_u32(&mut i)?;
+        if sec >= 60 { return None; }
+        sec
+    } else { 0 };
+    let mag = hh * 3_600 + mm * 60 + ss;
+    let off = if neg_posix { mag } else { -mag };
+    Some((Some(off), &rest[i..]))
+}
+
+/// Evaluate a POSIX TZ string (including optional DST rule such as `EST5EDT,M3.2.0,M11.1.0`)
+/// into `(utc_offset_secs, is_dst)` for the given Unix epoch seconds.
+fn eval_posix_tz_rule(rule: &str, epoch: i64) -> Option<(i64, i64)> {
+    let rule = rule.trim();
+    let (std_opt, rest) = parse_posix_tz_name_and_offset(rule)?;
+    let std_off = std_opt?;
+    if rest.is_empty() {
+        return Some((std_off, 0));
+    }
+    let (dst_opt, rest2) = parse_posix_tz_name_and_offset(rest)?;
+    let dst_off = dst_opt.unwrap_or(std_off + 3_600);
+    let rules_str = rest2.strip_prefix(',')?;
+    let (start_rule, end_rule) = rules_str.split_once(',')?;
+    let (_, _, _, _, _, year_m1900, _, _, _) = epoch_to_tm_with_offset(epoch, std_off);
+    let year_full = year_m1900 + 1900;
+    let start_local = parse_posix_tz_rule_date(start_rule, year_full)?;
+    let end_local = parse_posix_tz_rule_date(end_rule, year_full)?;
+    let start_utc = start_local - std_off;
+    let end_utc = end_local - dst_off;
+    let is_dst = if start_utc < end_utc {
+        epoch >= start_utc && epoch < end_utc
+    } else {
+        epoch >= start_utc || epoch < end_utc
+    };
+    Some(if is_dst { (dst_off, 1) } else { (std_off, 0) })
+}
+
+/// Pure-Rust, zero-`unsafe` TZif v1/v2/v3 parser returning `(utc_offset_secs, is_dst)`.
+fn parse_tzif_offset_and_dst(data: &[u8], epoch: i64) -> Option<(i64, i64)> {
+    if data.len() < 44 || &data[0..4] != b"TZif" {
+        return None;
+    }
+    let ver = data[4];
+    let read_be_u32 = |off: usize| -> Option<usize> {
+        let b: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(b) as usize)
+    };
+    let read_be_i32 = |off: usize| -> Option<i64> {
+        let b: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
+        Some(i32::from_be_bytes(b) as i64)
+    };
+    let read_be_i64 = |off: usize| -> Option<i64> {
+        let b: [u8; 8] = data.get(off..off + 8)?.try_into().ok()?;
+        Some(i64::from_be_bytes(b))
+    };
+    let mut base = 0usize;
+    let mut is_64 = false;
+    if matches!(ver, b'2' | b'3' | b'4') {
+        let v1_isutcnt = read_be_u32(20)?;
+        let v1_isstdcnt = read_be_u32(24)?;
+        let v1_leapcnt = read_be_u32(28)?;
+        let v1_timecnt = read_be_u32(32)?;
+        let v1_typecnt = read_be_u32(36)?;
+        let v1_charcnt = read_be_u32(40)?;
+        let v1_body = v1_timecnt.checked_mul(5)?
+            .checked_add(v1_typecnt.checked_mul(6)?)?
+            .checked_add(v1_charcnt)?
+            .checked_add(v1_leapcnt.checked_mul(8)?)?
+            .checked_add(v1_isstdcnt)?
+            .checked_add(v1_isutcnt)?;
+        let v2_off = 44usize.checked_add(v1_body)?;
+        if data.get(v2_off..v2_off + 4) == Some(b"TZif") {
+            base = v2_off;
+            is_64 = true;
+        }
+    }
+    let isutcnt = read_be_u32(base + 20)?;
+    let isstdcnt = read_be_u32(base + 24)?;
+    let leapcnt = read_be_u32(base + 28)?;
+    let timecnt = read_be_u32(base + 32)?;
+    let typecnt = read_be_u32(base + 36)?;
+    let charcnt = read_be_u32(base + 40)?;
+    if typecnt == 0 {
+        return None;
+    }
+    let time_sz = if is_64 { 8usize } else { 4usize };
+    let times_off = base.checked_add(44)?;
+    let types_off = times_off.checked_add(timecnt.checked_mul(time_sz)?)?;
+    let ttinfo_off = types_off.checked_add(timecnt)?;
+    let chars_off = ttinfo_off.checked_add(typecnt.checked_mul(6)?)?;
+    let leap_off = chars_off.checked_add(charcnt)?;
+    let leap_rec = if is_64 { 12usize } else { 8usize };
+    let footer_off = leap_off
+        .checked_add(leapcnt.checked_mul(leap_rec)?)?
+        .checked_add(isstdcnt)?
+        .checked_add(isutcnt)?;
+    if ttinfo_off.checked_add(typecnt.checked_mul(6)?)? > data.len() {
+        return None;
+    }
+    let read_ttinfo = |tidx: usize| -> Option<(i64, i64)> {
+        if tidx >= typecnt {
+            return None;
+        }
+        let off = ttinfo_off + tidx * 6;
+        let utoff = read_be_i32(off)?;
+        let isdst = (*data.get(off + 4)? != 0) as i64;
+        Some((utoff, isdst))
+    };
+    let read_trans = |i: usize| -> Option<i64> {
+        let off = times_off + i * time_sz;
+        if is_64 { read_be_i64(off) } else { read_be_i32(off) }
+    };
+    if timecnt == 0 {
+        if is_64 && footer_off < data.len() {
+            if let Ok(footer) = std::str::from_utf8(&data[footer_off..]) {
+                if let Some(res) = eval_posix_tz_rule(footer, epoch) {
+                    return Some(res);
+                }
+            }
+        }
+        return read_ttinfo(0);
+    }
+    let first_t = read_trans(0)?;
+    if epoch < first_t {
+        for ti in 0..typecnt {
+            if let Some((utoff, isdst)) = read_ttinfo(ti) {
+                if isdst == 0 {
+                    return Some((utoff, 0));
+                }
+            }
+        }
+        return read_ttinfo(0);
+    }
+    let last_t = read_trans(timecnt - 1)?;
+    if epoch >= last_t && is_64 && footer_off < data.len() {
+        if let Ok(footer) = std::str::from_utf8(&data[footer_off..]) {
+            if let Some(res) = eval_posix_tz_rule(footer, epoch) {
+                return Some(res);
+            }
+        }
+    }
+    let mut lo = 0usize;
+    let mut hi = timecnt;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if read_trans(mid)? <= epoch {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let tidx = *data.get(types_off + lo)? as usize;
+    read_ttinfo(tidx)
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn lookup_iana_zoneinfo_offset_and_dst(raw_tz: &str, epoch: i64) -> Option<(i64, i64)> {
+    let tz = raw_tz.split('\0').next().unwrap_or("").trim();
+    let tz = tz.strip_prefix(':').unwrap_or(tz);
+    if tz.is_empty() || tz.len() > 256 || tz.starts_with('/') || tz.contains("..") {
+        return None;
+    }
+    if !tz
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.'))
+    {
+        return None;
+    }
+    for root in ["/usr/share/zoneinfo", "/var/db/timezone/zoneinfo"] {
+        let path = format!("{root}/{tz}");
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.is_file() && meta.len() <= 65_536 {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Some(res) = parse_tzif_offset_and_dst(&bytes, epoch) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_posix_offset_tail(s: &str) -> Option<i64> {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
@@ -1641,6 +1948,12 @@ mod posix_imp {
         tz_opt: Option<&str>,
     ) -> Option<(i64, i64, i64, i64, i64, i64, i64, i64, i64)> {
         if let Some(tz) = tz_opt {
+            if let Some((offset_secs, is_dst)) = super::eval_posix_tz_rule(tz, secs) {
+                return Some(super::epoch_to_tm_with_offset_and_dst(secs, offset_secs, is_dst));
+            }
+            if let Some((offset_secs, is_dst)) = super::lookup_iana_zoneinfo_offset_and_dst(tz, secs) {
+                return Some(super::epoch_to_tm_with_offset_and_dst(secs, offset_secs, is_dst));
+            }
             if let Some(offset_secs) = super::parse_posix_tz_offset_secs(tz) {
                 return Some(super::epoch_to_tm_with_offset(secs, offset_secs));
             }
@@ -1917,6 +2230,9 @@ mod posix_imp {
         tz_opt: Option<&str>,
     ) -> Option<(i64, i64, i64, i64, i64, i64, i64, i64, i64)> {
         if let Some(tz) = tz_opt {
+            if let Some((offset_secs, is_dst)) = super::eval_posix_tz_rule(tz, secs) {
+                return Some(super::epoch_to_tm_with_offset_and_dst(secs, offset_secs, is_dst));
+            }
             if let Some(offset_secs) = super::parse_posix_tz_offset_secs(tz) {
                 return Some(super::epoch_to_tm_with_offset(secs, offset_secs));
             }

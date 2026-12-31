@@ -1036,7 +1036,7 @@ pub enum Op {
     Glob { dst: Reg, pat_str: u32, ctx: Context },
     Qx { dst: Reg, cmd_reg: Reg, ctx: Context },
     FileTest { dst: Reg, flag: char, operand: Reg },
-    PushTry { catch_target: u32, dst: Reg },
+    PushTry { catch_target: u32, dst: Reg, ctx: Context },
     PopTry,
     EvalString { dst: Reg, src: Reg, ctx: Context, env_idx: u16, is_bytes: bool },
     SmartMatch { dst: Reg, topic: Reg, pat: Reg },
