@@ -1,49 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T13:58:58.496Z",
-  "seq": 2244,
-  "clearances": [
-    {
-      "id": "clr-c1cc3ae6b690",
-      "flightId": "land-r13-g8",
-      "flightName": "land-r13-g8",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T13:58:58.496Z",
-      "initialAcquiredAtMs": 1798725538496,
-      "renewCount": 0,
-      "ownerPid": 68526,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T14:03:58.496Z",
-      "expiresAtMs": 1798725838496,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T13:59:01.179Z",
+  "seq": 2245,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-8a97f85158",
-      "ts": "2026-12-27T16:22:08.469Z",
-      "kind": "LANDED",
-      "flightId": "land-erase-api-token-mention",
-      "headSha": "712be6b1b53190d3b6d2cb4062e923a9e9863a96",
-      "zones": [
-        "research/REDACTION_AUDIT.md",
-        "research/data/summary_metrics.json",
-        "research/paper.md",
-        "research/report.md",
-        "research/scripts/build_corpus.py",
-        "web/data/research.json"
-      ],
-      "summary": "Flight land-erase-api-token-mention landed 712be6b1 touching zones [research/REDACTION_AUDIT.md, research/data/summary_metrics.json, research/paper.md, research/report.md, research/scripts/build_corpus.py, web/data/research.json]"
-    },
     {
       "id": "ntm-a8b1b50c44",
       "ts": "2026-12-27T16:25:48.450Z",
@@ -2923,6 +2884,19 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r12-g5-g7 landed 027efa32 touching zones [src/compiler.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-5226a51a44",
+      "ts": "2026-12-31T13:59:01.179Z",
+      "kind": "LANDED",
+      "flightId": "land-r13-g8",
+      "headSha": "1b9434ef24e68352446f45e08d352c03a90bc321",
+      "zones": [
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r13-g8 landed 1b9434ef touching zones [src/builtins.rs, src/compiler.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
