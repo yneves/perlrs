@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T15:03:45.680Z",
-  "seq": 2253,
-  "clearances": [],
+  "updatedAt": "2026-12-31T15:04:02.185Z",
+  "seq": 2254,
+  "clearances": [
+    {
+      "id": "clr-a7faeb6b4c21",
+      "flightId": "land-ci-perl540-try",
+      "flightName": "land-ci-perl540-try",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T15:04:02.185Z",
+      "initialAcquiredAtMs": 1798729442185,
+      "renewCount": 0,
+      "ownerPid": 242,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T15:09:02.185Z",
+      "expiresAtMs": 1798729742185,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-46b2d1a5b6",
