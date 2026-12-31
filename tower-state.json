@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T10:28:12.428Z",
-  "seq": 2178,
-  "clearances": [],
+  "updatedAt": "2026-12-31T10:28:28.311Z",
+  "seq": 2179,
+  "clearances": [
+    {
+      "id": "clr-e841f7d12329",
+      "flightId": "land-r6-lexconst-fh",
+      "flightName": "land-r6-lexconst-fh",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/parser.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T10:28:28.311Z",
+      "initialAcquiredAtMs": 1798712908311,
+      "renewCount": 0,
+      "ownerPid": 69818,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T10:33:28.311Z",
+      "expiresAtMs": 1798713208311,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-ddf8d21e00",
