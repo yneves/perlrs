@@ -81,6 +81,7 @@ pub struct Parser<'a> {
     no_warn_try: bool,
     no_warn_illegalproto: bool,
     warn_illegalproto_on: bool,
+    warn_misc_on: bool,
     no_warn_smartmatch: bool,
     warn_redefine_on: bool,
     no_warn_redefine: bool,
@@ -90,6 +91,7 @@ pub struct Parser<'a> {
     re_debug_parse: bool,
     utf8_mode: bool,
     utf8_from_hint_h: bool,
+    begin_hex_overflow_line: Option<u32>,
     raw_utf8_source: bool,
     anon_sub_depth: u32,
     named_sub_depth: u32,
@@ -358,6 +360,7 @@ impl<'a> Parser<'a> {
             no_warn_try: false,
             no_warn_illegalproto: false,
             warn_illegalproto_on: false,
+            warn_misc_on: false,
             no_warn_smartmatch: false,
             warn_redefine_on: false,
             no_warn_redefine: false,
@@ -367,6 +370,7 @@ impl<'a> Parser<'a> {
             re_debug_parse: false,
             utf8_mode,
             utf8_from_hint_h: false,
+            begin_hex_overflow_line: None,
             raw_utf8_source,
             anon_sub_depth: 0,
             named_sub_depth: 0,
@@ -654,6 +658,7 @@ impl<'a> Parser<'a> {
                 1,
                 eff_utf8,
                 eff_utf8_from_hint_h,
+                None,
                 raw_utf8_source,
                 init_snap.state.feature_fc && !init_snap.state.fc_overridden,
                 init_snap.state.feature_say,
@@ -715,6 +720,8 @@ impl<'a> Parser<'a> {
             no_warn_try: (init_snap.state.warnings_mask & (1 << 20)) != 0,
             no_warn_illegalproto: init_snap.state.no_warn_illegalproto,
             warn_illegalproto_on: (init_snap.state.warnings_mask & (1 << 10)) != 0,
+            warn_misc_on: (init_snap.state.warnings_mask & (1 << 9)) != 0
+                && (init_snap.state.warnings_mask & (1 << 14)) == 0,
             no_warn_smartmatch: init_snap.state.smartmatch_warn_off,
             warn_redefine_on: false,
             no_warn_redefine: false,
@@ -724,6 +731,7 @@ impl<'a> Parser<'a> {
             re_debug_parse: false,
             utf8_mode: eff_utf8,
             utf8_from_hint_h: eff_utf8_from_hint_h,
+            begin_hex_overflow_line: None,
             raw_utf8_source,
             anon_sub_depth: 0,
             named_sub_depth: 0,
@@ -1786,6 +1794,7 @@ impl<'a> Parser<'a> {
         self.no_warn_try = (s.warnings_mask & (1 << 20)) != 0;
         self.no_warn_illegalproto = s.no_warn_illegalproto;
         self.warn_illegalproto_on = (s.warnings_mask & (1 << 10)) != 0;
+        self.warn_misc_on = (s.warnings_mask & (1 << 9)) != 0 && (s.warnings_mask & (1 << 14)) == 0;
         if snap.exited {
             self.exited_in_begin = true;
             let resume_char = self
@@ -1954,6 +1963,32 @@ impl<'a> Parser<'a> {
         let lex_consts_ref = eff_consts_owned.as_ref().unwrap_or(&self.const_subs);
         let lex_ovr_ref = eff_ovr_owned.as_deref().unwrap_or(&self.overridden_builtins);
         let lex_sub_names: Vec<String> = self.lex_subs.keys().cloned().collect();
+        if self.begin_hex_overflow_line.is_none() && self.utf8_from_hint_h {
+            let prefix_toks = &self.tokens[..self.pos.min(self.tokens.len())];
+            for i in 0..prefix_toks.len() {
+                if matches!(&prefix_toks[i].kind, TokenKind::VarScalar(n) if n == "^H")
+                    && matches!(
+                        prefix_toks.get(i + 1).map(|t| &t.kind),
+                        Some(TokenKind::Eq | TokenKind::BitOrEq)
+                    )
+                    && matches!(
+                        prefix_toks.get(i + 2).map(|t| &t.kind),
+                        Some(TokenKind::Ident(w)) if w == "hex"
+                    )
+                    && matches!(
+                        prefix_toks.get(i + 3).map(|t| &t.kind),
+                        Some(TokenKind::Tilde)
+                    )
+                    && matches!(
+                        prefix_toks.get(i + 4).map(|t| &t.kind),
+                        Some(TokenKind::Int(0))
+                    )
+                {
+                    self.begin_hex_overflow_line = Some(prefix_toks[i + 2].line);
+                    break;
+                }
+            }
+        }
         let (
             new_tokens,
             new_data,
@@ -1968,6 +2003,7 @@ impl<'a> Parser<'a> {
             resume_line,
             self.utf8_mode,
             self.utf8_from_hint_h,
+            self.begin_hex_overflow_line,
             self.raw_utf8_source,
             self.feature_fc_builtin(),
             self.feature_say_builtin(),
@@ -2036,6 +2072,7 @@ impl<'a> Parser<'a> {
             no_warn_try: false,
             no_warn_illegalproto: false,
             warn_illegalproto_on: false,
+            warn_misc_on: false,
             no_warn_smartmatch: false,
             warn_redefine_on: false,
             no_warn_redefine: false,
@@ -2045,6 +2082,7 @@ impl<'a> Parser<'a> {
             re_debug_parse: false,
             utf8_mode: false,
             utf8_from_hint_h: false,
+            begin_hex_overflow_line: None,
             raw_utf8_source: false,
             anon_sub_depth: 0,
             named_sub_depth: 0,
@@ -4284,7 +4322,7 @@ impl<'a> Parser<'a> {
                     Some(p.as_str())
                 };
                 if let Some(cp) = clean_p {
-                    if is_lex_only {
+                    if is_lex_only && self.warn_illegalproto_on {
                         suppress_compiler_illegalproto =
                             self.emit_lex_sub_proto_warning_cold(&fq_name_for_attrs, cp, line);
                     }
@@ -6303,6 +6341,19 @@ impl<'a> Parser<'a> {
         }
         if self.eat(closing) {
             return Ok(items);
+        }
+        if *closing == TokenKind::RBrace && self.at(&TokenKind::Semi) {
+            let recovered = self.finish_hashref_primary_cold(
+                Expr {
+                    kind: ExprKind::List(items),
+                    line,
+                },
+                line,
+            )?;
+            return Ok(match recovered.kind {
+                ExprKind::HashRef(v) => v,
+                _ => Vec::new(),
+            });
         }
         // Fallback if a looser operator (`or`/`and`/`xor`) appears inside the delimited list:
         // fold the last parsed item through `parse_expr_rest(..., 0)` so precedence stays exact.
@@ -9260,6 +9311,12 @@ impl<'a> Parser<'a> {
                     )
                 {
                     if !self.declared_packages.contains(&norm_cls) {
+                        if class_name == "sub" {
+                            return Err(format!(
+                                "Missing name in \"{} sub\" at {} line {}.\n",
+                                word, self.current_file, line
+                            ));
+                        }
                         return Err(format!(
                             "No such class {} at {} line {}, near \"{} {}\"\n",
                             class_name, self.current_file, line, word, class_name
@@ -9637,7 +9694,10 @@ impl<'a> Parser<'a> {
                 || matches!(target.kind, ExprKind::Var { .. } | ExprKind::List(_)))
             && (self.at(&TokenKind::ColonEq)
                 || (self.at(&TokenKind::Colon)
-                    && matches!(self.peek_at(1).kind, TokenKind::Ident(_) | TokenKind::Colon)));
+                    && matches!(
+                        self.peek_at(1).kind,
+                        TokenKind::Ident(_) | TokenKind::Colon | TokenKind::Eq | TokenKind::Semi
+                    )));
         let var_attrs = if can_have_var_attrs {
             let mut _dummy_proto = None;
             let (_, attrs) = self.parse_attrs(&mut _dummy_proto, false, None, false)?;
@@ -13990,6 +14050,7 @@ impl<'a> Parser<'a> {
                 base_line,
                 self.utf8_mode,
                 self.utf8_from_hint_h,
+                self.begin_hex_overflow_line,
                 self.raw_utf8_source,
                 self.feature_fc_builtin(),
                 self.feature_say_builtin(),
@@ -14061,6 +14122,7 @@ impl<'a> Parser<'a> {
             no_warn_try: self.no_warn_try,
             no_warn_illegalproto: self.no_warn_illegalproto,
             warn_illegalproto_on: self.warn_illegalproto_on,
+            warn_misc_on: self.warn_misc_on,
             no_warn_smartmatch: self.no_warn_smartmatch,
             warn_redefine_on: self.warn_redefine_on,
             no_warn_redefine: self.no_warn_redefine,
@@ -14070,6 +14132,7 @@ impl<'a> Parser<'a> {
             re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
             utf8_from_hint_h: self.utf8_from_hint_h,
+            begin_hex_overflow_line: self.begin_hex_overflow_line,
             raw_utf8_source: self.raw_utf8_source,
             anon_sub_depth: self.anon_sub_depth,
             named_sub_depth: self.named_sub_depth,
@@ -14300,6 +14363,7 @@ impl<'a> Parser<'a> {
                 base_line,
                 self.utf8_mode,
                 self.utf8_from_hint_h,
+                self.begin_hex_overflow_line,
                 self.raw_utf8_source,
                 self.feature_fc_builtin(),
                 self.feature_say_builtin(),
@@ -14366,6 +14430,7 @@ impl<'a> Parser<'a> {
             no_warn_try: self.no_warn_try,
             no_warn_illegalproto: self.no_warn_illegalproto,
             warn_illegalproto_on: self.warn_illegalproto_on,
+            warn_misc_on: self.warn_misc_on,
             no_warn_smartmatch: self.no_warn_smartmatch,
             warn_redefine_on: self.warn_redefine_on,
             no_warn_redefine: self.no_warn_redefine,
@@ -14375,6 +14440,7 @@ impl<'a> Parser<'a> {
             re_debug_parse: self.re_debug_parse,
             utf8_mode: self.utf8_mode,
             utf8_from_hint_h: self.utf8_from_hint_h,
+            begin_hex_overflow_line: self.begin_hex_overflow_line,
             raw_utf8_source: self.raw_utf8_source,
             anon_sub_depth: self.anon_sub_depth,
             named_sub_depth: self.named_sub_depth,
@@ -17129,67 +17195,72 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn push_line_file_misc_warning_cold(&mut self, msg: &str, line: u32) {
         let full_msg = format!("{} at {} line {}.\n", msg, self.current_file, line);
-        let cond = Expr {
-            kind: ExprKind::Binary {
-                op: BinOp::And,
-                lhs: Box::new(Expr {
-                    kind: ExprKind::Call {
-                        callee: Box::new(Expr {
-                            kind: ExprKind::Bareword("exists".to_owned()),
-                            line,
-                        }),
-                        args: vec![Expr {
-                            kind: ExprKind::Var {
-                                sigil: VarSigil::Code,
-                                name: "warnings::enabled".to_owned(),
-                            },
-                            line,
-                        }],
-                        filehandle: None,
-                    },
-                    line,
-                }),
-                rhs: Box::new(Expr {
-                    kind: ExprKind::Call {
-                        callee: Box::new(Expr {
-                            kind: ExprKind::Bareword("warnings::enabled".to_owned()),
-                            line,
-                        }),
-                        args: vec![Expr {
-                            kind: ExprKind::Str("misc".to_owned()),
-                            line,
-                        }],
-                        filehandle: None,
-                    },
-                    line,
-                }),
-            },
+        let warn_call = Stmt {
+            kind: StmtKind::Expr(Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Bareword("warn".to_owned()),
+                        line,
+                    }),
+                    args: vec![Expr {
+                        kind: ExprKind::Str(full_msg),
+                        line,
+                    }],
+                    filehandle: None,
+                },
+                line,
+            }),
             line,
         };
-        let warn_stmt = Stmt {
-            kind: StmtKind::If {
-                cond: Box::new(cond),
-                then_block: vec![Stmt {
-                    kind: StmtKind::Expr(Expr {
+        let warn_stmt = if self.warn_misc_on {
+            warn_call
+        } else {
+            let cond = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::And,
+                    lhs: Box::new(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
-                                kind: ExprKind::Bareword("warn".to_owned()),
+                                kind: ExprKind::Bareword("exists".to_owned()),
                                 line,
                             }),
                             args: vec![Expr {
-                                kind: ExprKind::Str(full_msg),
+                                kind: ExprKind::Var {
+                                    sigil: VarSigil::Code,
+                                    name: "warnings::enabled".to_owned(),
+                                },
                                 line,
                             }],
                             filehandle: None,
                         },
                         line,
                     }),
-                    line,
-                }],
-                elsifs: Vec::new(),
-                else_block: None,
-            },
-            line,
+                    rhs: Box::new(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("warnings::enabled".to_owned()),
+                                line,
+                            }),
+                            args: vec![Expr {
+                                kind: ExprKind::Str("misc".to_owned()),
+                                line,
+                            }],
+                            filehandle: None,
+                        },
+                        line,
+                    }),
+                },
+                line,
+            };
+            Stmt {
+                kind: StmtKind::If {
+                    cond: Box::new(cond),
+                    then_block: vec![warn_call],
+                    elsifs: Vec::new(),
+                    else_block: None,
+                },
+                line,
+            }
         };
         self.pending_begin_stmts.push(Stmt {
             kind: StmtKind::PhaseBlock {

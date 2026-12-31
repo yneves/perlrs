@@ -207,6 +207,7 @@ pub struct Lexer {
     feature_evalbytes: bool,
     track_spans: bool,
     cur_tok_start: usize,
+    cur_tok_line: u32,
     token_spans: Vec<(usize, usize)>,
     exact_feature_mode: bool,
     char_offset: usize,
@@ -297,6 +298,7 @@ impl Lexer {
             feature_evalbytes: false,
             track_spans: false,
             cur_tok_start: 0,
+            cur_tok_line: 1,
             token_spans: Vec::new(),
             exact_feature_mode: false,
             char_offset: 0,
@@ -666,6 +668,7 @@ impl Lexer {
         start_line: u32,
         utf8_mode: bool,
         utf8_from_hint_h: bool,
+        begin_hex_overflow_line: Option<u32>,
         raw_utf8_source: bool,
         feature_fc: bool,
         feature_say: bool,
@@ -697,6 +700,7 @@ impl Lexer {
         let mut lex = Self::new_with_utf8(suffix_src, utf8_mode);
         lex.exact_feature_mode = true;
         lex.utf8_from_hint_h = utf8_from_hint_h;
+        lex.begin_hex_overflow_line = begin_hex_overflow_line;
         if !lex_sub_names.is_empty() {
             lex.lex_sub_scopes[0].extend(lex_sub_names.iter().cloned());
         }
@@ -707,6 +711,7 @@ impl Lexer {
         lex.feature_evalbytes = feature_evalbytes;
         lex.signatures_mode = signatures_mode;
         lex.line = start_line;
+        lex.cur_tok_line = start_line;
         lex.char_offset = char_offset;
         lex.expect_term = expect_term;
         lex.track_spans = true;
@@ -762,8 +767,23 @@ impl Lexer {
             let pre_line = self.line;
             let tok = match self.next_token() {
                 Ok(t) => t,
-                Err(e) if self.exact_feature_mode && !self.tokens.is_empty() => {
-                    let err_line = self.line;
+                Err(e)
+                    if self.exact_feature_mode
+                        && !self.tokens.is_empty()
+                        && (!(!self.pending_bareword_diags.is_empty()
+                            || e.contains("Malformed UTF-8 character (fatal)"))
+                            || self.tokens.iter().any(|t| {
+                                matches!(
+                                    &t.kind,
+                                    TokenKind::Ident(w)
+                                        if matches!(
+                                            w.as_str(),
+                                            "BEGIN" | "use" | "no" | "CHECK" | "INIT" | "UNITCHECK"
+                                        )
+                                )
+                            })) =>
+                {
+                    let err_line = self.cur_tok_line;
                     let err_start = self.cur_tok_start + self.char_offset;
                     let err_end = self.pos + self.char_offset;
                     if !self.pending_heredocs.is_empty() {
@@ -873,10 +893,46 @@ impl Lexer {
             }
         }
         if !self.pending_bareword_diags.is_empty() {
-            return Err(format!(
+            let err = format!(
                 "{}\nExecution of - aborted due to compilation errors.",
                 self.pending_bareword_diags.join("\n")
-            ));
+            );
+            let has_ct = self.exact_feature_mode
+                && self.tokens.iter().any(|t| {
+                    matches!(
+                        &t.kind,
+                        TokenKind::Ident(w)
+                            if matches!(
+                                w.as_str(),
+                                "BEGIN" | "use" | "no" | "CHECK" | "INIT" | "UNITCHECK"
+                            )
+                    )
+                });
+            if has_ct {
+                let err_line = self.line;
+                let eof_tok = self.tokens.pop();
+                let eof_span = if self.track_spans {
+                    self.token_spans.pop()
+                } else {
+                    None
+                };
+                if self.track_spans {
+                    let p = self.pos + self.char_offset;
+                    self.token_spans.push((p, p));
+                }
+                self.tokens.push(Token {
+                    kind: TokenKind::LexError(err),
+                    line: err_line,
+                });
+                if let Some(sp) = eof_span {
+                    self.token_spans.push(sp);
+                }
+                if let Some(et) = eof_tok {
+                    self.tokens.push(et);
+                }
+            } else {
+                return Err(err);
+            }
         }
         // Patch heredoc placeholders back into tokens (including s///e replacements and InterpStr)
         if !self.collected_heredocs.is_empty() {
@@ -1553,6 +1609,7 @@ impl Lexer {
         let pos_before_ws = self.pos;
         self.skip_ws_and_comments()?;
         self.cur_tok_start = self.pos;
+        self.cur_tok_line = self.line;
         let had_ws = self.pos > pos_before_ws;
         let was_indirect_var = self.prev_was_indirect_var;
         self.prev_was_indirect_var = false;
@@ -10636,12 +10693,6 @@ impl Lexer {
                 "Bareword found where operator expected at - line {}, near \"{}\"\n\t(Missing operator before {}?)\nsyntax error at - line {}, near \"{}\"",
                 line, near, word, line, near
             );
-            if self.exact_feature_mode {
-                return Some(format!(
-                    "{}\nExecution of - aborted due to compilation errors.",
-                    diag
-                ));
-            }
             self.pending_bareword_diags.push(diag);
         }
         None
