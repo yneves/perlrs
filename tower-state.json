@@ -1,9 +1,33 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T15:59:06.651Z",
-  "seq": 2283,
-  "clearances": [],
+  "updatedAt": "2026-12-31T15:59:13.098Z",
+  "seq": 2284,
+  "clearances": [
+    {
+      "id": "clr-e0cddc63c777",
+      "flightId": "land-fix-web-audit-p1",
+      "flightName": "land-fix-web-audit-p1",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "README.md",
+        "scripts/export-web-benchmarks.py",
+        "web/data/benchmarks.json",
+        "web/index.html"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T15:59:13.098Z",
+      "initialAcquiredAtMs": 1798732753098,
+      "renewCount": 0,
+      "ownerPid": 52339,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T16:04:13.098Z",
+      "expiresAtMs": 1798733053098,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-c4d8e197a6",
