@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T23:36:56.978Z",
-  "seq": 2504,
-  "clearances": [],
+  "updatedAt": "2026-12-31T23:39:08.382Z",
+  "seq": 2505,
+  "clearances": [
+    {
+      "id": "clr-45c0f98d0806",
+      "flightId": "w19-join-qr",
+      "flightName": "w19-join-qr",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/builtins.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T23:39:08.382Z",
+      "initialAcquiredAtMs": 1798760348382,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T23:44:08.382Z",
+      "expiresAtMs": 1798760648382,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-76975b6d43",
