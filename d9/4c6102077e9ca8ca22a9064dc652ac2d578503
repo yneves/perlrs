@@ -1,0 +1,16 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-ci-perl540-smartmatch",
+  "clearanceId": "clr-3996c16d0b53",
+  "commitSha": "d94c6102077e9ca8ca22a9064dc652ac2d578503",
+  "treeSha": "66b3dcfe2610a2d409ef7594f258a7787987aeb1",
+  "zones": [
+    "tests/interleaved_begin_parity.rs"
+  ],
+  "mapHash": "42b88b3add8a9225950dc12d5e004cf9fa49877b1975ad33fe9b37eaeaebac27",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-31T15:07:24.614Z"
+}
