@@ -9,7 +9,7 @@
   <meta property="og:type" content="article" />
   <meta property="og:url" content="https://yneves.com/perlrs" />
   <meta property="og:title" content="perlrs — Clean-Room Classic Perl 5 Runtime Research Monograph" />
-  <meta property="og:description" content="Benchmarks across 190 workloads, 25 boundary cliffs, cycle GC memory measurements, 501/517 official Perl 5 t/ parity, 11 ISO standards, and an in-browser WASM workbench." />
+  <meta property="og:description" content="Benchmarks across 190 workloads, 25 boundary cliffs, cycle GC memory measurements, official Perl 5 t/ parity, 11 ISO standards, and an in-browser WASM workbench." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' rx='6' fill='%23f3f6fa' stroke='%232b4c7e' stroke-width='2'/%3E%3Cpath d='M5 23 L27 23' stroke='%231f4b8f' stroke-width='1.5' stroke-dasharray='4 3'/%3E%3Ctext x='16' y='19' font-family='monospace' font-size='10.5' font-weight='700' text-anchor='middle' fill='%231f3961'%3E%25%24%3A%3A%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./style.css" />
 </head>
@@ -91,7 +91,7 @@
 
       <!-- 01. OVERVIEW -->
       <section class="chapter is-active measure" id="ch-overview" data-chapter-id="overview">
-        <p class="kicker">Research Monograph · v0.4.0 · Commit 19cae7e · December 2026</p>
+        <p class="kicker">Research Monograph · v0.4.0 · Commit 48f6f63 · December 2026</p>
         <h1>A Clean-Room Classic Perl 5 Runtime in Pure Rust</h1>
         <p class="subtitle">Empirical performance, cycle-collected memory bounds, differential parity against <code>perl v5.34.1</code>, and a sandboxed WebAssembly runtime.</p>
 
@@ -104,13 +104,13 @@
         <div class="stat-strip">
           <div class="stat-cell">
             <div class="stat-lbl">Core 50 Speedup (ARM64)</div>
-            <div class="stat-val navy-text" id="stat-core-geo">3.068&times;</div>
-            <div class="stat-desc" id="stat-core-desc">geomean · min 2.012&times; · max 31.124&times; · 1.052&times;–40.464&times; lighter RSS</div>
+            <div class="stat-val navy-text" id="stat-core-geo">2.755&times;</div>
+            <div class="stat-desc" id="stat-core-desc">geomean · min 0.726&times; · max 33.741&times; · 0.789&times;–32.951&times; RSS ratio</div>
           </div>
           <div class="stat-cell">
             <div class="stat-lbl">Official t/ Parity (517 Files)</div>
-            <div class="stat-val ok-text" id="stat-parity">501 / 517</div>
-            <div class="stat-desc" id="stat-parity-desc">+13L skip_all · 0 crash · 0 timeout · re_tests 1587/1587</div>
+            <div class="stat-val ok-text" id="stat-parity">181 / 517</div>
+            <div class="stat-desc" id="stat-parity-desc">+7L skip_all · 0 crash · 0 timeout · re_tests 1587/1587</div>
           </div>
           <div class="stat-cell">
             <div class="stat-lbl">Boundary Cliffs Survived</div>
@@ -119,15 +119,15 @@
           </div>
         </div>
 
-        <p>Every measurement on this site is exported directly from commit <code>19cae7e</code> artifacts via <code>scripts/export-web-benchmarks.py</code> into <a href="./data/benchmarks.json"><code>web/data/benchmarks.json</code></a>. Where <code>perlrs</code> diverges from C <code>perl v5.34.1</code>, the discrepancy is documented alongside its baseline verification instead of suppressed.</p>
+        <p>Every measurement on this site is exported directly from commit <code>48f6f63</code> artifacts via <code>scripts/export-web-benchmarks.py</code> into <a href="./data/benchmarks.json"><code>web/data/benchmarks.json</code></a> (benchmarks measured with opt-in <code>--release --features jit</code>; default <code>cargo build --release</code> ships zero-JIT). Where <code>perlrs</code> diverges from C <code>perl v5.34.1</code>, the discrepancy is documented alongside its baseline verification instead of suppressed.</p>
 
         <p>Key technical findings:</p>
         <ul>
-          <li><strong>Throughput without losing LIFO <code>DESTROY</code>:</strong> Fused integer loops, 4-entry inline hashes, and a 7-band PGO Mach-O orderfile deliver <code>50/50</code> core benchmarks at <code>&ge; 2.012&times;</code> speedup (and <code>25/25</code> Classic Perl 5 programs at <code>1.77&times;</code> geomean, <code>15/15</code> Hardcore systems programs at <code>1.542&times;</code> geomean).</li>
-          <li><strong>Bounded memory under cyclic graphs:</strong> Combining immediate reference counting with a Bacon-Rajan collector and an uncapped <code>O(n)</code> closed-component pass lowers peak RSS on 250k-ring and 400k-cycle workloads from <code>195.8–219.4 MB</code> in C Perl to <code>5.4–5.5 MB</code> (<code>35.7&times;–40.5&times;</code> lighter).</li>
-          <li><strong>Safety against adversarial inputs:</strong> Across the <code>517</code>-test adversarial suite, <code>perlrs</code> passes <code>517/517</code> with <code>0</code> crashes and <code>0</code> timeouts (<code>395/395</code> parity exact, <code>15/15</code> WASM pass), while reference <code>perl v5.34.1</code> records <code>43</code> timeouts, <code>4</code> OOM kills, and <code>4</code> RSS leaks.</li>
+          <li><strong>Throughput without losing LIFO <code>DESTROY</code>:</strong> Fused integer loops, 4-entry inline hashes, and a 7-band PGO Mach-O orderfile deliver <code>50/50</code> exact Core benchmarks at <code>2.755&times;</code> geomean speedup (up to <code>33.741&times;</code>), plus <code>25/25</code> exact Classic Perl 5 programs (<code>1.01&times;</code> geomean), <code>15/15</code> exact Hardcore systems programs (<code>0.917&times;</code> geomean), and <code>50/50</code> exact One-Liners (<code>1.194&times;</code> geomean).</li>
+          <li><strong>Bounded memory under cyclic graphs:</strong> Combining immediate reference counting with a Bacon-Rajan collector and an uncapped <code>O(n)</code> closed-component pass lowers peak RSS on 250k-ring and 400k-cycle workloads from <code>195.7–219.3 MB</code> in C Perl to <code>6.66–6.69 MB</code> (<code>29.3&times;–33.0&times;</code> lighter).</li>
+          <li><strong>Safety against adversarial inputs:</strong> Across the <code>517</code>-test adversarial suite, <code>perlrs</code> passes <code>512/517</code> with <code>0</code> crashes and <code>0</code> timeouts (<code>393/395</code> parity exact, <code>15/15</code> WASM pass), while reference <code>perl v5.34.1</code> records <code>43</code> timeouts, <code>2</code> OOM kills, and <code>6</code> RSS leaks.</li>
           <li><strong>Governance &amp; traceability:</strong> The repository maintains verified artifacts for all <strong>11 ISO standards</strong> (<code>ISO 24495-1/2</code> through <code>ISO 31000/27005</code>), gated by <code>scripts/verify-iso.sh</code>.</li>
-          <li><strong>Formal security hardening:</strong> <code>SEC-01..SEC-17</code> enforce <code>#![forbid(unsafe_code)]</code> across 7 crates/modules, cut <code>vm_hot.rs</code> <code>unsafe</code> blocks from <code>151</code> to <code>4</code>, route all OS/FFI effects through capability <code>SysOps</code>, and verify <code>23/23</code> UNSAT Z3 SMT obligations for ARM64 JIT translation validation.</li>
+          <li><strong>Formal security hardening &amp; interleaved <code>BEGIN</code>:</strong> <code>SEC-01..SEC-17</code> enforce <code>#![forbid(unsafe_code)]</code> across 10 crates/modules, cut <code>vm_hot.rs</code> <code>unsafe</code> blocks from <code>151</code> to <code>4</code>, route all OS/FFI effects through capability <code>SysOps</code>, verify <code>23/23</code> UNSAT Z3 SMT obligations for ARM64 JIT translation validation, and run interleaved compile-time <code>BEGIN</code>/<code>use</code> splice-relexing.</li>
           <li><strong>Reproducible empirical corpus:</strong> All <code>399</code> build sessions (<code>10.48B</code> tokens, <code>97.60%</code> prompt cache hit rate, <code>358</code> commits, <code>238,534</code> Rust LOC) are redacted (<code>0</code> leaks), archived, and analyzed in an open IMRaD technical paper.</li>
         </ul>
 
@@ -358,7 +358,7 @@ Quiet-NaN tag space (high 16 bits):
               <tr>
                 <td><strong>Loop JIT</strong></td>
                 <td>Optional AArch64 emitter for integer/float hot loops</td>
-                <td>Apple Silicon speedup up to <code>31.124&times;</code>; disabled automatically on WASM/non-ARM64.</td>
+                <td>Apple Silicon speedup up to <code>33.741&times;</code> (opt-in <code>--features jit</code>); disabled by default and on WASM/non-ARM64.</td>
                 <td><code>src/jit.rs</code></td>
               </tr>
               <tr>
@@ -371,7 +371,7 @@ Quiet-NaN tag space (high 16 bits):
           </table>
         </div>
 
-        <h3>Measured Mach-O Release Layout (<code>commit 19cae7e</code>)</h3>
+        <h3>Measured Mach-O Release Layout (<code>commit 48f6f63</code>, default zero-JIT)</h3>
         <p class="measure">A 7-band profile-guided orderfile (<code>scripts/macos.order</code>) packs cold compilation and regex parsing paths out of instruction-cache hot pages. Hard budgets keep <code>__text_boot &le; 16,384 B</code> and <code>__text_hot &le; 196,608 B</code>.</p>
         <div class="table-wrap measure">
           <table>
@@ -396,13 +396,13 @@ Quiet-NaN tag space (high 16 bits):
       <section class="chapter wide" id="ch-parity" data-chapter-id="parity">
         <p class="kicker">06 · Verification &amp; Known Divergences</p>
         <h2>Parity Status Against <code>Perl/perl5 v5.34.1</code></h2>
-        <p class="measure">No test file is silently skipped. Every <code>1..0 # Skip</code> result in the 517-file official pure-Perl sweep is cross-checked directly against system <code>/usr/bin/perl v5.34.1</code> to confirm identical platform skip behavior (<code>13L/0F/0E</code>).</p>
+        <p class="measure">No test file is silently skipped. Every <code>1..0 # Skip</code> result in the 517-file official pure-Perl sweep is cross-checked directly against system <code>/usr/bin/perl v5.34.1</code>. Strict <code>@INC</code> enforcement (<code>SE-04</code>, <code>PT-01</code>) means sparse-checkout tests executing <code>BEGIN { @INC = '../lib'; }</code> without <code>../lib/*.pm</code> fail identically to system <code>/usr/bin/perl</code>.</p>
 
         <div class="stat-strip">
           <div class="stat-cell">
             <div class="stat-lbl">Cargo Workspace Tests</div>
-            <div class="stat-val ok-text">225 / 225</div>
-            <div class="stat-desc"><code>RUSTFLAGS="-D warnings"</code> · unit, leak, security, diff</div>
+            <div class="stat-val ok-text">381 / 381</div>
+            <div class="stat-desc"><code>RUSTFLAGS="-D warnings"</code> · unit, leak, security, parity, diff</div>
           </div>
           <div class="stat-cell">
             <div class="stat-lbl">Official re/re_tests</div>
@@ -411,12 +411,12 @@ Quiet-NaN tag space (high 16 bits):
           </div>
           <div class="stat-cell">
             <div class="stat-lbl">Adversarial Suite (517)</div>
-            <div class="stat-val ok-text">517 / 517</div>
-            <div class="stat-desc">395/395 parity exact · 15/15 WASM · 0 crash / 0 timeout</div>
+            <div class="stat-val ok-text">512 / 517</div>
+            <div class="stat-desc">393/395 parity exact · 15/15 WASM · 0 crash / 0 timeout</div>
           </div>
         </div>
 
-        <h3>Documented Failures in the 517-File Official <code>t/</code> Sweep (3 Files)</h3>
+        <h3>Documented Failures in the 517-File Official <code>t/</code> Sweep</h3>
         <div class="table-wrap">
           <table>
             <thead>
@@ -667,7 +667,7 @@ $ cargo test --test security --test security_parity</pre>
 
         <div class="wb-status-bar">
           <span id="wasm-status-text" class="tabular">WASM: loading...</span>
-          <span id="wasm-size-text" class="tabular muted-text">5.84 MB raw · 1.93 MB gzip</span>
+          <span id="wasm-size-text" class="tabular muted-text">6.26 MB raw · 2.11 MB gzip</span>
         </div>
 
         <div class="wb-flags" aria-label="CLI flags">
@@ -740,7 +740,7 @@ $ cargo test --test security --test security_parity</pre>
       <section class="chapter wide" id="ch-oneliners" data-chapter-id="oneliners">
         <p class="kicker">B · Verified Corpus · 50/50 WASM &amp; perl v5.34.1 Exact</p>
         <h2>Verified One-Liners (50)</h2>
-        <p class="measure">All 50 programs are verified by <code>bash scripts/verify-wasm.sh</code> against <code>web/pkg/perlrs.wasm</code> and benchmarked against <code>perl v5.34.1</code> (<code>1.351&times;</code> geomean speedup).</p>
+        <p class="measure">All 50 programs are verified by <code>bash scripts/verify-wasm.sh</code> against <code>web/pkg/perlrs.wasm</code> and benchmarked against <code>perl v5.34.1</code> (<code>1.194&times;</code> geomean speedup).</p>
 
         <div class="ctrl-bar">
           <div class="ctrl-group" id="cat-tabs" role="group" aria-label="One-liner categories"></div>
@@ -771,7 +771,7 @@ $ cargo test --test security --test security_parity</pre>
               <tr><td>macOS ARM64 (Apple Silicon)</td><td><code>.tar.gz</code></td><td>Optional native ARM64 loop JIT + 7-band PGO layout</td></tr>
               <tr><td>Linux x86_64 / ARM64</td><td><code>.tar.gz</code></td><td>Portable register bytecode VM</td></tr>
               <tr><td>Windows x86_64</td><td><code>.zip</code></td><td>Portable register bytecode VM</td></tr>
-              <tr><td>WebAssembly (<code>wasm32-unknown-unknown</code>)</td><td><code>perlrs.wasm</code></td><td><code>5.84 MB</code> raw / <code>1.93 MB</code> gzip; zero JS deps</td></tr>
+              <tr><td>WebAssembly (<code>wasm32-unknown-unknown</code>)</td><td><code>perlrs.wasm</code></td><td><code>6.26 MB</code> raw / <code>2.11 MB</code> gzip; zero JS deps</td></tr>
               <tr><td>Checksums</td><td><code>SHA256SUMS.txt</code></td><td>Verify via <code>shasum -a 256 -c SHA256SUMS.txt</code></td></tr>
             </tbody>
           </table>
@@ -828,7 +828,7 @@ $ bash scripts/verify-iso.sh</pre>
         </div>
 
         <p class="mono muted-text" style="font-size: 12px; margin-top: 18px;">
-          Edition: v0.4.0 · Commit 19cae7e · MIT License © 2026 Yuri Neves Silveira · Zero external scripts, fonts, or analytics · <a href="/">yneves.com</a>
+          Edition: v0.4.0 · Commit 48f6f63 · MIT License © 2026 Yuri Neves Silveira · Zero external scripts, fonts, or analytics · <a href="/">yneves.com</a>
         </p>
 
         <div class="chapter-nav">
