@@ -1,43 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T00:28:22.688Z",
-  "seq": 2056,
-  "clearances": [
-    {
-      "id": "clr-1e41b11333e5",
-      "flightId": "land-r5-svreadonly-scan",
-      "flightName": "land-r5-svreadonly-scan",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T00:28:22.688Z",
-      "initialAcquiredAtMs": 1798676902688,
-      "renewCount": 0,
-      "ownerPid": 6987,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T00:33:22.688Z",
-      "expiresAtMs": 1798677202688,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T00:28:28.735Z",
+  "seq": 2057,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-5571a8e9f2",
-      "ts": "2026-12-27T14:47:45.844Z",
-      "kind": "LANDED",
-      "flightId": "land-platform-miri-fflush",
-      "headSha": "a416575ef1a2536a78acd87cc15171e979dfd39e",
-      "zones": [
-        "src/platform.rs"
-      ],
-      "summary": "Flight land-platform-miri-fflush landed a416575e touching zones [src/platform.rs]"
-    },
     {
       "id": "ntm-d542656b41",
       "ts": "2026-12-27T14:49:22.730Z",
@@ -2900,6 +2867,18 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r5-say-line-fh landed 04029ddd touching zones [src/parser.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-f588ed0b54",
+      "ts": "2026-12-31T00:28:28.735Z",
+      "kind": "LANDED",
+      "flightId": "land-r5-svreadonly-scan",
+      "headSha": "1e8db921a969e525d6e2beedb494e1361c85c34d",
+      "zones": [
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r5-svreadonly-scan landed 1e8db921 touching zones [src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
