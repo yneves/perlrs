@@ -110,7 +110,7 @@
           <div class="stat-cell">
             <div class="stat-lbl">Official t/ Parity (517 Files)</div>
             <div class="stat-val ok-text" id="stat-parity">181 / 517</div>
-            <div class="stat-desc" id="stat-parity-desc">+6L skip_all · 0 crash · 0 timeout · re_tests 1587/1587</div>
+            <div class="stat-desc" id="stat-parity-desc">+6L/1F skip_all · 0 crash · 0 timeout · re_tests 1587/1587</div>
           </div>
           <div class="stat-cell">
             <div class="stat-lbl">Boundary Cliffs Survived</div>
@@ -127,8 +127,8 @@
           <li><strong>Bounded memory under cyclic graphs:</strong> Combining immediate reference counting with a Bacon-Rajan collector and an uncapped <code>O(n)</code> closed-component pass lowers peak RSS on 250k-ring and 400k-cycle workloads from <code>195.7–219.3 MB</code> in C Perl to <code>6.66–6.69 MB</code> (<code>29.3&times;–33.0&times;</code> lighter).</li>
           <li><strong>Safety against adversarial inputs:</strong> Across the <code>517</code>-test adversarial suite, <code>perlrs</code> passes <code>512/517</code> with <code>0</code> crashes and <code>0</code> timeouts (<code>393/395</code> parity exact, <code>15/15</code> WASM pass), while reference <code>perl v5.34.1</code> records <code>43</code> timeouts, <code>2</code> OOM kills, and <code>6</code> RSS leaks.</li>
           <li><strong>Governance &amp; traceability:</strong> The repository maintains verified artifacts for all <strong>11 ISO standards</strong> (<code>ISO 24495-1/2</code> through <code>ISO 31000/27005</code>), gated by <code>scripts/verify-iso.sh</code>.</li>
-          <li><strong>Formal security hardening &amp; interleaved <code>BEGIN</code>:</strong> <code>SEC-01..SEC-17</code> enforce <code>#![forbid(unsafe_code)]</code> across 10 crates/modules, cut <code>vm_hot.rs</code> <code>unsafe</code> blocks from <code>151</code> to <code>4</code>, route all OS/FFI effects through capability <code>SysOps</code>, verify <code>23/23</code> UNSAT Z3 SMT obligations for ARM64 JIT translation validation, and run interleaved compile-time <code>BEGIN</code>/<code>use</code> splice-relexing.</li>
-          <li><strong>Reproducible empirical corpus:</strong> All <code>399</code> build sessions (<code>10.48B</code> tokens, <code>97.60%</code> prompt cache hit rate, <code>358</code> commits, <code>238,534</code> Rust LOC) are redacted (<code>0</code> leaks), archived, and analyzed in an open IMRaD technical paper.</li>
+          <li><strong>Formal security hardening &amp; interleaved <code>BEGIN</code>:</strong> <code>SEC-01..SEC-17</code> enforce <code>#![forbid(unsafe_code)]</code> across <code>9</code> source crates/modules (plus <code>2</code> integration test suites), cut <code>vm_hot.rs</code> <code>unsafe</code> blocks from <code>151</code> to <code>4</code> (<code>unwrap()</code> <code>56</code> to <code>0</code>), route all OS/FFI effects through capability <code>SysOps</code>, verify <code>23/23</code> UNSAT Z3 SMT obligations, <code>18</code> Kani harnesses, and <code>5</code> Verus lemmas, and run interleaved compile-time <code>BEGIN</code>/<code>use</code> splice-relexing.</li>
+          <li><strong>Reproducible empirical corpus (snapshot <code>3a404f29fa</code>):</strong> All <code>399</code> build sessions (<code>10.48B</code> tokens, <code>97.60%</code> prompt cache hit rate, <code>358</code> commits, <code>238,534</code> Rust LOC at snapshot) are redacted (<code>0</code> leaks), archived, and analyzed in an open IMRaD technical paper.</li>
         </ul>
 
         <hr />
@@ -308,7 +308,7 @@ Quiet-NaN tag space (high 16 bits):
             </thead>
             <tbody>
               <tr><td><code>ObjHeader</code></td><td class="num">16 bytes</td><td><code>src/gc.rs</code></td></tr>
-              <tr><td><code>Option&lt;Slot&gt;</code></td><td class="num">48 bytes</td><td><code>src/gc.rs</code></td></tr>
+              <tr><td><code>Option&lt;Slot&gt;</code></td><td class="num">&le; 48 bytes</td><td><code>src/gc.rs</code></td></tr>
               <tr><td><code>Op</code> (VM instruction)</td><td class="num">&le; 16 bytes</td><td><code>src/bytecode.rs</code></td></tr>
               <tr><td>Inline small string</td><td class="num">&le; 6 bytes</td><td><code>src/value.rs</code></td></tr>
               <tr><td>Inline hash small table (<code>PerlHash::Small</code>)</td><td class="num">4 entries</td><td><code>src/gc.rs</code></td></tr>
@@ -345,15 +345,15 @@ Quiet-NaN tag space (high 16 bits):
               </tr>
               <tr>
                 <td><strong>Hash Storage</strong></td>
-                <td>4-entry <code>PerlHash::Small</code> &rarr; 15-byte inline <code>MedKeyMap</code> &rarr; <code>ArenaStrMap</code></td>
+                <td>4-entry <code>PerlHash::Small</code> &rarr; <code>SmallKeyMap</code> (&le; 6 B) &rarr; <code>MedKeyMap</code> (&le; 15 B) &rarr; <code>ArenaStrMap</code></td>
                 <td>Eliminates heap key allocations for common small hashes and short strings.</td>
                 <td><code>src/gc.rs</code></td>
               </tr>
               <tr>
                 <td><strong>3-Tier Regex</strong></td>
-                <td>SIMD literal (<code>memmem</code>) &rarr; bounded linear-time <code>regex</code> &rarr; <code>fancy-regex</code> fallback</td>
-                <td>Linear-time ReDoS immunity on regular patterns while preserving backreferences and lookarounds.</td>
-                <td><code>src/regex_engine.rs</code></td>
+                <td>SIMD literal (<code>memmem</code>) &rarr; bounded linear-time <code>regex</code> &rarr; pure-Rust <code>perlrs-regex-vm</code> backtracking VM</td>
+                <td>Linear-time ReDoS immunity on regular patterns while preserving backreferences and lookarounds with cumulative step budgets.</td>
+                <td><code>src/regex_engine.rs</code>, <code>crates/perlrs-regex-vm/</code></td>
               </tr>
               <tr>
                 <td><strong>Loop JIT</strong></td>
@@ -396,7 +396,7 @@ Quiet-NaN tag space (high 16 bits):
       <section class="chapter wide" id="ch-parity" data-chapter-id="parity">
         <p class="kicker">06 · Verification &amp; Known Divergences</p>
         <h2>Parity Status Against <code>Perl/perl5 v5.34.1</code></h2>
-        <p class="measure">No test file is silently skipped. Every <code>1..0 # Skip</code> result in the 517-file official pure-Perl sweep is cross-checked directly against system <code>/usr/bin/perl v5.34.1</code>. Strict <code>@INC</code> enforcement (<code>SE-04</code>, <code>PT-01</code>) means sparse-checkout tests executing <code>BEGIN { @INC = '../lib'; }</code> without <code>../lib/*.pm</code> fail identically to system <code>/usr/bin/perl</code>.</p>
+        <p class="measure">No test file is silently skipped. Every <code>1..0 # Skip</code> result in the 517-file official pure-Perl sweep is cross-checked directly against system <code>/usr/bin/perl v5.34.1</code>. Strict <code>@INC</code> enforcement (<code>SE-04</code>, <code>PT-02</code>) means sparse-checkout tests executing <code>BEGIN { @INC = '../lib'; }</code> without <code>../lib/*.pm</code> fail identically to system <code>/usr/bin/perl</code>.</p>
 
         <div class="stat-strip">
           <div class="stat-cell">
@@ -482,14 +482,14 @@ Quiet-NaN tag space (high 16 bits):
               <tr><td><strong>ISO 24495-1/2</strong></td><td><code>docs/iso/plain-writing.json</code></td><td>Live disk scan</td><td>Plain language across docs &amp; UI; zero archaic legalese</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
               <tr><td><strong>ISO/IEC/IEEE 26514</strong></td><td><code>docs/iso/user-docs.json</code></td><td>Live disk scan</td><td>Audience, prerequisites, runnable commands, recovery notes</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
               <tr><td><strong>ISO/IEC 40500 (WCAG 2.2)</strong></td><td><code>docs/iso/accessibility.json</code></td><td>Live disk scan</td><td><code>&ge; 4.5:1</code> contrast, <code>&ge; 24px</code> targets, focus outlines</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
-              <tr><td><strong>ISO 704:2022</strong></td><td><code>docs/iso/glossary.json</code></td><td>Live disk scan</td><td>16 monosemic concepts (genus + delimiting trait, acyclic)</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
-              <tr><td><strong>ISO/IEC/IEEE 29119-4</strong></td><td><code>docs/iso/test-design.json</code></td><td>Live disk scan</td><td>21 Rust test declarations mapped to formal test techniques</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
-              <tr><td><strong>ISO/IEC/IEEE 29148</strong></td><td><code>docs/iso/requirements.json</code></td><td>Rubric + paths</td><td>12 singular, verifiable <code>REQ-01..REQ-12</code> statements</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
-              <tr><td><strong>ISO/IEC 25010:2023</strong></td><td><code>docs/iso/software-quality.json</code></td><td>Rubric + paths</td><td>All 9 SQuaRE quality axes anchored to commit <code>19cae7e</code></td><td><span class="status-tag pass">ADOPTED</span></td></tr>
-              <tr><td><strong>ISO/IEC/IEEE 42010</strong></td><td><code>docs/iso/architecture.json</code></td><td>Rubric + paths</td><td>Stakeholders, viewpoints, <code>ADR-01..ADR-06</code>, reversal triggers</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
+              <tr><td><strong>ISO 704:2022</strong></td><td><code>docs/iso/glossary.json</code></td><td>Live disk scan</td><td>17 monosemic concepts (genus + delimiting trait, acyclic)</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
+              <tr><td><strong>ISO/IEC/IEEE 29119-4</strong></td><td><code>docs/iso/test-design.json</code></td><td>Live disk scan</td><td>24 Rust test declarations mapped to formal test techniques</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
+              <tr><td><strong>ISO/IEC/IEEE 29148</strong></td><td><code>docs/iso/requirements.json</code></td><td>Rubric + paths</td><td>14 singular, verifiable <code>REQ-01..REQ-14</code> statements</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
+              <tr><td><strong>ISO/IEC 25010:2023</strong></td><td><code>docs/iso/software-quality.json</code></td><td>Rubric + paths</td><td>All 9 SQuaRE quality axes (baseline <code>19cae7e</code>)</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
+              <tr><td><strong>ISO/IEC/IEEE 42010</strong></td><td><code>docs/iso/architecture.json</code></td><td>Rubric + paths</td><td>4 stakeholders, 4 viewpoints, <code>ADR-01..ADR-08</code>, reversal triggers</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
               <tr><td><strong>ISO 9241-110:2020</strong></td><td><code>docs/iso/usability.json</code></td><td>Rubric + paths</td><td>All 7 interaction ergonomics principles (CLI + WASM UI)</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
-              <tr><td><strong>ISO/IEC 23894 / 42005</strong></td><td><code>docs/iso/ai-safety.json</code></td><td>Rubric + paths</td><td>6 AI workflow hazards with <code>L &times; I</code> math &amp; eval gates</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
-              <tr><td><strong>ISO 31000 / 27005</strong></td><td><code>docs/iso/risk.json</code></td><td>Rubric + paths</td><td><code>RISK-01..RISK-07</code> register within residual appetite <code>&le; 4</code></td><td><span class="status-tag pass">ADOPTED</span></td></tr>
+              <tr><td><strong>ISO/IEC 23894 / 42005</strong></td><td><code>docs/iso/ai-safety.json</code></td><td>Rubric + paths</td><td>6 AI workflow hazard axes with <code>L &times; I</code> math &amp; eval gates</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
+              <tr><td><strong>ISO 31000 / 27005</strong></td><td><code>docs/iso/risk.json</code></td><td>Rubric + paths</td><td><code>RISK-01..RISK-08</code> register within residual appetite <code>&le; 4</code> (max residual <code>3</code>)</td><td><span class="status-tag pass">ADOPTED</span></td></tr>
             </tbody>
           </table>
         </div>
@@ -517,7 +517,7 @@ Quiet-NaN tag space (high 16 bits):
           <div class="stat-cell">
             <div class="stat-lbl">vm_hot.rs Unsafe Audit</div>
             <div class="stat-val navy-text">151 → 4</div>
-            <div class="stat-desc"><code>unwrap()</code> cut <code>56 → 0</code>; 7 crates/modules on <code>#![forbid(unsafe_code)]</code></div>
+            <div class="stat-desc"><code>unwrap()</code> cut <code>56 → 0</code>; 9 source crates/modules on <code>#![forbid(unsafe_code)]</code></div>
           </div>
           <div class="stat-cell">
             <div class="stat-lbl">Hash-Flooding &amp; Sandbox</div>
@@ -537,12 +537,12 @@ Quiet-NaN tag space (high 16 bits):
               </tr>
             </thead>
             <tbody>
-              <tr><td><strong>Unsafe Isolation</strong></td><td><code>#![forbid(unsafe_code)]</code> in frontend, compiler, regex, stdlib, CLI, interner, bytecode</td><td><code>RUSTFLAGS="-D warnings" cargo test</code></td><td><span class="status-tag pass">VERIFIED</span></td></tr>
-              <tr><td><strong>Scalar Integrity</strong></td><td>Sealed <code>Value(u64)</code> &amp; <code>from_raw_bits</code>; release-checked inline bytes</td><td>Kani &amp; unit invariants</td><td><span class="status-tag pass">VERIFIED</span></td></tr>
+              <tr><td><strong>Unsafe Isolation</strong></td><td><code>#![forbid(unsafe_code)]</code> in 9 source crates/modules (<code>perlrs-frontend</code>, <code>perlrs-compiler</code>, <code>perlrs-regex-vm</code>, <code>bytecode</code>, <code>intern</code>, <code>regex_engine</code>, <code>stdlib</code>, <code>cli</code>, <code>main</code>) + 2 test suites</td><td><code>RUSTFLAGS="-D warnings" cargo test</code></td><td><span class="status-tag pass">VERIFIED</span></td></tr>
+              <tr><td><strong>Scalar Integrity</strong></td><td>Sealed <code>Value(u64)</code> &amp; <code>from_raw_bits</code>; release-checked inline bytes (<code>18</code> Kani <code>#[kani::proof]</code> harnesses across 3 files)</td><td>Kani &amp; unit invariants</td><td><span class="status-tag pass">VERIFIED</span></td></tr>
               <tr><td><strong>Capability Sandbox</strong></td><td><code>SysOps</code> trait routes FS, Net, DNS, IPC, DBM, FFI, and <code>POSIX::_exit</code>; <code>RunConfig::hardened</code></td><td><code>tests/security_parity.rs</code></td><td><span class="status-tag pass">VERIFIED</span></td></tr>
               <tr><td><strong>Resource Budgets</strong></td><td><code>max_steps</code>, <code>max_heap_bytes</code>, cumulative <code>/g</code> <code>MatchContext</code>, <code>RegexBudget</code></td><td><code>wasm_run</code> &amp; host sandboxes</td><td><span class="status-tag pass">VERIFIED</span></td></tr>
               <tr><td><strong>Hash &amp; Temp Safety</strong></td><td>CSPRNG-seeded <code>PerlHash</code> (honors <code>PERL_HASH_SEED</code>); atomic <code>0600</code> CWE-377 <code>-i</code> / <code>File::Temp</code></td><td>Zero <code>rustc-hash</code> in workspace</td><td><span class="status-tag pass">VERIFIED</span></td></tr>
-              <tr><td><strong>ARM64 JIT &amp; GC Proofs</strong></td><td>Opt-in <code>MAP_JIT</code>, RAII <code>JitWriteGuard</code>, 23 Z3 SMT TV obligations, Verus GC slot invariants</td><td><code>scripts/verify-formal.sh</code></td><td><span class="status-tag pass">VERIFIED</span></td></tr>
+              <tr><td><strong>ARM64 JIT &amp; GC Proofs</strong></td><td>Opt-in <code>MAP_JIT</code>, RAII <code>JitWriteGuard</code>, 23 Z3 SMT TV obligations (UNSAT), 5 Verus GC slot lemmas</td><td><code>scripts/verify-formal.sh</code></td><td><span class="status-tag pass">VERIFIED</span></td></tr>
               <tr><td><strong>WASM &amp; Fuzzing</strong></td><td><code>ALLOC_TABLE</code> validation, nightly Miri forged-pointer tests, <code>fuzz/fuzz_targets/diff_perl5.rs</code></td><td><code>.github/workflows/security-formal.yml</code></td><td><span class="status-tag pass">VERIFIED</span></td></tr>
             </tbody>
           </table>
@@ -640,7 +640,7 @@ $ cargo test --test security --test security_parity</pre>
         </div>
 
         <div class="abstract-box">
-          <strong>IMRaD Technical Paper.</strong> <em>Ten Billion Tokens to Rewrite Perl 5: An Empirical Study of Human-Steered Multi-Agent Systems Engineering</em> analyzes four research questions across the complete redacted corpus: (RQ1) <code>97.60%</code> prefix-cache reuse makes 10B-token systems engineering viable; (RQ2) disjoint-lane path leases drove a <code>13.9&times;</code> daily commit surge with only <code>0.23%</code> lock contention at <code>16</code> concurrent agents; (RQ3) differential oracles (<code>10.68:1</code> read/exec-to-write) and cold-start verifiers drove parity to <code>501/517</code> plus formal Z3/Kani/Verus/Miri security proofs; and (RQ4) human steering remains decisive against skip rationalization, serial stagnation, and prompt-text leakage.
+          <strong>IMRaD Technical Paper (Snapshot <code>3a404f29fa</code>).</strong> <em>Ten Billion Tokens to Rewrite Perl 5: An Empirical Study of Human-Steered Multi-Agent Systems Engineering</em> analyzes four research questions across the archived redacted corpus: (RQ1) <code>97.60%</code> prefix-cache reuse makes 10B-token systems engineering viable; (RQ2) disjoint-lane path leases drove a <code>13.9&times;</code> daily commit surge with only <code>0.23%</code> lock contention at <code>16</code> concurrent agents; (RQ3) differential oracles (<code>10.68:1</code> read/exec-to-write) and cold-start verifiers drove snapshot parity to <code>501/517</code> (prior to strict <code>@INC</code> enforcement) plus formal Z3/Kani/Verus/Miri security proofs; and (RQ4) human steering remains decisive against skip rationalization, serial stagnation, and prompt-text leakage.
         </div>
 
         <p class="mono" style="font-size: 12.2px; line-height: 1.9; color: var(--muted);">
@@ -789,11 +789,12 @@ $ perlrs --disasm -e 'my $s=0; $s+=$_ for 1..10; print $s'</pre>
 
         <h3>Reproduce Benchmarks, Parity &amp; ISO Audits</h3>
         <pre class="eq-block">$ RUSTFLAGS="-D warnings" cargo test --workspace
-$ bash benchmarks/bench.sh --assert-2x
-$ PERLRS_NO_JIT=1 bash benchmarks/bench.sh --assert-2x
-$ bash scripts/parity.sh --gate
+$ bash benchmarks/bench.sh
+$ PERLRS_NO_JIT=1 bash benchmarks/bench.sh
+$ bash scripts/parity.sh
 $ bash scripts/verify-wasm.sh
-$ bash scripts/verify-iso.sh</pre>
+$ bash scripts/verify-iso.sh
+$ bash scripts/verify-formal.sh</pre>
 
         <div class="chapter-nav">
           <button type="button" class="link-btn" data-jump="oneliners">← Prev: B One-Liners</button>

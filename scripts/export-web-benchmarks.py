@@ -218,6 +218,9 @@ def main():
 
     gates = {g["name"]: g for g in (artifacts_raw.get("gates") or [])}
     raw_failed = fsweep.get("failed_files") or {}
+    inc_count = 0
+    taint_count = 0
+    other_count = 0
     if len(raw_failed) <= 15:
         failed_files_summary = [
             {
@@ -234,6 +237,7 @@ def main():
             }
             for fn, info in sorted(raw_failed.items())
         ]
+        other_count = len(raw_failed)
     else:
         inc_files, taint_files, other_files = [], [], []
         abigail_entry = None
@@ -252,6 +256,9 @@ def main():
                 }
             else:
                 other_files.append(info)
+        inc_count = len(inc_files)
+        taint_count = len(taint_files)
+        other_count = len(other_files) + (1 if abigail_entry is not None else 0)
         failed_files_summary = []
         if abigail_entry is not None:
             failed_files_summary.append(abigail_entry)
@@ -337,8 +344,9 @@ def main():
             "files_skip_all_false": fsweep["files_skip_all_false"],
             "files_skip_all_probe_err": fsweep["files_skip_all_probe_err"],
             "files_failed": fsweep["files_failed"],
-            "files_failed_matching_perl_baseline": fsweep["files_failed_matching_perl_baseline"],
-            "files_failed_perlrs_only": fsweep["files_failed_perlrs_only"],
+            "files_failed_strict_inc_or_taint": inc_count + taint_count,
+            "files_failed_other": other_count,
+            "files_failed_matching_perl_tap_baseline": fsweep["files_failed_matching_perl_baseline"],
             "files_timeout": fsweep["files_timeout"],
             "files_crash": fsweep["files_crash"],
             "failed_files": failed_files_summary,

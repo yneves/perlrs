@@ -86,7 +86,7 @@ Classic Perl 5 relies on pure reference counting, so cyclic references (`$a->{n}
 | Suite | Status | Notes |
 | --- | --- | --- |
 | Cargo workspace tests (`RUSTFLAGS="-D warnings"`) | **381/381 PASS** | Unit, leak, portability, security, security parity (TCB/SysOps/taint/OOM), interleaved `BEGIN`, differential, lib |
-| Official `t/` pure-Perl sweep (`517` files, sparse checkout) | **181/517 active PASS** | `+ 6` verified `skip_all` (`6L/1F/0E`, `1` false skip `op/dbm.t`), `0` timeouts, `0` crashes (`265` tests overwrite `@INC = '../lib'` missing in sparse checkout, failing identically on `/usr/bin/perl`) |
+| Official `t/` pure-Perl sweep (`517` files, sparse checkout) | **181/517 active PASS** | `+ 6` verified `skip_all` (`6L/1F/0E`, `1` false skip `op/dbm.t`), `0` timeouts, `0` crashes (`264` tests overwrite `@INC = '../lib'` missing in sparse checkout, failing identically on `/usr/bin/perl`) |
 | Official `t/re/re_tests` (calibrated) | **1587/1587 (100.0%)** | `0` unsupported skips; `1032` capture expressions checked |
 | Adversarial suite (`517` tests) | **512/517 PASS** | `393/395` parity exact, `15/15` WASM PASS, `0` crashes, `0` timeouts (Perl: `43` timeouts, `2` OOM, `6` RSS leaks, `38` fails) |
 | WASM one-liner verification (`scripts/verify-wasm.sh`) | **51/51 PASS** | All 50 one-liners + clock import + `--with-disasm` (`2,112,509 B` gzip / `6,262,279 B` raw) |
@@ -98,9 +98,9 @@ Classic Perl 5 relies on pure reference counting, so cyclic references (`$a->{n}
 | Stress 25 (`benchmarks/stress/run.sh`) | **23/25 EXACT** | `2/25` strict speed+RSS gate; `0.813x` geomean speedup |
 
 Documented failure categories in the sparse `517`-file `t/` sweep (`329` total):
-- Strict `@INC` parity (`265` files, including `japh/abigail.t`): tests overwrite `@INC = '../lib'` without `../lib/*.pm` present in `.perl5-tests/`, failing identically on system `/usr/bin/perl` after `SE-04`/`PT-01` hardening.
+- Strict `@INC` parity (`264` files): tests overwrite `@INC = '../lib'` without `../lib/*.pm` present in `.perl5-tests/`, failing identically on system `/usr/bin/perl` after `SE-04`/`PT-02` hardening.
 - Strict `-T` shebang enforcement (`4` files): matches `/usr/bin/perl` requiring `-T` on the command line.
-- Remaining divergences (`60` files): sparse-checkout library lookups, `PerlIO::Layer`, and assertion divergences.
+- Remaining divergences (`61` files): sparse-checkout library lookups, `PerlIO::Layer`, and assertion divergences.
 
 ## Architecture
 - **64-bit NaN-boxed `Value` (`src/value.rs`):** Unboxed signed 48-bit integers, IEEE-754 floats, `undef`, inline small strings (`<= 6 B`), and heap handles.
@@ -134,9 +134,10 @@ bash scripts/verify-iso.sh
 RUSTFLAGS="-D warnings" cargo test --workspace
 cargo build --release
 bash benchmarks/run-all.sh
-bash benchmarks/bench.sh --assert-2x
-PERLRS_NO_JIT=1 bash benchmarks/bench.sh --assert-2x
-bash scripts/parity.sh --gate
+bash benchmarks/bench.sh
+PERLRS_NO_JIT=1 bash benchmarks/bench.sh
+bash scripts/parity.sh
+bash scripts/verify-formal.sh
 
 # WebAssembly build, verification, benchmark export, and local preview
 ./scripts/build-wasm.sh

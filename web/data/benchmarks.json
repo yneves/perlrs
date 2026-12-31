@@ -2633,8 +2633,9 @@
     "files_skip_all_false": 1,
     "files_skip_all_probe_err": 0,
     "files_failed": 329,
-    "files_failed_matching_perl_baseline": 1,
-    "files_failed_perlrs_only": 328,
+    "files_failed_strict_inc_or_taint": 268,
+    "files_failed_other": 61,
+    "files_failed_matching_perl_tap_baseline": 1,
     "files_timeout": 0,
     "files_crash": 0,
     "failed_files": [

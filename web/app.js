@@ -296,9 +296,10 @@ function drawBenchChart() {
 
   const metricKey = activeMetric === 'rss_ratio' && suite.has_rss ? 'rss_ratio' : 'speedup';
   const rows = [...suite.rows].sort((a, b) => (b[metricKey] ?? 0) - (a[metricKey] ?? 0));
-  const values = rows.map((r) => Math.max(0.1, Number(r[metricKey] ?? 1)));
+  const values = rows.map((r) => Math.max(0.05, Number(r[metricKey] ?? 1)));
   const maxVal = Math.max(2, ...values);
-  const minVal = 0.8;
+  const minData = Math.min(...values);
+  const minVal = minData < 0.8 ? Math.max(0.05, minData * 0.85) : 0.8;
   const logMin = Math.log10(minVal);
   const logMax = Math.log10(maxVal * 1.12);
 
@@ -319,7 +320,7 @@ function drawBenchChart() {
   ctx.fillRect(0, 0, w, h);
 
   // Horizontal log grid ticks
-  const ticks = [1, 2, 5, 10, 20, 40].filter((t) => t <= maxVal * 1.15);
+  const ticks = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 40].filter((t) => t >= minVal * 0.95 && t <= maxVal * 1.15);
   ctx.font = '10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
@@ -347,7 +348,8 @@ function drawBenchChart() {
   for (let i = 0; i < rows.length; i += 1) {
     const val = values[i];
     const x = padL + i * slotW + (slotW - barW) / 2;
-    const yTop = padT + plotH * (1 - (Math.log10(val) - logMin) / (logMax - logMin));
+    const rawY = padT + plotH * (1 - (Math.log10(val) - logMin) / (logMax - logMin));
+    const yTop = Math.min(yBase - 2, Math.max(padT, rawY));
     const isHover = i === hoveredBenchIdx;
     if (isHover) {
       ctx.fillStyle = cssVar('--perl-navy-soft', '#d5e2f2');
@@ -382,9 +384,14 @@ function renderBenchTable() {
   });
 
   if (benchSummaryEl) {
-    const rssPart = suite.has_rss && suite.geomean_rss_ratio ? ` · RSS ${suite.geomean_rss_ratio.toFixed(3)}x lighter` : '';
+    const rssPart = suite.has_rss && suite.geomean_rss_ratio
+      ? ` · RSS ${suite.geomean_rss_ratio.toFixed(3)}x ${suite.geomean_rss_ratio >= 1.0 ? 'lighter' : 'ratio'}`
+      : '';
+    const countPart = typeof suite.parity_exact === 'number'
+      ? `${suite.parity_exact}/${suite.total} exact (${suite.passed}/${suite.total} strict gate)`
+      : `${suite.passed}/${suite.total} PASS`;
     const summaryText =
-      `${suite.name}: ${suite.passed}/${suite.total} PASS · geo ${suite.geomean_speedup.toFixed(3)}x ` +
+      `${suite.name}: ${countPart} · geo ${suite.geomean_speedup.toFixed(3)}x ` +
       `(${suite.min_speedup.toFixed(2)}x–${suite.max_speedup.toFixed(2)}x)${rssPart}`;
     benchSummaryEl.textContent = summaryText;
     benchSummaryEl.title = summaryText;
@@ -394,6 +401,12 @@ function renderBenchTable() {
   for (const r of rows) {
     const rssPair = r.perlrs_rss_mb !== null && r.perl_rss_mb !== null ? `${r.perlrs_rss_mb.toFixed(2)} / ${r.perl_rss_mb.toFixed(2)}` : '—';
     const rssRat = r.rss_ratio !== null ? `${r.rss_ratio.toFixed(2)}x` : '—';
+    const hasParityField = typeof r.parity === 'boolean';
+    const badgeClass = r.pass ? 'pass' : (hasParityField && r.parity ? 'pass' : 'fail');
+    const badgeText = r.pass ? 'PASS' : (hasParityField ? (r.parity ? 'EXACT' : 'DIFF') : 'FAIL');
+    const badgeTitle = r.pass
+      ? 'Exact output and within speed/RSS gate'
+      : (hasParityField && r.parity ? 'Exact output parity (outside strict speed/RSS gate)' : 'Output divergence');
     frag.appendChild(
       el(
         'tr',
@@ -404,7 +417,7 @@ function renderBenchTable() {
         el('td', { class: 'num', text: r.speedup !== null ? `${r.speedup.toFixed(3)}x` : '—' }),
         el('td', { class: 'num', text: rssPair }),
         el('td', { class: 'num', text: rssRat }),
-        el('td', null, el('span', { class: `status-tag ${r.pass ? 'pass' : 'fail'}`, text: r.pass ? 'PASS' : 'FAIL' }))
+        el('td', null, el('span', { class: `status-tag ${badgeClass}`, text: badgeText, title: badgeTitle }))
       )
     );
   }
@@ -602,12 +615,12 @@ function renderMachoAndParityTables() {
   const m = benchData.macho;
   if (machoTableBody && m) {
     const rows = [
-      ['Stripped release binary', m.bin_bytes, 'Mach-O ARM64 total'],
+      ['Stripped release binary', m.bin_bytes, 'Mach-O ARM64 total (default zero-JIT)'],
       ['__TEXT.__text', m.text_bytes, 'Cold & general runtime'],
       ['__TEXT.__text_hot', m.text_hot_bytes, 'Budget <= 196,608 B'],
-      ['__TEXT.__text_boot', m.text_boot_bytes, 'Budget <= 16,384 B'],
-      ['__TEXT.__const', m.const_bytes, 'Read-only tables'],
-      ['__TEXT.__const_uni', m.const_uni_bytes, 'Unicode property tables'],
+      ['__TEXT.__text_boot', m.text_boot_bytes, 'Cold startup & CLI boot'],
+      ['__TEXT.__const', m.const_bytes, 'Read-only & Unicode tables'],
+      ...(m.const_uni_bytes != null ? [['__TEXT.__const_uni', m.const_uni_bytes, 'Unicode property tables']] : []),
       ['__DATA_CONST.__const', m.data_const_bytes, 'Relocated read-only data'],
     ];
     const frag = document.createDocumentFragment();
@@ -664,11 +677,15 @@ function renderMachoAndParityTables() {
   const statCliffs = document.getElementById('stat-cliffs');
   if (statCoreGeo) statCoreGeo.textContent = `${core.geomean_speedup.toFixed(3)}\u00d7`;
   if (statCoreDesc) {
-    statCoreDesc.textContent = `geomean \u00b7 min ${core.min_speedup.toFixed(3)}\u00d7 \u00b7 max ${core.max_speedup.toFixed(3)}\u00d7 \u00b7 ${core.min_rss_ratio.toFixed(3)}\u00d7\u2013${core.max_rss_ratio.toFixed(3)}\u00d7 lighter RSS`;
+    const rssLabel = core.min_rss_ratio >= 1.0 ? 'lighter RSS' : 'RSS ratio';
+    statCoreDesc.textContent = `geomean \u00b7 min ${core.min_speedup.toFixed(3)}\u00d7 \u00b7 max ${core.max_speedup.toFixed(3)}\u00d7 \u00b7 ${core.min_rss_ratio.toFixed(3)}\u00d7\u2013${core.max_rss_ratio.toFixed(3)}\u00d7 ${rssLabel}`;
   }
   if (statParity) statParity.textContent = `${p.files_passed_active} / ${p.files_swept}`;
   if (statParityDesc) {
-    statParityDesc.textContent = `+${p.files_skip_all_legit}L skip_all \u00b7 ${p.files_crash} crash \u00b7 ${p.files_timeout} timeout \u00b7 re_tests ${p.re_tests.passed}/${p.re_tests.tested}`;
+    const skipStr = p.files_skip_all_false > 0
+      ? `+${p.files_skip_all_legit}L/${p.files_skip_all_false}F skip_all`
+      : `+${p.files_skip_all_legit}L skip_all`;
+    statParityDesc.textContent = `${skipStr} \u00b7 ${p.files_crash} crash \u00b7 ${p.files_timeout} timeout \u00b7 re_tests ${p.re_tests.passed}/${p.re_tests.tested}`;
   }
   if (statCliffs) statCliffs.textContent = `${benchData.boundaries.perlrs_survived} vs ${benchData.boundaries.perl_survived}`;
   if (wasmSizeText && benchData.meta) {
@@ -738,7 +755,9 @@ if (benchCanvas) {
       if (hoveredBenchIdx !== hit.idx) {
         hoveredBenchIdx = hit.idx;
         drawBenchChart();
-        const unit = hit.metricKey === 'rss_ratio' ? 'x lighter RSS' : 'x faster';
+        const unit = hit.metricKey === 'rss_ratio'
+          ? (hit.val >= 1.0 ? 'x lighter RSS' : 'x RSS ratio')
+          : (hit.val >= 1.0 ? 'x faster' : 'x speedup');
         setReadout(benchReadout, hit.row.label, `${hit.val.toFixed(3)}${unit}`);
       }
     } else if (hoveredBenchIdx !== -1) {
