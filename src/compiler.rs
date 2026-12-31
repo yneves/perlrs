@@ -1504,7 +1504,7 @@ impl<'a> Compiler<'a> {
         let mark = enclosing_lexicals.len();
         for st in stmts {
             match &st.kind {
-                StmtKind::FormatDef { name, lines } => {
+                StmtKind::FormatDef { name, lines, .. } => {
                     let prev_suppress = self.suppress_phase_blocks;
                     self.suppress_phase_blocks = true;
                     let res = if !in_nested_sub {
@@ -8270,7 +8270,7 @@ impl<'a> Compiler<'a> {
                 }
                 Ok(())
             }
-            StmtKind::FormatDef { name, lines } => {
+            StmtKind::FormatDef { name, lines, decl_id } => {
                 let mut fstmts: Vec<Stmt> = Vec::with_capacity(lines.len() + 2);
                 fstmts.push(Stmt {
                     kind: StmtKind::Expr(Expr {
@@ -8550,6 +8550,18 @@ impl<'a> Compiler<'a> {
                     self.cur().sub.emit(Op::ClearList, line);
                     self.cur().sub.emit(Op::PushList { src: nr }, line);
                     self.cur().sub.emit(Op::PushList { src: cr }, line);
+                    if *decl_id != 0 {
+                        let dr = self.cur().alloc_reg();
+                        self.compile_expr(
+                            &Expr {
+                                kind: ExprKind::Int(*decl_id as i64),
+                                line,
+                            },
+                            Context::Scalar,
+                            dr,
+                        )?;
+                        self.cur().sub.emit(Op::PushList { src: dr }, line);
+                    }
                     self.cur().sub.emit(
                         Op::CallBuiltin {
                             dst,

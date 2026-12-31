@@ -1326,7 +1326,8 @@ pub struct VmRareState {
     pub end_block_upvals: HashMap<u32, Vec<GcId>>,
     pub lvalue_subs: Vec<(SymId, SymId)>,
     pub lvalue_kv_slice_subs: Vec<(SymId, SymId, bool)>,
-    pub active_format_decl: HashMap<(SymId, SymId), (SymId, u32)>,
+    pub active_format_decl: HashMap<(SymId, SymId), u64>,
+    pub next_format_seq: u64,
     pub in_ct_format_def: bool,
     pub pending_inplace: Vec<PendingInplaceEntry>,
     pub fh_var_labels: HashMap<(GcId, u32), String>,
@@ -35736,10 +35737,15 @@ impl Vm {
         };
         let fmt_sync_args: Option<(String, Value)> = if bid == BuiltinId::Format && args.len() >= 2 {
             let fname = args[0].to_perl_string(&self.heap, &self.interner).into_owned();
-            let skip_stale_format = !self
-                .rare_state
-                .as_deref()
-                .is_some_and(|r| r.in_ct_format_def)
+            let arg_decl_id = args
+                .get(2)
+                .map(|v| v.to_i64(&self.heap).max(0) as u64)
+                .unwrap_or(0);
+            let skip_stale_format = arg_decl_id != 0
+                && !self
+                    .rare_state
+                    .as_deref()
+                    .is_some_and(|r| r.in_ct_format_def)
                 && {
                     let (fpkg, fsym) = if let Some((p, s)) = fname.rsplit_once("::") {
                         let pp = if p.is_empty() { "main" } else { p };
@@ -35747,16 +35753,10 @@ impl Vm {
                     } else {
                         (self.current_package(), self.interner.intern(&fname))
                     };
-                    let cur_file = self
-                        .frames
-                        .last()
-                        .map(|f| self.subs[f.func_id as usize].file)
-                        .unwrap_or(SymId::EMPTY);
-                    let cur_line = self.current_line();
                     self.rare_state
                         .as_deref()
                         .and_then(|r| r.active_format_decl.get(&(fpkg, fsym)).copied())
-                        .is_some_and(|decl| decl != (cur_file, cur_line))
+                        .is_some_and(|active_seq| active_seq != arg_decl_id)
                 };
             if skip_stale_format {
                 self.overload_taint_seen = prev_ov_taint;
@@ -41795,7 +41795,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         pkg: &str,
         stmt: &crate::ast::Stmt,
         in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(stmt), in_scope_lexicals, true);
         let pkg_sym = self.vm.interner.intern(pkg);
         let prog = crate::ast::Program {
@@ -41858,7 +41858,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             }
         };
         let Ok(compiled) = compiled_res else {
-            return Ok(());
+            return Ok(0);
         };
         let offset = self.vm.append_compiled_subs_raw(compiled.subs)?;
         self.vm.apply_utf8_const_strs(
@@ -41886,19 +41886,21 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         } else {
             self.build_ct_upvals_for_fid(main_fid)
         };
-        if let crate::ast::StmtKind::FormatDef { name, .. } = &stmt.kind {
+        let decl_seq = if let crate::ast::StmtKind::FormatDef { name, .. } = &stmt.kind {
             let (fpkg, fsym) = if let Some((p, s)) = name.rsplit_once("::") {
                 let pp = if p.is_empty() { "main" } else { p };
                 (self.vm.interner.intern(pp), self.vm.interner.intern(s))
             } else {
                 (pkg_sym, self.vm.interner.intern(name))
             };
-            let file_sym = self.vm.interner.intern(&self.file_name);
-            self.vm
-                .rare_mut()
-                .active_format_decl
-                .insert((fpkg, fsym), (file_sym, stmt.line));
-        }
+            let rare = self.vm.rare_mut();
+            rare.next_format_seq = rare.next_format_seq.saturating_add(1);
+            let seq = rare.next_format_seq;
+            rare.active_format_decl.insert((fpkg, fsym), seq);
+            seq
+        } else {
+            0
+        };
         let prev_in_ct_fmt = self
             .vm
             .rare_state
@@ -41910,7 +41912,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             .exec_func(main_fid, Vec::new(), main_upvals, Context::Void);
         self.vm.rare_mut().in_ct_format_def = prev_in_ct_fmt;
         exec_res?;
-        Ok(())
+        Ok(decl_seq)
     }
 
     fn on_end_block(

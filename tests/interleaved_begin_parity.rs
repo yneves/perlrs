@@ -2882,6 +2882,47 @@ fn diff_v2_r6_gaps_g28_to_g33() {
             "v3_r1_g4_outer_const_my_sub_with_inner_const_my_sub",
             "use feature \"lexical_subs\"; my sub K () { my sub inner () { 1 } 42 } BEGIN { print K / 2, \"\\n\"; }",
         ),
+        // V3 R2 residual closures G5-G7 (PT-01).
+        (
+            "v3_r2_g5_multiline_match_interp_line",
+            "my $x = \"a\" =~ m/\n\n@{[ do { BEGIN { print __LINE__, \",\" } q(a) } ]}/x;",
+        ),
+        (
+            "v3_r2_g5_multiline_qr_interp_line",
+            "my $x = qr/\n\n@{[ do { BEGIN { print __LINE__, \",\" } q(a) } ]}/x;",
+        ),
+        (
+            "v3_r2_g5_multiline_subst_pat_interp_line",
+            "my $s = \"a\"; $s =~ s/\n\n@{[ do { BEGIN { print __LINE__, \",\" } q(a) } ]}/b/x;",
+        ),
+        (
+            "v3_r2_g5_multiline_match_postderef_qq_line",
+            "use feature \"postderef_qq\"; my $x = \"a\" =~ m/\n\n@{[ do { BEGIN { print __LINE__, \",\" } q(a) } ]}/x;",
+        ),
+        (
+            "v3_r2_g5_multiline_bare_slash_interp_line",
+            "local $_ = \"a\"; /\n\n@{[ do { BEGIN { print __LINE__, \",\" } q(a) } ]}/x;",
+        ),
+        (
+            "v3_r2_g5_multiline_match_escaped_plus_literal_nl",
+            "my $s = \"a\" =~ m/\\n\\n\n\n@{[ do { BEGIN { print __LINE__, \",\" } q(a) } ]}/x;",
+        ),
+        (
+            "v3_r2_g6_line_directive_collision_sub_then_top_format",
+            "#line 10 \"same.pl\"\nsub f { format STDOUT =\n@<<<\n\"sub\"\n.\n}\n#line 10 \"same.pl\"\nformat STDOUT =\n@<<<\n\"later\"\n.\nf(); write;\n",
+        ),
+        (
+            "v3_r2_g6_line_directive_collision_sub_then_sub_format",
+            "#line 5 \"x.pl\"\nsub f { format STDOUT =\n@<<<\n\"f\"\n.\n}\n#line 5 \"x.pl\"\nsub g { format STDOUT =\n@<<<\n\"g\"\n.\n}\nf(); write;\n",
+        ),
+        (
+            "v3_r2_g6_line_directive_collision_eval_format",
+            "eval \"#line 10 \\\"same.pl\\\"\\nsub f { format STDOUT =\\n@<<<\\n\\\"sub\\\"\\n.\\n}\\n#line 10 \\\"same.pl\\\"\\nformat STDOUT =\\n@<<<\\n\\\"later\\\"\\n.\\nf(); write;\\n\"; die $@ if $@;\n",
+        ),
+        (
+            "v3_r2_g7_outer_const_my_sub_with_inner_fwd_my_sub_decl",
+            "use feature \"lexical_subs\"; my sub K () { my sub inner (); 42 } BEGIN { print K / 2, \"\\n\"; }",
+        ),
     ];
 
     for (name, code) in cases {

@@ -301,6 +301,8 @@ pub enum StmtKind {
         name: String,
         /// Sequence of `(picture_line, expr_list)` pairs parsed from the format body.
         lines: Vec<(String, Vec<Expr>)>,
+        /// Per-VM monotonic compile-time format declaration sequence (`0` if unassigned).
+        decl_id: u64,
     },
 }
 
@@ -572,8 +574,8 @@ pub trait CompileTimeHost {
         _pkg: &str,
         _stmt: &Stmt,
         _in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<u64, String> {
+        Ok(0)
     }
     fn on_end_block(
         &mut self,

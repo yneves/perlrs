@@ -2733,15 +2733,18 @@ impl<'a> Parser<'a> {
                 }
             }
             let lines = self.parse_format_body(&body, line)?;
-            let stmt = Stmt {
-                kind: StmtKind::FormatDef { name, lines },
+            let mut stmt = Stmt {
+                kind: StmtKind::FormatDef { name, lines, decl_id: 0 },
                 line,
             };
             if !self.exited_in_begin && self.ct_host.is_some() {
                 let cur_pkg = self.current_package.clone();
                 let lexicals = self.build_ct_lexicals();
                 if let Some(host) = self.ct_host.as_deref_mut() {
-                    host.on_format_def(&cur_pkg, &stmt, &lexicals)?;
+                    let seq = host.on_format_def(&cur_pkg, &stmt, &lexicals)?;
+                    if let StmtKind::FormatDef { ref mut decl_id, .. } = stmt.kind {
+                        *decl_id = seq;
+                    }
                 }
                 if self.named_sub_depth == 0 && self.anon_sub_depth == 0 {
                     return Ok(Stmt {
@@ -14335,11 +14338,10 @@ impl<'a> Parser<'a> {
             }
             match part {
                 RawInterpPart::Lit(s) => {
+                    cur_line = cur_line.saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
                     out.push(InterpPart::Lit(s));
                 }
-                RawInterpPart::LineAdvance(n) => {
-                    cur_line = cur_line.saturating_add(n);
-                }
+                RawInterpPart::LineAdvance(_) => {}
                 RawInterpPart::VarScalar(name) => out.push(InterpPart::Expr(Expr {
                     kind: ExprKind::Var {
                         sigil: VarSigil::Scalar,
@@ -20725,10 +20727,10 @@ fn is_const_sub_body(body: &[Stmt]) -> bool {
             | StmtKind::SetFile(_)
             | StmtKind::PhaseBlock { .. }
             | StmtKind::Package { block: None, .. }
-            | StmtKind::FormatDef { .. }
-            | StmtKind::SubDecl { .. } => {}
+            | StmtKind::FormatDef { .. } => {}
             StmtKind::CompiledHintSync(st) if !st.from_my_lexsub => {}
-            StmtKind::SubDef { name, .. } if !name.starts_with("__perlrs_lexsub_m") => {}
+            StmtKind::SubDecl { name, .. } | StmtKind::SubDef { name, .. }
+                if !name.starts_with("__perlrs_lexsub_m") => {}
             StmtKind::Expr(e) if is_const_sub_expr(e) => {
                 saw_expr = true;
             }
