@@ -2484,3 +2484,186 @@ fn diff_v2_r4_gaps_g18_to_g22() {
         assert_diff_matches_perl_strict_stderr(name, code);
     }
 }
+
+#[test]
+fn diff_v2_r5_gaps_g23_to_g27() {
+    let cases: &[(&str, &str)] = &[
+        // G23: format argument multiline regex/subst/tr/(?#...) continuation (PT-01).
+        (
+            "v2_r5_g23_format_multiline_m_slash",
+            "format STDOUT =\n@<<<\ndo { \"a\" =~ m/a\n/x ? \"Y\" : \"N\" }\n.\nwrite;\n",
+        ),
+        (
+            "v2_r5_g23_format_multiline_qr",
+            "format STDOUT =\n@<<<\ndo { my $r = qr/a\n/x; \"a\" =~ $r ? \"Y\" : \"N\" }\n.\nwrite;\n",
+        ),
+        (
+            "v2_r5_g23_format_multiline_bare_regex",
+            "format STDOUT =\n@<<<\ndo { \"a\" =~ /a\n/x ? \"Y\" : \"N\" }\n.\nwrite;\n",
+        ),
+        (
+            "v2_r5_g23_format_multiline_m_braces",
+            "format STDOUT =\n@<<<\ndo { \"a\" =~ m{\n  a\n}x ? \"Y\" : \"N\" }\n.\nwrite;\n",
+        ),
+        (
+            "v2_r5_g23_format_multiline_s_pat",
+            "format STDOUT =\n@<<<\ndo { my $s = \"a\"; $s =~ s/a\n/b/x; $s }\n.\nwrite;\n",
+        ),
+        (
+            "v2_r5_g23_format_multiline_s_repl",
+            "format STDOUT =\n@<<<\ndo { my $s = \"a\"; $s =~ s/a/b\n/x; $s }\n.\nwrite;\n",
+        ),
+        (
+            "v2_r5_g23_format_multiline_tr",
+            "format STDOUT =\n@<<<\ndo { my $s = \"a\"; $s =~ tr/a\n/b/; $s }\n.\nwrite;\n",
+        ),
+        (
+            "v2_r5_g23_format_multiline_y",
+            "format STDOUT =\n@<<<\ndo { my $s = \"a\"; $s =~ y/a\n/b/; $s }\n.\nwrite;\n",
+        ),
+        (
+            "v2_r5_g23_format_multiline_re_comment",
+            "format STDOUT =\n@<<<\ndo { \"a\" =~ /(?#\n  comment\n)a/ ? \"Y\" : \"N\" }\n.\nwrite;\n",
+        ),
+        // G24: line-number preservation across multiline (?{...})/(??{...})/(?(?{...})) and s/// (PT-01).
+        (
+            "v2_r5_g24_regex_reeval_multiline_line",
+            "use re \"eval\";\n\"a\" =~ /(?{\n\n\n  1\n})@{[ do { BEGIN { print __LINE__, \"\\n\" } \"a\" } ]}/;\n",
+        ),
+        (
+            "v2_r5_g24_regex_repost_multiline_line",
+            "use re \"eval\";\n\"a\" =~ /(??{\n\n\n  \"a\"\n})@{[ do { BEGIN { print __LINE__, \"\\n\" } \"\" } ]}/;\n",
+        ),
+        (
+            "v2_r5_g24_regex_recond_multiline_line",
+            "use re \"eval\";\n\"a\" =~ /(?(?{\n\n\n  1\n})a|b)@{[ do { BEGIN { print __LINE__, \"\\n\" } \"\" } ]}/;\n",
+        ),
+        (
+            "v2_r5_g24_subst_eval_multiline_pat_line",
+            "my $s = \"a\";\n$s =~ s/a\n\n\n/BEGIN { print __LINE__, \"\\n\" } \"b\"/ex;\n",
+        ),
+        (
+            "v2_r5_g24_subst_paired_gap_multiline_line",
+            "my $s = \"a\";\n$s =~ s{a\n}\n\n{BEGIN { print __LINE__, \"\\n\" } \"b\"}ex;\n",
+        ),
+        (
+            "v2_r5_g24_subst_interp_multiline_pat_line",
+            "my $s = \"a\";\n$s =~ s/a\n\n\n/@{[ do { BEGIN { print __LINE__, \"\\n\" } \"b\" } ]}/x;\n",
+        ),
+        // G25: parenthesized indirect-fh print/printf/say/CORE::*/exec/system with constant FH (PT-01).
+        (
+            "v2_r5_g25_paren_print_const_fh",
+            r#"use constant K => "STDOUT"; print(K uc("hi"), "\n");"#,
+        ),
+        (
+            "v2_r5_g25_paren_printf_const_fh",
+            r#"use constant K => "STDOUT"; printf(K uc("%s\n"), "hi");"#,
+        ),
+        (
+            "v2_r5_g25_paren_say_const_fh",
+            r#"use feature "say"; use constant K => "STDOUT"; say(K uc("hi"));"#,
+        ),
+        (
+            "v2_r5_g25_paren_core_print_const_fh",
+            r#"use constant K => "STDOUT"; CORE::print(K uc("hi"), "\n");"#,
+        ),
+        (
+            "v2_r5_g25_paren_core_printf_const_fh",
+            r#"use constant K => "STDOUT"; CORE::printf(K uc("%s\n"), "hi");"#,
+        ),
+        (
+            "v2_r5_g25_paren_core_say_const_fh",
+            r#"use constant K => "STDOUT"; CORE::say(K uc("hi"));"#,
+        ),
+        (
+            "v2_r5_g25_spaced_paren_print_const_fh",
+            r#"use constant K => "STDOUT"; print (K uc("hi"), "\n");"#,
+        ),
+        // G26: exact Perl 5 constant my-sub pre-installation predicate (PT-01).
+        (
+            "v2_r5_g26_const_my_sub_with_inner_begin",
+            r#"use feature "lexical_subs"; my sub K () { BEGIN { print "B\n" } 42 } BEGIN { print K / 2, "\n"; }"#,
+        ),
+        (
+            "v2_r5_g26_const_my_sub_void_const_prefix",
+            r#"use feature "lexical_subs"; my sub K () { 1; 42 } BEGIN { print K / 2, "\n"; }"#,
+        ),
+        (
+            "v2_r5_g26_const_my_sub_semi_and_folded_expr",
+            r#"use feature "lexical_subs"; my sub K () { ;;; "a"; 2 + 3 } BEGIN { print K(), "\n"; }"#,
+        ),
+        (
+            "v2_r5_g26_my_sub_explicit_return_not_const",
+            r#"use feature "lexical_subs"; my sub K () { return 42 } BEGIN { print eval { K() } // "UNDEF", "\n"; }"#,
+        ),
+        (
+            "v2_r5_g26_my_sub_lvalue_not_const",
+            r#"use feature "lexical_subs"; my sub K () :lvalue { 42 } BEGIN { print eval { K() } // "UNDEF", "\n"; }"#,
+        ),
+        (
+            "v2_r5_g26_state_sub_return_still_preinstalled",
+            r#"use feature "lexical_subs", "state"; state sub K () { return 42 } BEGIN { print K(), "\n"; }"#,
+        ),
+        (
+            "v2_r5_g26_pkg_sub_return_not_const_folded",
+            r#"sub K () { return 42 } my $a = K; BEGIN { no warnings "redefine"; *K = sub () { 99 }; } print "$a\n";"#,
+        ),
+        (
+            "v2_r5_g26_my_sub_paren_const",
+            r#"use feature "lexical_subs"; my sub K () { (42) } BEGIN { print K / 2, "\n"; }"#,
+        ),
+        (
+            "v2_r5_g26_my_sub_do_not_const",
+            r#"use feature "lexical_subs"; my sub K () { do { 42 } } BEGIN { print eval { K() } // "UNDEF", "\n"; }"#,
+        ),
+        (
+            "v2_r5_g26_my_sub_block_not_const",
+            r#"use feature "lexical_subs"; my sub K () { { 42 } } BEGIN { print eval { K() } // "UNDEF", "\n"; }"#,
+        ),
+        (
+            "v2_r5_g26_my_sub_only_begin_not_const",
+            r#"use feature "lexical_subs"; my sub K () { BEGIN { print "B:" } } BEGIN { print eval { K() } // "UNDEF", "\n"; }"#,
+        ),
+        // G27: exhaustive format detection, hoisting & parse-time registration across all AST shapes (PT-01).
+        (
+            "v2_r5_g27_top_level_format_before_begin",
+            "format STDOUT =\n@<<<\n\"top\"\n.\nBEGIN { write; }\n",
+        ),
+        (
+            "v2_r5_g27_my_sub_format_before_begin",
+            "use feature \"lexical_subs\"; my sub f { format STDOUT =\n@<<<\n\"my\"\n.\n}\nBEGIN { write; }\n",
+        ),
+        (
+            "v2_r5_g27_anon_sub_format_before_begin",
+            "my $f = sub { format STDOUT =\n@<<<\n\"anon\"\n.\n};\nBEGIN { write; }\n",
+        ),
+        (
+            "v2_r5_g27_sub_format_in_while_cond",
+            "sub f { while (do { format STDOUT =\n@<<<\n\"hi\"\n.\n0 }) {} }\nBEGIN { write; }\n",
+        ),
+        (
+            "v2_r5_g27_sub_format_in_modifier_cond",
+            "sub f { 1 if do { format STDOUT =\n@<<<\n\"hi\"\n.\n0 }; }\nBEGIN { write; }\n",
+        ),
+        (
+            "v2_r5_g27_sub_format_in_foreach_list",
+            "sub f { for my $x (do { format STDOUT =\n@<<<\n\"hi\"\n.\n1 }) {} }\nBEGIN { write; }\n",
+        ),
+        (
+            "v2_r5_g27_sub_format_in_cfor_init",
+            "sub f { for (my $i = do { format STDOUT =\n@<<<\n\"hi\"\n.\n0 }; $i < 0; $i++) {} }\nBEGIN { write; }\n",
+        ),
+        (
+            "v2_r5_g27_sub_format_in_array_index",
+            "sub f { my @a = (1); return $a[do { format STDOUT =\n@<<<\n\"hi\"\n.\n0 }]; }\nBEGIN { write; }\n",
+        ),
+        (
+            "v2_r5_g27_sub_format_in_interp_str",
+            "sub f { my $s = \"x@{[ do { format STDOUT =\n@<<<\n\"hi\"\n.\n1 } ]}\"; }\nBEGIN { write; }\n",
+        ),
+    ];
+
+    for (name, code) in cases {
+        assert_diff_matches_perl_strict_stderr(name, code);
+    }
+}

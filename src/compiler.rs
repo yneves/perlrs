@@ -1022,6 +1022,10 @@ impl<'a> Compiler<'a> {
         self.initial_hint_state = Some(state);
     }
 
+    pub fn set_suppress_phase_blocks(&mut self, v: bool) {
+        self.suppress_phase_blocks = v;
+    }
+
     pub fn apply_compiled_hint_state(&mut self, state: &CompiledHintState) {
         if state.hints_present {
             let prev_eff_wmask = if self.cur().uses_warnings
@@ -1512,6 +1516,11 @@ impl<'a> Compiler<'a> {
                     self.suppress_phase_blocks = prev_suppress;
                     res?;
                 }
+                StmtKind::Empty
+                | StmtKind::CompiledHintSync(_)
+                | StmtKind::SetFile(_)
+                | StmtKind::Break
+                | StmtKind::ContinueWhen => {}
                 StmtKind::SubDef { name, body, .. } => {
                     if in_nested_sub && name.starts_with("__perlrs_lexsub_") {
                         enclosing_lexicals.push((VarSigil::Code, name.clone()));
@@ -1526,26 +1535,57 @@ impl<'a> Compiler<'a> {
                 StmtKind::PhaseBlock { body, .. } => {
                     self.hoist_formats_in_stmts_rec(body, dst, true, enclosing_lexicals)?;
                 }
-                StmtKind::Block(bs) | StmtKind::Package { block: Some(bs), .. } => {
+                StmtKind::Block(bs) | StmtKind::Default { body: bs } => {
                     self.hoist_formats_in_stmts_rec(bs, dst, in_nested_sub, enclosing_lexicals)?;
+                }
+                StmtKind::Package { block, .. } => {
+                    if let Some(bs) = block {
+                        self.hoist_formats_in_stmts_rec(bs, dst, in_nested_sub, enclosing_lexicals)?;
+                    }
                 }
                 StmtKind::BlockContinue { body, continue_block } => {
                     self.hoist_formats_in_stmts_rec(body, dst, in_nested_sub, enclosing_lexicals)?;
                     self.hoist_formats_in_stmts_rec(continue_block, dst, in_nested_sub, enclosing_lexicals)?;
                 }
-                StmtKind::If { then_block, elsifs, else_block, .. }
-                | StmtKind::Unless { then_block, elsifs, else_block, .. } => {
+                StmtKind::If { cond, then_block, elsifs, else_block }
+                | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+                    self.hoist_formats_in_expr(cond, dst, enclosing_lexicals)?;
                     self.hoist_formats_in_stmts_rec(then_block, dst, in_nested_sub, enclosing_lexicals)?;
-                    for (_, b) in elsifs {
+                    for (c, b) in elsifs {
+                        self.hoist_formats_in_expr(c, dst, enclosing_lexicals)?;
                         self.hoist_formats_in_stmts_rec(b, dst, in_nested_sub, enclosing_lexicals)?;
                     }
                     if let Some(b) = else_block {
                         self.hoist_formats_in_stmts_rec(b, dst, in_nested_sub, enclosing_lexicals)?;
                     }
                 }
-                StmtKind::While { body, continue_block, .. }
-                | StmtKind::CFor { body, continue_block, .. }
-                | StmtKind::Foreach { body, continue_block, .. } => {
+                StmtKind::While { cond, body, continue_block, .. } => {
+                    self.hoist_formats_in_expr(cond, dst, enclosing_lexicals)?;
+                    self.hoist_formats_in_stmts_rec(body, dst, in_nested_sub, enclosing_lexicals)?;
+                    if let Some(b) = continue_block {
+                        self.hoist_formats_in_stmts_rec(b, dst, in_nested_sub, enclosing_lexicals)?;
+                    }
+                }
+                StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
+                    if let Some(e) = init {
+                        self.hoist_formats_in_expr(e, dst, enclosing_lexicals)?;
+                    }
+                    if let Some(e) = cond {
+                        self.hoist_formats_in_expr(e, dst, enclosing_lexicals)?;
+                    }
+                    if let Some(e) = step {
+                        self.hoist_formats_in_expr(e, dst, enclosing_lexicals)?;
+                    }
+                    self.hoist_formats_in_stmts_rec(body, dst, in_nested_sub, enclosing_lexicals)?;
+                    if let Some(b) = continue_block {
+                        self.hoist_formats_in_stmts_rec(b, dst, in_nested_sub, enclosing_lexicals)?;
+                    }
+                }
+                StmtKind::Foreach { var, list, body, continue_block, .. } => {
+                    if let Some(v) = var {
+                        self.hoist_formats_in_expr(v, dst, enclosing_lexicals)?;
+                    }
+                    self.hoist_formats_in_expr(list, dst, enclosing_lexicals)?;
                     self.hoist_formats_in_stmts_rec(body, dst, in_nested_sub, enclosing_lexicals)?;
                     if let Some(b) = continue_block {
                         self.hoist_formats_in_stmts_rec(b, dst, in_nested_sub, enclosing_lexicals)?;
@@ -1559,16 +1599,74 @@ impl<'a> Compiler<'a> {
                         enclosing_lexicals,
                     )?;
                 }
+                StmtKind::Modifier { stmt: inner, expr, .. } => {
+                    self.hoist_formats_in_expr(expr, dst, enclosing_lexicals)?;
+                    self.hoist_formats_in_stmts_rec(
+                        std::slice::from_ref(inner.as_ref()),
+                        dst,
+                        in_nested_sub,
+                        enclosing_lexicals,
+                    )?;
+                }
+                StmtKind::Given { topic, body } => {
+                    self.hoist_formats_in_expr(topic, dst, enclosing_lexicals)?;
+                    self.hoist_formats_in_stmts_rec(body, dst, in_nested_sub, enclosing_lexicals)?;
+                }
+                StmtKind::When { cond, body } => {
+                    self.hoist_formats_in_expr(cond, dst, enclosing_lexicals)?;
+                    self.hoist_formats_in_stmts_rec(body, dst, in_nested_sub, enclosing_lexicals)?;
+                }
+                StmtKind::TryCatch { try_body, catch_body, .. } => {
+                    self.hoist_formats_in_stmts_rec(try_body, dst, in_nested_sub, enclosing_lexicals)?;
+                    self.hoist_formats_in_stmts_rec(catch_body, dst, in_nested_sub, enclosing_lexicals)?;
+                }
+                StmtKind::Use { args, .. } => {
+                    if let Some(e) = args {
+                        self.hoist_formats_in_expr(e, dst, enclosing_lexicals)?;
+                    }
+                }
                 StmtKind::Expr(e) => {
                     if in_nested_sub {
                         collect_stmt_my_vars(e, enclosing_lexicals);
                     }
                     self.hoist_formats_in_expr(e, dst, enclosing_lexicals)?;
                 }
-                _ => {}
             }
         }
         enclosing_lexicals.truncate(mark);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hoist_formats_in_interp(
+        &mut self,
+        parts: &[InterpPart],
+        dst: Reg,
+        enclosing_lexicals: &mut Vec<(VarSigil, String)>,
+    ) -> Result<(), String> {
+        for p in parts {
+            if let InterpPart::Expr(e) = p {
+                self.hoist_formats_in_expr(e, dst, enclosing_lexicals)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hoist_formats_in_regex(
+        &mut self,
+        re: &RegexLit,
+        dst: Reg,
+        enclosing_lexicals: &mut Vec<(VarSigil, String)>,
+    ) -> Result<(), String> {
+        if let Some(parts) = &re.interp_parts {
+            self.hoist_formats_in_interp(parts, dst, enclosing_lexicals)?;
+        }
+        for cb in &re.code_blocks {
+            self.hoist_formats_in_stmts_rec(&cb.stmts, dst, true, enclosing_lexicals)?;
+        }
         Ok(())
     }
 
@@ -1581,21 +1679,86 @@ impl<'a> Compiler<'a> {
         enclosing_lexicals: &mut Vec<(VarSigil, String)>,
     ) -> Result<(), String> {
         match &expr.kind {
-            ExprKind::AnonSub { body, .. } => {
+            ExprKind::Undef
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::VStr(_)
+            | ExprKind::Qw(_)
+            | ExprKind::Var { .. }
+            | ExprKind::ArrayLastIdx(_)
+            | ExprKind::Bareword(_)
+            | ExprKind::GlobLit(_)
+            | ExprKind::Return(None)
+            | ExprKind::Last(_)
+            | ExprKind::Next(_)
+            | ExprKind::Redo(_)
+            | ExprKind::SpecialConst(_) => {}
+            ExprKind::AnonSub { body, .. }
+            | ExprKind::DoBlock(body)
+            | ExprKind::EvalBlock(body) => {
                 self.hoist_formats_in_stmts_rec(body, dst, true, enclosing_lexicals)?;
             }
-            ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) => {
-                self.hoist_formats_in_stmts_rec(bs, dst, true, enclosing_lexicals)?;
+            ExprKind::InterpStr(parts) => {
+                self.hoist_formats_in_interp(parts, dst, enclosing_lexicals)?;
+            }
+            ExprKind::UndefTarget(inner)
+            | ExprKind::Qx(inner)
+            | ExprKind::RefLastIdx(inner)
+            | ExprKind::Decl { target: inner, .. }
+            | ExprKind::Unary { operand: inner, .. }
+            | ExprKind::Deref { operand: inner, .. }
+            | ExprKind::DoFile(inner)
+            | ExprKind::EvalStr(inner)
+            | ExprKind::EvalBytes(inner)
+            | ExprKind::Return(Some(inner))
+            | ExprKind::GotoSub(inner)
+            | ExprKind::Require(inner) => {
+                self.hoist_formats_in_expr(inner, dst, enclosing_lexicals)?;
+            }
+            ExprKind::Readline(opt) => {
+                if let Some(e) = opt {
+                    self.hoist_formats_in_expr(e, dst, enclosing_lexicals)?;
+                }
             }
             ExprKind::Binary { lhs, rhs, .. } => {
                 self.hoist_formats_in_expr(lhs, dst, enclosing_lexicals)?;
                 self.hoist_formats_in_expr(rhs, dst, enclosing_lexicals)?;
             }
-            ExprKind::Unary { operand, .. } | ExprKind::Return(Some(operand)) => {
-                self.hoist_formats_in_expr(operand, dst, enclosing_lexicals)?;
+            ExprKind::Index { target, index, .. } => {
+                self.hoist_formats_in_expr(target, dst, enclosing_lexicals)?;
+                self.hoist_formats_in_expr(index, dst, enclosing_lexicals)?;
             }
-            ExprKind::Call { callee, args, .. } => {
+            ExprKind::Slice { target, indices, .. } => {
+                self.hoist_formats_in_expr(target, dst, enclosing_lexicals)?;
+                self.hoist_formats_in_expr(indices, dst, enclosing_lexicals)?;
+            }
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                self.hoist_formats_in_expr(cond, dst, enclosing_lexicals)?;
+                self.hoist_formats_in_expr(then_expr, dst, enclosing_lexicals)?;
+                self.hoist_formats_in_expr(else_expr, dst, enclosing_lexicals)?;
+            }
+            ExprKind::TernaryChain { branches, else_expr } => {
+                for (c, t, _) in branches {
+                    self.hoist_formats_in_expr(c, dst, enclosing_lexicals)?;
+                    self.hoist_formats_in_expr(t, dst, enclosing_lexicals)?;
+                }
+                self.hoist_formats_in_expr(else_expr, dst, enclosing_lexicals)?;
+            }
+            ExprKind::Call { callee, args, filehandle } => {
                 self.hoist_formats_in_expr(callee, dst, enclosing_lexicals)?;
+                if let Some(fh) = filehandle {
+                    self.hoist_formats_in_expr(fh, dst, enclosing_lexicals)?;
+                }
+                for a in args {
+                    self.hoist_formats_in_expr(a, dst, enclosing_lexicals)?;
+                }
+            }
+            ExprKind::MethodCall { invocant, method, args, .. } => {
+                self.hoist_formats_in_expr(invocant, dst, enclosing_lexicals)?;
+                if let MethodName::Dynamic(m) = method {
+                    self.hoist_formats_in_expr(m, dst, enclosing_lexicals)?;
+                }
                 for a in args {
                     self.hoist_formats_in_expr(a, dst, enclosing_lexicals)?;
                 }
@@ -1605,7 +1768,58 @@ impl<'a> Compiler<'a> {
                     self.hoist_formats_in_expr(x, dst, enclosing_lexicals)?;
                 }
             }
-            _ => {}
+            ExprKind::Match { target, regex, .. } => {
+                if let Some(t) = target {
+                    self.hoist_formats_in_expr(t, dst, enclosing_lexicals)?;
+                }
+                self.hoist_formats_in_regex(regex, dst, enclosing_lexicals)?;
+            }
+            ExprKind::Subst { target, subst, .. } => {
+                if let Some(t) = target {
+                    self.hoist_formats_in_expr(t, dst, enclosing_lexicals)?;
+                }
+                if let Some(parts) = &subst.pattern_interp {
+                    self.hoist_formats_in_interp(parts, dst, enclosing_lexicals)?;
+                }
+                if let Some(parts) = &subst.replace_interp {
+                    self.hoist_formats_in_interp(parts, dst, enclosing_lexicals)?;
+                }
+                if let Some(ev) = &subst.replace_eval {
+                    self.hoist_formats_in_expr(ev, dst, enclosing_lexicals)?;
+                }
+                for cb in &subst.code_blocks {
+                    self.hoist_formats_in_stmts_rec(&cb.stmts, dst, true, enclosing_lexicals)?;
+                }
+            }
+            ExprKind::Translit { target, .. } => {
+                if let Some(t) = target {
+                    self.hoist_formats_in_expr(t, dst, enclosing_lexicals)?;
+                }
+            }
+            ExprKind::Qr(re) => {
+                self.hoist_formats_in_regex(re, dst, enclosing_lexicals)?;
+            }
+            ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+                match block_or_expr {
+                    BlockOrExpr::Block(body) => {
+                        self.hoist_formats_in_stmts_rec(body, dst, true, enclosing_lexicals)?;
+                    }
+                    BlockOrExpr::Expr(e) => {
+                        self.hoist_formats_in_expr(e, dst, enclosing_lexicals)?;
+                    }
+                }
+                for x in list {
+                    self.hoist_formats_in_expr(x, dst, enclosing_lexicals)?;
+                }
+            }
+            ExprKind::Sort { cmp, list } => {
+                if let Some(SortCmp::Block(body)) = cmp {
+                    self.hoist_formats_in_stmts_rec(body, dst, true, enclosing_lexicals)?;
+                }
+                for x in list {
+                    self.hoist_formats_in_expr(x, dst, enclosing_lexicals)?;
+                }
+            }
         }
         Ok(())
     }

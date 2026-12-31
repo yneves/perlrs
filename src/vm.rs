@@ -39340,54 +39340,165 @@ struct VmCompileTimeHost<'a> {
 }
 
 fn stmts_have_format_in_sub(bs: &[crate::ast::Stmt]) -> bool {
+    fn interp_has_fmt(parts: &[crate::ast::InterpPart]) -> bool {
+        parts.iter().any(|p| match p {
+            crate::ast::InterpPart::Expr(e) => expr_has_fmt(e),
+            crate::ast::InterpPart::Lit(_) | crate::ast::InterpPart::CaseMode(_) => false,
+        })
+    }
+    fn regex_has_fmt(re: &crate::ast::RegexLit) -> bool {
+        re.interp_parts.as_deref().is_some_and(interp_has_fmt)
+            || re
+                .code_blocks
+                .iter()
+                .any(|cb| stmts_have_format_in_sub(&cb.stmts))
+    }
     fn expr_has_fmt(e: &crate::ast::Expr) -> bool {
-        use crate::ast::ExprKind;
+        use crate::ast::{BlockOrExpr, ExprKind, MethodName, SortCmp};
         match &e.kind {
+            ExprKind::Undef
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::VStr(_)
+            | ExprKind::Qw(_)
+            | ExprKind::Var { .. }
+            | ExprKind::ArrayLastIdx(_)
+            | ExprKind::Bareword(_)
+            | ExprKind::GlobLit(_)
+            | ExprKind::Return(None)
+            | ExprKind::Last(_)
+            | ExprKind::Next(_)
+            | ExprKind::Redo(_)
+            | ExprKind::SpecialConst(_) => false,
             ExprKind::DoBlock(body)
             | ExprKind::EvalBlock(body)
             | ExprKind::AnonSub { body, .. } => stmts_have_format_in_sub(body),
+            ExprKind::InterpStr(parts) => interp_has_fmt(parts),
+            ExprKind::UndefTarget(inner)
+            | ExprKind::Qx(inner)
+            | ExprKind::RefLastIdx(inner)
+            | ExprKind::Decl { target: inner, .. }
+            | ExprKind::Unary { operand: inner, .. }
+            | ExprKind::Deref { operand: inner, .. }
+            | ExprKind::DoFile(inner)
+            | ExprKind::EvalStr(inner)
+            | ExprKind::EvalBytes(inner)
+            | ExprKind::Return(Some(inner))
+            | ExprKind::GotoSub(inner)
+            | ExprKind::Require(inner) => expr_has_fmt(inner),
+            ExprKind::Readline(opt) => opt.as_deref().is_some_and(expr_has_fmt),
             ExprKind::Binary { lhs, rhs, .. } => expr_has_fmt(lhs) || expr_has_fmt(rhs),
-            ExprKind::Unary { operand, .. } | ExprKind::Return(Some(operand)) => {
-                expr_has_fmt(operand)
+            ExprKind::Index { target, index, .. } => expr_has_fmt(target) || expr_has_fmt(index),
+            ExprKind::Slice { target, indices, .. } => {
+                expr_has_fmt(target) || expr_has_fmt(indices)
             }
             ExprKind::Ternary {
                 cond,
                 then_expr,
                 else_expr,
             } => expr_has_fmt(cond) || expr_has_fmt(then_expr) || expr_has_fmt(else_expr),
+            ExprKind::TernaryChain {
+                branches,
+                else_expr,
+            } => {
+                branches
+                    .iter()
+                    .any(|(c, t, _)| expr_has_fmt(c) || expr_has_fmt(t))
+                    || expr_has_fmt(else_expr)
+            }
             ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
                 xs.iter().any(expr_has_fmt)
             }
-            ExprKind::Call { callee, args, .. } => {
-                expr_has_fmt(callee) || args.iter().any(expr_has_fmt)
+            ExprKind::Call {
+                callee,
+                args,
+                filehandle,
+            } => {
+                expr_has_fmt(callee)
+                    || filehandle.as_deref().is_some_and(expr_has_fmt)
+                    || args.iter().any(expr_has_fmt)
             }
-            ExprKind::MethodCall { invocant, args, .. } => {
-                expr_has_fmt(invocant) || args.iter().any(expr_has_fmt)
+            ExprKind::MethodCall {
+                invocant,
+                method,
+                args,
+                ..
+            } => {
+                expr_has_fmt(invocant)
+                    || matches!(method, MethodName::Dynamic(m) if expr_has_fmt(m))
+                    || args.iter().any(expr_has_fmt)
             }
-            _ => false,
+            ExprKind::Match { target, regex, .. } => {
+                target.as_deref().is_some_and(expr_has_fmt) || regex_has_fmt(regex)
+            }
+            ExprKind::Subst { target, subst, .. } => {
+                target.as_deref().is_some_and(expr_has_fmt)
+                    || subst.pattern_interp.as_deref().is_some_and(interp_has_fmt)
+                    || subst.replace_interp.as_deref().is_some_and(interp_has_fmt)
+                    || subst.replace_eval.as_ref().is_some_and(expr_has_fmt)
+                    || subst
+                        .code_blocks
+                        .iter()
+                        .any(|cb| stmts_have_format_in_sub(&cb.stmts))
+            }
+            ExprKind::Translit { target, .. } => target.as_deref().is_some_and(expr_has_fmt),
+            ExprKind::Qr(re) => regex_has_fmt(re),
+            ExprKind::Map {
+                block_or_expr,
+                list,
+            }
+            | ExprKind::Grep {
+                block_or_expr,
+                list,
+            } => {
+                (match block_or_expr {
+                    BlockOrExpr::Block(body) => stmts_have_format_in_sub(body),
+                    BlockOrExpr::Expr(e) => expr_has_fmt(e),
+                }) || list.iter().any(expr_has_fmt)
+            }
+            ExprKind::Sort { cmp, list } => {
+                matches!(cmp, Some(SortCmp::Block(body)) if stmts_have_format_in_sub(body))
+                    || list.iter().any(expr_has_fmt)
+            }
         }
     }
     use crate::ast::StmtKind;
     for s in bs {
-        match &s.kind {
-            StmtKind::FormatDef { .. } => return true,
+        let found = match &s.kind {
+            StmtKind::FormatDef { .. } => true,
+            StmtKind::Empty
+            | StmtKind::CompiledHintSync(_)
+            | StmtKind::SetFile(_)
+            | StmtKind::SubDecl { .. }
+            | StmtKind::Break
+            | StmtKind::ContinueWhen => false,
+            StmtKind::Expr(e) => expr_has_fmt(e),
             StmtKind::Block(inner)
             | StmtKind::SubDef { body: inner, .. }
             | StmtKind::PhaseBlock { body: inner, .. }
-            | StmtKind::Given { body: inner, .. }
-            | StmtKind::When { body: inner, .. }
-            | StmtKind::Default { body: inner } => {
-                if stmts_have_format_in_sub(inner) {
-                    return true;
-                }
+            | StmtKind::Default { body: inner } => stmts_have_format_in_sub(inner),
+            StmtKind::Package { block, .. } => block.as_deref().is_some_and(stmts_have_format_in_sub),
+            StmtKind::BlockContinue {
+                body,
+                continue_block,
+            } => stmts_have_format_in_sub(body) || stmts_have_format_in_sub(continue_block),
+            StmtKind::Labeled { stmt, .. } => {
+                stmts_have_format_in_sub(std::slice::from_ref(stmt.as_ref()))
             }
             StmtKind::If {
                 cond,
                 then_block,
                 elsifs,
                 else_block,
+            }
+            | StmtKind::Unless {
+                cond,
+                then_block,
+                elsifs,
+                else_block,
             } => {
-                if expr_has_fmt(cond)
+                expr_has_fmt(cond)
                     || stmts_have_format_in_sub(then_block)
                     || elsifs
                         .iter()
@@ -39395,36 +39506,65 @@ fn stmts_have_format_in_sub(bs: &[crate::ast::Stmt]) -> bool {
                     || else_block
                         .as_deref()
                         .is_some_and(stmts_have_format_in_sub)
-                {
-                    return true;
-                }
             }
-            StmtKind::While { body, continue_block, .. }
-            | StmtKind::Foreach { body, continue_block, .. } => {
-                if stmts_have_format_in_sub(body)
+            StmtKind::While {
+                cond,
+                body,
+                continue_block,
+                ..
+            } => {
+                expr_has_fmt(cond)
+                    || stmts_have_format_in_sub(body)
                     || continue_block
                         .as_deref()
                         .is_some_and(stmts_have_format_in_sub)
-                {
-                    return true;
-                }
             }
-            StmtKind::CFor { body, .. } => {
-                if stmts_have_format_in_sub(body) {
-                    return true;
-                }
+            StmtKind::CFor {
+                init,
+                cond,
+                step,
+                body,
+                continue_block,
+                ..
+            } => {
+                init.as_deref().is_some_and(expr_has_fmt)
+                    || cond.as_deref().is_some_and(expr_has_fmt)
+                    || step.as_deref().is_some_and(expr_has_fmt)
+                    || stmts_have_format_in_sub(body)
+                    || continue_block
+                        .as_deref()
+                        .is_some_and(stmts_have_format_in_sub)
             }
-            StmtKind::Labeled { stmt, .. } | StmtKind::Modifier { stmt, .. } => {
-                if stmts_have_format_in_sub(std::slice::from_ref(stmt.as_ref())) {
-                    return true;
-                }
+            StmtKind::Foreach {
+                var,
+                list,
+                body,
+                continue_block,
+                ..
+            } => {
+                var.as_deref().is_some_and(expr_has_fmt)
+                    || expr_has_fmt(list)
+                    || stmts_have_format_in_sub(body)
+                    || continue_block
+                        .as_deref()
+                        .is_some_and(stmts_have_format_in_sub)
             }
-            StmtKind::Expr(e) => {
-                if expr_has_fmt(e) {
-                    return true;
-                }
+            StmtKind::Use { args, .. } => args.as_deref().is_some_and(expr_has_fmt),
+            StmtKind::Modifier { stmt, expr, .. } => {
+                expr_has_fmt(expr) || stmts_have_format_in_sub(std::slice::from_ref(stmt.as_ref()))
             }
-            _ => {}
+            StmtKind::Given { topic, body } => {
+                expr_has_fmt(topic) || stmts_have_format_in_sub(body)
+            }
+            StmtKind::When { cond, body } => expr_has_fmt(cond) || stmts_have_format_in_sub(body),
+            StmtKind::TryCatch {
+                try_body,
+                catch_body,
+                ..
+            } => stmts_have_format_in_sub(try_body) || stmts_have_format_in_sub(catch_body),
+        };
+        if found {
+            return true;
         }
     }
     false
@@ -41716,6 +41856,97 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             preinstalled_init_ids: pre_init_ids,
             ..Default::default()
         }))
+    }
+
+    fn on_format_def(
+        &mut self,
+        pkg: &str,
+        stmt: &crate::ast::Stmt,
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
+    ) -> Result<(), String> {
+        self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(stmt), in_scope_lexicals, true);
+        let pkg_sym = self.vm.interner.intern(pkg);
+        let prog = crate::ast::Program {
+            stmts: vec![stmt.clone()],
+            data_section: None,
+            typed_my_classes: Vec::new(),
+            typed_field_checks: Vec::new(),
+            lex_warnings: Vec::new(),
+            has_format: false,
+            has_tie_or_overload: false,
+            needs_phase_lexical_scan: false,
+            pre_snapshotted_hints: true,
+            exited_in_begin: false,
+        };
+        let ct_protos = self.all_vm_sub_protos();
+        let live_imported: Vec<(SymId, SymId)> =
+            self.vm.builtin_override_subs.iter().copied().collect();
+        let active_plex = self.active_phase_lexicals(in_scope_lexicals);
+        let compiled_res = {
+            let mut comp = Compiler::new(&mut self.vm.interner, &self.file_name);
+            comp.set_suppress_phase_blocks(true);
+            comp.set_initial_has_svreadonly(self.vm.has_svreadonly || self.source_may_svreadonly);
+            comp.set_initial_pragmas(
+                self.cur_state.feature_current_sub,
+                self.cur_state.feature_bitwise,
+                self.cur_state.mro_c3,
+            );
+            comp.set_initial_warnings(self.cur_state.uses_warnings, self.cur_state.warnings_mask);
+            if self.cur_state.strict_flags != 0 {
+                comp.set_initial_strict(self.cur_state.strict_flags);
+            }
+            if self.cur_state.feature_state {
+                comp.set_initial_feature_state(true);
+            }
+            comp.set_initial_hint_state(self.cur_state.clone());
+            comp.seed_imported_subs(&live_imported);
+            comp.seed_phase_lexicals(&active_plex);
+            comp.seed_defined_const_subs(&self.defined_const_subs);
+            comp.seed_undef_const_subs(&self.undef_const_subs);
+            comp.seed_lvalue_subs(&self.lvalue_subs, &self.lvalue_kv_slice_subs);
+            comp.seed_our_vars(&self.our_vars);
+            if !ct_protos.is_empty() {
+                comp.set_initial_sub_protos(ct_protos);
+            }
+            if self.in_eval {
+                let eff_env: Vec<(crate::ast::VarSigil, String)> = self
+                    .eval_env
+                    .iter()
+                    .map(|(sig, name)| {
+                        if active_plex.contains_key(&(*sig, name.clone())) {
+                            (*sig, String::new())
+                        } else {
+                            (*sig, name.clone())
+                        }
+                    })
+                    .collect();
+                comp.compile_eval_program_with_env_ctx(&prog, pkg_sym, &eff_env, Context::Void)
+            } else {
+                comp.compile_program_with_warnings(&prog, pkg_sym, self.cur_state.uses_warnings)
+            }
+        };
+        let Ok(compiled) = compiled_res else {
+            return Ok(());
+        };
+        let offset = self.vm.append_compiled_subs_raw(compiled.subs)?;
+        self.vm.apply_utf8_const_strs(
+            offset,
+            &compiled.utf8_const_strs,
+            self.cur_state.hint_bits,
+            self.utf8_source_decoded,
+        );
+        let main_fid = compiled.main_id + offset;
+        let main_upvals: Vec<GcId> = if !self.vm.sub_at(main_fid as usize).upvalues.is_empty() {
+            let count = self.vm.sub_at(main_fid as usize).upvalues.len();
+            (0..count)
+                .map(|_| self.vm.heap.alloc(HeapObj::ScalarCell(Value::UNDEF)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.vm
+            .exec_func(main_fid, Vec::new(), main_upvals, Context::Void)?;
+        Ok(())
     }
 
     fn on_end_block(

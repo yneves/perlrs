@@ -2725,10 +2725,18 @@ impl<'a> Parser<'a> {
                 }
             }
             let lines = self.parse_format_body(&body, line)?;
-            return Ok(Stmt {
+            let stmt = Stmt {
                 kind: StmtKind::FormatDef { name, lines },
                 line,
-            });
+            };
+            if !self.exited_in_begin && self.ct_host.is_some() {
+                let cur_pkg = self.current_package.clone();
+                let lexicals = self.build_ct_lexicals();
+                if let Some(host) = self.ct_host.as_deref_mut() {
+                    host.on_format_def(&cur_pkg, &stmt, &lexicals)?;
+                }
+            }
+            return Ok(stmt);
         }
         if matches!(
             self.peek_at(1).kind,
@@ -6638,6 +6646,7 @@ impl<'a> Parser<'a> {
                     st.pattern_interp,
                     st.replace,
                     st.replace_interp,
+                    st.replace_line_offset,
                     st.flags,
                     line,
                 )?;
@@ -7445,6 +7454,7 @@ impl<'a> Parser<'a> {
                     st.pattern_interp,
                     st.replace,
                     st.replace_interp,
+                    st.replace_line_offset,
                     st.flags,
                     line,
                 )?;
@@ -14886,6 +14896,7 @@ impl<'a> Parser<'a> {
             raw_code: String,
             display_code: String,
             block_line: u32,
+            replaced_newlines: u32,
             is_postponed: bool,
             is_cond: bool,
             sp_start: usize,
@@ -14908,6 +14919,10 @@ impl<'a> Parser<'a> {
             };
             let idx = pending.len();
             let raw_code = pattern[sp.code_start..sp.code_end].to_owned();
+            let replaced_newlines = pattern[sp.start..sp.end]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count() as u32;
             let display_code = match (&display_spans, display_pattern) {
                 (Some(ds), Some(dp)) => dp[ds[sp_idx].code_start..ds[sp_idx].code_end].to_owned(),
                 _ => raw_code.clone(),
@@ -14916,6 +14931,7 @@ impl<'a> Parser<'a> {
                 raw_code,
                 display_code,
                 block_line: base_line.saturating_add(sp.line_offset),
+                replaced_newlines,
                 is_postponed,
                 is_cond,
                 sp_start: sp.start,
@@ -14996,6 +15012,9 @@ impl<'a> Parser<'a> {
                                     .and_then(|n| n.parse::<usize>().ok())
                                 {
                                     parse_one(self, idx)?;
+                                    if let Some(pb) = pending.get(idx) {
+                                        cur_line = cur_line.saturating_add(pb.replaced_newlines);
+                                    }
                                     if self.exited_in_begin {
                                         break;
                                     }
@@ -15132,9 +15151,11 @@ impl<'a> Parser<'a> {
         pattern_interp: bool,
         replace: String,
         replace_interp: bool,
+        replace_line_offset: u32,
         flags: String,
         base_line: u32,
     ) -> Result<SubstLit, String> {
+        let repl_line = base_line.saturating_add(replace_line_offset);
         let had_explicit_charset = flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l'));
         let flags = self.apply_locale_regex_flag(flags);
         let (pattern, code_blocks, p_interp) = self.parse_regex_pattern_in_order(
@@ -15158,31 +15179,31 @@ impl<'a> Parser<'a> {
             let expr = if replace.trim().is_empty() {
                 Expr {
                     kind: ExprKind::Str(String::new()),
-                    line: base_line,
+                    line: repl_line,
                 }
             } else {
                 let mut stmts = self
-                    .parse_sub_source_with_context(&replace, base_line)
-                    .map_err(|err| self.map_bad_evalled_subst_err(err, base_line))?;
+                    .parse_sub_source_with_context(&replace, repl_line)
+                    .map_err(|err| self.map_bad_evalled_subst_err(err, repl_line))?;
                 if stmts.len() == 1 && matches!(stmts[0].kind, StmtKind::Expr(_)) {
                     match stmts.remove(0).kind {
                         StmtKind::Expr(e) => e,
                         _ => Expr {
                             kind: ExprKind::DoBlock(stmts),
-                            line: base_line,
+                            line: repl_line,
                         },
                     }
                 } else {
                     Expr {
                         kind: ExprKind::DoBlock(stmts),
-                        line: base_line,
+                        line: repl_line,
                     }
                 }
             };
             (None, Some(expr))
         } else if replace_interp && (has_var_interp_str(&replace) || replace.contains('\\')) {
             let raw = crate::lexer::tokenize_interp_str(&replace);
-            (Some(self.convert_raw_interp(raw, base_line)?), None)
+            (Some(self.convert_raw_interp(raw, repl_line)?), None)
         } else {
             (None, None)
         };
@@ -18667,7 +18688,14 @@ fn format_line_has_unclosed_delims(s: &str, utf8_mode: bool) -> bool {
             }
             paren > 0 || brace > 0 || brack > 0
         }
-        Err(e) => e.contains("Can't find string terminator"),
+        Err(e) => {
+            e.contains("Can't find string terminator")
+                || e.contains("not terminated")
+                || e.contains("Unterminated ")
+                || e.contains("Missing right curly or square bracket")
+                || e.contains("Unexpected EOF after quote-like operator")
+                || e.contains("at EOF")
+        }
     }
 }
 
@@ -20542,8 +20570,7 @@ fn is_const_sub_expr(e: &Expr) -> bool {
         ExprKind::Unary {
             op: UnOp::Pos | UnOp::Neg | UnOp::Not | UnOp::BitNot | UnOp::StrBitNot,
             operand,
-        }
-        | ExprKind::Return(Some(operand)) => is_const_sub_expr(operand),
+        } => is_const_sub_expr(operand),
         ExprKind::Binary { op, lhs, rhs } => {
             let pure_op = matches!(
                 op,
@@ -20603,10 +20630,20 @@ fn is_const_sub_expr(e: &Expr) -> bool {
 }
 
 fn is_const_sub_body(body: &[Stmt]) -> bool {
-    if body.len() != 1 {
-        return false;
+    let mut saw_expr = false;
+    for stmt in body {
+        match &stmt.kind {
+            StmtKind::Empty
+            | StmtKind::SetFile(_)
+            | StmtKind::CompiledHintSync(_)
+            | StmtKind::PhaseBlock { .. } => {}
+            StmtKind::Expr(e) if is_const_sub_expr(e) => {
+                saw_expr = true;
+            }
+            _ => return false,
+        }
     }
-    matches!(&body[0].kind, StmtKind::Expr(e) if is_const_sub_expr(e))
+    saw_expr
 }
 
 fn patch_trailing_empty_label_sub_body_cold(body: &mut [Stmt]) {

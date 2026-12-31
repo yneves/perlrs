@@ -566,6 +566,14 @@ pub trait CompileTimeHost {
         stmt: &Stmt,
         in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
     ) -> Result<Option<CompiledHintState>, String>;
+    fn on_format_def(
+        &mut self,
+        _pkg: &str,
+        _stmt: &Stmt,
+        _in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn on_end_block(
         &mut self,
         pkg: &str,

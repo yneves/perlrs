@@ -14,6 +14,7 @@ pub struct SubstTok {
     pub pattern_interp: bool,
     pub replace: String,
     pub replace_interp: bool,
+    pub replace_line_offset: u32,
     pub flags: String,
 }
 
@@ -4812,20 +4813,23 @@ impl Lexer {
             "s" => {
                 let s_line = self.line;
                 let pattern = self.read_delimited_regex_body(open, close, paired)?;
-                let (replace, replace_interp) = if paired {
+                let (replace, replace_interp, replace_line) = if paired {
                     if self.peek().map(|c| c.is_ascii_whitespace()).unwrap_or(false) {
                         self.skip_ws_and_comments_no_heredoc();
                     }
+                    let r_line = self.line;
                     let Some(open2) = self.peek() else {
                         return Err("Substitution replacement not terminated".to_owned());
                     };
                     let (close2, _) = matching_delim(open2);
                     let r = self.read_delimited_raw(open2, close2, open2 != '\'')?;
-                    (r, open2 != '\'')
+                    (r, open2 != '\'', r_line)
                 } else {
+                    let r_line = self.line;
                     let r = self.read_until_delim(close, true)?;
-                    (r, interpolate)
+                    (r, interpolate, r_line)
                 };
+                let replace_line_offset = replace_line.saturating_sub(s_line);
                 let flags = self.read_regex_flags();
                 validate_regex_flags_cold(&flags, Some(&pattern), RegexFlagsOp::Subst, s_line)?;
                 if flags.contains('r') && self.prev_token_is_not_match_cold() {
@@ -4850,6 +4854,7 @@ impl Lexer {
                     pattern_interp: interpolate,
                     replace,
                     replace_interp,
+                    replace_line_offset,
                     flags,
                 })))
             }
@@ -5345,6 +5350,7 @@ impl Lexer {
             }
             "s" => {
                 let pattern = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
+                let replace_line_offset = self.line.saturating_sub(start_line);
                 let replace = self.read_ext_delimited_body_cold(&delim, true, start_line)?;
                 let flags = self.read_regex_flags();
                 validate_regex_flags_cold(&flags, Some(&pattern), RegexFlagsOp::Subst, start_line)?;
@@ -5359,6 +5365,7 @@ impl Lexer {
                     pattern_interp: true,
                     replace,
                     replace_interp: true,
+                    replace_line_offset,
                     flags,
                 })))
             }
@@ -10521,12 +10528,24 @@ impl Lexer {
             return None;
         }
         if let Some(TokenKind::Ident(prev)) = self.tokens.last().map(|t| &t.kind) {
-            if self.tokens.len() >= 2
+            let is_indirect_fh_op = |w: &str| {
+                matches!(
+                    w,
+                    "print" | "printf" | "CORE::print" | "CORE::printf" | "CORE::say"
+                ) || (w == "say" && self.feature_say)
+            };
+            let after_indirect_fh = (self.tokens.len() >= 2
                 && matches!(
                     &self.tokens[self.tokens.len() - 2].kind,
-                    TokenKind::Ident(w) if matches!(w.as_str(), "print" | "printf" | "say" | "CORE::print" | "CORE::printf" | "CORE::say")
-                )
-            {
+                    TokenKind::Ident(w) if is_indirect_fh_op(w)
+                ))
+                || (self.tokens.len() >= 3
+                    && matches!(&self.tokens[self.tokens.len() - 2].kind, TokenKind::LParen)
+                    && matches!(
+                        &self.tokens[self.tokens.len() - 3].kind,
+                        TokenKind::Ident(w) if is_indirect_fh_op(w)
+                    ));
+            if after_indirect_fh {
                 return None;
             }
             if self.const_subs.iter().any(|c| c == prev) {
