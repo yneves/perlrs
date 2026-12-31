@@ -1,53 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T12:12:28.900Z",
-  "seq": 2206,
-  "clearances": [
-    {
-      "id": "clr-69ccaec44250",
-      "flightId": "land-r9-g5-g7",
-      "flightName": "land-r9-g5-g7",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/ast.rs",
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T12:12:28.900Z",
-      "initialAcquiredAtMs": 1798719148900,
-      "renewCount": 0,
-      "ownerPid": 60763,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T12:17:28.900Z",
-      "expiresAtMs": 1798719448900,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T12:12:31.816Z",
+  "seq": 2207,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-9411fce515",
-      "ts": "2026-12-27T15:43:38.431Z",
-      "kind": "LANDED",
-      "flightId": "land-wave5-sec14",
-      "headSha": "777ece8aa1b18356602e9623b11d4fd53c222ba8",
-      "zones": [
-        ".github/workflows/security-formal.yml",
-        ".spec/tasks.jsonl",
-        "Cargo.lock",
-        "Cargo.toml",
-        "fbw/repo.map.fbw",
-        "fuzz/Cargo.toml",
-        "fuzz/fuzz_targets/diff_perl5.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-wave5-sec14 landed 777ece8a touching zones [.github/workflows/security-formal.yml, .spec/tasks.jsonl, Cargo.lock, Cargo.toml, fbw/repo.map.fbw, fuzz/Cargo.toml, fuzz/fuzz_targets/diff_perl5.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-1039c22bd4",
       "ts": "2026-12-27T15:59:55.274Z",
@@ -2932,6 +2889,21 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r8-g1-g4 landed 5c73898a touching zones [src/ast.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-129ed510bc",
+      "ts": "2026-12-31T12:12:31.816Z",
+      "kind": "LANDED",
+      "flightId": "land-r9-g5-g7",
+      "headSha": "1581c905bb69a6df35f6d77dbaa8db72686e4327",
+      "zones": [
+        "src/ast.rs",
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r9-g5-g7 landed 1581c905 touching zones [src/ast.rs, src/compiler.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
