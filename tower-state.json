@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T21:51:44.763Z",
-  "seq": 2462,
-  "clearances": [
-    {
-      "id": "clr-55bcc6d0fbb5",
-      "flightId": "w14-vm",
-      "flightName": "w14-vm",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "491bacf98794ed6feb164d1a853c02d8a775df78",
-      "zones": [
-        "src/builtins.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T21:51:44.763Z",
-      "initialAcquiredAtMs": 1798753904763,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T21:56:44.763Z",
-      "expiresAtMs": 1798754204763,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T21:51:48.862Z",
+  "seq": 2463,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-5c13519ed6",
-      "ts": "2026-12-27T22:25:57.631Z",
-      "kind": "LANDED",
-      "flightId": "land-final-r4-g22-g24",
-      "headSha": "50caae0defd4571ae18676b79ef0bbc7d748ddf3",
-      "zones": [
-        "src/builtins.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-r4-g22-g24 landed 50caae0d touching zones [src/builtins.rs, src/regex_engine.rs, src/regex_vm.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-cfe05d8295",
       "ts": "2026-12-27T22:44:12.003Z",
@@ -2887,6 +2850,18 @@
         "src/compiler.rs"
       ],
       "summary": "Flight w14-comp landed d39a916f touching zones [src/compiler.rs]"
+    },
+    {
+      "id": "ntm-9b4d14e35c",
+      "ts": "2026-12-31T21:51:48.862Z",
+      "kind": "LANDED",
+      "flightId": "w14-vm",
+      "headSha": "018feed3f714528c58afd78245e328fefb76823d",
+      "zones": [
+        "src/builtins.rs",
+        "src/vm.rs"
+      ],
+      "summary": "Flight w14-vm landed 018feed3 touching zones [src/builtins.rs, src/vm.rs]"
     }
   ],
   "waiters": []
