@@ -5098,7 +5098,7 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
-            // Reject `print(...) [0]` / `fc () [0]` syntax error (`G27(1)`)
+            // Reject `print(...) [0]` / `fc () [0]` syntax error
             if self.at(&TokenKind::LBracket)
                 && self.pos > 0
                 && matches!(self.tokens[self.pos - 1].kind, TokenKind::RParen)
@@ -11419,7 +11419,6 @@ impl<'a> Parser<'a> {
                         && !(self.exact_compile_time && next_w == "x")
                     );
                 if self.is_const_sub(&name)
-                    && !self.lex_subs.contains_key(&name)
                     && !(name == "say" && self.feature_say_builtin())
                     && !(name == "state" && self.feature_state_builtin())
                     && !(name == "fc" && self.feature_fc_builtin())
@@ -11431,10 +11430,18 @@ impl<'a> Parser<'a> {
                     if let Some(folded) = self.try_fold_const_sub_call(&name, line, false) {
                         return Some(folded);
                     }
+                    let callee_name = if !name.contains("::") {
+                        self.lex_subs
+                            .get(&name)
+                            .map(|e| e.fq_name.clone())
+                            .unwrap_or(name)
+                    } else {
+                        name
+                    };
                     return Some(Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(Expr {
-                                kind: ExprKind::Bareword(name),
+                                kind: ExprKind::Bareword(callee_name),
                                 line,
                             }),
                             args: Vec::new(),

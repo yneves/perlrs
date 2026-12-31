@@ -2661,6 +2661,34 @@ fn diff_v2_r5_gaps_g23_to_g27() {
             "v2_r5_g27_sub_format_in_interp_str",
             "sub f { my $s = \"x@{[ do { format STDOUT =\n@<<<\n\"hi\"\n.\n1 } ]}\"; }\nBEGIN { write; }\n",
         ),
+        (
+            "v2_r5_g25_unparen_print_my_const_fh",
+            "use feature \"lexical_subs\"; my sub K () { \"STDOUT\" } print K uc(\"hi\"), \"\\n\";",
+        ),
+        (
+            "v2_r5_g25_paren_print_my_const_fh",
+            "use feature \"lexical_subs\"; my sub K () { \"STDOUT\" } print(K uc(\"hi\"), \"\\n\");",
+        ),
+        (
+            "v2_r5_g25_paren_core_print_my_const_fh",
+            "use feature \"lexical_subs\"; my sub K () { \"STDOUT\" } CORE::print(K uc(\"hi\"), \"\\n\");",
+        ),
+        (
+            "v2_r5_g25_paren_say_my_const_fh",
+            "use feature \"lexical_subs\", \"say\"; my sub K () { \"STDOUT\" } say(K uc(\"hi\"));",
+        ),
+        (
+            "v2_r5_g25_paren_print_state_const_fh",
+            "use feature \"lexical_subs\", \"state\"; state sub K () { \"STDOUT\" } print(K uc(\"hi\"), \"\\n\");",
+        ),
+        (
+            "v2_r5_g25_paren_print_our_const_fh",
+            "use feature \"lexical_subs\"; our sub K () { \"STDOUT\" } print(K uc(\"hi\"), \"\\n\");",
+        ),
+        (
+            "v2_r5_g25_my_const_fh_shadows_nonconst",
+            "use feature \"lexical_subs\"; my sub K { \"X\" } { my sub K () { \"STDOUT\" } print(K uc(\"hi\"), \"\\n\"); } print K(), \"\\n\";",
+        ),
     ];
 
     for (name, code) in cases {
