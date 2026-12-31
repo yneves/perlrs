@@ -133,6 +133,7 @@ struct FuncCompiler {
     computed_gotos: Vec<(Reg, usize, u32, bool)>,
     preserve_cells_on_goto: bool,
     is_re_code: bool,
+    is_phase_block: bool,
     warn_undef_return: bool,
     has_hint_scope: bool,
     overflow_err: Option<String>,
@@ -201,6 +202,7 @@ impl FuncCompiler {
             computed_gotos: Vec::new(),
             preserve_cells_on_goto: false,
             is_re_code: false,
+            is_phase_block: false,
             warn_undef_return: false,
             has_hint_scope: _in_anon_or_sub,
             overflow_err: None,
@@ -833,6 +835,7 @@ pub struct Compiler<'a> {
     pub emit_debug_lines: bool,
     suppress_debug_line_ptr: usize,
     suppress_phase_blocks: bool,
+    pending_is_phase_block: bool,
     compile_depth: usize,
     program_has_svreadonly: bool,
     begin_require_resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
@@ -915,6 +918,7 @@ impl<'a> Compiler<'a> {
             emit_debug_lines: false,
             suppress_debug_line_ptr: 0,
             suppress_phase_blocks: false,
+            pending_is_phase_block: false,
             compile_depth: 0,
             program_has_svreadonly: false,
             bareword_fh_ptrs: HashSet::new(),
@@ -1938,7 +1942,7 @@ impl<'a> Compiler<'a> {
             fstmts.push(Stmt {
                 kind: StmtKind::If {
                     cond: Box::new(Expr {
-                        kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "\x17".to_owned() },
+                        kind: ExprKind::Var { sigil: VarSigil::Scalar, name: "^W".to_owned() },
                         line,
                     }),
                     then_block: vec![Stmt {
@@ -2219,7 +2223,11 @@ impl<'a> Compiler<'a> {
             self.finalize_once_warnings();
         }
         if !self.compile_fatal_errors.is_empty() {
-            let mut msg = self.compile_fatal_errors.join("");
+            let mut msg = String::new();
+            if !self.compile_warnings.is_empty() {
+                msg.push_str(&self.compile_warnings.join(""));
+            }
+            msg.push_str(&self.compile_fatal_errors.join(""));
             if !self.current_file.starts_with("(eval ") {
                 msg.push_str(&format!(
                     "Execution of {} aborted due to compilation errors.\n",
@@ -2800,7 +2808,9 @@ impl<'a> Compiler<'a> {
                     .find(|(s, n, _, _, _, _)| *s == sigil && n == name)
                     .map(|&(_, _, pkg, sym, _, seq)| (pkg, sym, seq));
                 match (loc_seq, plex_match) {
-                    (Some(ls), Some((pkg, sym, ps))) if ps >= ls => {
+                    (Some(ls), Some((pkg, sym, ps)))
+                        if ps >= ls || (self.cur_ref().is_phase_block && ps.saturating_add(1) >= ls) =>
+                    {
                         return VarResolution::Global(pkg, sym);
                     }
                     (None, Some((pkg, sym, _))) => {
@@ -5865,6 +5875,7 @@ impl<'a> Compiler<'a> {
         let fid = self.alloc_sub(name, sub_pkg, true);
         self.cur().is_lvalue = is_lvalue;
         self.cur().is_re_code = std::mem::take(&mut self.pending_is_re_code);
+        self.cur().is_phase_block = std::mem::take(&mut self.pending_is_phase_block);
         self.cur().warn_undef_return = std::mem::take(&mut self.pending_warn_undef_return);
         if lex_pkg != sub_pkg {
             self.cur().package = lex_pkg;
@@ -12008,6 +12019,42 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn compile_ref_pop(&mut self, dst: Reg, line: u32) -> Result<(), String> {
+        let neg1 = Expr { kind: ExprKind::Int(-1), line };
+        let ar = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::LoadArgsArray { dst: ar }, line);
+        let len_r = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::ArrayLen { dst: len_r, arr: ar }, line);
+        let j_empty = self.cur().sub.emit(Op::JumpIfFalse { cond: len_r, target: 0 }, line);
+        self.cur().free_to(len_r);
+        self.compile_ref_args_elem(&neg1, dst, line)?;
+        let tmp = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::ClearList, line);
+        self.cur().sub.emit(Op::PushList { src: ar }, line);
+        self.cur().sub.emit(
+            Op::CallBuiltin {
+                dst: tmp,
+                id: BuiltinId::Pop as u16,
+                fh_reg: u16::MAX,
+                ctx: Context::Void,
+            },
+            line,
+        );
+        self.cur().free_to(tmp);
+        let j_done = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+        let pc_empty = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(j_empty, pc_empty);
+        let ur = self.cur().alloc_reg();
+        self.cur().sub.emit(Op::LoadUndef { dst: ur }, line);
+        self.cur().sub.emit(Op::MakeScalarRef { dst, src: ur }, line);
+        self.cur().free_to(ur);
+        let pc_done = self.cur().sub.ops.len() as u32;
+        self.cur().sub.patch_jump(j_done, pc_done);
+        self.cur().free_to(ar);
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     fn emit_module_version_check(&mut self, module: &str, ver_expr: &Expr, line: u32) -> Result<(), String> {
@@ -13155,17 +13202,15 @@ impl<'a> Compiler<'a> {
             .find(|(s, n, _, _, d, o, _)| *d == cur_depth && *s == sigil && n == name && *o == occ)
         {
             let use_local_steal = cur_depth > 0 || self.stack.len() > 1;
-            if !use_local_steal {
-                let seq = self.cur().next_seq();
-                self.cur().active_scoped_phase_lexicals.push((
-                    sigil,
-                    name.to_owned(),
-                    pkg,
-                    sym,
-                    cur_depth,
-                    seq,
-                ));
-            }
+            let seq = self.cur().next_seq();
+            self.cur().active_scoped_phase_lexicals.push((
+                sigil,
+                name.to_owned(),
+                pkg,
+                sym,
+                cur_depth,
+                seq,
+            ));
             return Some((pkg, sym, use_local_steal));
         }
         if self.stack.len() == 1 && cur_depth == 0 && occ == 0 {
@@ -16949,6 +16994,16 @@ impl<'a> Compiler<'a> {
                     {
                         self.compile_ref_shift(dst, line)?;
                     }
+                    ExprKind::Bareword(w) if w == "pop" && self.stack.len() > 1 => {
+                        self.compile_ref_pop(dst, line)?;
+                    }
+                    ExprKind::Call { callee, args, filehandle: None }
+                        if args.is_empty()
+                            && matches!(&callee.kind, ExprKind::Bareword(w) if w == "pop")
+                            && self.stack.len() > 1 =>
+                    {
+                        self.compile_ref_pop(dst, line)?;
+                    }
                     ExprKind::Deref {
                         sigil: dsig @ (VarSigil::Hash | VarSigil::Array),
                         operand: inner,
@@ -17354,7 +17409,9 @@ impl<'a> Compiler<'a> {
         if phase == "BEGIN" {
             self.emit_debug_lines = false;
         }
+        self.pending_is_phase_block = true;
         let fid_res = self.compile_sub_body(sym, pkg, body, false);
+        self.pending_is_phase_block = false;
         self.emit_debug_lines = prev_dbg;
         let fid = fid_res?;
         match phase {
@@ -23363,7 +23420,11 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
         if let Some(sn) = static_name {
-            self.emit_lvalue_die(format!("Can't modify non-lvalue subroutine call of {}", sn), line);
+            if sn.starts_with("&__perlrs_cfold::") {
+                self.emit_lvalue_die("Can't return a readonly value from lvalue subroutine".to_owned(), line);
+            } else {
+                self.emit_lvalue_die(format!("Can't modify non-lvalue subroutine call of {}", sn), line);
+            }
         } else if let ExprKind::Deref { sigil: VarSigil::Code, operand } = &unwrapped.kind {
             let cur_pkg = self.cur().package;
             let pkg_str = self.interner.resolve(cur_pkg).to_owned();
@@ -32772,7 +32833,9 @@ impl<'a> Compiler<'a> {
                     );
                     self.cur().free_to(tr);
                 }
-                ExprKind::Int(_)
+                ExprKind::Var { sigil: VarSigil::Glob, .. }
+                | ExprKind::Deref { sigil: VarSigil::Glob, .. }
+                | ExprKind::Int(_)
                 | ExprKind::Float(_)
                 | ExprKind::Str(_)
                 | ExprKind::VStr(_)
