@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T15:53:58.971Z",
-  "seq": 2280,
-  "clearances": [
-    {
-      "id": "clr-8921f378ca8f",
-      "flightId": "land-refresh-web-benchmarks",
-      "flightName": "land-refresh-web-benchmarks",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "README.md",
-        "scripts/export-web-benchmarks.py",
-        "web/data/benchmarks.json",
-        "web/index.html",
-        "web/pkg/perlrs.wasm"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T15:53:58.971Z",
-      "initialAcquiredAtMs": 1798732438971,
-      "renewCount": 0,
-      "ownerPid": 49240,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T15:58:58.971Z",
-      "expiresAtMs": 1798732738971,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T15:54:10.633Z",
+  "seq": 2281,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-0136c7a0db",
-      "ts": "2026-12-27T17:23:21.609Z",
-      "kind": "LANDED",
-      "flightId": "land-web-wasm-urls",
-      "headSha": "952a5a4decf7f71e9d5bdd8fd75a52efc83d24de",
-      "zones": [
-        "web/app.js",
-        "web/pkg/perlrs.wasm"
-      ],
-      "summary": "Flight land-web-wasm-urls landed 952a5a4d touching zones [web/app.js, web/pkg/perlrs.wasm]"
-    },
     {
       "id": "ntm-c4d8e197a6",
       "ts": "2026-12-27T17:24:45.364Z",
@@ -2899,6 +2862,21 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight land-perf-hot-guards landed 48f6f631 touching zones [src/cli.rs, src/vm.rs, src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-49f5929a04",
+      "ts": "2026-12-31T15:54:10.633Z",
+      "kind": "LANDED",
+      "flightId": "land-refresh-web-benchmarks",
+      "headSha": "981c12610d0ef04285931a9a09c6dfb4b5e08eaa",
+      "zones": [
+        "README.md",
+        "scripts/export-web-benchmarks.py",
+        "web/data/benchmarks.json",
+        "web/index.html",
+        "web/pkg/perlrs.wasm"
+      ],
+      "summary": "Flight land-refresh-web-benchmarks landed 981c1261 touching zones [README.md, scripts/export-web-benchmarks.py, web/data/benchmarks.json, web/index.html, web/pkg/perlrs.wasm]"
     }
   ],
   "waiters": []
