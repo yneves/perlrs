@@ -18849,7 +18849,9 @@ impl<'a> Compiler<'a> {
                         | ExprKind::Call { filehandle: None, .. }
                 ) && (!self.named_subs.is_empty()
                     || !self.initial_proto_subs.is_empty()
-                    || !self.sub_protos.is_empty())
+                    || !self.sub_protos.is_empty()
+                    || !self.known_defined_const_subs.is_empty()
+                    || !self.undef_const_subs.is_empty())
                 {
                     if let Some((nlv_pkg, nlv_sym)) = self.expr_known_non_lvalue_sub_call(lhs) {
                         return Err(self.format_non_lvalue_assign_err(nlv_pkg, nlv_sym, rhs, line));
@@ -20596,7 +20598,9 @@ impl<'a> Compiler<'a> {
                 | ExprKind::Call { filehandle: None, .. }
         ) && (!self.named_subs.is_empty()
             || !self.initial_proto_subs.is_empty()
-            || !self.sub_protos.is_empty())
+            || !self.sub_protos.is_empty()
+            || !self.known_defined_const_subs.is_empty()
+            || !self.undef_const_subs.is_empty())
         {
             if let Some((nlv_pkg, nlv_sym)) = self.expr_known_non_lvalue_sub_call(lhs) {
                 return Err(self.format_non_lvalue_assign_err(nlv_pkg, nlv_sym, rhs, line));
@@ -25121,6 +25125,8 @@ impl<'a> Compiler<'a> {
         if self.named_subs.is_empty()
             && self.initial_proto_subs.is_empty()
             && self.sub_protos.is_empty()
+            && self.known_defined_const_subs.is_empty()
+            && self.undef_const_subs.is_empty()
         {
             return None;
         }
@@ -25144,7 +25150,9 @@ impl<'a> Compiler<'a> {
         };
         if (self.is_defined_non_lvalue_sub(pkg, short)
             || self.initial_proto_subs.contains(&(pkg, short))
-            || self.sub_protos.contains_key(&(pkg, short)))
+            || self.sub_protos.contains_key(&(pkg, short))
+            || self.known_defined_const_subs.contains(&(pkg, short))
+            || self.undef_const_subs.contains(&(pkg, short)))
             && !self.lvalue_subs.contains(&(pkg, short))
         {
             Some((pkg, short))

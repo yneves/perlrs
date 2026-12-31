@@ -1622,6 +1622,10 @@ fn diff_round5_audit_g27_to_g32_regressions() {
             "g27_leading_colon_begin_end",
             r#"sub ::BEGIN { print "B1\n"; } sub ::END { print "E1\n"; } print "R\n";"#,
         ),
+        (
+            "g29_folded_const_doreq_non_lvalue_err",
+            r#"my $slot = 10; sub state () { "S0" }; BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "state"; $slot=undef; state //= 42; print "$slot\n";"#,
+        ),
     ] {
         assert_diff_matches_perl(label, code);
     }
