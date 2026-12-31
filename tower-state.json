@@ -1,56 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T16:44:15.664Z",
-  "seq": 2302,
-  "clearances": [
-    {
-      "id": "clr-435378d871f3",
-      "flightId": "land-compat-1",
-      "flightName": "land-compat-1",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/bytecode.rs",
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/platform.rs",
-        "src/vm.rs",
-        "tests/differential.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T16:44:15.664Z",
-      "initialAcquiredAtMs": 1798735455664,
-      "renewCount": 0,
-      "ownerPid": 99171,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T16:49:15.664Z",
-      "expiresAtMs": 1798735755664,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T16:44:25.094Z",
+  "seq": 2303,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-774894a81f",
-      "ts": "2026-12-27T18:01:59.405Z",
-      "kind": "LANDED",
-      "flightId": "land-final-g1-g5",
-      "headSha": "bf4b1713d6214251b8b4aebb2fc536f3a7c4ed31",
-      "zones": [
-        "crates/perlrs-sys/src/sysops.rs",
-        "src/builtins.rs",
-        "src/gc.rs",
-        "src/perlfunc_ext.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/wasm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-g1-g5 landed bf4b1713 touching zones [crates/perlrs-sys/src/sysops.rs, src/builtins.rs, src/gc.rs, src/perlfunc_ext.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, src/wasm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-2d4f225a7b",
       "ts": "2026-12-27T18:30:14.156Z",
@@ -2892,6 +2846,22 @@
         "web/index.html"
       ],
       "summary": "Flight land-web-precision-r2 landed 3845ed8d touching zones [README.md, scripts/export-web-benchmarks.py, web/app.js, web/data/benchmarks.json, web/index.html]"
+    },
+    {
+      "id": "ntm-12ccab7f60",
+      "ts": "2026-12-31T16:44:25.094Z",
+      "kind": "LANDED",
+      "flightId": "land-compat-1",
+      "headSha": "34c534aea58e7976d7be23b5ae14bf00e0979a04",
+      "zones": [
+        "src/bytecode.rs",
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/platform.rs",
+        "src/vm.rs",
+        "tests/differential.rs"
+      ],
+      "summary": "Flight land-compat-1 landed 34c534ae touching zones [src/bytecode.rs, src/compiler.rs, src/parser.rs, src/platform.rs, src/vm.rs, tests/differential.rs]"
     }
   ],
   "waiters": []
