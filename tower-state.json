@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T17:08:24.933Z",
-  "seq": 2316,
-  "clearances": [
-    {
-      "id": "clr-526264f80768",
-      "flightId": "wave2-hooks",
-      "flightName": "wave2-hooks",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "crates/perlrs-vm/src/stdlib.rs",
-        "src/stdlib.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T17:08:24.933Z",
-      "initialAcquiredAtMs": 1798736904933,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T17:13:24.933Z",
-      "expiresAtMs": 1798737204933,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T17:08:56.509Z",
+  "seq": 2317,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-2d4f225a7b",
