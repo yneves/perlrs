@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T11:12:23.478Z",
-  "seq": 2183,
-  "clearances": [],
+  "updatedAt": "2026-12-31T11:13:10.480Z",
+  "seq": 2184,
+  "clearances": [
+    {
+      "id": "clr-f0fb7ad6823a",
+      "flightId": "r7-g29-fmt",
+      "flightName": "r7-g29-fmt",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T11:13:10.480Z",
+      "initialAcquiredAtMs": 1798715590480,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T11:18:10.480Z",
+      "expiresAtMs": 1798715890480,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-6fab6106f3",
