@@ -89,6 +89,7 @@ pub struct Parser<'a> {
     in_locale: bool,
     re_default_charset: Option<&'static str>,
     re_debug_parse: bool,
+    last_attr_proto_warned: bool,
     utf8_mode: bool,
     utf8_from_hint_h: bool,
     begin_hex_overflow_line: Option<u32>,
@@ -368,6 +369,7 @@ impl<'a> Parser<'a> {
             in_locale: false,
             re_default_charset: None,
             re_debug_parse: false,
+            last_attr_proto_warned: false,
             utf8_mode,
             utf8_from_hint_h: false,
             begin_hex_overflow_line: None,
@@ -729,6 +731,7 @@ impl<'a> Parser<'a> {
             in_locale: false,
             re_default_charset: None,
             re_debug_parse: false,
+            last_attr_proto_warned: false,
             utf8_mode: eff_utf8,
             utf8_from_hint_h: eff_utf8_from_hint_h,
             begin_hex_overflow_line: None,
@@ -807,7 +810,7 @@ impl<'a> Parser<'a> {
                         if !parser.pending_begin_stmts.is_empty() {
                             let pending = std::mem::take(&mut parser.pending_begin_stmts);
                             for ps in pending {
-                                if let Err(e) = parser.post_stmt_compile_time_hook(ps) {
+                                if let Err(e) = parser.post_stmt_compile_time_hook_inner(ps, true) {
                                     let stmts = parser.enclosing_stmts.pop().unwrap_or_default();
                                     return Err((e, stmts));
                                 }
@@ -820,7 +823,7 @@ impl<'a> Parser<'a> {
                         if !parser.pending_after_stmts.is_empty() {
                             let pending = std::mem::take(&mut parser.pending_after_stmts);
                             for ps in pending {
-                                if let Err(e) = parser.post_stmt_compile_time_hook(ps) {
+                                if let Err(e) = parser.post_stmt_compile_time_hook_inner(ps, true) {
                                     let stmts = parser.enclosing_stmts.pop().unwrap_or_default();
                                     return Err((e, stmts));
                                 }
@@ -1332,6 +1335,10 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn post_stmt_compile_time_hook(&mut self, stmt: Stmt) -> Result<(), String> {
+        self.post_stmt_compile_time_hook_inner(stmt, false)
+    }
+
+    fn post_stmt_compile_time_hook_inner(&mut self, stmt: Stmt, is_synthetic: bool) -> Result<(), String> {
         if self.ct_host.is_none() {
             if let Some(cur) = self.enclosing_stmts.last_mut() {
                 cur.push(stmt);
@@ -1405,10 +1412,13 @@ impl<'a> Parser<'a> {
             }
             Ok(())
         };
-        let ct_span_key = self
-            .token_spans
-            .get(self.pos.saturating_sub(1))
-            .map(|&(_, e)| e);
+        let ct_span_key = if is_synthetic {
+            None
+        } else {
+            self.token_spans
+                .get(self.pos.saturating_sub(1))
+                .map(|&(_, e)| e)
+        };
         match &stmt.kind {
             StmtKind::PhaseBlock { phase, body } if phase == "BEGIN" => {
                 if let Some(key) = ct_span_key {
@@ -1427,6 +1437,7 @@ impl<'a> Parser<'a> {
                 check_prior_deferred_errors(self, abort_line)?;
                 let remaining = self.remaining_source_for_host();
                 let lexicals = self.build_ct_lexicals();
+                let is_ov_begin = !is_synthetic && stmts_mention_ov_const(body);
                 let snap = {
                     let check_stmts: &[Stmt] = self
                         .enclosing_stmts
@@ -1442,6 +1453,20 @@ impl<'a> Parser<'a> {
                     host.on_begin_block(&cur_pkg, body, abort_line, check_stmts, &lexicals, &remaining)?
                 };
                 self.apply_compile_time_snapshot(&snap, true)?;
+                let ov_marker = if is_ov_begin && !snap.exited {
+                    let sid = NEXT_OV_CONST_SNAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let StmtKind::PhaseBlock { body: snap_body, .. } = make_ov_snapshot_begin(sid, line).kind {
+                        if let Some(host) = self.ct_host.as_deref_mut() {
+                            let _ = host.on_begin_block(&cur_pkg, &snap_body, line, &[], &[], "")?;
+                        }
+                    }
+                    Some(Stmt {
+                        kind: StmtKind::Empty,
+                        line: OV_SNAP_EMPTY_TAG | (sid as u32),
+                    })
+                } else {
+                    None
+                };
                 let sync_stmt = Stmt {
                     kind: StmtKind::CompiledHintSync(Box::new(snap.state)),
                     line,
@@ -1451,6 +1476,9 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(cur) = self.enclosing_stmts.last_mut() {
                     cur.push(sync_stmt);
+                    if let Some(m) = ov_marker {
+                        cur.push(m);
+                    }
                 }
                 Ok(())
             }
@@ -2080,6 +2108,7 @@ impl<'a> Parser<'a> {
             in_locale: false,
             re_default_charset: None,
             re_debug_parse: false,
+            last_attr_proto_warned: false,
             utf8_mode: false,
             utf8_from_hint_h: false,
             begin_hex_overflow_line: None,
@@ -2290,14 +2319,14 @@ impl<'a> Parser<'a> {
                 if !self.pending_begin_stmts.is_empty() {
                     let pending = std::mem::take(&mut self.pending_begin_stmts);
                     for ps in pending {
-                        self.post_stmt_compile_time_hook(ps)?;
+                        self.post_stmt_compile_time_hook_inner(ps, true)?;
                     }
                 }
-                self.post_stmt_compile_time_hook(stmt)?;
+                self.post_stmt_compile_time_hook_inner(stmt, false)?;
                 if !self.pending_after_stmts.is_empty() {
                     let pending = std::mem::take(&mut self.pending_after_stmts);
                     for ps in pending {
-                        self.post_stmt_compile_time_hook(ps)?;
+                        self.post_stmt_compile_time_hook_inner(ps, true)?;
                     }
                 }
             }
@@ -4278,6 +4307,7 @@ impl<'a> Parser<'a> {
         let mut proto: Option<String> = None;
         let mut sig_opt: Option<Vec<SigParam>> = None;
         let sub_cattrs: Vec<String>;
+        self.last_attr_proto_warned = false;
         if self.feature_signatures {
             let (s, ca) = self.parse_sub_def_sig_header(&mut proto, &fq_name_for_attrs, line)?;
             sig_opt = s;
@@ -4311,8 +4341,10 @@ impl<'a> Parser<'a> {
                 return Err(self.err_at_near("syntax error", self.line(), "("));
             }
         }
-        let mut suppress_compiler_illegalproto = false;
-        if !self.feature_signatures && !self.no_warn_illegalproto {
+        let attr_proto_warned = self.last_attr_proto_warned;
+        self.last_attr_proto_warned = false;
+        let mut suppress_compiler_illegalproto = attr_proto_warned;
+        if !attr_proto_warned && !self.feature_signatures && !self.no_warn_illegalproto {
             if let Some(ref p) = proto {
                 let clean_p = if p == "\x01lvalue" {
                     None
@@ -4348,11 +4380,10 @@ impl<'a> Parser<'a> {
                 },
                 line,
             };
-            return Ok(if suppress_compiler_illegalproto {
-                wrap_no_illegalproto_stmt_cold(stmt, line)
-            } else {
-                stmt
-            });
+            if suppress_compiler_illegalproto {
+                self.queue_toggle_illegalproto_around_stmt_cold(line);
+            }
+            return Ok(stmt);
         }
         if !self.at(&TokenKind::LBrace) {
             return Err(self.err_at_line_parts("Illegal declaration of subroutine ", &fq_name_for_attrs, "", line));
@@ -4415,11 +4446,10 @@ impl<'a> Parser<'a> {
             },
             line,
         };
-        Ok(if suppress_compiler_illegalproto {
-            wrap_no_illegalproto_stmt_cold(stmt, line)
-        } else {
-            stmt
-        })
+        if suppress_compiler_illegalproto {
+            self.queue_toggle_illegalproto_around_stmt_cold(line);
+        }
+        Ok(stmt)
     }
 
     #[cold]
@@ -4564,12 +4594,6 @@ impl<'a> Parser<'a> {
                     } else if had_classic_proto {
                         if let Some(old_p) = proto_out.as_deref() {
                             let illegal_fq = sub_fq_name.unwrap_or("?");
-                            if !self.no_warn_illegalproto && proto_has_illegal_chars(old_p) {
-                                self.lex_warnings.push((
-                                    attr_line,
-                                    format!("Illegal character in prototype for {} : {}", illegal_fq, old_p),
-                                ));
-                            }
                             let override_fq_owned;
                             let override_fq = match sub_fq_name {
                                 Some(fq) => fq,
@@ -4578,7 +4602,22 @@ impl<'a> Parser<'a> {
                                     &override_fq_owned
                                 }
                             };
-                            self.push_after_warning(
+                            let warn_illegal = !self.no_warn_illegalproto
+                                && (self.ct_host.is_none() || self.warn_illegalproto_on);
+                            if warn_illegal && proto_has_illegal_chars(old_p) {
+                                self.push_begin_warning(
+                                    &format!("Illegal character in prototype for {} : {}", illegal_fq, old_p),
+                                    attr_line,
+                                );
+                            }
+                            if warn_illegal && proto_has_illegal_chars(&pv) {
+                                self.push_begin_warning(
+                                    &format!("Illegal character in prototype for {} : {}", override_fq, pv),
+                                    attr_line,
+                                );
+                                self.last_attr_proto_warned = true;
+                            }
+                            self.push_begin_warning(
                                 &format!(
                                     "Prototype '{}' overridden by attribute 'prototype({})' in {}",
                                     old_p, pv, override_fq
@@ -5157,6 +5196,56 @@ impl<'a> Parser<'a> {
                 if expr_has_debug(e) {
                     self.re_debug_parse = true;
                 }
+            }
+        }
+        if module == "locale" {
+            let is_empty_list = matches!(
+                args.as_ref().map(|e| &e.kind),
+                Some(ExprKind::List(xs)) if xs.is_empty()
+            );
+            let has_not_chars = args.as_ref().is_some_and(|e| {
+                flatten_comma(e.clone()).iter().any(|it| match &it.kind {
+                    ExprKind::Str(s) | ExprKind::Bareword(s) => s == ":not_characters",
+                    ExprKind::Qw(ws) => ws.iter().any(|w| w == ":not_characters"),
+                    _ => false,
+                })
+            });
+            if !is_empty_list && !has_not_chars {
+                self.in_locale = !negated;
+            }
+        } else if module == "re" {
+            if let Some(ref e) = args {
+                let mut re_flag_strs: Vec<String> = Vec::new();
+                for it in flatten_comma(e.clone()) {
+                    match it.kind {
+                        ExprKind::Str(s) | ExprKind::Bareword(s) => re_flag_strs.push(s),
+                        ExprKind::Qw(ws) => re_flag_strs.extend(ws),
+                        _ => {}
+                    }
+                }
+                for fs in re_flag_strs {
+                    if let Some(rest) = fs.strip_prefix('/') {
+                        let a_cnt = rest.bytes().filter(|&b| b == b'a').count();
+                        let has_cs = a_cnt > 0 || rest.bytes().any(|b| matches!(b, b'd' | b'l' | b'u'));
+                        if has_cs {
+                            if negated {
+                                self.re_default_charset = None;
+                            } else if a_cnt >= 2 {
+                                self.re_default_charset = Some("aa");
+                            } else if a_cnt == 1 {
+                                self.re_default_charset = Some("a");
+                            } else if rest.contains('u') {
+                                self.re_default_charset = Some("u");
+                            } else if rest.contains('d') {
+                                self.re_default_charset = Some("d");
+                            } else if rest.contains('l') {
+                                self.re_default_charset = Some("l");
+                            }
+                        }
+                    }
+                }
+            } else if negated {
+                self.re_default_charset = None;
             }
         }
         Ok(Stmt {
@@ -9944,17 +10033,20 @@ impl<'a> Parser<'a> {
                 None
             };
             // Parse optional subroutine attributes like `:lvalue`, `:prototype($)`, `:const`
+            self.last_attr_proto_warned = false;
             let (hc, cattrs) = if self.at(&TokenKind::Colon) {
                 self.parse_attrs(&mut proto, true, None, false)?
             } else {
                 (false, Vec::new())
             };
+            let attr_proto_warned = self.last_attr_proto_warned;
+            self.last_attr_proto_warned = false;
             has_const_attr = hc;
             anon_cattrs = cattrs;
             if self.at(&TokenKind::LParen) {
                 return Err(self.err_at_near("syntax error", self.line(), "("));
             }
-            if !self.no_warn_illegalproto && (self.ct_host.is_none() || self.warn_illegalproto_on) {
+            if !attr_proto_warned && !self.no_warn_illegalproto && (self.ct_host.is_none() || self.warn_illegalproto_on) {
                 if let Some(ref p) = proto {
                     let clean_p = if p == "\x01lvalue" {
                         None
@@ -12386,7 +12478,7 @@ impl<'a> Parser<'a> {
 
     #[cold]
     #[inline(never)]
-    fn push_after_warning(&mut self, msg: &str, line: u32) {
+    fn push_begin_warning(&mut self, msg: &str, line: u32) {
         let warn_stmt = Stmt {
             kind: StmtKind::PhaseBlock {
                 phase: "BEGIN".to_owned(),
@@ -12410,7 +12502,36 @@ impl<'a> Parser<'a> {
             },
             line,
         };
-        self.pending_after_stmts.push(warn_stmt);
+        self.pending_begin_stmts.push(warn_stmt);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn queue_toggle_illegalproto_around_stmt_cold(&mut self, line: u32) {
+        self.pending_begin_stmts.push(Stmt {
+            kind: StmtKind::Use {
+                negated: true,
+                module: "warnings".to_owned(),
+                version: None,
+                args: Some(Box::new(Expr {
+                    kind: ExprKind::Str("illegalproto".to_owned()),
+                    line,
+                })),
+            },
+            line,
+        });
+        self.pending_after_stmts.push(Stmt {
+            kind: StmtKind::Use {
+                negated: false,
+                module: "warnings".to_owned(),
+                version: None,
+                args: Some(Box::new(Expr {
+                    kind: ExprKind::Str("illegalproto".to_owned()),
+                    line,
+                })),
+            },
+            line,
+        });
     }
 
     #[cold]
@@ -14130,6 +14251,7 @@ impl<'a> Parser<'a> {
             in_locale: self.in_locale,
             re_default_charset: self.re_default_charset,
             re_debug_parse: self.re_debug_parse,
+            last_attr_proto_warned: false,
             utf8_mode: self.utf8_mode,
             utf8_from_hint_h: self.utf8_from_hint_h,
             begin_hex_overflow_line: self.begin_hex_overflow_line,
@@ -14438,6 +14560,7 @@ impl<'a> Parser<'a> {
             in_locale: self.in_locale,
             re_default_charset: self.re_default_charset,
             re_debug_parse: self.re_debug_parse,
+            last_attr_proto_warned: false,
             utf8_mode: self.utf8_mode,
             utf8_from_hint_h: self.utf8_from_hint_h,
             begin_hex_overflow_line: self.begin_hex_overflow_line,
@@ -14958,12 +15081,12 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
-    fn tokenize_and_convert_regex_interp(&mut self, pat: &str, base_line: u32) -> Result<Vec<InterpPart>, String> {
+    fn tokenize_and_convert_regex_interp(&mut self, pat: &str, flags: &str, base_line: u32) -> Result<Vec<InterpPart>, String> {
         // Literal `(?{...})` / `(??{...})` / `(?(?{...})...)` blocks have already been
         // replaced with inert `\x01REEVAL:<idx>\x01` / `\x01REPOST:<idx>\x01` /
         // `\x01RECOND:<idx>\x01` placeholders before interpolation tokenization.
         crate::lexer::check_unclosed_dollar_brace_cold(pat, base_line)?;
-        let raw = crate::lexer::tokenize_interp_regex(pat);
+        let raw = crate::lexer::tokenize_interp_regex_with_x(pat, flags.contains('x'));
         self.convert_raw_interp_regex_ctx(raw, base_line)
     }
 
@@ -15507,7 +15630,12 @@ impl<'a> Parser<'a> {
     ) -> Result<(String, Vec<ReCodeBlock>, Option<Vec<InterpPart>>), String> {
         if !pattern.contains("(?{") && !pattern.contains("(??{") {
             let interp = if interpolate && has_var_interp(&pattern) {
-                Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
+                let parts = self.tokenize_and_convert_regex_interp(&pattern, flags, base_line)?;
+                if parts.len() == 1 && matches!(&parts[0], InterpPart::Lit(s) if s == &pattern) {
+                    None
+                } else {
+                    Some(parts)
+                }
             } else {
                 None
             };
@@ -15529,7 +15657,12 @@ impl<'a> Parser<'a> {
         };
         if spans.is_empty() {
             let interp = if interpolate && has_var_interp(&pattern) {
-                Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
+                let parts = self.tokenize_and_convert_regex_interp(&pattern, flags, base_line)?;
+                if parts.len() == 1 && matches!(&parts[0], InterpPart::Lit(s) if s == &pattern) {
+                    None
+                } else {
+                    Some(parts)
+                }
             } else {
                 None
             };
@@ -15632,7 +15765,7 @@ impl<'a> Parser<'a> {
 
         let interp_parts = if interpolate && has_var_interp(&new_pattern) {
             crate::lexer::check_unclosed_dollar_brace_cold(&new_pattern, base_line)?;
-            let raw_parts = crate::lexer::tokenize_interp_regex(&new_pattern);
+            let raw_parts = crate::lexer::tokenize_interp_regex_with_x(&new_pattern, flags.contains('x'));
             let mut out = Vec::with_capacity(raw_parts.len());
             let mut cur_line = base_line;
             for part in raw_parts {
@@ -18468,29 +18601,6 @@ fn sig_tok_display(kind: &TokenKind) -> String {
         TokenKind::VarArray(n) => format!("@{}", n),
         TokenKind::VarHash(n) => format!("%{}", n),
         _ => "expr".to_owned(),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn wrap_no_illegalproto_stmt_cold(stmt: Stmt, line: u32) -> Stmt {
-    Stmt {
-        kind: StmtKind::Block(vec![
-            Stmt {
-                kind: StmtKind::Use {
-                    negated: true,
-                    module: "warnings".to_owned(),
-                    version: None,
-                    args: Some(Box::new(Expr {
-                        kind: ExprKind::Str("illegalproto".to_owned()),
-                        line,
-                    })),
-                },
-                line,
-            },
-            stmt,
-        ]),
-        line,
     }
 }
 
@@ -21884,178 +21994,183 @@ fn adjust_re_code_unrec_err_cold(
     out
 }
 
+static NEXT_OV_CONST_SNAP_ID: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+const OV_SNAP_EMPTY_TAG: u32 = 0x8000_0000;
+
 #[cold]
 #[inline(never)]
-fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
-    #[cold]
-    #[inline(never)]
-    fn expr_mentions_ov_const(e: &Expr) -> bool {
-        match &e.kind {
-            ExprKind::Var { sigil: VarSigil::Hash | VarSigil::Glob, name } if name == "^H" => true,
-            ExprKind::Bareword(w) if w == "overload::constant" => true,
-            ExprKind::Index { target, index, .. } => {
-                matches!(&target.kind, ExprKind::Var { sigil: VarSigil::Hash | VarSigil::Scalar, name } if name == "^H")
-                    || expr_mentions_ov_const(target)
-                    || expr_mentions_ov_const(index)
+fn expr_mentions_ov_const(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Var { sigil: VarSigil::Hash | VarSigil::Glob, name } if name == "^H" => true,
+        ExprKind::Bareword(w) if w == "overload::constant" => true,
+        ExprKind::Index { target, index, .. } => {
+            matches!(&target.kind, ExprKind::Var { sigil: VarSigil::Hash | VarSigil::Scalar, name } if name == "^H")
+                || expr_mentions_ov_const(target)
+                || expr_mentions_ov_const(index)
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_mentions_ov_const(lhs) || expr_mentions_ov_const(rhs)
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Deref { operand, .. }
+        | ExprKind::Decl { target: operand, .. }
+        | ExprKind::UndefTarget(operand)
+        | ExprKind::RefLastIdx(operand)
+        | ExprKind::Qx(operand)
+        | ExprKind::DoFile(operand)
+        | ExprKind::EvalStr(operand)
+        | ExprKind::EvalBytes(operand)
+        | ExprKind::GotoSub(operand)
+        | ExprKind::Require(operand)
+        | ExprKind::Readline(Some(operand))
+        | ExprKind::Return(Some(operand)) => expr_mentions_ov_const(operand),
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            expr_mentions_ov_const(cond)
+                || expr_mentions_ov_const(then_expr)
+                || expr_mentions_ov_const(else_expr)
+        }
+        ExprKind::TernaryChain { branches, else_expr } => {
+            branches
+                .iter()
+                .any(|(c, t, _)| expr_mentions_ov_const(c) || expr_mentions_ov_const(t))
+                || expr_mentions_ov_const(else_expr)
+        }
+        ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
+            xs.iter().any(expr_mentions_ov_const)
+        }
+        ExprKind::Call { callee, args, filehandle } => {
+            expr_mentions_ov_const(callee)
+                || args.iter().any(expr_mentions_ov_const)
+                || filehandle.as_deref().is_some_and(expr_mentions_ov_const)
+        }
+        ExprKind::MethodCall { invocant, method, args, .. } => {
+            matches!(method, MethodName::Static(m) if m == "constant")
+                || expr_mentions_ov_const(invocant)
+                || args.iter().any(expr_mentions_ov_const)
+        }
+        ExprKind::Slice { target, indices, .. } => {
+            expr_mentions_ov_const(target) || expr_mentions_ov_const(indices)
+        }
+        ExprKind::DoBlock(ss) | ExprKind::EvalBlock(ss) | ExprKind::AnonSub { body: ss, .. } => {
+            stmts_mention_ov_const(ss)
+        }
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn stmts_mention_ov_const(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        let hit = match &s.kind {
+            StmtKind::Expr(e) => expr_mentions_ov_const(e),
+            StmtKind::Block(b) => stmts_mention_ov_const(b),
+            StmtKind::BlockContinue { body, continue_block } => {
+                stmts_mention_ov_const(body) || stmts_mention_ov_const(continue_block)
             }
-            ExprKind::Binary { lhs, rhs, .. } => {
-                expr_mentions_ov_const(lhs) || expr_mentions_ov_const(rhs)
-            }
-            ExprKind::Unary { operand, .. }
-            | ExprKind::Deref { operand, .. }
-            | ExprKind::Decl { target: operand, .. }
-            | ExprKind::UndefTarget(operand)
-            | ExprKind::RefLastIdx(operand)
-            | ExprKind::Qx(operand)
-            | ExprKind::DoFile(operand)
-            | ExprKind::EvalStr(operand)
-            | ExprKind::EvalBytes(operand)
-            | ExprKind::GotoSub(operand)
-            | ExprKind::Require(operand)
-            | ExprKind::Readline(Some(operand))
-            | ExprKind::Return(Some(operand)) => expr_mentions_ov_const(operand),
-            ExprKind::Ternary { cond, then_expr, else_expr } => {
+            StmtKind::Labeled { stmt, .. } => stmts_mention_ov_const(std::slice::from_ref(stmt.as_ref())),
+            StmtKind::If { cond, then_block, elsifs, else_block }
+            | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
                 expr_mentions_ov_const(cond)
-                    || expr_mentions_ov_const(then_expr)
-                    || expr_mentions_ov_const(else_expr)
+                    || stmts_mention_ov_const(then_block)
+                    || elsifs
+                        .iter()
+                        .any(|(c, b)| expr_mentions_ov_const(c) || stmts_mention_ov_const(b))
+                    || else_block.as_deref().is_some_and(stmts_mention_ov_const)
             }
-            ExprKind::TernaryChain { branches, else_expr } => {
-                branches
-                    .iter()
-                    .any(|(c, t, _)| expr_mentions_ov_const(c) || expr_mentions_ov_const(t))
-                    || expr_mentions_ov_const(else_expr)
+            StmtKind::While { cond, body, continue_block, .. } => {
+                expr_mentions_ov_const(cond)
+                    || stmts_mention_ov_const(body)
+                    || continue_block.as_deref().is_some_and(stmts_mention_ov_const)
             }
-            ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
-                xs.iter().any(expr_mentions_ov_const)
+            StmtKind::Foreach { list, body, continue_block, .. } => {
+                expr_mentions_ov_const(list)
+                    || stmts_mention_ov_const(body)
+                    || continue_block.as_deref().is_some_and(stmts_mention_ov_const)
             }
-            ExprKind::Call { callee, args, filehandle } => {
-                expr_mentions_ov_const(callee)
-                    || args.iter().any(expr_mentions_ov_const)
-                    || filehandle.as_deref().is_some_and(expr_mentions_ov_const)
+            StmtKind::Modifier { stmt, expr, .. } => {
+                stmts_mention_ov_const(std::slice::from_ref(stmt.as_ref()))
+                    || expr_mentions_ov_const(expr)
             }
-            ExprKind::MethodCall { invocant, method, args, .. } => {
-                matches!(method, MethodName::Static(m) if m == "constant")
-                    || expr_mentions_ov_const(invocant)
-                    || args.iter().any(expr_mentions_ov_const)
-            }
-            ExprKind::Slice { target, indices, .. } => {
-                expr_mentions_ov_const(target) || expr_mentions_ov_const(indices)
-            }
-            ExprKind::DoBlock(ss) | ExprKind::EvalBlock(ss) | ExprKind::AnonSub { body: ss, .. } => {
-                stmts_mention_ov_const(ss)
-            }
+            StmtKind::SubDef { body, .. }
+            | StmtKind::PhaseBlock { body, .. }
+            | StmtKind::Default { body } => stmts_mention_ov_const(body),
             _ => false,
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn stmts_mention_ov_const(stmts: &[Stmt]) -> bool {
-        for s in stmts {
-            let hit = match &s.kind {
-                StmtKind::Expr(e) => expr_mentions_ov_const(e),
-                StmtKind::Block(b) => stmts_mention_ov_const(b),
-                StmtKind::BlockContinue { body, continue_block } => {
-                    stmts_mention_ov_const(body) || stmts_mention_ov_const(continue_block)
-                }
-                StmtKind::Labeled { stmt, .. } => stmts_mention_ov_const(std::slice::from_ref(stmt.as_ref())),
-                StmtKind::If { cond, then_block, elsifs, else_block }
-                | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
-                    expr_mentions_ov_const(cond)
-                        || stmts_mention_ov_const(then_block)
-                        || elsifs
-                            .iter()
-                            .any(|(c, b)| expr_mentions_ov_const(c) || stmts_mention_ov_const(b))
-                        || else_block.as_deref().is_some_and(stmts_mention_ov_const)
-                }
-                StmtKind::While { cond, body, continue_block, .. } => {
-                    expr_mentions_ov_const(cond)
-                        || stmts_mention_ov_const(body)
-                        || continue_block.as_deref().is_some_and(stmts_mention_ov_const)
-                }
-                StmtKind::Foreach { list, body, continue_block, .. } => {
-                    expr_mentions_ov_const(list)
-                        || stmts_mention_ov_const(body)
-                        || continue_block.as_deref().is_some_and(stmts_mention_ov_const)
-                }
-                StmtKind::Modifier { stmt, expr, .. } => {
-                    stmts_mention_ov_const(std::slice::from_ref(stmt.as_ref()))
-                        || expr_mentions_ov_const(expr)
-                }
-                StmtKind::SubDef { body, .. }
-                | StmtKind::PhaseBlock { body, .. }
-                | StmtKind::Default { body } => stmts_mention_ov_const(body),
-                _ => false,
-            };
-            if hit {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn make_snapshot_begin(snap_id: usize, line: u32) -> Stmt {
-        let mk_assign = |gname: String, rhs: Expr| Stmt {
-            kind: StmtKind::Expr(Expr {
-                kind: ExprKind::Binary {
-                    op: BinOp::Assign,
-                    lhs: Box::new(Expr {
-                        kind: ExprKind::Var {
-                            sigil: VarSigil::Scalar,
-                            name: gname,
-                        },
-                        line,
-                    }),
-                    rhs: Box::new(rhs),
-                },
-                line,
-            }),
-            line,
         };
-        let mk_hh = |key: &str| Expr {
-            kind: ExprKind::Index {
-                target: Box::new(Expr {
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn make_ov_snapshot_begin(snap_id: usize, line: u32) -> Stmt {
+    let mk_assign = |gname: String, rhs: Expr| Stmt {
+        kind: StmtKind::Expr(Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::Assign,
+                lhs: Box::new(Expr {
                     kind: ExprKind::Var {
-                        sigil: VarSigil::Hash,
-                        name: "^H".to_owned(),
+                        sigil: VarSigil::Scalar,
+                        name: gname,
                     },
                     line,
                 }),
-                index: Box::new(Expr {
-                    kind: ExprKind::Str(key.to_owned()),
-                    line,
-                }),
-                is_hash: true,
-                is_arrow: false,
+                rhs: Box::new(rhs),
             },
             line,
-        };
-        Stmt {
-            kind: StmtKind::PhaseBlock {
-                phase: "BEGIN".to_owned(),
-                body: vec![
-                    mk_assign(
-                        format!("main::__perlrs_ovh_{}", snap_id),
-                        Expr {
-                            kind: ExprKind::Var {
-                                sigil: VarSigil::Scalar,
-                                name: "^H".to_owned(),
-                            },
-                            line,
+        }),
+        line,
+    };
+    let mk_hh = |key: &str| Expr {
+        kind: ExprKind::Index {
+            target: Box::new(Expr {
+                kind: ExprKind::Var {
+                    sigil: VarSigil::Hash,
+                    name: "^H".to_owned(),
+                },
+                line,
+            }),
+            index: Box::new(Expr {
+                kind: ExprKind::Str(key.to_owned()),
+                line,
+            }),
+            is_hash: true,
+            is_arrow: false,
+        },
+        line,
+    };
+    Stmt {
+        kind: StmtKind::PhaseBlock {
+            phase: "BEGIN".to_owned(),
+            body: vec![
+                mk_assign(
+                    format!("main::__perlrs_ovh_{}", snap_id),
+                    Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name: "^H".to_owned(),
                         },
-                    ),
-                    mk_assign(format!("main::__perlrs_ovq_{}", snap_id), mk_hh("q")),
-                    mk_assign(format!("main::__perlrs_ovi_{}", snap_id), mk_hh("integer")),
-                    mk_assign(format!("main::__perlrs_ovf_{}", snap_id), mk_hh("float")),
-                    mk_assign(format!("main::__perlrs_ovb_{}", snap_id), mk_hh("binary")),
-                    mk_assign(format!("main::__perlrs_ovqr_{}", snap_id), mk_hh("qr")),
-                ],
-            },
-            line,
-        }
+                        line,
+                    },
+                ),
+                mk_assign(format!("main::__perlrs_ovq_{}", snap_id), mk_hh("q")),
+                mk_assign(format!("main::__perlrs_ovi_{}", snap_id), mk_hh("integer")),
+                mk_assign(format!("main::__perlrs_ovf_{}", snap_id), mk_hh("float")),
+                mk_assign(format!("main::__perlrs_ovb_{}", snap_id), mk_hh("binary")),
+                mk_assign(format!("main::__perlrs_ovqr_{}", snap_id), mk_hh("qr")),
+            ],
+        },
+        line,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
 
     #[cold]
     #[inline(never)]
@@ -22084,6 +22199,162 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                 args,
                 filehandle: None,
             },
+            line,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_resolve_qr_expr(val: Expr, line: u32) -> Expr {
+        let v = ov_var("__perlrs_ovv".to_owned(), line);
+        let m = ov_var("__perlrs_ovm".to_owned(), line);
+        let sm = ov_var("__perlrs_ovsm".to_owned(), line);
+        let n = ov_var("__perlrs_ovn".to_owned(), line);
+        let decl_v = Stmt {
+            kind: StmtKind::Expr(ov_bin(
+                BinOp::Assign,
+                Expr { kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(v.clone()), typed_pkg: None }, line },
+                val,
+                line,
+            )),
+            line,
+        };
+        let is_non_rx_ref = ov_bin(
+            BinOp::And,
+            ov_call("ref", vec![v.clone()], line),
+            ov_bin(
+                BinOp::StrNe,
+                ov_call("ref", vec![v.clone()], line),
+                ov_str("Regexp".to_owned(), line),
+                line,
+            ),
+            line,
+        );
+        let call_m_qr = ov_call("overload::Method", vec![v.clone(), ov_str("qr".to_owned(), line)], line);
+        let decl_m = Stmt {
+            kind: StmtKind::Expr(ov_bin(
+                BinOp::Assign,
+                Expr { kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(m.clone()), typed_pkg: None }, line },
+                call_m_qr,
+                line,
+            )),
+            line,
+        };
+        let invoke_m = Stmt {
+            kind: StmtKind::Expr(ov_bin(
+                BinOp::Assign,
+                v.clone(),
+                Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(m.clone()),
+                        args: vec![v.clone(), Expr { kind: ExprKind::Undef, line }, ov_str(String::new(), line)],
+                        filehandle: None,
+                    },
+                    line,
+                },
+                line,
+            )),
+            line,
+        };
+        let no_concat_ov = Expr {
+            kind: ExprKind::Unary {
+                op: UnOp::Not,
+                operand: Box::new(ov_call(
+                    "overload::Method",
+                    vec![v.clone(), ov_str(".".to_owned(), line)],
+                    line,
+                )),
+            },
+            line,
+        };
+        let decl_n = Stmt {
+            kind: StmtKind::Expr(ov_bin(
+                BinOp::Assign,
+                Expr { kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(n.clone()), typed_pkg: None }, line },
+                Expr { kind: ExprKind::Int(0), line },
+                line,
+            )),
+            line,
+        };
+        let loop_cond = ov_bin(
+            BinOp::And,
+            is_non_rx_ref.clone(),
+            ov_bin(BinOp::NumLt, n.clone(), Expr { kind: ExprKind::Int(16), line }, line),
+            line,
+        );
+        let inc_n = Stmt {
+            kind: StmtKind::Expr(ov_bin(
+                BinOp::Assign,
+                n.clone(),
+                ov_bin(BinOp::Add, n, Expr { kind: ExprKind::Int(1), line }, line),
+                line,
+            )),
+            line,
+        };
+        let decl_sm = Stmt {
+            kind: StmtKind::Expr(ov_bin(
+                BinOp::Assign,
+                Expr { kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(sm.clone()), typed_pkg: None }, line },
+                ov_call("overload::Method", vec![v.clone(), ov_str("\"\"".to_owned(), line)], line),
+                line,
+            )),
+            line,
+        };
+        let break_if_no_sm = Stmt {
+            kind: StmtKind::Unless {
+                cond: Box::new(sm.clone()),
+                then_block: vec![Stmt { kind: StmtKind::Expr(Expr { kind: ExprKind::Last(None), line }), line }],
+                elsifs: Vec::new(),
+                else_block: None,
+            },
+            line,
+        };
+        let invoke_sm = Stmt {
+            kind: StmtKind::Expr(ov_bin(
+                BinOp::Assign,
+                v.clone(),
+                Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(sm),
+                        args: vec![v.clone(), Expr { kind: ExprKind::Undef, line }, ov_str(String::new(), line)],
+                        filehandle: None,
+                    },
+                    line,
+                },
+                line,
+            )),
+            line,
+        };
+        let while_loop = Stmt {
+            kind: StmtKind::While {
+                cond: Box::new(loop_cond),
+                body: vec![inc_n, decl_sm, break_if_no_sm, invoke_sm],
+                continue_block: None,
+                negated: false,
+                label: None,
+            },
+            line,
+        };
+        let inner_if = Stmt {
+            kind: StmtKind::If {
+                cond: Box::new(m),
+                then_block: vec![invoke_m],
+                elsifs: vec![(no_concat_ov, vec![decl_n, while_loop])],
+                else_block: None,
+            },
+            line,
+        };
+        let outer_if = Stmt {
+            kind: StmtKind::If {
+                cond: Box::new(is_non_rx_ref),
+                then_block: vec![decl_m, inner_if],
+                elsifs: Vec::new(),
+                else_block: None,
+            },
+            line,
+        };
+        Expr {
+            kind: ExprKind::DoBlock(vec![decl_v, outer_if, Stmt { kind: StmtKind::Expr(v), line }]),
             line,
         }
     }
@@ -22273,13 +22544,14 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                     dst.push(InterpPart::Lit(seg.to_owned()));
                 } else {
                     changed = true;
-                    dst.push(InterpPart::Expr(emit_qr_const_begin(
+                    let ov_val = emit_qr_const_begin(
                         snap_id,
                         next_site,
                         seg,
                         line,
                         pending,
-                    )));
+                    );
+                    dst.push(InterpPart::Expr(make_resolve_qr_expr(ov_val, line)));
                 }
             }
         };
@@ -22306,9 +22578,8 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
         if expanded_code {
             code_blocks.clear();
             if let Some(parts) = interp_parts.take() {
-                let resolved = ov_call(
-                    "overload::_resolve_qr",
-                    vec![Expr { kind: ExprKind::InterpStr(parts), line }],
+                let resolved = make_resolve_qr_expr(
+                    Expr { kind: ExprKind::InterpStr(parts), line },
                     line,
                 );
                 *interp_parts = Some(vec![InterpPart::Expr(resolved)]);
@@ -22579,7 +22850,7 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                         kind: StmtKind::Expr(ov_bin(
                             BinOp::Assign,
                             Expr { kind: ExprKind::Decl { kind: DeclKind::My, target: Box::new(tmp.clone()), typed_pkg: None }, line },
-                            ov_call("overload::_resolve_qr", vec![ov_val], line),
+                            make_resolve_qr_expr(ov_val, line),
                             line,
                         )),
                         line,
@@ -22644,7 +22915,7 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
                     let (is_neg, raw, flags, dyn_target) = (*negated, regex.pattern.clone(), regex.flags.clone(), target.clone());
                     let orig_expr = std::mem::replace(e, Expr { kind: ExprKind::Undef, line });
                     let ov_val = emit_qr_const_begin(snap_id, next_site, &raw, line, pending);
-                    let resolved = ov_call("overload::_resolve_qr", vec![ov_val], line);
+                    let resolved = make_resolve_qr_expr(ov_val, line);
                     let dyn_expr = Expr {
                         kind: ExprKind::Match {
                             target: dyn_target,
@@ -22733,20 +23004,31 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
     ) {
         let mut cur_snap = initial_snap;
         let mut re_eval_active = initial_re_eval;
+        let mut last_snap_pos: Option<usize> = None;
         let mut i = 0;
         while i < stmts.len() {
+            if matches!(stmts[i].kind, StmtKind::Empty)
+                && (stmts[i].line & OV_SNAP_EMPTY_TAG) != 0
+            {
+                let sid = (stmts[i].line & !OV_SNAP_EMPTY_TAG) as usize;
+                cur_snap = Some(sid);
+                stmts.remove(i);
+                last_snap_pos = Some(i);
+                continue;
+            }
             let is_ov_begin = matches!(
                 &stmts[i].kind,
                 StmtKind::PhaseBlock { phase, body }
                     if phase == "BEGIN" && stmts_mention_ov_const(body)
             );
             if is_ov_begin {
-                let sid = *next_snap;
-                *next_snap += 1;
+                let sid = NEXT_OV_CONST_SNAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = next_snap;
                 let bline = stmts[i].line;
-                stmts.insert(i + 1, make_snapshot_begin(sid, bline));
+                stmts.insert(i + 1, make_ov_snapshot_begin(sid, bline));
                 cur_snap = Some(sid);
                 i += 2;
+                last_snap_pos = Some(i);
                 continue;
             }
             if matches!(&stmts[i].kind, StmtKind::PhaseBlock { phase, .. } if phase == "BEGIN") {
@@ -22880,8 +23162,19 @@ fn apply_overload_constants_cold(stmts: &mut Vec<Stmt>) {
             }
             if !pending.is_empty() {
                 let n = pending.len();
-                stmts.splice(i..i, pending);
-                i += n;
+                if re_eval_active {
+                    if let Some(ins) = last_snap_pos {
+                        stmts.splice(ins..ins, pending);
+                        last_snap_pos = Some(ins + n);
+                        i += n;
+                    } else {
+                        stmts.splice(i..i, pending);
+                        i += n;
+                    }
+                } else {
+                    stmts.splice(i..i, pending);
+                    i += n;
+                }
             }
             i += 1;
         }

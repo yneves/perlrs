@@ -335,6 +335,39 @@ impl Lexer {
             || (!c.is_ascii() && (self.utf8_mode || (c as u32) > 0xFF) && is_unicode_xid_cont(c))
     }
 
+    fn peek_raw_utf8_char_at(&self, start: usize) -> Option<(char, usize)> {
+        if self.raw_utf8_source || !(self.utf8_mode || self.utf8_from_hint_h) {
+            return None;
+        }
+        let b = *self.chars.get(start)? as u32;
+        let need = match b {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => return None,
+        };
+        if start + need > self.chars.len() {
+            return None;
+        }
+        let mut buf = [0u8; 4];
+        buf[0] = b as u8;
+        for k in 1..need {
+            let c = self.chars[start + k] as u32;
+            if !(0x80..=0xBF).contains(&c) {
+                return None;
+            }
+            buf[k] = c as u8;
+        }
+        let decoded = std::str::from_utf8(&buf[..need]).ok()?.chars().next()?;
+        Some((decoded, need))
+    }
+
+    #[inline]
+    fn is_raw_utf8_ident_start_at(&self, start: usize) -> bool {
+        self.peek_raw_utf8_char_at(start)
+            .is_some_and(|(ch, _)| is_unicode_xid_start(ch))
+    }
+
     #[inline]
     fn prev_allows_unexpect_sigil(&self, had_ws: bool, was_indirect_var: bool) -> bool {
         had_ws
@@ -2655,7 +2688,7 @@ impl Lexer {
             {
                 return Err(self.format_malformed_utf8_err(c as u8, line));
             }
-            c if self.is_ident_start(c) => {
+            c if self.is_ident_start(c) || self.is_raw_utf8_ident_start_at(self.pos) => {
                 let tok = self.lex_word_or_quotelike(expect)?;
                 tok
             }
@@ -3747,6 +3780,25 @@ impl Lexer {
     fn read_qualified_ident_inner(&mut self, allow_quotelike_apostrophe: bool) -> String {
         let mut s = String::new();
         while let Some(ch) = self.peek() {
+            if !self.raw_utf8_source
+                && (self.utf8_mode || self.utf8_from_hint_h)
+                && (0xC2..=0xF7).contains(&(ch as u32))
+            {
+                if let Some((decoded, len)) = self.peek_raw_utf8_char_at(self.pos) {
+                    let ok = if s.is_empty() {
+                        is_unicode_xid_start(decoded)
+                    } else {
+                        is_unicode_xid_cont(decoded)
+                    };
+                    if ok {
+                        s.push(decoded);
+                        for _ in 0..len {
+                            self.bump();
+                        }
+                        continue;
+                    }
+                }
+            }
             if self.is_ident_cont(ch) {
                 s.push(ch);
                 self.bump();
@@ -3804,7 +3856,7 @@ impl Lexer {
         let Some(ch) = self.peek() else {
             return String::new();
         };
-        if self.is_ident_start(ch) {
+        if self.is_ident_start(ch) || self.is_raw_utf8_ident_start_at(self.pos) {
             return self.read_qualified_ident();
         }
         if ch == ':' && self.peek_at(1) == Some(':') {
@@ -6698,14 +6750,19 @@ fn matching_delim(open: char) -> (char, bool) {
 /// case-folding modes, and interpolated variable expressions.
 #[inline(never)]
 pub fn tokenize_interp_str(raw: &str) -> Vec<RawInterpPart> {
-    tokenize_interp_impl(raw, false)
+    tokenize_interp_impl(raw, false, false)
 }
 
 /// Tokenize an interpolated regex pattern, avoiding greedy array subscript capture
 /// for regex character classes like `/$foo[:]/` or `/$foo[$A-Z]/`.
 #[inline(never)]
 pub fn tokenize_interp_regex(raw: &str) -> Vec<RawInterpPart> {
-    tokenize_interp_impl(raw, true)
+    tokenize_interp_impl(raw, true, false)
+}
+
+#[inline(never)]
+pub fn tokenize_interp_regex_with_x(raw: &str, initial_x: bool) -> Vec<RawInterpPart> {
+    tokenize_interp_impl(raw, true, initial_x)
 }
 
 #[cold]
@@ -6813,7 +6870,7 @@ fn scan_interp_bracket_end_char(chars: &[char], open_char_idx: usize) -> Option<
 }
 
 #[inline(never)]
-fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
+fn tokenize_interp_impl(raw: &str, in_regex: bool, initial_x: bool) -> Vec<RawInterpPart> {
     #[inline]
     fn flush_lit_with_lines(
         parts: &mut Vec<RawInterpPart>,
@@ -6850,51 +6907,185 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
     let mut in_quote_or_case = false;
     let mut after_single_case = false;
     let mut saw_charname = false;
+    let mut x_mode = initial_x;
+    let mut in_class = false;
+    let mut class_first = false;
+    let mut paren_x: Vec<bool> = Vec::new();
 
     while i < chars.len() {
         let ch = chars[i];
         // Inside regexes, skip balanced `(?{...})` / `(??{...})` Perl code blocks verbatim
         // so lexical variables inside code blocks are never prematurely interpolated.
+        // Also skip `(?#...)` comments and `/x` `# ...` comments (outside `[...]`).
         // Do NOT skip when suppressed by `\Q`/`\U`/`\L`/`\F` or immediately after `\u`/`\l`.
-        if in_regex && !in_quote_or_case && !after_single_case && ch == '(' && chars.get(i + 1) == Some(&'?') {
-            let (brace_char_idx, is_post) = if chars.get(i + 2) == Some(&'{') {
-                (Some(i + 2), false)
-            } else if chars.get(i + 2) == Some(&'?') && chars.get(i + 3) == Some(&'{') {
-                (Some(i + 3), true)
-            } else {
-                (None, false)
-            };
-            if let Some(bstart) = brace_char_idx {
-                let mut end_bytes = raw.len();
-                let mut byte_pos = 0usize;
-                for (ci, &c) in chars.iter().enumerate() {
-                    if ci == bstart {
-                        break;
-                    }
-                    byte_pos += c.len_utf8();
-                }
-                if let Ok((_, close_paren)) =
-                    scan_re_code_block_brace(raw.as_bytes(), byte_pos, 1, is_post)
-                {
-                    end_bytes = close_paren + 1;
-                }
-                let mut cur_bytes = byte_pos;
-                let mut j = bstart;
-                while j < chars.len() && cur_bytes < end_bytes {
-                    cur_bytes += chars[j].len_utf8();
-                    j += 1;
-                }
-                for &c in &chars[i..j] {
+        if in_regex && !in_quote_or_case && !after_single_case {
+            if x_mode && !in_class && ch == '#' {
+                while i < chars.len() {
+                    let c = chars[i];
                     lit.push(c);
+                    i += 1;
                     if c == '\n' {
                         lit_raw_newlines = lit_raw_newlines.saturating_add(1);
+                        flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines);
+                        break;
                     }
                 }
-                i = j;
                 continue;
+            }
+            if !in_class && ch == '(' && chars.get(i + 1) == Some(&'?') {
+                if chars.get(i + 2) == Some(&'#') {
+                    lit.push('(');
+                    lit.push('?');
+                    lit.push('#');
+                    i += 3;
+                    while i < chars.len() {
+                        let c = chars[i];
+                        lit.push(c);
+                        i += 1;
+                        if c == '\n' {
+                            lit_raw_newlines = lit_raw_newlines.saturating_add(1);
+                        } else if c == '\\' && i < chars.len() {
+                            let nc = chars[i];
+                            lit.push(nc);
+                            if nc == '\n' {
+                                lit_raw_newlines = lit_raw_newlines.saturating_add(1);
+                            }
+                            i += 1;
+                        } else if c == ')' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let (brace_char_idx, is_post) = if chars.get(i + 2) == Some(&'{') {
+                    (Some(i + 2), false)
+                } else if chars.get(i + 2) == Some(&'?') && chars.get(i + 3) == Some(&'{') {
+                    (Some(i + 3), true)
+                } else {
+                    (None, false)
+                };
+                if let Some(bstart) = brace_char_idx {
+                    let mut end_bytes = raw.len();
+                    let mut byte_pos = 0usize;
+                    for (ci, &c) in chars.iter().enumerate() {
+                        if ci == bstart {
+                            break;
+                        }
+                        byte_pos += c.len_utf8();
+                    }
+                    if let Ok((_, close_paren)) =
+                        scan_re_code_block_brace(raw.as_bytes(), byte_pos, 1, is_post)
+                    {
+                        end_bytes = close_paren + 1;
+                    }
+                    let mut cur_bytes = byte_pos;
+                    let mut j = bstart;
+                    while j < chars.len() && cur_bytes < end_bytes {
+                        cur_bytes += chars[j].len_utf8();
+                        j += 1;
+                    }
+                    for &c in &chars[i..j] {
+                        lit.push(c);
+                        if c == '\n' {
+                            lit_raw_newlines = lit_raw_newlines.saturating_add(1);
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+                let (mut j, mut neg, mut set_x, mut is_mod) = (i + 2, false, None, false);
+                while j < chars.len() {
+                    match chars[j] {
+                        '-' if !neg => {
+                            neg = true;
+                            is_mod = true;
+                        }
+                        '^' if j == i + 2 => {
+                            is_mod = true;
+                            set_x = Some(false);
+                        }
+                        'x' => {
+                            is_mod = true;
+                            set_x = Some(!neg);
+                        }
+                        'a' | 'd' | 'l' | 'u' | 'i' | 'm' | 's' | 'n' | 'p' => is_mod = true,
+                        _ => break,
+                    }
+                    j += 1;
+                }
+                if is_mod && chars.get(j) == Some(&')') {
+                    if let Some(nx) = set_x {
+                        x_mode = nx;
+                    }
+                    for &c in &chars[i..=j] {
+                        lit.push(c);
+                    }
+                    i = j + 1;
+                    continue;
+                } else if is_mod && chars.get(j) == Some(&':') {
+                    paren_x.push(x_mode);
+                    if let Some(nx) = set_x {
+                        x_mode = nx;
+                    }
+                    for &c in &chars[i..=j] {
+                        lit.push(c);
+                    }
+                    i = j + 1;
+                    continue;
+                } else {
+                    paren_x.push(x_mode);
+                }
+            } else if !in_class && ch == '(' {
+                paren_x.push(x_mode);
+            } else if !in_class && ch == ')' {
+                if let Some(prev_x) = paren_x.pop() {
+                    x_mode = prev_x;
+                }
+            } else if !in_class && ch == '[' {
+                in_class = true;
+                class_first = true;
+            } else if in_class
+                && ch == '['
+                && chars.get(i + 1).is_some_and(|c| matches!(c, ':' | '=' | '.'))
+            {
+                let kind = chars[i + 1];
+                let mut j = i + 2;
+                let mut matched = false;
+                while j < chars.len() && chars[j] != '\n' {
+                    if chars[j] == '\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == kind && chars.get(j + 1) == Some(&']') {
+                        for &c in &chars[i..=j + 1] {
+                            lit.push(c);
+                        }
+                        i = j + 2;
+                        class_first = false;
+                        matched = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if matched {
+                    continue;
+                }
+            } else if in_class && ch == ']' {
+                if class_first {
+                    class_first = false;
+                } else {
+                    in_class = false;
+                }
+            } else if in_class && class_first {
+                if !(ch == '^' && i > 0 && chars[i - 1] == '[') {
+                    class_first = false;
+                }
             }
         }
         if ch == '\\' && i + 1 < chars.len() {
+            if in_class {
+                class_first = false;
+            }
             after_single_case = false;
             i += 1;
             match chars[i] {
@@ -11971,13 +12162,13 @@ mod re_code_block_tests {
             "got {err_hd}"
         );
         // Inside \U...\E, $a must be interpolated rather than skipped as a code block
-        let parts = tokenize_interp_impl(r#"^\U(??{"$a\Ea"})$"#, true);
+        let parts = tokenize_interp_impl(r#"^\U(??{"$a\Ea"})$"#, true, false);
         assert!(
             parts.iter().any(|p| matches!(p, RawInterpPart::VarScalar(v) if v == "a")),
             "expected $a to be interpolated inside \\U...\\E, got {parts:?}"
         );
         // Outside \U...\E, variables inside (?{...}) remain verbatim
-        let parts_code = tokenize_interp_impl(r#"^(?{ $a })$"#, true);
+        let parts_code = tokenize_interp_impl(r#"^(?{ $a })$"#, true, false);
         assert!(
             !parts_code.iter().any(|p| matches!(p, RawInterpPart::VarScalar(_))),
             "expected (?{{ $a }}) to stay verbatim, got {parts_code:?}"
