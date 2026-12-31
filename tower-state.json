@@ -1,52 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T18:17:50.175Z",
-  "seq": 2353,
-  "clearances": [
-    {
-      "id": "clr-c330ffd40e58",
-      "flightId": "land-compat-waves5-6b",
-      "flightName": "land-compat-waves5-6b",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "crates/perlrs-sys/src/sysops.rs",
-        "crates/perlrs-vm/src/stdlib.rs",
-        "scripts/fetch-perl5-tests.sh",
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T18:17:50.175Z",
-      "initialAcquiredAtMs": 1798741070175,
-      "renewCount": 0,
-      "ownerPid": 26830,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T18:22:50.175Z",
-      "expiresAtMs": 1798741370175,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T18:18:00.728Z",
+  "seq": 2354,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-efc6b5ce3b",
-      "ts": "2026-12-27T18:30:32.325Z",
-      "kind": "LANDED",
-      "flightId": "land-remove-docs-security",
-      "headSha": "36694d029d14188e77dd660db68399db97b76a8e",
-      "zones": [
-        "docs/security/MASTER_PLAN.md",
-        "docs/security/tasks.jsonl",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-remove-docs-security landed 36694d02 touching zones [docs/security/MASTER_PLAN.md, docs/security/tasks.jsonl, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-79edf7a192",
       "ts": "2026-12-27T18:48:32.881Z",
@@ -2900,6 +2858,25 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight land-compat-waves1-4 landed e852c012 touching zones [crates/perlrs-vm/src/stdlib.rs, scripts/fetch-perl5-tests.sh, scripts/parity.sh, src/builtins.rs, src/compiler.rs, src/gc.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-c020fcc7d1",
+      "ts": "2026-12-31T18:18:00.728Z",
+      "kind": "LANDED",
+      "flightId": "land-compat-waves5-6b",
+      "headSha": "6133aee56707d22672935cb33eec50b4f41af135",
+      "zones": [
+        "crates/perlrs-sys/src/sysops.rs",
+        "crates/perlrs-vm/src/stdlib.rs",
+        "scripts/fetch-perl5-tests.sh",
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs"
+      ],
+      "summary": "Flight land-compat-waves5-6b landed 6133aee5 touching zones [crates/perlrs-sys/src/sysops.rs, crates/perlrs-vm/src/stdlib.rs, scripts/fetch-perl5-tests.sh, src/builtins.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs]"
     }
   ],
   "waiters": []
