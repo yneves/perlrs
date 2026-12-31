@@ -1,0 +1,20 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-wave9",
+  "clearanceId": "clr-9909d764787e",
+  "commitSha": "cb2d59a8dcd15ba4076f36e6eb8ca58983d2e4dc",
+  "treeSha": "27c49d556adef8985e3c580d0d33b7e150b8d3e9",
+  "zones": [
+    "src/lexer.rs",
+    "src/compiler.rs",
+    "src/stdlib.rs",
+    "src/builtins.rs",
+    "src/vm.rs"
+  ],
+  "mapHash": "42b88b3add8a9225950dc12d5e004cf9fa49877b1975ad33fe9b37eaeaebac27",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-31T19:05:26.571Z"
+}
