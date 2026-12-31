@@ -3012,6 +3012,91 @@ fn diff_v2_r6_gaps_g28_to_g33() {
             "v3_r3_g10_non_const_my_sub_trailing_empty_label",
             "use feature \"lexical_subs\"; my sub K () { 42; LBL: ; } BEGIN { print K / 2, \"\\n\"; }",
         ),
+        // V3 R4 closures G1-G4 (PT-01).
+        (
+            "v3_r4_g1_strict_use_before_our",
+            "use strict; print $x; our $x = 1;",
+        ),
+        (
+            "v3_r4_g1_eval_strict_use_before_our",
+            "use strict; eval q{ print $x; our $x = 1; }; print($@ ? \"ERR\\n\" : \"OK\\n\");",
+        ),
+        (
+            "v3_r4_g1_pkg_a_before_pkg_b_our",
+            "BEGIN {} package A; $A::x = \"AX\"; $B::x = \"BX\"; print \"$x\\n\"; package B; our $x; print \"$x\\n\";",
+        ),
+        (
+            "v3_r4_g1_eval_pkg_a_our_before_pkg_b_our",
+            "use strict; package A; our $x = \"A\"; eval q{ print \"$x\\n\"; package B; our $x = \"B\"; print \"$x\\n\"; }; die $@ if $@;",
+        ),
+        (
+            "v3_r4_g2_my_shadowed_by_our_in_block_eval_mutate",
+            "my $x = \"MY\"; { our $x = \"OUR\"; eval q{ $x = \"MUT\" }; die $@ if $@; } print \"$x,$main::x\\n\";",
+        ),
+        (
+            "v3_r4_g2_my_shadowed_by_our_in_sub_eval",
+            "my $x = \"MY\"; sub f { our $x = \"OUR\"; eval q{ print \"$x\\n\" }; die $@ if $@; } f();",
+        ),
+        (
+            "v3_r4_g2_state_shadowed_by_our_in_block_eval",
+            "use feature \"state\"; state $x = \"ST\"; { our $x = \"OUR\"; eval q{ print \"$x\\n\" }; die $@ if $@; }",
+        ),
+        (
+            "v3_r4_g2_nested_eval_our_shadows_my_begin",
+            "my $x = \"MY\"; eval q{ our $x = \"OUR\"; eval q{ BEGIN { print \"$x\\n\" } }; die $@ if $@; }; die $@ if $@;",
+        ),
+        (
+            "v3_r4_g2_our_shadows_my_eval_format",
+            "my $x = \"MY\"; { our $x = \"OUR\"; eval \"format STDOUT =\\n@<<<\\n\\$x\\n.\\nBEGIN { write; }\\nwrite;\\n\"; die $@ if $@; }",
+        ),
+        (
+            "v3_r4_g2_our_shadowed_by_my_in_sub",
+            "use strict; our $x = \"OUR\"; { my $x = \"MY\"; sub f { print \"$x\\n\"; } f(); }",
+        ),
+        (
+            "v3_r4_g2_our_shadowed_by_my_in_begin",
+            "use strict; our $x; BEGIN { $main::x = \"OUR\"; } { my $x; BEGIN { $x = \"MY\"; print \"$x,$main::x\\n\"; } }",
+        ),
+        (
+            "v3_r4_g2_our_pkg_a_b_a_redecl_begin",
+            "use strict; package A; BEGIN { $A::x = \"A\"; $B::x = \"B\"; } our $x; package B; our $x; package A; our $x; BEGIN { print \"$x\\n\"; }",
+        ),
+        (
+            "v3_r4_g2_db_eval_our_shadows_my",
+            "package DB; sub run { eval $_[0] } package main; my $x = \"MY\"; sub f { our $x = \"OUR\"; DB::run(q{ print \"$x\\n\" }); } f();",
+        ),
+        (
+            "v3_r4_g3_format_const_assign_error_before_begin",
+            "format STDOUT =\n@<<<\n1 = 2\n.\nBEGIN { print \"AFTER_BEGIN\\n\"; }\n",
+        ),
+        (
+            "v3_r4_g3_format_push_const_error_before_begin",
+            "format STDOUT =\n@<<<\npush 1, 2\n.\nBEGIN { print \"RAN\\n\"; }\n",
+        ),
+        (
+            "v3_r4_g3_format_proto_error_before_begin",
+            "sub p ($) { $_[0] } format STDOUT =\n@<<<\np()\n.\nBEGIN { print \"RAN\\n\"; }\n",
+        ),
+        (
+            "v3_r4_g3_eval_format_error_before_begin",
+            "eval \"format STDOUT =\\n@<<<\\n1 = 2\\n.\\nBEGIN { print \\\"RAN\\\\n\\\"; }\\n\"; print \"ERR=\", ($@ ? 1 : 0), \"\\n\";",
+        ),
+        (
+            "v3_r4_g4_if_my_format_in_untaken_then_write_else",
+            "if (my $x = 0) { format STDOUT =\n@<<<\n$x\n.\n} else { write; }\n",
+        ),
+        (
+            "v3_r4_g4_if_my_format_in_untaken_then_write_elsif",
+            "if (my $x = 0) { format STDOUT =\n@<<<\n$x\n.\n} elsif (1) { write; }\n",
+        ),
+        (
+            "v3_r4_g4_unless_my_format_in_untaken_then_write_else",
+            "unless (my $x = \"YES\") { format STDOUT =\n@<<<\n$x\n.\n} else { write; }\n",
+        ),
+        (
+            "v3_r4_g4_if_my_write_then_format_in_untaken_else",
+            "if (my $x = \"YES\") { write; } else { format STDOUT =\n@<<<\n$x\n.\n}\n",
+        ),
     ];
 
     for (name, code) in cases {

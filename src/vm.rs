@@ -3959,7 +3959,7 @@ impl Vm {
         let use_interleaved = source_needs_compile_time_host(source);
         let saved_end_len = self.end_ids.len();
         let (compiled, exited_in_begin) = if use_interleaved {
-            let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
+            let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals) = {
                 let init_imp: Vec<(SymId, SymId)> =
                     self.builtin_override_subs.iter().copied().collect();
                 let raw_utf8_src = !source.is_ascii() && !self.source_is_raw_latin1;
@@ -3990,7 +3990,6 @@ impl Vm {
                 let uconsts = host.undef_const_subs.clone();
                 let lvals = host.lvalue_subs.clone();
                 let kv_lvals = host.lvalue_kv_slice_subs.clone();
-                let ours = host.our_vars.clone();
                 if prog_res.is_ok() {
                     host.committed = true;
                 }
@@ -4007,7 +4006,7 @@ impl Vm {
                     }
                 }
                 let prog = prog_res.map_err(|(e, _)| e)?;
-                (prog, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, ours)
+                (prog, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals)
             };
             let exited = prog.exited_in_begin;
             let live_emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
@@ -4023,7 +4022,6 @@ impl Vm {
             compiler.seed_defined_const_subs(&defined_consts);
             compiler.seed_undef_const_subs(&undef_consts);
             compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
-            compiler.seed_our_vars(&ct_ours);
             if !ct_protos.is_empty() {
                 compiler.set_initial_sub_protos(ct_protos);
             }
@@ -4850,7 +4848,7 @@ impl Vm {
         let (compiled, eval_exited_in_begin) = {
             let eval_warn_on = warn_flag || (caller_wmask & !warn_flags::SPECIAL_BITS) != 0;
             let eval_raw_utf8 = self.pending_utf8_source_decoded;
-            let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
+            let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, init_eval_ours) = {
                 let init_imp: Vec<(SymId, SymId)> =
                     self.builtin_override_subs.iter().copied().collect();
                 let init_eval_ours: Vec<(SymId, crate::ast::VarSigil, String)> = self
@@ -4871,7 +4869,9 @@ impl Vm {
                     source_may_mention_svreadonly(code),
                 );
                 if !init_eval_ours.is_empty() {
-                    host.our_vars.extend(init_eval_ours);
+                    for (opkg, osig, oname) in &init_eval_ours {
+                        host.our_vars.push((*opkg, *osig, oname.clone(), 0));
+                    }
                 }
                 let init_protos = host.all_vm_sub_protos();
                 let prog_res = Parser::parse_source_with_host(
@@ -4888,13 +4888,12 @@ impl Vm {
                 let uconsts = host.undef_const_subs.clone();
                 let lvals = host.lvalue_subs.clone();
                 let kv_lvals = host.lvalue_kv_slice_subs.clone();
-                let ours = host.our_vars.clone();
                 if prog_res.is_ok() {
                     host.committed = true;
                 }
                 drop(host);
                 match prog_res {
-                    Ok(p) => (p, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, ours),
+                    Ok(p) => (p, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, init_eval_ours),
                     Err((e, _)) => {
                         if code.contains("sub ") {
                             self.compile_partial_eval_subs(code, pkg, &eval_name, eval_warn_on, caller_wmask);
@@ -4954,7 +4953,7 @@ impl Vm {
             compiler.seed_defined_const_subs(&defined_consts);
             compiler.seed_undef_const_subs(&undef_consts);
             compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
-            compiler.seed_our_vars(&ct_ours);
+            compiler.seed_our_vars(&init_eval_ours);
             match compiler.compile_eval_program_with_env_ctx(&prog, pkg, eval_env, eval_ctx) {
                 Ok(c) => (c, exited),
                 Err(e) => {
@@ -37873,7 +37872,21 @@ impl Vm {
                 let c_base = self.frames[caller_fi].base_reg;
                 let mut seen: HashSet<(u8, String)> = HashSet::new();
                 if let Some(ref names) = self.subs[c_fid].local_var_names {
+                    let mut our_names_to_intern: Vec<(String, u8, String)> = Vec::new();
                     for &(reg, ref vname) in names.iter().rev() {
+                        if reg == u16::MAX {
+                            if let Some(rest) = vname.strip_prefix("\x01our\x00") {
+                                let mut sp = rest.splitn(3, '\x00');
+                                if let (Some(p), Some(s_str), Some(n)) = (sp.next(), sp.next(), sp.next()) {
+                                    if let Ok(sig_u8) = s_str.parse::<u8>() {
+                                        if seen.insert((sig_u8, n.to_owned())) {
+                                            our_names_to_intern.push((p.to_owned(), sig_u8, n.to_owned()));
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let rv = self.reg_at(c_base + reg as usize);
                         if let Some(gid) = rv.as_heap() {
                             let sig_u8 = match self.heap.get(gid) {
@@ -37895,17 +37908,29 @@ impl Vm {
                             }
                         }
                     }
+                    for (p, sig_u8, n) in our_names_to_intern {
+                        let sigil = match sig_u8 {
+                            0 => crate::ast::VarSigil::Scalar,
+                            1 => crate::ast::VarSigil::Array,
+                            _ => crate::ast::VarSigil::Hash,
+                        };
+                        let psym = self.interner.intern(&p);
+                        env_our_vars.push((psym, sigil, n));
+                    }
                 }
                 for descs in self.subs[c_fid].eval_envs.clone() {
                     for d in descs {
                         if (d.sigil & 0x10) != 0 {
-                            if let Some((gpkg, _)) = d.global_alias {
-                                let sigil = match d.sigil & 0x0f {
-                                    0 => crate::ast::VarSigil::Scalar,
-                                    1 => crate::ast::VarSigil::Array,
-                                    _ => crate::ast::VarSigil::Hash,
-                                };
-                                env_our_vars.push((gpkg, sigil, d.name));
+                            let base_sig = d.sigil & 0x0f;
+                            if seen.insert((base_sig, d.name.clone())) {
+                                if let Some((gpkg, _)) = d.global_alias {
+                                    let sigil = match base_sig {
+                                        0 => crate::ast::VarSigil::Scalar,
+                                        1 => crate::ast::VarSigil::Array,
+                                        _ => crate::ast::VarSigil::Hash,
+                                    };
+                                    env_our_vars.push((gpkg, sigil, d.name));
+                                }
                             }
                             continue;
                         }
@@ -38365,6 +38390,9 @@ impl Vm {
                 let suffix = if *is_hash { "{...}" } else { "[...]" };
                 if let Some(ref names) = self.subs[fid].local_var_names {
                     for &(reg, ref vname) in names.iter() {
+                        if reg == u16::MAX {
+                            continue;
+                        }
                         let rv = self.reg_at(base + reg as usize);
                         if rv.as_heap() == Some(container) || rv.as_ref_target(&self.heap) == Some(container) {
                             let bare = vname.trim_start_matches(&['$', '@', '%'][..]);
@@ -38388,6 +38416,9 @@ impl Vm {
             Some(HeapObj::ScalarCell(_)) => {
                 if let Some(ref names) = self.subs[fid].local_var_names {
                     for &(reg, ref vname) in names.iter() {
+                        if reg == u16::MAX {
+                            continue;
+                        }
                         let rv = self.reg_at(base + reg as usize);
                         if rv.as_heap() == Some(id) || rv.as_ref_target(&self.heap) == Some(id) {
                             let bare = vname.trim_start_matches(&['$', '@', '%'][..]);
@@ -39201,7 +39232,7 @@ impl Vm {
         emit_dbg: bool,
     ) -> VmResult<Option<crate::compiler::CompiledProgram>> {
         let init_pkg_name = self.interner.resolve(pkg).to_owned();
-        let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
+        let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals) = {
             let init_imp: Vec<(SymId, SymId)> =
                 self.builtin_override_subs.iter().copied().collect();
             let raw_utf8_src = !source.is_ascii() && !self.source_is_raw_latin1;
@@ -39232,13 +39263,12 @@ impl Vm {
             let uconsts = host.undef_const_subs.clone();
             let lvals = host.lvalue_subs.clone();
             let kv_lvals = host.lvalue_kv_slice_subs.clone();
-            let ours = host.our_vars.clone();
             if prog_res.is_ok() {
                 host.committed = true;
             }
             drop(host);
             match prog_res {
-                Ok(p) => (p, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, ours),
+                Ok(p) => (p, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals),
                 Err((err, _)) => {
                     let res = self.handle_parse_error_with_begins(
                         err,
@@ -39270,7 +39300,6 @@ impl Vm {
         compiler.seed_defined_const_subs(&defined_consts);
         compiler.seed_undef_const_subs(&undef_consts);
         compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
-        compiler.seed_our_vars(&ct_ours);
         if !ct_protos.is_empty() {
             compiler.set_initial_sub_protos(ct_protos);
         }
@@ -39462,7 +39491,7 @@ struct VmCompileTimeHost<'a> {
     known_undef_subs: Vec<(SymId, SymId)>,
     lvalue_subs: Vec<(SymId, SymId)>,
     lvalue_kv_slice_subs: Vec<(SymId, SymId, bool)>,
-    our_vars: Vec<(SymId, crate::ast::VarSigil, String)>,
+    our_vars: Vec<(SymId, crate::ast::VarSigil, String, u32)>,
     our_var_counts: Vec<usize>,
     scope_stack: Vec<((i64, Vec<(String, Value)>), Value, crate::ast::CompiledHintState)>,
     saved_outer_hints: Option<((i64, Vec<(String, Value)>), Value)>,
@@ -39772,12 +39801,56 @@ impl<'a> VmCompileTimeHost<'a> {
     }
 
     #[inline(never)]
+    fn active_our_vars(
+        &self,
+        in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
+    ) -> Vec<(SymId, crate::ast::VarSigil, String)> {
+        let mut max_my_did: HashMap<(crate::ast::VarSigil, &str), u32> = HashMap::default();
+        for &(_, did, _, sigil, ref name) in in_scope_lexicals {
+            let e = max_my_did.entry((sigil, name.as_str())).or_insert(0);
+            if did > *e {
+                *e = did;
+            }
+        }
+        let mut latest_our: HashMap<(crate::ast::VarSigil, &str), (SymId, u32)> = HashMap::default();
+        let mut order: Vec<(crate::ast::VarSigil, &str)> = Vec::new();
+        for &(opkg, sigil, ref name, odid) in &self.our_vars {
+            let key = (sigil, name.as_str());
+            if !latest_our.contains_key(&key) {
+                order.push(key);
+            }
+            latest_our.insert(key, (opkg, odid));
+        }
+        let mut out = Vec::with_capacity(order.len());
+        for (sigil, name) in order {
+            if let Some(&(opkg, odid)) = latest_our.get(&(sigil, name)) {
+                if max_my_did.get(&(sigil, name)).is_some_and(|&mdid| mdid > odid) {
+                    continue;
+                }
+                out.push((opkg, sigil, name.to_owned()));
+            }
+        }
+        out
+    }
+
+    fn is_shadowed_by_later_our(&self, sigil: crate::ast::VarSigil, name: &str, my_did: u32) -> bool {
+        self.our_vars
+            .iter()
+            .rev()
+            .find(|&&(_, s, ref n, _)| s == sigil && n == name)
+            .is_some_and(|&(_, _, _, odid)| odid > my_did)
+    }
+
     fn active_phase_lexicals(
         &self,
         in_scope_lexicals: &[(u32, u32, u32, crate::ast::VarSigil, String)],
     ) -> HashMap<(crate::ast::VarSigil, String), (SymId, SymId)> {
         let mut out: HashMap<(crate::ast::VarSigil, String), (SymId, SymId)> = HashMap::default();
         for &(_, did, _, sigil, ref name) in in_scope_lexicals {
+            if self.is_shadowed_by_later_our(sigil, name, did) {
+                out.remove(&(sigil, name.clone()));
+                continue;
+            }
             if let Some(&(pkg, sym, _, _, _)) = self.phase_lexicals.get(&(did, sigil, name.clone())) {
                 out.insert((sigil, name.clone()), (pkg, sym));
             }
@@ -40952,6 +41025,9 @@ impl<'a> VmCompileTimeHost<'a> {
             innermost.insert((sigil, name.clone()), (sid, did, occ));
         }
         for ((sigil, name), (sid, did, occ)) in innermost {
+            if self.is_shadowed_by_later_our(sigil, &name, did) {
+                continue;
+            }
             if !has_eval && !refs.contains(&(sigil, name.clone())) {
                 continue;
             }
@@ -41005,6 +41081,7 @@ impl<'a> VmCompileTimeHost<'a> {
         let live_imported: Vec<(SymId, SymId)> =
             self.vm.builtin_override_subs.iter().copied().collect();
         let active_plex = self.active_phase_lexicals(in_scope_lexicals);
+        let active_ours = self.active_our_vars(in_scope_lexicals);
         let mut comp = Compiler::new(&mut self.vm.interner, &self.file_name);
         comp.set_initial_strict(self.cur_state.strict_flags);
         comp.set_initial_hint_state(self.cur_state.clone());
@@ -41012,7 +41089,7 @@ impl<'a> VmCompileTimeHost<'a> {
         comp.seed_phase_lexicals(&active_plex);
         comp.seed_defined_const_subs(&self.defined_const_subs);
         comp.seed_undef_const_subs(&self.undef_const_subs);
-        comp.seed_our_vars(&self.our_vars);
+        comp.seed_our_vars(&active_ours);
         if !ct_protos.is_empty() {
             comp.set_initial_sub_protos(ct_protos);
         }
@@ -41113,6 +41190,7 @@ impl<'a> VmCompileTimeHost<'a> {
         let live_imported: Vec<(SymId, SymId)> =
             self.vm.builtin_override_subs.iter().copied().collect();
         let active_plex = self.active_phase_lexicals(in_scope_lexicals);
+        let active_ours = self.active_our_vars(in_scope_lexicals);
         let is_devel_dbg_mod = self.file_name.contains("Devel/") && self.file_name.ends_with(".pm");
         let live_emit_dbg =
             (self.emit_dbg || (self.vm.get_caret_p_bits() & 0x02) != 0) && !is_devel_dbg_mod;
@@ -41136,9 +41214,9 @@ impl<'a> VmCompileTimeHost<'a> {
             comp.seed_imported_subs(&live_imported);
             comp.seed_phase_lexicals(&active_plex);
             comp.seed_defined_const_subs(&self.defined_const_subs);
-        comp.seed_undef_const_subs(&self.undef_const_subs);
+            comp.seed_undef_const_subs(&self.undef_const_subs);
             comp.seed_lvalue_subs(&self.lvalue_subs, &self.lvalue_kv_slice_subs);
-            comp.seed_our_vars(&self.our_vars);
+            comp.seed_our_vars(&active_ours);
             if !ct_protos.is_empty() {
                 comp.set_initial_sub_protos(ct_protos);
             }
@@ -41147,7 +41225,9 @@ impl<'a> VmCompileTimeHost<'a> {
                     .eval_env
                     .iter()
                     .map(|(sig, name)| {
-                        if active_plex.contains_key(&(*sig, name.clone())) {
+                        if active_plex.contains_key(&(*sig, name.clone()))
+                            || active_ours.iter().any(|(_, os, on)| *os == *sig && on == name)
+                        {
                             (*sig, String::new())
                         } else {
                             (*sig, name.clone())
@@ -41493,13 +41573,10 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
 
     fn on_top_my_decls(&mut self, _decls: &[(crate::ast::VarSigil, String)]) {}
 
-    fn on_our_decls(&mut self, pkg: &str, decls: &[(crate::ast::VarSigil, String)]) {
+    fn on_our_decls(&mut self, pkg: &str, decls: &[(u32, crate::ast::VarSigil, String)]) {
         let pkg_sym = self.vm.interner.intern(pkg);
-        for (sigil, name) in decls {
-            let entry = (pkg_sym, *sigil, name.clone());
-            if !self.our_vars.contains(&entry) {
-                self.our_vars.push(entry);
-            }
+        for (did, sigil, name) in decls {
+            self.our_vars.push((pkg_sym, *sigil, name.clone(), *did));
         }
     }
 
@@ -41622,6 +41699,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         let live_imported: Vec<(SymId, SymId)> =
             self.vm.builtin_override_subs.iter().copied().collect();
         let active_plex = self.active_phase_lexicals(in_scope_lexicals);
+        let active_ours = self.active_our_vars(in_scope_lexicals);
         let is_devel_dbg_mod = self.file_name.contains("Devel/") && self.file_name.ends_with(".pm");
         let live_emit_dbg =
             (self.emit_dbg || (self.vm.get_caret_p_bits() & 0x02) != 0) && !is_devel_dbg_mod;
@@ -41645,9 +41723,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             comp.seed_imported_subs(&live_imported);
             comp.seed_phase_lexicals(&active_plex);
             comp.seed_defined_const_subs(&self.defined_const_subs);
-        comp.seed_undef_const_subs(&self.undef_const_subs);
+            comp.seed_undef_const_subs(&self.undef_const_subs);
             comp.seed_lvalue_subs(&self.lvalue_subs, &self.lvalue_kv_slice_subs);
-            comp.seed_our_vars(&self.our_vars);
+            comp.seed_our_vars(&active_ours);
             if !ct_protos.is_empty() {
                 comp.set_initial_sub_protos(ct_protos);
             }
@@ -41656,7 +41734,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                     .eval_env
                     .iter()
                     .map(|(sig, name)| {
-                        if active_plex.contains_key(&(*sig, name.clone())) {
+                        if active_plex.contains_key(&(*sig, name.clone()))
+                            || active_ours.iter().any(|(_, os, on)| *os == *sig && on == name)
+                        {
                             (*sig, String::new())
                         } else {
                             (*sig, name.clone())
@@ -41836,10 +41916,12 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         let live_imported: Vec<(SymId, SymId)> =
             self.vm.builtin_override_subs.iter().copied().collect();
         let active_plex = self.active_phase_lexicals(in_scope_lexicals);
+        let active_ours = self.active_our_vars(in_scope_lexicals);
         let mut fmt_stmts = Vec::with_capacity(1 + in_scope_lexicals.len());
         let mut seen_hdr = std::collections::HashSet::new();
-        for &(_, _, _, sig, ref name) in in_scope_lexicals {
-            if !active_plex.contains_key(&(sig, name.clone()))
+        for &(_, did, _, sig, ref name) in in_scope_lexicals {
+            if !self.is_shadowed_by_later_our(sig, name, did)
+                && !active_plex.contains_key(&(sig, name.clone()))
                 && !(self.in_eval && self.eval_env.iter().any(|(es, en)| *es == sig && en == name))
                 && seen_hdr.insert((sig, name.as_str()))
             {
@@ -41897,7 +41979,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             comp.seed_defined_const_subs(&self.defined_const_subs);
             comp.seed_undef_const_subs(&self.undef_const_subs);
             comp.seed_lvalue_subs(&self.lvalue_subs, &self.lvalue_kv_slice_subs);
-            comp.seed_our_vars(&self.our_vars);
+            comp.seed_our_vars(&active_ours);
             if !ct_protos.is_empty() {
                 comp.set_initial_sub_protos(ct_protos);
             }
@@ -41906,7 +41988,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                     .eval_env
                     .iter()
                     .map(|(sig, name)| {
-                        if active_plex.contains_key(&(*sig, name.clone())) {
+                        if active_plex.contains_key(&(*sig, name.clone()))
+                            || active_ours.iter().any(|(_, os, on)| *os == *sig && on == name)
+                        {
                             (*sig, String::new())
                         } else {
                             (*sig, name.clone())
@@ -41918,17 +42002,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 comp.compile_program_with_warnings(&prog, pkg_sym, self.cur_state.uses_warnings)
             }
         };
-        let compiled = match compiled_res {
-            Ok(c) => c,
-            Err(e) => {
-                if e.contains("requires explicit package name")
-                    || e.contains("not allowed while \"strict subs\"")
-                {
-                    return Err(e);
-                }
-                return Ok(0);
-            }
-        };
+        let compiled = compiled_res?;
         for (slot, bit, vars_check, msg) in &compiled.deferred_strict_errors {
             if let Some(&(vpkg, vsig, vsym)) = vars_check.as_ref() {
                 if vsig == b'&' {
@@ -42035,6 +42109,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         let live_imported: Vec<(SymId, SymId)> =
             self.vm.builtin_override_subs.iter().copied().collect();
         let active_plex = self.active_phase_lexicals(in_scope_lexicals);
+        let active_ours = self.active_our_vars(in_scope_lexicals);
         let is_devel_dbg_mod = self.file_name.contains("Devel/") && self.file_name.ends_with(".pm");
         let live_emit_dbg =
             (self.emit_dbg || (self.vm.get_caret_p_bits() & 0x02) != 0) && !is_devel_dbg_mod;
@@ -42060,7 +42135,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             comp.seed_defined_const_subs(&self.defined_const_subs);
             comp.seed_undef_const_subs(&self.undef_const_subs);
             comp.seed_lvalue_subs(&self.lvalue_subs, &self.lvalue_kv_slice_subs);
-            comp.seed_our_vars(&self.our_vars);
+            comp.seed_our_vars(&active_ours);
             if !ct_protos.is_empty() {
                 comp.set_initial_sub_protos(ct_protos);
             }
@@ -42069,7 +42144,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                     .eval_env
                     .iter()
                     .map(|(sig, name)| {
-                        if active_plex.contains_key(&(*sig, name.clone())) {
+                        if active_plex.contains_key(&(*sig, name.clone()))
+                            || active_ours.iter().any(|(_, os, on)| *os == *sig && on == name)
+                        {
                             (*sig, String::new())
                         } else {
                             (*sig, name.clone())
@@ -45169,7 +45246,7 @@ impl Vm {
         let use_interleaved = source_needs_compile_time_host(source);
         let (compiled, exited_in_begin) = if use_interleaved {
             let init_pkg_name = self.interner.resolve(pkg).to_owned();
-            let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
+            let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals) = {
                 let init_imp: Vec<(SymId, SymId)> =
                     self.builtin_override_subs.iter().copied().collect();
                 let raw_utf8_src = !source.is_ascii() && !self.source_is_raw_latin1;
@@ -45200,13 +45277,12 @@ impl Vm {
                 let uconsts = host.undef_const_subs.clone();
                 let lvals = host.lvalue_subs.clone();
                 let kv_lvals = host.lvalue_kv_slice_subs.clone();
-                let ours = host.our_vars.clone();
                 if prog_res.is_ok() {
                     host.committed = true;
                 }
                 drop(host);
                 match prog_res {
-                    Ok(p) => (p, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, ours),
+                    Ok(p) => (p, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals),
                     Err((err, _partial_stmts)) => {
                         return self.handle_parse_error_with_begins(
                             err,
@@ -45232,7 +45308,6 @@ impl Vm {
             compiler.seed_defined_const_subs(&defined_consts);
             compiler.seed_undef_const_subs(&undef_consts);
             compiler.seed_lvalue_subs(&ct_lvals, &ct_kv_lvals);
-            compiler.seed_our_vars(&ct_ours);
             if !ct_protos.is_empty() {
                 compiler.set_initial_sub_protos(ct_protos);
             }
@@ -54667,6 +54742,9 @@ impl<'a> VmReEvalHook<'a> {
             }
             let mut reg_seen_rev: HashMap<u16, usize> = HashMap::new();
             for &(reg, ref vname) in names.iter().rev() {
+                if reg == u16::MAX {
+                    continue;
+                }
                 let total = reg_total.get(&reg).copied().unwrap_or(0);
                 let before = reg_before.get(&reg).copied().unwrap_or(0);
                 let rev_idx = {
@@ -54707,6 +54785,9 @@ impl<'a> VmReEvalHook<'a> {
         let descs_all = self.vm.subs[c_fid].eval_envs.clone();
         for descs in descs_all {
             for d in descs {
+                if (d.sigil & 0x10) != 0 {
+                    continue;
+                }
                 if !seen.insert((d.sigil, d.name.clone())) {
                     continue;
                 }

@@ -1326,8 +1326,14 @@ impl<'a> Parser<'a> {
         collect_stmt_our_decls_parser(&stmt, &mut new_our);
         if !new_our.is_empty() {
             let cur_pkg_our = self.current_package.clone();
+            let mut numbered_our = Vec::with_capacity(new_our.len());
+            for (sigil, name) in new_our {
+                let did = self.next_ct_decl_id;
+                self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
+                numbered_our.push((did, sigil, name));
+            }
             if let Some(host) = self.ct_host.as_deref_mut() {
-                host.on_our_decls(&cur_pkg_our, &new_our);
+                host.on_our_decls(&cur_pkg_our, &numbered_our);
             }
         }
         if !new_my.is_empty() {
