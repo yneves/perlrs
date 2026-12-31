@@ -1,51 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T02:35:00.554Z",
-  "seq": 2084,
-  "clearances": [
-    {
-      "id": "clr-10355561a841",
-      "flightId": "land-r6-g27-g32",
-      "flightName": "land-r6-g27-g32",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/ast.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T02:35:00.554Z",
-      "initialAcquiredAtMs": 1798684500554,
-      "renewCount": 0,
-      "ownerPid": 66853,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T02:40:00.554Z",
-      "expiresAtMs": 1798684800554,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T02:35:04.657Z",
+  "seq": 2085,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-d542656b41",
-      "ts": "2026-12-27T14:49:22.730Z",
-      "kind": "LANDED",
-      "flightId": "land-fix-cls",
-      "headSha": "0c1c8aaae27923890e75a901e31c3969559fd6ac",
-      "zones": [
-        "scripts/verify-iso.sh",
-        "web/app.js",
-        "web/index.html",
-        "web/style.css"
-      ],
-      "summary": "Flight land-fix-cls landed 0c1c8aaa touching zones [scripts/verify-iso.sh, web/app.js, web/index.html, web/style.css]"
-    },
     {
       "id": "ntm-1cb7b2f60a",
       "ts": "2026-12-27T14:49:54.759Z",
@@ -2906,6 +2865,23 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r5-svreadonly-scan landed 1e8db921 touching zones [src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-c86bce7f02",
+      "ts": "2026-12-31T02:35:04.657Z",
+      "kind": "LANDED",
+      "flightId": "land-r6-g27-g32",
+      "headSha": "e61d8cb447df1c092035a12a1ba3de85d33a5e8b",
+      "zones": [
+        "src/ast.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r6-g27-g32 landed e61d8cb4 touching zones [src/ast.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
