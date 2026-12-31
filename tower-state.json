@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T17:07:56.482Z",
-  "seq": 2314,
-  "clearances": [
-    {
-      "id": "clr-ecfd9f8ccb96",
-      "flightId": "wave2-builtins",
-      "flightName": "wave2-builtins",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T17:06:54.843Z",
-      "initialAcquiredAtMs": 1798736814843,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T17:11:54.843Z",
-      "expiresAtMs": 1798737114843,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T17:07:58.705Z",
+  "seq": 2315,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-2d4f225a7b",
