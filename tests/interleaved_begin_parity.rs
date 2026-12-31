@@ -2345,3 +2345,142 @@ fn diff_v2_r3_gaps_g9_g11_g14_g15_g16() {
         assert_eq!(got_e, exp_e, "[{name}] stderr mismatch");
     }
 }
+
+#[test]
+fn diff_v2_r4_gaps_g18_to_g22() {
+    let cases: &[(&str, &str)] = &[
+        // G18: format argument line delimiter & brace scanning respects # comments, strings, and q/qq/qr (PT-01).
+        (
+            "v2_r4_g18_format_comment_apostrophe",
+            "format STDOUT =\n@<<<\n\"hi\" # don't\n@<<<\n\"bye\"\n.\nwrite;\n",
+        ),
+        (
+            "v2_r4_g18_format_comment_open_paren",
+            "format STDOUT =\n@<<<\n\"hi\" # (\n@<<<\n\"bye\"\n.\nwrite;\n",
+        ),
+        (
+            "v2_r4_g18_format_begin_q_apostrophe",
+            "format STDOUT =\n@<<<\ndo { BEGIN { print \"OK\\n\" } q(it's) }\n@<<<\n\"bye\"\n.\nwrite;\n",
+        ),
+        (
+            "v2_r4_g18_format_braced_str_rbrace",
+            "format STDOUT =\n@<<<\n{ BEGIN { print \"A\\n\" } \"}\" }\n.\nwrite;\n",
+        ),
+        (
+            "v2_r4_g18_format_braced_str_lbrace",
+            "format STDOUT =\n@<<<\n{ BEGIN { print \"A\\n\" } \"{\" }\n.\nwrite;\n",
+        ),
+        (
+            "v2_r4_g18_format_braced_comment_rbrace",
+            "format STDOUT =\n@<<<\n{\n  # a } brace\n  BEGIN { print \"OK\\n\" }\n  \"hi\"\n}\n.\nwrite;\n",
+        ),
+        (
+            "v2_r4_g18_format_braced_two_fields",
+            "my ($a, $b) = (\"hi\", \"lo\");\nformat STDOUT =\n@<<< @<<<\n{ BEGIN { print \"A\\n\" } $a }, $b\n.\nwrite;\n",
+        ),
+        (
+            "v2_r4_g18_format_unbraced_begin_expr",
+            "format STDOUT =\n@<<<\nBEGIN { print \"A\\n\" } \"ok\"\n.\nwrite;\n",
+        ),
+        (
+            "v2_r4_g18_format_unbraced_begin_only",
+            "format STDOUT =\n@<<<\nBEGIN { print \"A\\n\" }\n.\nwrite;\n",
+        ),
+        (
+            "v2_r4_g18_format_braced_list_and_hash",
+            "format STDOUT =\n@<<< @<<<\n{ 1 }, { 2 }\n.\nwrite;\n",
+        ),
+        // G19: sub-parser splice-relex after FormatDecl uses expect_term = true (PT-01).
+        (
+            "v2_r4_g19_format_unbraced_begin_then_regex",
+            "format STDOUT =\n@<<<\ndo { BEGIN { sub f () { 42 } } \"a\" }\n.\n/hi/;\nprint \"OK\\n\";\n",
+        ),
+        (
+            "v2_r4_g19_format_braced_begin_then_regex",
+            "format STDOUT =\n@<<<\n{\n  BEGIN { sub f () { 42 } }\n  \"a\"\n}\n.\n/hi/;\nprint \"OK\\n\";\n",
+        ),
+        (
+            "v2_r4_g19_qq_interp_div_still_operator",
+            r#"print "@{[ do { BEGIN { sub f () { 10 } } f() } ]}" / 2, "\n";"#,
+        ),
+        // G20: regex interpolation, (?{...}), and s///e execute left-to-right and honor BEGIN { exit } (PT-01).
+        (
+            "v2_r4_g20_subst_pattern_interp_exit_skips_e",
+            r#"my $x = "a"; $x =~ s/@{[ do { BEGIN { print "BYE\n"; exit 0 } "a" } ]}/BEGIN { print "NO\n" } "b"/e;"#,
+        ),
+        (
+            "v2_r4_g20_subst_pattern_interp_exit_skips_non_e",
+            r#"my $x = "a"; $x =~ s/@{[ do { BEGIN { print "BYE\n"; exit 0 } "a" } ]}/@{[ do { BEGIN { print "NO\n" } "b" } ]}/;"#,
+        ),
+        (
+            "v2_r4_g20_subst_pattern_reeval_exit_skips_e",
+            r#"use re "eval"; my $x = "a"; $x =~ s/(?{ BEGIN { print "BYE\n"; exit 0 } })a/BEGIN { print "NO\n" } "b"/e;"#,
+        ),
+        (
+            "v2_r4_g20_regex_interp_before_reeval_order",
+            r#"use re "eval"; "a" =~ /@{[ do { BEGIN { print "1\n" } "a" } ]}(?{ BEGIN { print "2\n" } })/;"#,
+        ),
+        (
+            "v2_r4_g20_regex_reeval_before_interp_order",
+            r#"use re "eval"; "a" =~ /(?{ BEGIN { print "1\n" } })@{[ do { BEGIN { print "2\n" } "a" } ]}/;"#,
+        ),
+        (
+            "v2_r4_g20_regex_three_way_order",
+            r#"use re "eval"; "a" =~ /(?{ BEGIN { print "1\n" } })@{[ do { BEGIN { print "2\n" } "a" } ]}(?{ BEGIN { print "3\n" } })/;"#,
+        ),
+        (
+            "v2_r4_g20_regex_postponed_order",
+            r#"use re "eval"; "a" =~ /(??{ BEGIN { print "1\n" } "a" })@{[ do { BEGIN { print "2\n" } "" } ]}/;"#,
+        ),
+        (
+            "v2_r4_g20_regex_interp_exit_skips_reeval",
+            r#"use re "eval"; "a" =~ /@{[ do { BEGIN { print "BYE\n"; exit 0 } "a" } ]}(?{ BEGIN { print "NO\n" } })/;"#,
+        ),
+        (
+            "v2_r4_g20_regex_reeval_exit_skips_interp",
+            r#"use re "eval"; "a" =~ /(?{ BEGIN { print "BYE\n"; exit 0 } })@{[ do { BEGIN { print "NO\n" } "a" } ]}/;"#,
+        ),
+        (
+            "v2_r4_g20_qr_interp_before_reeval_order",
+            r#"use re "eval"; my $r = qr/@{[ do { BEGIN { print "1\n" } "a" } ]}(?{ BEGIN { print "2\n" } })/;"#,
+        ),
+        (
+            "v2_r4_g20_qr_interp_exit_skips_reeval",
+            r#"use re "eval"; my $r = qr/@{[ do { BEGIN { print "BYE\n"; exit 0 } "a" } ]}(?{ BEGIN { print "NO\n" } })/;"#,
+        ),
+        // G21: CORE::print / CORE::printf constant filehandle followed by bareword/builtin arg (PT-01).
+        (
+            "v2_r4_g21_core_print_const_fh_uc",
+            r#"use constant K => "STDOUT"; CORE::print K uc("hi"), "\n";"#,
+        ),
+        (
+            "v2_r4_g21_core_printf_const_fh_uc",
+            r#"use constant K => "STDOUT"; CORE::printf K uc("%s\n"), "hi";"#,
+        ),
+        // G22: constant my sub K () { 42 } and named sub containing format pre-installed for BEGIN (PT-01).
+        (
+            "v2_r4_g22_const_my_sub_div_in_begin",
+            r#"use feature "lexical_subs"; my sub K () { 42 } BEGIN { print K / 2, "\n"; }"#,
+        ),
+        (
+            "v2_r4_g22_const_my_sub_call_in_begin",
+            r#"use feature "lexical_subs"; my sub K () { 42 } BEGIN { print K(), "\n"; }"#,
+        ),
+        (
+            "v2_r4_g22_nonconst_my_sub_still_runtime",
+            r#"use feature "lexical_subs"; my sub f () { my $x = 1; 42 } BEGIN { print eval { f() } // "UNDEF", "\n"; }"#,
+        ),
+        (
+            "v2_r4_g22_sub_with_format_callable_in_begin",
+            "sub f { format FOO =\n@<<<\n\"hi\"\n.\nreturn 42; }\nBEGIN { print f(), \"\\n\"; }\n",
+        ),
+        (
+            "v2_r4_g22_sub_with_format_write_in_begin",
+            "sub f { format STDOUT =\n@<<<\n\"fmt\"\n.\nwrite; return 7; }\nBEGIN { print f(), \"\\n\"; }\n",
+        ),
+    ];
+
+    for (name, code) in cases {
+        assert_diff_matches_perl_strict_stderr(name, code);
+    }
+}

@@ -39339,6 +39339,97 @@ struct VmCompileTimeHost<'a> {
     committed: bool,
 }
 
+fn stmts_have_format_in_sub(bs: &[crate::ast::Stmt]) -> bool {
+    fn expr_has_fmt(e: &crate::ast::Expr) -> bool {
+        use crate::ast::ExprKind;
+        match &e.kind {
+            ExprKind::DoBlock(body)
+            | ExprKind::EvalBlock(body)
+            | ExprKind::AnonSub { body, .. } => stmts_have_format_in_sub(body),
+            ExprKind::Binary { lhs, rhs, .. } => expr_has_fmt(lhs) || expr_has_fmt(rhs),
+            ExprKind::Unary { operand, .. } | ExprKind::Return(Some(operand)) => {
+                expr_has_fmt(operand)
+            }
+            ExprKind::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => expr_has_fmt(cond) || expr_has_fmt(then_expr) || expr_has_fmt(else_expr),
+            ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
+                xs.iter().any(expr_has_fmt)
+            }
+            ExprKind::Call { callee, args, .. } => {
+                expr_has_fmt(callee) || args.iter().any(expr_has_fmt)
+            }
+            ExprKind::MethodCall { invocant, args, .. } => {
+                expr_has_fmt(invocant) || args.iter().any(expr_has_fmt)
+            }
+            _ => false,
+        }
+    }
+    use crate::ast::StmtKind;
+    for s in bs {
+        match &s.kind {
+            StmtKind::FormatDef { .. } => return true,
+            StmtKind::Block(inner)
+            | StmtKind::SubDef { body: inner, .. }
+            | StmtKind::PhaseBlock { body: inner, .. }
+            | StmtKind::Given { body: inner, .. }
+            | StmtKind::When { body: inner, .. }
+            | StmtKind::Default { body: inner } => {
+                if stmts_have_format_in_sub(inner) {
+                    return true;
+                }
+            }
+            StmtKind::If {
+                cond,
+                then_block,
+                elsifs,
+                else_block,
+            } => {
+                if expr_has_fmt(cond)
+                    || stmts_have_format_in_sub(then_block)
+                    || elsifs
+                        .iter()
+                        .any(|(c, b)| expr_has_fmt(c) || stmts_have_format_in_sub(b))
+                    || else_block
+                        .as_deref()
+                        .is_some_and(stmts_have_format_in_sub)
+                {
+                    return true;
+                }
+            }
+            StmtKind::While { body, continue_block, .. }
+            | StmtKind::Foreach { body, continue_block, .. } => {
+                if stmts_have_format_in_sub(body)
+                    || continue_block
+                        .as_deref()
+                        .is_some_and(stmts_have_format_in_sub)
+                {
+                    return true;
+                }
+            }
+            StmtKind::CFor { body, .. } => {
+                if stmts_have_format_in_sub(body) {
+                    return true;
+                }
+            }
+            StmtKind::Labeled { stmt, .. } | StmtKind::Modifier { stmt, .. } => {
+                if stmts_have_format_in_sub(std::slice::from_ref(stmt.as_ref())) {
+                    return true;
+                }
+            }
+            StmtKind::Expr(e) => {
+                if expr_has_fmt(e) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Conservative check for whether `source` might invoke `Internals::SvREADONLY`
 /// dynamically via string `eval`/`evalbytes` or direct `Internals`/`SvREADONLY`
 /// references, without false-positiving on comments or substrings like `"evaluations"`.
@@ -41388,6 +41479,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 }
             }
         }
+        let has_fmt = stmts_have_format_in_sub(std::slice::from_ref(stmt));
         let pkg_sym = self.vm.interner.intern(pkg);
         let prog = crate::ast::Program {
             stmts: vec![stmt.clone()],
@@ -41395,7 +41487,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             typed_my_classes: Vec::new(),
             typed_field_checks: Vec::new(),
             lex_warnings: Vec::new(),
-            has_format: false,
+            has_format: has_fmt,
             has_tie_or_overload: false,
             needs_phase_lexical_scan: false,
             pre_snapshotted_hints: true,
@@ -41600,6 +41692,20 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 }
                 installed_fid = Some(real_fid);
             }
+        }
+        if has_fmt {
+            let main_fid = compiled.main_id + offset;
+            let main_upvals: Vec<GcId> = if !self.vm.sub_at(main_fid as usize).upvalues.is_empty()
+            {
+                let count = self.vm.sub_at(main_fid as usize).upvalues.len();
+                (0..count)
+                    .map(|_| self.vm.heap.alloc(HeapObj::ScalarCell(Value::UNDEF)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.vm
+                .exec_func(main_fid, Vec::new(), main_upvals, Context::Void)?;
         }
         Ok(installed_fid.map(|_| crate::ast::CompiledHintState {
             hints_present: false,

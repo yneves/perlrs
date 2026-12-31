@@ -1532,75 +1532,6 @@ impl<'a> Parser<'a> {
                 let bare_name = name.rsplit("::").next().unwrap_or(name.as_str());
                 let is_phase_sub = !is_lexsub_name
                     && matches!(bare_name, "BEGIN" | "END" | "INIT" | "CHECK" | "UNITCHECK");
-                fn stmts_have_format(bs: &[Stmt]) -> bool {
-                    for s in bs {
-                        match &s.kind {
-                            StmtKind::FormatDef { .. } => return true,
-                            StmtKind::Block(inner)
-                            | StmtKind::PhaseBlock { body: inner, .. }
-                            | StmtKind::SubDef { body: inner, .. }
-                            | StmtKind::Default { body: inner } => {
-                                if stmts_have_format(inner) {
-                                    return true;
-                                }
-                            }
-                            StmtKind::If { then_block, elsifs, else_block, .. } => {
-                                if stmts_have_format(then_block)
-                                    || elsifs.iter().any(|(_, b)| stmts_have_format(b))
-                                    || else_block.as_deref().is_some_and(stmts_have_format)
-                                {
-                                    return true;
-                                }
-                            }
-                            StmtKind::While { body, .. }
-                            | StmtKind::Foreach { body, .. }
-                            | StmtKind::CFor { body, .. } => {
-                                if stmts_have_format(body) {
-                                    return true;
-                                }
-                                if let StmtKind::While { continue_block: Some(cb), .. }
-                                | StmtKind::Foreach { continue_block: Some(cb), .. } = &s.kind
-                                {
-                                    if stmts_have_format(cb) {
-                                        return true;
-                                    }
-                                }
-                            }
-                            StmtKind::Expr(e) => {
-                                if expr_has_format(e) {
-                                    return true;
-                                }
-                            }
-                            StmtKind::Modifier { stmt, .. } | StmtKind::Labeled { stmt, .. } => {
-                                if stmts_have_format(std::slice::from_ref(stmt.as_ref())) {
-                                    return true;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    false
-                }
-                fn expr_has_format(e: &Expr) -> bool {
-                    match &e.kind {
-                        ExprKind::AnonSub { body, .. }
-                        | ExprKind::DoBlock(body)
-                        | ExprKind::EvalBlock(body) => stmts_have_format(body),
-                        ExprKind::Binary { lhs, rhs, .. } => {
-                            expr_has_format(lhs) || expr_has_format(rhs)
-                        }
-                        ExprKind::Unary { operand, .. } | ExprKind::Return(Some(operand)) => {
-                            expr_has_format(operand)
-                        }
-                        ExprKind::List(items)
-                        | ExprKind::ArrayRef(items)
-                        | ExprKind::HashRef(items) => items.iter().any(expr_has_format),
-                        ExprKind::Call { callee, args, .. } => {
-                            expr_has_format(callee) || args.iter().any(expr_has_format)
-                        }
-                        _ => false,
-                    }
-                }
                 if !is_lexsub_name && bare_name == "BEGIN" {
                     if let Some(key) = ct_span_key {
                         if let Some(cached) = self.executed_ct_spans.get(&key).cloned() {
@@ -1686,7 +1617,10 @@ impl<'a> Parser<'a> {
                     return Ok(());
                 }
                 let is_my_lexsub = name.starts_with("__perlrs_lexsub_m");
-                if !is_phase_sub && !is_my_lexsub && !stmts_have_format(body) {
+                let is_const_my_lexsub = is_my_lexsub
+                    && (self.const_subs.contains(name)
+                        || (proto.as_deref() == Some("") && is_const_sub_body(body)));
+                if !is_phase_sub && (!is_my_lexsub || is_const_my_lexsub) {
                     let lexicals = self.build_ct_lexicals();
                     let installed = {
                         let Some(host) = self.ct_host.as_deref_mut() else {
@@ -13699,7 +13633,17 @@ impl<'a> Parser<'a> {
             self.fc_overridden = parser.fc_overridden;
             self.declared_packages = parser.declared_packages;
             if !self.exited_in_begin && !self.at(&TokenKind::Eof) && !self.source_chars.is_empty() {
-                self.splice_relex_tail(None, false)?;
+                let tail_expect_term = self.pos == 0
+                    || matches!(
+                        self.tokens.get(self.pos.saturating_sub(1)).map(|t| &t.kind),
+                        Some(
+                            TokenKind::FormatDecl(_)
+                                | TokenKind::Semi
+                                | TokenKind::LBrace
+                                | TokenKind::RBrace
+                        )
+                    );
+                self.splice_relex_tail(None, tail_expect_term)?;
             }
         }
         Ok(stmts)
@@ -13947,7 +13891,17 @@ impl<'a> Parser<'a> {
             self.fc_overridden = parser.fc_overridden;
             self.declared_packages = parser.declared_packages;
             if !self.exited_in_begin && !self.at(&TokenKind::Eof) && !self.source_chars.is_empty() {
-                self.splice_relex_tail(None, false)?;
+                let tail_expect_term = self.pos == 0
+                    || matches!(
+                        self.tokens.get(self.pos.saturating_sub(1)).map(|t| &t.kind),
+                        Some(
+                            TokenKind::FormatDecl(_)
+                                | TokenKind::Semi
+                                | TokenKind::LBrace
+                                | TokenKind::RBrace
+                        )
+                    );
+                self.splice_relex_tail(None, tail_expect_term)?;
             }
         }
         Ok(expr)
@@ -14394,105 +14348,6 @@ impl<'a> Parser<'a> {
             }
         }
         std::borrow::Cow::Owned(out)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn extract_and_parse_re_code_blocks(
-        &mut self,
-        pattern: &str,
-        interpolate: bool,
-        flags: &str,
-        base_line: u32,
-        display_pattern: Option<&str>,
-    ) -> Result<(String, Vec<ReCodeBlock>), String> {
-        if !pattern.contains("(?{") && !pattern.contains("(??{") {
-            return Ok((pattern.to_owned(), Vec::new()));
-        }
-        let spans = match crate::lexer::find_re_code_blocks(pattern, flags, interpolate, base_line) {
-            Ok(s) => s,
-            Err(err) => {
-                if err.starts_with("Missing right curly or square bracket") {
-                    if let Some(sub_err) =
-                        self.diagnose_unclosed_re_code_block(pattern, base_line)
-                    {
-                        return Err(sub_err);
-                    }
-                }
-                return Err(err);
-            }
-        };
-        if spans.is_empty() {
-            return Ok((pattern.to_owned(), Vec::new()));
-        }
-        let display_spans = display_pattern.and_then(|dp| {
-            crate::lexer::find_re_code_blocks(dp, flags, interpolate, base_line)
-                .ok()
-                .filter(|ds| ds.len() == spans.len())
-        });
-        let mut new_pattern = String::with_capacity(pattern.len());
-        let mut code_blocks = Vec::with_capacity(spans.len());
-        let mut cursor = 0usize;
-        for (sp_idx, sp) in spans.into_iter().enumerate() {
-            if self.exited_in_begin {
-                break;
-            }
-            let raw_code = &pattern[sp.code_start..sp.code_end];
-            let block_line = base_line.saturating_add(sp.line_offset);
-            let stmts = match self.parse_sub_source_with_context(raw_code, block_line) {
-                Ok(s) => s,
-                Err(err) => {
-                    return Err(adjust_re_code_unrec_err_cold(
-                        err,
-                        pattern,
-                        sp.start,
-                        sp.code_start,
-                        block_line,
-                    ));
-                }
-            };
-            let idx = code_blocks.len();
-            if sp.kind == crate::lexer::ReCodeBlockKind::CondPost {
-                // Perl 5.34.1 rejects (?(??{...})) as "Unknown switch condition (?(...))".
-                // Leave it verbatim so regex_engine emits the exact diagnostic.
-                new_pattern.push_str(&Self::escape_re_sentinel_bytes(&pattern[cursor..sp.end]));
-                cursor = sp.end;
-                continue;
-            }
-            let (is_postponed, is_cond, tag) = match sp.kind {
-                crate::lexer::ReCodeBlockKind::Eval => (false, false, "REEVAL"),
-                crate::lexer::ReCodeBlockKind::Post => (true, false, "REPOST"),
-                crate::lexer::ReCodeBlockKind::CondEval => (false, true, "RECOND"),
-                crate::lexer::ReCodeBlockKind::CondPost => unreachable!(),
-            };
-            let display_code = match (&display_spans, display_pattern) {
-                (Some(ds), Some(dp)) => dp[ds[sp_idx].code_start..ds[sp_idx].code_end].to_owned(),
-                _ => raw_code.to_owned(),
-            };
-            code_blocks.push(ReCodeBlock {
-                stmts,
-                is_postponed,
-                is_cond,
-                line: block_line,
-                raw_code: display_code,
-                from_literal: true,
-            });
-            new_pattern.push_str(&Self::escape_re_sentinel_bytes(&pattern[cursor..sp.start]));
-            if is_cond {
-                new_pattern.push('(');
-            }
-            new_pattern.push('\x01');
-            new_pattern.push_str(tag);
-            new_pattern.push(':');
-            new_pattern.push_str(&idx.to_string());
-            new_pattern.push('\x01');
-            if is_cond {
-                new_pattern.push(')');
-            }
-            cursor = sp.end;
-        }
-        new_pattern.push_str(&Self::escape_re_sentinel_bytes(&pattern[cursor..]));
-        Ok((new_pattern, code_blocks))
     }
 
     #[cold]
@@ -14982,6 +14837,234 @@ impl<'a> Parser<'a> {
         flags
     }
 
+    #[cold]
+    #[inline(never)]
+    fn parse_regex_pattern_in_order(
+        &mut self,
+        pattern: String,
+        interpolate: bool,
+        flags: &str,
+        base_line: u32,
+        display_pattern: Option<&str>,
+    ) -> Result<(String, Vec<ReCodeBlock>, Option<Vec<InterpPart>>), String> {
+        if !pattern.contains("(?{") && !pattern.contains("(??{") {
+            let interp = if interpolate && has_var_interp(&pattern) {
+                Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
+            } else {
+                None
+            };
+            return Ok((pattern, Vec::new(), interp));
+        }
+        let spans = match crate::lexer::find_re_code_blocks(&pattern, flags, interpolate, base_line)
+        {
+            Ok(s) => s,
+            Err(err) => {
+                if err.starts_with("Missing right curly or square bracket") {
+                    if let Some(sub_err) =
+                        self.diagnose_unclosed_re_code_block(&pattern, base_line)
+                    {
+                        return Err(sub_err);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        if spans.is_empty() {
+            let interp = if interpolate && has_var_interp(&pattern) {
+                Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
+            } else {
+                None
+            };
+            return Ok((pattern, Vec::new(), interp));
+        }
+        let display_spans = display_pattern.and_then(|dp| {
+            crate::lexer::find_re_code_blocks(dp, flags, interpolate, base_line)
+                .ok()
+                .filter(|ds| ds.len() == spans.len())
+        });
+        struct PendingReBlock {
+            raw_code: String,
+            display_code: String,
+            block_line: u32,
+            is_postponed: bool,
+            is_cond: bool,
+            sp_start: usize,
+            sp_code_start: usize,
+        }
+        let mut new_pattern = String::with_capacity(pattern.len());
+        let mut pending: Vec<PendingReBlock> = Vec::with_capacity(spans.len());
+        let mut cursor = 0usize;
+        for (sp_idx, sp) in spans.into_iter().enumerate() {
+            if sp.kind == crate::lexer::ReCodeBlockKind::CondPost {
+                new_pattern.push_str(&Self::escape_re_sentinel_bytes(&pattern[cursor..sp.end]));
+                cursor = sp.end;
+                continue;
+            }
+            let (is_postponed, is_cond, tag) = match sp.kind {
+                crate::lexer::ReCodeBlockKind::Eval => (false, false, "REEVAL"),
+                crate::lexer::ReCodeBlockKind::Post => (true, false, "REPOST"),
+                crate::lexer::ReCodeBlockKind::CondEval => (false, true, "RECOND"),
+                crate::lexer::ReCodeBlockKind::CondPost => unreachable!(),
+            };
+            let idx = pending.len();
+            let raw_code = pattern[sp.code_start..sp.code_end].to_owned();
+            let display_code = match (&display_spans, display_pattern) {
+                (Some(ds), Some(dp)) => dp[ds[sp_idx].code_start..ds[sp_idx].code_end].to_owned(),
+                _ => raw_code.clone(),
+            };
+            pending.push(PendingReBlock {
+                raw_code,
+                display_code,
+                block_line: base_line.saturating_add(sp.line_offset),
+                is_postponed,
+                is_cond,
+                sp_start: sp.start,
+                sp_code_start: sp.code_start,
+            });
+            new_pattern.push_str(&Self::escape_re_sentinel_bytes(&pattern[cursor..sp.start]));
+            if is_cond {
+                new_pattern.push('(');
+            }
+            new_pattern.push('\x01');
+            new_pattern.push_str(tag);
+            new_pattern.push(':');
+            new_pattern.push_str(&idx.to_string());
+            new_pattern.push('\x01');
+            if is_cond {
+                new_pattern.push(')');
+            }
+            cursor = sp.end;
+        }
+        new_pattern.push_str(&Self::escape_re_sentinel_bytes(&pattern[cursor..]));
+
+        let mut parsed_blocks: Vec<Option<ReCodeBlock>> = (0..pending.len()).map(|_| None).collect();
+        let mut parse_one = |parser: &mut Self, idx: usize| -> Result<(), String> {
+            if parser.exited_in_begin || idx >= pending.len() || parsed_blocks[idx].is_some() {
+                return Ok(());
+            }
+            let pb = &pending[idx];
+            let stmts = match parser.parse_sub_source_with_context(&pb.raw_code, pb.block_line) {
+                Ok(s) => s,
+                Err(err) => {
+                    return Err(adjust_re_code_unrec_err_cold(
+                        err,
+                        &pattern,
+                        pb.sp_start,
+                        pb.sp_code_start,
+                        pb.block_line,
+                    ));
+                }
+            };
+            parsed_blocks[idx] = Some(ReCodeBlock {
+                stmts,
+                is_postponed: pb.is_postponed,
+                is_cond: pb.is_cond,
+                line: pb.block_line,
+                raw_code: pb.display_code.clone(),
+                from_literal: true,
+            });
+            Ok(())
+        };
+
+        let interp_parts = if interpolate && has_var_interp(&new_pattern) {
+            crate::lexer::check_unclosed_dollar_brace_cold(&new_pattern, base_line)?;
+            let raw_parts = crate::lexer::tokenize_interp_regex(&new_pattern);
+            let mut out = Vec::with_capacity(raw_parts.len());
+            let mut cur_line = base_line;
+            for part in raw_parts {
+                if self.exited_in_begin {
+                    break;
+                }
+                match part {
+                    RawInterpPart::Lit(s) => {
+                        if s.contains('\x01') {
+                            let mut rest = s.as_str();
+                            while let Some(st) = rest.find('\x01') {
+                                let after = &rest[st + 1..];
+                                if let Some(after_esc) = after.strip_prefix('\x01') {
+                                    rest = after_esc;
+                                    continue;
+                                }
+                                let Some(en) = after.find('\x01') else {
+                                    break;
+                                };
+                                let tag = &after[..en];
+                                if let Some(idx) = tag
+                                    .strip_prefix("REEVAL:")
+                                    .or_else(|| tag.strip_prefix("REPOST:"))
+                                    .or_else(|| tag.strip_prefix("RECOND:"))
+                                    .and_then(|n| n.parse::<usize>().ok())
+                                {
+                                    parse_one(self, idx)?;
+                                    if self.exited_in_begin {
+                                        break;
+                                    }
+                                }
+                                rest = &after[en + 1..];
+                            }
+                            if self.exited_in_begin {
+                                break;
+                            }
+                        }
+                        cur_line = cur_line
+                            .saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
+                        out.push(InterpPart::Lit(s));
+                    }
+                    RawInterpPart::VarScalar(name) => out.push(InterpPart::Expr(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Scalar,
+                            name,
+                        },
+                        line: cur_line,
+                    })),
+                    RawInterpPart::VarArray(name) => out.push(InterpPart::Expr(Expr {
+                        kind: ExprKind::Var {
+                            sigil: VarSigil::Array,
+                            name,
+                        },
+                        line: cur_line,
+                    })),
+                    RawInterpPart::ExprCode(code) => {
+                        let expr = self.parse_sub_expr_with_context(&code, cur_line)?;
+                        cur_line = cur_line
+                            .saturating_add(code.bytes().filter(|&b| b == b'\n').count() as u32);
+                        out.push(InterpPart::Expr(expr));
+                    }
+                    RawInterpPart::CaseMode(m) => out.push(InterpPart::CaseMode(m)),
+                    RawInterpPart::CustomCharName(name) => {
+                        out.push(InterpPart::Lit(format!("N{{{}}}", name)));
+                    }
+                    RawInterpPart::Utf8Mark => {}
+                }
+            }
+            Some(out)
+        } else {
+            None
+        };
+
+        for idx in 0..pending.len() {
+            if self.exited_in_begin {
+                break;
+            }
+            parse_one(self, idx)?;
+        }
+        let code_blocks: Vec<ReCodeBlock> = parsed_blocks
+            .into_iter()
+            .zip(pending.into_iter())
+            .map(|(opt, pb)| {
+                opt.unwrap_or(ReCodeBlock {
+                    stmts: Vec::new(),
+                    is_postponed: pb.is_postponed,
+                    is_cond: pb.is_cond,
+                    line: pb.block_line,
+                    raw_code: pb.display_code,
+                    from_literal: true,
+                })
+            })
+            .collect();
+        Ok((new_pattern, code_blocks, interp_parts))
+    }
+
     #[inline(never)]
     fn make_regex_lit(
         &mut self,
@@ -14994,25 +15077,20 @@ impl<'a> Parser<'a> {
     ) -> Result<RegexLit, String> {
         let had_explicit_charset = flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l'));
         let flags = self.apply_locale_regex_flag(flags);
-        let (pattern, code_blocks) = if pattern.contains("(?{") || pattern.contains("(??{") {
-            self.extract_and_parse_re_code_blocks(
-                &pattern,
-                interpolate,
-                &flags,
-                base_line,
-                display_pattern,
-            )?
-        } else {
-            (pattern, Vec::new())
-        };
+        let (pattern, code_blocks, interp_parts) = self.parse_regex_pattern_in_order(
+            pattern,
+            interpolate,
+            &flags,
+            base_line,
+            display_pattern,
+        )?;
         let flags =
             self.promote_unicode_charset_flag(had_explicit_charset, flags, &pattern, interpolate);
-        let interp_parts = if interpolate && has_var_interp(&pattern) {
-            Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
-        } else {
-            None
-        };
-        if followed_by_rparen && interp_parts.is_none() && !pattern.contains('\x00') {
+        if !self.exited_in_begin
+            && followed_by_rparen
+            && interp_parts.is_none()
+            && !pattern.contains('\x00')
+        {
             self.check_unmatched_open_paren_cold(
                 &pattern,
                 &code_blocks,
@@ -15059,31 +15137,24 @@ impl<'a> Parser<'a> {
     ) -> Result<SubstLit, String> {
         let had_explicit_charset = flags.bytes().any(|b| matches!(b, b'a' | b'd' | b'u' | b'l'));
         let flags = self.apply_locale_regex_flag(flags);
-        let (pattern, code_blocks) = if pattern.contains("(?{") || pattern.contains("(??{") {
-            self.extract_and_parse_re_code_blocks(
-                &pattern,
-                pattern_interp,
-                &flags,
-                base_line,
-                None,
-            )?
-        } else {
-            (pattern, Vec::new())
-        };
+        let (pattern, code_blocks, p_interp) = self.parse_regex_pattern_in_order(
+            pattern,
+            pattern_interp,
+            &flags,
+            base_line,
+            None,
+        )?;
         let flags = self.promote_unicode_charset_flag(
             had_explicit_charset,
             flags,
             &pattern,
             pattern_interp,
         );
-        let p_interp = if pattern_interp && has_var_interp(&pattern) {
-            Some(self.tokenize_and_convert_regex_interp(&pattern, base_line)?)
-        } else {
-            None
-        };
         let eval_depth = flags.bytes().filter(|&b| b == b'e').count().min(255) as u8;
         let is_eval = eval_depth > 0;
-        let (r_interp, replace_eval) = if is_eval {
+        let (r_interp, replace_eval) = if self.exited_in_begin {
+            (None, None)
+        } else if is_eval {
             let expr = if replace.trim().is_empty() {
                 Expr {
                     kind: ExprKind::Str(String::new()),
@@ -15145,94 +15216,71 @@ impl<'a> Parser<'a> {
                 let mut expr_line = raw_lines[idx].trim().to_owned();
                 idx += 1;
                 if self.ct_host.is_some() {
-                    while idx < raw_lines.len() && format_line_has_unclosed_delims(&expr_line) {
+                    while idx < raw_lines.len()
+                        && format_line_has_unclosed_delims(&expr_line, self.utf8_mode)
+                    {
                         expr_line.push('\n');
                         expr_line.push_str(raw_lines[idx]);
                         idx += 1;
                     }
                 }
                 let exprs = loop {
-                    let mut arg_line = base_line
+                    let arg_line = base_line
                         .saturating_add(1)
                         .saturating_add(expr_start_idx as u32);
-                    let mut trimmed = expr_line.trim().trim_end_matches(';').trim();
+                    let trimmed = expr_line.trim().trim_end_matches(';').trim();
                     if trimmed.is_empty() {
                         break Vec::new();
                     }
-                    let mut was_braced = false;
-                    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-                        let mut depth = 0i32;
-                        let mut wraps_all = true;
-                        let bytes = trimmed.as_bytes();
-                        for (bi, &b) in bytes.iter().enumerate() {
-                            if b == b'{' {
-                                depth += 1;
-                            } else if b == b'}' {
-                                depth -= 1;
-                                if depth == 0 && bi + 1 < bytes.len() {
-                                    wraps_all = false;
+                    let parse_src: std::borrow::Cow<'_, str> = if trimmed.starts_with('{') {
+                        std::borrow::Cow::Owned(format!("do {}", trimmed))
+                    } else {
+                        std::borrow::Cow::Borrowed(trimmed)
+                    };
+                    if self.ct_host.is_some() {
+                        let mut stmts =
+                            self.parse_sub_source_inner(&parse_src, arg_line, true)?;
+                        if self.exited_in_begin {
+                            return Ok(out);
+                        }
+                        let mut non_sync_idx: Option<usize> = None;
+                        let mut multiple = false;
+                        for (si, st) in stmts.iter().enumerate() {
+                            if !matches!(
+                                st.kind,
+                                StmtKind::Empty | StmtKind::CompiledHintSync(_)
+                            ) && !matches!(
+                                &st.kind,
+                                StmtKind::PhaseBlock { phase, .. } if phase == "BEGIN"
+                            ) {
+                                if non_sync_idx.is_some() {
+                                    multiple = true;
                                     break;
                                 }
+                                non_sync_idx = Some(si);
                             }
                         }
-                        if wraps_all && depth == 0 {
-                            was_braced = true;
-                            let inner_raw = &trimmed[1..trimmed.len() - 1];
-                            let lead_ws_end = inner_raw.len() - inner_raw.trim_start().len();
-                            let lead_nl = inner_raw[..lead_ws_end]
-                                .bytes()
-                                .filter(|&b| b == b'\n')
-                                .count() as u32;
-                            arg_line = arg_line.saturating_add(lead_nl);
-                            trimmed = inner_raw.trim().trim_end_matches(';').trim();
-                        }
-                    }
-                    if self.ct_host.is_some() {
-                        if was_braced {
-                            let mut stmts =
-                                self.parse_sub_source_inner(trimmed, arg_line, true)?;
-                            if self.exited_in_begin {
-                                return Ok(out);
-                            }
-                            let mut non_sync_idx: Option<usize> = None;
-                            let mut multiple = false;
-                            for (si, st) in stmts.iter().enumerate() {
-                                if !matches!(
-                                    st.kind,
-                                    StmtKind::Empty | StmtKind::CompiledHintSync(_)
-                                ) {
-                                    if non_sync_idx.is_some() {
-                                        multiple = true;
-                                        break;
-                                    }
-                                    non_sync_idx = Some(si);
+                        if !multiple {
+                            let Some(si) = non_sync_idx else {
+                                break Vec::new();
+                            };
+                            if matches!(stmts[si].kind, StmtKind::Expr(_)) {
+                                if let StmtKind::Expr(e) = stmts.swap_remove(si).kind {
+                                    break flatten_comma_exprs(e);
                                 }
                             }
-                            if !multiple {
-                                if let Some(si) = non_sync_idx {
-                                    if matches!(stmts[si].kind, StmtKind::Expr(_)) {
-                                        if let StmtKind::Expr(e) = stmts.swap_remove(si).kind {
-                                            break flatten_comma_exprs(e);
-                                        }
-                                    }
-                                }
-                            }
-                            break vec![Expr {
-                                kind: ExprKind::DoBlock(stmts),
-                                line: arg_line,
-                            }];
-                        } else {
-                            let e = self.parse_sub_expr_inner(trimmed, arg_line, true)?;
-                            if self.exited_in_begin {
-                                return Ok(out);
-                            }
-                            break flatten_comma_exprs(e);
                         }
+                        break vec![Expr {
+                            kind: ExprKind::DoBlock(stmts),
+                            line: arg_line,
+                        }];
                     }
-                    match self.parse_sub_expr_inner(trimmed, arg_line, false) {
+                    match self.parse_sub_expr_inner(&parse_src, arg_line, false) {
                         Ok(e) => break flatten_comma_exprs(e),
                         Err(err) => {
-                            if let Ok(stmts) = self.parse_sub_source_inner(trimmed, arg_line, false) {
+                            if let Ok(stmts) =
+                                self.parse_sub_source_inner(&parse_src, arg_line, false)
+                            {
                                 break vec![Expr {
                                     kind: ExprKind::DoBlock(stmts),
                                     line: arg_line,
@@ -18600,35 +18648,27 @@ fn format_line_has_fields(line: &str) -> bool {
     line.bytes().any(|b| b == b'@' || b == b'^')
 }
 
-fn format_line_has_unclosed_delims(s: &str) -> bool {
-    let mut paren = 0i32;
-    let mut brace = 0i32;
-    let mut brack = 0i32;
-    let mut quote: Option<u8> = None;
-    let mut esc = false;
-    for &b in s.as_bytes() {
-        if let Some(q) = quote {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == q {
-                quote = None;
+fn format_line_has_unclosed_delims(s: &str, utf8_mode: bool) -> bool {
+    match Lexer::new_with_utf8(s, utf8_mode).tokenize_all() {
+        Ok((toks, _)) => {
+            let mut paren = 0i32;
+            let mut brace = 0i32;
+            let mut brack = 0i32;
+            for t in &toks {
+                match t.kind {
+                    TokenKind::LParen => paren += 1,
+                    TokenKind::RParen => paren -= 1,
+                    TokenKind::LBrace => brace += 1,
+                    TokenKind::RBrace => brace -= 1,
+                    TokenKind::LBracket => brack += 1,
+                    TokenKind::RBracket => brack -= 1,
+                    _ => {}
+                }
             }
-            continue;
+            paren > 0 || brace > 0 || brack > 0
         }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'(' => paren += 1,
-            b')' => paren -= 1,
-            b'{' => brace += 1,
-            b'}' => brace -= 1,
-            b'[' => brack += 1,
-            b']' => brack -= 1,
-            _ => {}
-        }
+        Err(e) => e.contains("Can't find string terminator"),
     }
-    quote.is_some() || paren > 0 || brace > 0 || brack > 0
 }
 
 #[cold]

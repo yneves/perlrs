@@ -353,7 +353,13 @@ impl Lexer {
                                     TokenKind::Ident(p)
                                         if matches!(
                                             p.as_str(),
-                                            "print" | "printf" | "CORE::say" | "exec" | "system"
+                                            "print"
+                                                | "printf"
+                                                | "CORE::print"
+                                                | "CORE::printf"
+                                                | "CORE::say"
+                                                | "exec"
+                                                | "system"
                                         ) || (p == "say" && self.feature_say)
                                 )))
                 ))
@@ -4018,16 +4024,24 @@ impl Lexer {
             )
             && match self.tokens.last().map(|t| &t.kind) {
                 Some(TokenKind::Ident(p)) => {
-                    matches!(p.as_str(), "print" | "printf" | "CORE::say")
-                        || (p == "say" && self.feature_say)
+                    matches!(
+                        p.as_str(),
+                        "print" | "printf" | "CORE::print" | "CORE::printf" | "CORE::say"
+                    ) || (p == "say" && self.feature_say)
                 }
                 Some(TokenKind::LParen) => {
                     self.tokens.len() >= 2
                         && matches!(
                             &self.tokens[self.tokens.len() - 2].kind,
                             TokenKind::Ident(p)
-                                if matches!(p.as_str(), "print" | "printf" | "CORE::say")
-                                    || (p == "say" && self.feature_say)
+                                if matches!(
+                                    p.as_str(),
+                                    "print"
+                                        | "printf"
+                                        | "CORE::print"
+                                        | "CORE::printf"
+                                        | "CORE::say"
+                                ) || (p == "say" && self.feature_say)
                         )
                 }
                 _ => false,
@@ -4053,7 +4067,11 @@ impl Lexer {
                         p.as_str(),
                         "package" | "use" | "no" | "require" | "sub" | "my" | "our" | "local"
                             | "if" | "unless" | "while" | "until" | "for" | "foreach" | "return"
-                            | "print" | "printf" | "CORE::say"
+                            | "print"
+                            | "printf"
+                            | "CORE::print"
+                            | "CORE::printf"
+                            | "CORE::say"
                     ) && !(p == "fc" && self.feature_fc)
                         && !(p == "say" && self.feature_say)
                         && !(p == "state" && self.feature_state)
@@ -4062,7 +4080,7 @@ impl Lexer {
 
         self.expect_term = (matches!(
             word.as_str(),
-            "return" | "print" | "printf" | "CORE::say" | "die" | "warn" | "if" | "unless" | "while"
+            "return" | "print" | "printf" | "CORE::print" | "CORE::printf" | "CORE::say" | "die" | "warn" | "if" | "unless" | "while"
                 | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor" | "not" | "eq" | "ne"
                 | "lt" | "le" | "gt" | "ge" | "cmp" | "x" | "my" | "our" | "local"
                 | "use" | "no" | "require" | "eval" | "do" | "ref" | "defined" | "undef"
@@ -10506,7 +10524,7 @@ impl Lexer {
             if self.tokens.len() >= 2
                 && matches!(
                     &self.tokens[self.tokens.len() - 2].kind,
-                    TokenKind::Ident(w) if matches!(w.as_str(), "print" | "printf" | "say" | "CORE::say")
+                    TokenKind::Ident(w) if matches!(w.as_str(), "print" | "printf" | "say" | "CORE::print" | "CORE::printf" | "CORE::say")
                 )
             {
                 return None;
