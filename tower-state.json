@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T08:51:33.622Z",
-  "seq": 2145,
-  "clearances": [
-    {
-      "id": "clr-a9ee0881f5da",
-      "flightId": "r3-gaps",
-      "flightName": "r3-gaps",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T08:51:33.622Z",
-      "initialAcquiredAtMs": 1798707093622,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T08:56:33.622Z",
-      "expiresAtMs": 1798707393622,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T08:53:17.954Z",
+  "seq": 2146,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-86a22b57d9",
