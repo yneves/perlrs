@@ -7870,7 +7870,7 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                     vm.check_hash_delete_allowed(hid, k)?;
                 }
             }
-            pragma_update_hints_bits(vm, 0x0002_0000, 0)?;
+            pragma_update_hints_bits(vm, 0x3c02_0000, 0)?;
             for (k, v) in ops {
                 vm.set_live_hint_str_checked(&k, v)?;
             }

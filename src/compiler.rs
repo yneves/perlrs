@@ -5004,7 +5004,7 @@ impl<'a> Compiler<'a> {
                 if (outer_explicit & 4) == 0 {
                     h_bits |= 0x0400;
                 }
-                if h_bits != 0 {
+                {
                     let h_sym = self.interner.intern("^H");
                     let hr = self.cur().alloc_reg();
                     let mr = self.cur().alloc_reg();
@@ -5017,19 +5017,25 @@ impl<'a> Compiler<'a> {
                         },
                         line,
                     );
-                    if req_ver >= (5, 11, 0) {
-                        let cidx = self.cur().sub.add_const_val(Value::from_i48_unchecked(h_bits));
+                    if h_bits != 0 {
+                        if req_ver >= (5, 11, 0) {
+                            let cidx = self.cur().sub.add_const_val(Value::from_i48_unchecked(h_bits));
+                            self.cur().sub.emit(Op::LoadConst { dst: mr, idx: cidx }, line);
+                            self.cur().sub.emit(Op::BitOr { dst: hr, a: hr, b: mr }, line);
+                        } else {
+                            let cidx = self.cur().sub.add_const_val(Value::from_i48_unchecked(!h_bits));
+                            self.cur().sub.emit(Op::LoadConst { dst: mr, idx: cidx }, line);
+                            self.cur().sub.emit(Op::BitAnd { dst: hr, a: hr, b: mr }, line);
+                        }
+                    }
+                    if req_ver >= (5, 9, 5) {
+                        let cidx = self.cur().sub.add_const_val(Value::from_i48_unchecked(0x3c02_0000));
                         self.cur().sub.emit(Op::LoadConst { dst: mr, idx: cidx }, line);
                         self.cur().sub.emit(Op::BitOr { dst: hr, a: hr, b: mr }, line);
                     } else {
-                        let cidx = self.cur().sub.add_const_val(Value::from_i48_unchecked(!h_bits));
+                        let cidx = self.cur().sub.add_const_val(Value::from_i48_unchecked(!0x3c00_0000i64));
                         self.cur().sub.emit(Op::LoadConst { dst: mr, idx: cidx }, line);
                         self.cur().sub.emit(Op::BitAnd { dst: hr, a: hr, b: mr }, line);
-                    }
-                    if req_ver >= (5, 9, 5) {
-                        let cidx = self.cur().sub.add_const_val(Value::from_i48_unchecked(0x0002_0000));
-                        self.cur().sub.emit(Op::LoadConst { dst: mr, idx: cidx }, line);
-                        self.cur().sub.emit(Op::BitOr { dst: hr, a: hr, b: mr }, line);
                     }
                     self.cur().sub.emit(
                         Op::StoreGlobal {
@@ -5744,8 +5750,246 @@ impl<'a> Compiler<'a> {
             self.subs[fid as usize] = fc.sub;
             return Ok(Some(fid));
         }
+        fn expr_contains_phase_or_use(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::DoBlock(bs)
+                | ExprKind::EvalBlock(bs)
+                | ExprKind::AnonSub { body: bs, .. } => bs.iter().any(stmt_contains_phase_or_use),
+                ExprKind::Unary { operand, .. }
+                | ExprKind::Deref { operand, .. }
+                | ExprKind::UndefTarget(operand)
+                | ExprKind::Qx(operand)
+                | ExprKind::RefLastIdx(operand)
+                | ExprKind::Decl { target: operand, .. }
+                | ExprKind::DoFile(operand)
+                | ExprKind::EvalStr(operand)
+                | ExprKind::EvalBytes(operand)
+                | ExprKind::GotoSub(operand)
+                | ExprKind::Require(operand) => expr_contains_phase_or_use(operand),
+                ExprKind::Return(Some(ex)) | ExprKind::Readline(Some(ex)) => {
+                    expr_contains_phase_or_use(ex)
+                }
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    expr_contains_phase_or_use(lhs) || expr_contains_phase_or_use(rhs)
+                }
+                ExprKind::Ternary {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => {
+                    expr_contains_phase_or_use(cond)
+                        || expr_contains_phase_or_use(then_expr)
+                        || expr_contains_phase_or_use(else_expr)
+                }
+                ExprKind::TernaryChain {
+                    branches,
+                    else_expr,
+                } => {
+                    branches.iter().any(|(c, t, _)| {
+                        expr_contains_phase_or_use(c) || expr_contains_phase_or_use(t)
+                    }) || expr_contains_phase_or_use(else_expr)
+                }
+                ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
+                    xs.iter().any(expr_contains_phase_or_use)
+                }
+                ExprKind::Call {
+                    callee,
+                    args,
+                    filehandle,
+                } => {
+                    expr_contains_phase_or_use(callee)
+                        || filehandle.as_deref().is_some_and(expr_contains_phase_or_use)
+                        || args.iter().any(expr_contains_phase_or_use)
+                }
+                ExprKind::MethodCall {
+                    invocant,
+                    method,
+                    args,
+                    ..
+                } => {
+                    expr_contains_phase_or_use(invocant)
+                        || matches!(method, MethodName::Dynamic(m) if expr_contains_phase_or_use(m))
+                        || args.iter().any(expr_contains_phase_or_use)
+                }
+                ExprKind::Index { target, index, .. } => {
+                    expr_contains_phase_or_use(target) || expr_contains_phase_or_use(index)
+                }
+                ExprKind::Slice {
+                    target, indices, ..
+                } => expr_contains_phase_or_use(target) || expr_contains_phase_or_use(indices),
+                ExprKind::InterpStr(parts) => parts
+                    .iter()
+                    .any(|p| matches!(p, InterpPart::Expr(ex) if expr_contains_phase_or_use(ex))),
+                ExprKind::Map { block_or_expr, list }
+                | ExprKind::Grep { block_or_expr, list } => {
+                    (match block_or_expr {
+                        BlockOrExpr::Block(bs) => bs.iter().any(stmt_contains_phase_or_use),
+                        BlockOrExpr::Expr(ex) => expr_contains_phase_or_use(ex),
+                    }) || list.iter().any(expr_contains_phase_or_use)
+                }
+                ExprKind::Sort { cmp, list } => {
+                    matches!(cmp, Some(SortCmp::Block(bs)) if bs.iter().any(stmt_contains_phase_or_use))
+                        || list.iter().any(expr_contains_phase_or_use)
+                }
+                ExprKind::Match { target, regex, .. } => {
+                    target.as_deref().is_some_and(expr_contains_phase_or_use)
+                        || regex
+                            .code_blocks
+                            .iter()
+                            .any(|cb| cb.stmts.iter().any(stmt_contains_phase_or_use))
+                        || regex.interp_parts.as_ref().is_some_and(|ps| {
+                            ps.iter().any(|p| {
+                                matches!(p, InterpPart::Expr(ex) if expr_contains_phase_or_use(ex))
+                            })
+                        })
+                }
+                ExprKind::Qr(regex) => {
+                    regex
+                        .code_blocks
+                        .iter()
+                        .any(|cb| cb.stmts.iter().any(stmt_contains_phase_or_use))
+                        || regex.interp_parts.as_ref().is_some_and(|ps| {
+                            ps.iter().any(|p| {
+                                matches!(p, InterpPart::Expr(ex) if expr_contains_phase_or_use(ex))
+                            })
+                        })
+                }
+                ExprKind::Subst { target, subst, .. } => {
+                    target.as_deref().is_some_and(expr_contains_phase_or_use)
+                        || subst
+                            .replace_eval
+                            .as_ref()
+                            .is_some_and(expr_contains_phase_or_use)
+                        || subst
+                            .code_blocks
+                            .iter()
+                            .any(|cb| cb.stmts.iter().any(stmt_contains_phase_or_use))
+                        || subst.pattern_interp.as_ref().is_some_and(|ps| {
+                            ps.iter().any(|p| {
+                                matches!(p, InterpPart::Expr(ex) if expr_contains_phase_or_use(ex))
+                            })
+                        })
+                        || subst.replace_interp.as_ref().is_some_and(|ps| {
+                            ps.iter().any(|p| {
+                                matches!(p, InterpPart::Expr(ex) if expr_contains_phase_or_use(ex))
+                            })
+                        })
+                }
+                ExprKind::Translit { target, .. } => {
+                    target.as_deref().is_some_and(expr_contains_phase_or_use)
+                }
+                _ => false,
+            }
+        }
+        fn stmt_contains_phase_or_use(s: &Stmt) -> bool {
+            match &s.kind {
+                StmtKind::PhaseBlock { .. } | StmtKind::Use { .. } => true,
+                StmtKind::SubDef { name, body, .. } => {
+                    let bare = name.rsplit("::").next().unwrap_or(name.as_str());
+                    matches!(bare, "BEGIN" | "END" | "INIT" | "CHECK" | "UNITCHECK")
+                        || body.iter().any(stmt_contains_phase_or_use)
+                }
+                StmtKind::Expr(e) => expr_contains_phase_or_use(e),
+                StmtKind::Block(bs) | StmtKind::Default { body: bs } => {
+                    bs.iter().any(stmt_contains_phase_or_use)
+                }
+                StmtKind::BlockContinue { body, continue_block } => {
+                    body.iter().any(stmt_contains_phase_or_use)
+                        || continue_block.iter().any(stmt_contains_phase_or_use)
+                }
+                StmtKind::Package { block: Some(bs), .. } => {
+                    bs.iter().any(stmt_contains_phase_or_use)
+                }
+                StmtKind::If {
+                    cond,
+                    then_block,
+                    elsifs,
+                    else_block,
+                }
+                | StmtKind::Unless {
+                    cond,
+                    then_block,
+                    elsifs,
+                    else_block,
+                } => {
+                    expr_contains_phase_or_use(cond)
+                        || then_block.iter().any(stmt_contains_phase_or_use)
+                        || elsifs.iter().any(|(c, b)| {
+                            expr_contains_phase_or_use(c)
+                                || b.iter().any(stmt_contains_phase_or_use)
+                        })
+                        || else_block
+                            .as_ref()
+                            .is_some_and(|b| b.iter().any(stmt_contains_phase_or_use))
+                }
+                StmtKind::While {
+                    cond,
+                    body,
+                    continue_block,
+                    ..
+                } => {
+                    expr_contains_phase_or_use(cond)
+                        || body.iter().any(stmt_contains_phase_or_use)
+                        || continue_block
+                            .as_ref()
+                            .is_some_and(|b| b.iter().any(stmt_contains_phase_or_use))
+                }
+                StmtKind::CFor {
+                    init,
+                    cond,
+                    step,
+                    body,
+                    continue_block,
+                    ..
+                } => {
+                    init.as_deref().is_some_and(expr_contains_phase_or_use)
+                        || cond.as_deref().is_some_and(expr_contains_phase_or_use)
+                        || step.as_deref().is_some_and(expr_contains_phase_or_use)
+                        || body.iter().any(stmt_contains_phase_or_use)
+                        || continue_block
+                            .as_ref()
+                            .is_some_and(|b| b.iter().any(stmt_contains_phase_or_use))
+                }
+                StmtKind::Foreach {
+                    var,
+                    list,
+                    body,
+                    continue_block,
+                    ..
+                } => {
+                    var.as_deref().is_some_and(expr_contains_phase_or_use)
+                        || expr_contains_phase_or_use(list)
+                        || body.iter().any(stmt_contains_phase_or_use)
+                        || continue_block
+                            .as_ref()
+                            .is_some_and(|b| b.iter().any(stmt_contains_phase_or_use))
+                }
+                StmtKind::Modifier { stmt, expr, .. } => {
+                    stmt_contains_phase_or_use(stmt) || expr_contains_phase_or_use(expr)
+                }
+                StmtKind::Labeled { stmt, .. } => stmt_contains_phase_or_use(stmt),
+                StmtKind::Given { topic, body } => {
+                    expr_contains_phase_or_use(topic) || body.iter().any(stmt_contains_phase_or_use)
+                }
+                StmtKind::When { cond, body } => {
+                    expr_contains_phase_or_use(cond) || body.iter().any(stmt_contains_phase_or_use)
+                }
+                StmtKind::TryCatch {
+                    try_body,
+                    catch_body,
+                    ..
+                } => {
+                    try_body.iter().any(stmt_contains_phase_or_use)
+                        || catch_body.iter().any(stmt_contains_phase_or_use)
+                }
+                _ => false,
+            }
+        }
         let last_is_branch_container = last_rt_idx.and_then(|i| {
             let raw_st = &body[i];
+            if stmt_contains_phase_or_use(raw_st) {
+                return None;
+            }
             let st = unwrap_labeled_stmt(raw_st);
             let is_context_sensitive = ((matches!(
                 st.kind,

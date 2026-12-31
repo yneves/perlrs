@@ -4762,26 +4762,38 @@ impl Vm {
         let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
         let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let caller_wmask = self.caller_warnings_mask(0);
-        let (caller_feature_fc, caller_feature_state) = self
+        let caller_hh_features_active = self
             .interner
             .get("^H")
-            .and_then(|hs| self.stashes.get(&(SymId::MAIN, hs)).copied())
-            .and_then(|gid| match self.heap.get(gid) {
-                Some(HeapObj::Glob(g)) => g.hash,
-                _ => None,
-            })
-            .and_then(|hid| match self.heap.get(hid) {
-                Some(HeapObj::Hash(h)) => Some((
-                    h.get("feature_fc")
-                        .copied()
-                        .is_some_and(|v| v.is_truthy(&self.heap)),
-                    h.get("feature_state")
-                        .copied()
-                        .is_some_and(|v| v.is_truthy(&self.heap)),
-                )),
-                _ => None,
-            })
-            .unwrap_or((false, false));
+            .is_some_and(|hs| {
+                let h = self
+                    .get_global_scalar(SymId::MAIN, hs)
+                    .to_i64(&self.heap);
+                (h & 0x3c00_0000) == 0x3c00_0000
+            });
+        let (caller_feature_fc, caller_feature_state) = if caller_hh_features_active {
+            self.interner
+                .get("^H")
+                .and_then(|hs| self.stashes.get(&(SymId::MAIN, hs)).copied())
+                .and_then(|gid| match self.heap.get(gid) {
+                    Some(HeapObj::Glob(g)) => g.hash,
+                    _ => None,
+                })
+                .and_then(|hid| match self.heap.get(hid) {
+                    Some(HeapObj::Hash(h)) => Some((
+                        h.get("feature_fc")
+                            .copied()
+                            .is_some_and(|v| v.is_truthy(&self.heap)),
+                        h.get("feature_state")
+                            .copied()
+                            .is_some_and(|v| v.is_truthy(&self.heap)),
+                    )),
+                    _ => None,
+                })
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
         let eval_pkg = self.interner.resolve(pkg).to_owned();
         let keep_fc_proto_for_no_feature =
             caller_feature_fc && code.contains("no") && code.contains("feature");
@@ -39318,6 +39330,7 @@ struct VmCompileTimeHost<'a> {
         bool,
         bool,
         bool,
+        bool,
         Vec<(String, Option<String>, bool)>,
         Vec<(String, Option<String>, bool)>,
     )>,
@@ -39961,7 +39974,9 @@ impl<'a> VmCompileTimeHost<'a> {
                 })
                 .is_some_and(|v| v.is_truthy(&vm.heap))
         };
-        st.feature_fc = hh_flag(self.vm, "feature_fc");
+        let hh_features_active = (h_bits & 0x3c00_0000) == 0x3c00_0000;
+        let hh_feat = |vm: &Vm, key: &str| -> bool { hh_features_active && hh_flag(vm, key) };
+        st.feature_fc = hh_feat(self.vm, "feature_fc");
         let cur_pkg_sym_for_fc = self.vm.interner.intern(current_pkg);
         let cg_pkg_sym = self.vm.interner.get("CORE::GLOBAL");
         st.fc_overridden = self.vm.interner.get("fc").is_some_and(|fc_sym| {
@@ -39990,18 +40005,18 @@ impl<'a> VmCompileTimeHost<'a> {
             st.overridden_builtins.sort();
             st.overridden_builtins.dedup();
         }
-        st.feature_say = hh_flag(self.vm, "feature_say");
-        st.feature_state = hh_flag(self.vm, "feature_state");
-        st.feature_bitwise = hh_flag(self.vm, "feature_bitwise") || self.vm.initial_bitwise;
-        st.feature_unicode_strings = hh_flag(self.vm, "feature_unicode_strings");
+        st.feature_say = hh_feat(self.vm, "feature_say");
+        st.feature_state = hh_feat(self.vm, "feature_state");
+        st.feature_bitwise = hh_feat(self.vm, "feature_bitwise") || self.vm.initial_bitwise;
+        st.feature_unicode_strings = hh_feat(self.vm, "feature_unicode_strings");
         st.feature_current_sub =
-            hh_flag(self.vm, "feature_current_sub") || self.vm.initial_current_sub;
-        st.feature_evalbytes = hh_flag(self.vm, "feature_evalbytes");
-        st.feature_try = hh_flag(self.vm, "feature_try");
-        st.feature_signatures = hh_flag(self.vm, "feature_signatures");
-        st.feature_declared_refs = hh_flag(self.vm, "feature_declared_refs");
-        st.feature_refaliasing = hh_flag(self.vm, "feature_refaliasing");
-        st.feature_postderef_qq = hh_flag(self.vm, "feature_postderef_qq");
+            hh_feat(self.vm, "feature_current_sub") || self.vm.initial_current_sub;
+        st.feature_evalbytes = hh_feat(self.vm, "feature_evalbytes");
+        st.feature_try = hh_feat(self.vm, "feature_try");
+        st.feature_signatures = hh_feat(self.vm, "feature_signatures");
+        st.feature_declared_refs = hh_feat(self.vm, "feature_declared_refs");
+        st.feature_refaliasing = hh_feat(self.vm, "feature_refaliasing");
+        st.feature_postderef_qq = hh_feat(self.vm, "feature_postderef_qq");
         st.re_eval_mode = (h_bits & 0x0020_0000) != 0 || hh_flag(self.vm, "re/eval");
         let cur_pkg_sym = self.vm.interner.intern(current_pkg);
         st.mro_c3 = self.vm.mro_c3_pkgs.contains(&cur_pkg_sym) || self.vm.initial_mro_c3;
@@ -40248,6 +40263,8 @@ impl<'a> VmCompileTimeHost<'a> {
             state.feature_fc && !state.fc_overridden,
             state.feature_say,
             state.feature_state,
+            state.feature_evalbytes
+                && !state.overridden_builtins.iter().any(|b| b == "evalbytes"),
             state.feature_signatures,
             state.utf8_mode,
             cur_pkg_bare_subs,
@@ -41178,7 +41195,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             && self
                 .last_lexer_state
                 .as_ref()
-                .is_none_or(|st| st.5.is_empty())
+                .is_none_or(|st| st.6.is_empty())
             && !self.vm.initial_mro_c3
             && !self.cur_state.mro_c3
             && self.vm.mro_c3_pkgs.is_empty()

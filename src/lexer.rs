@@ -202,6 +202,7 @@ pub struct Lexer {
     saw_feature_fc: bool,
     feature_say: bool,
     feature_state: bool,
+    feature_evalbytes: bool,
     track_spans: bool,
     cur_tok_start: usize,
     token_spans: Vec<(usize, usize)>,
@@ -286,6 +287,7 @@ impl Lexer {
             saw_feature_fc: false,
             feature_say: false,
             feature_state: false,
+            feature_evalbytes: false,
             track_spans: false,
             cur_tok_start: 0,
             token_spans: Vec::new(),
@@ -618,6 +620,7 @@ impl Lexer {
         feature_fc: bool,
         feature_say: bool,
         feature_state: bool,
+        feature_evalbytes: bool,
         signatures_mode: bool,
         current_pkg: &str,
         declared: &std::collections::HashSet<String>,
@@ -647,6 +650,7 @@ impl Lexer {
         lex.saw_feature_fc = feature_fc;
         lex.feature_say = feature_say;
         lex.feature_state = feature_state;
+        lex.feature_evalbytes = feature_evalbytes;
         lex.signatures_mode = signatures_mode;
         lex.line = start_line;
         lex.char_offset = char_offset;
@@ -4174,6 +4178,7 @@ impl Lexer {
                 || (word == "say" && self.feature_say)
                 || (word == "state" && self.feature_state)
                 || (word == "fc" && self.saw_feature_fc)
+                || (word == "evalbytes" && self.feature_evalbytes)
                 || (!after_arrow
                     && !after_sub
                     && self.declared_subs_lex.iter().any(|s| s == &word)
@@ -4183,6 +4188,7 @@ impl Lexer {
                 || (word == "say" && self.feature_say)
                 || (word == "state" && self.feature_state)
                 || (word == "fc" && self.saw_feature_fc)
+                || (word == "evalbytes" && self.feature_evalbytes)
                 || (!after_arrow
                     && !after_sub
                     && word != "fc"

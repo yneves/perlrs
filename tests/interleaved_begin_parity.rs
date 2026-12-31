@@ -1878,3 +1878,124 @@ fn diff_round6_audit_g33_to_g36_regressions() {
         assert_diff_matches_perl(name, code);
     }
 }
+
+#[test]
+fn diff_v2_round1_g1_to_g6_regressions() {
+    let cases: &[(&str, &str)] = &[
+        // G1: interleaved compile-time BEGIN/use/END and splice-relexing inside sub-parsers
+        // (`s///e`, `qq{@{[...]}}`, `/(?{...})/`, `/@{[...]}/`) without 3x wantarray duplication (PT-01).
+        (
+            "v2_g1_subst_e_begin_order_once",
+            r#"BEGIN { print "B0|" } my $s = "a"; $s =~ s/a/do { BEGIN { print "B1|" } "Z" }/e; BEGIN { print "B2|" } print "$s\n";"#,
+        ),
+        (
+            "v2_g1_subst_e_end_runs_once",
+            r#"my $s = "a"; $s =~ s/a/do { END { print "E|" } "Z" }/e; print "$s|";"#,
+        ),
+        (
+            "v2_g1_subst_e_use_feature_fc_scoped",
+            r#"sub fc { "U:$_[0]" } my $s = "a"; $s =~ s/a/do { use feature "fc"; fc("AB") }/e; print "$s|", fc("AB"), "\n";"#,
+        ),
+        (
+            "v2_g1_subst_e_top_use_feature_fc_scoped",
+            r#"sub fc { "U:$_[0]" } my $s = "a"; $s =~ s/a/use feature "fc"; fc("AB")/e; print "$s|", fc("AB"), "\n";"#,
+        ),
+        (
+            "v2_g1_qq_interp_use_feature_fc_scoped",
+            r#"sub fc { "U:$_[0]" } my $r = qq{@{[ do { use feature "fc"; fc("AB") } ]}}; print "$r|", fc("AB"), "\n";"#,
+        ),
+        (
+            "v2_g1_regex_code_block_use_feature_fc_scoped",
+            r#"use re "eval"; sub fc { "U:$_[0]" } our $o; my $s = "a"; $s =~ /a(?{ use feature "fc"; $o = fc("AB") })/; print "$o|", fc("AB"), "\n";"#,
+        ),
+        (
+            "v2_g1_regex_code_block_begin_const_splice",
+            r#"use re "eval"; my $s = "a"; $s =~ /a(?{ BEGIN { *K = sub () { 10 }; } })/; print K / 2 + K / 5, "\n";"#,
+        ),
+        (
+            "v2_g1_regex_interp_begin_const_splice",
+            r#"my $s = "a"; $s =~ /@{[ do { BEGIN { *K = sub () { 10 }; } "a" } ]}/; print K / 2 + K / 5, "\n";"#,
+        ),
+        (
+            "v2_g1_subst_e_begin_const_splice",
+            r#"my $s = "a"; $s =~ s/a/do { BEGIN { *K = sub () { 10 }; } "Z" }/e; print "$s|", K / 2 + K / 5, "\n";"#,
+        ),
+        // G2: feature_evalbytes in lexer splice-relexing, VmCompileTimeHost key, and print fh detection (PT-01).
+        (
+            "v2_g2_evalbytes_feature_regex_vs_div",
+            r#"sub evalbytes () { 10 } print evalbytes / 2, "|"; { use feature "evalbytes"; $_ = "1+2"; print evalbytes /1\+2/, "|"; } print evalbytes / 2, "\n";"#,
+        ),
+        (
+            "v2_g2_evalbytes_v516_regex_vs_div",
+            r#"sub evalbytes () { 10 } print evalbytes / 2, "|"; { use v5.16; $_ = "1+2"; print evalbytes /1\+2/, "|"; } print evalbytes / 2, "\n";"#,
+        ),
+        (
+            "v2_g2_evalbytes_const_print_fh_blocked",
+            r#"use constant evalbytes => 10; { use feature "evalbytes"; print evalbytes "1+2", "\n"; }"#,
+        ),
+        (
+            "v2_g2_evalbytes_proto0_print_fh_blocked",
+            r#"sub evalbytes () { 10 } { use feature "evalbytes"; print evalbytes "1+2", "\n"; }"#,
+        ),
+        // G3: qualified constant subs before `=>` are NOT autoquoted and must fold (PT-01).
+        (
+            "v2_g3_qual_pkg_const_fat_arrow_undef",
+            r#"package P; use constant K => "val"; package main; my %h = (P::K => 2); print "$h{val}\n"; BEGIN { undef &P::K; }"#,
+        ),
+        (
+            "v2_g3_main_qual_const_fat_arrow_undef",
+            r#"use constant K => "val"; my %h = (main::K => 2); print "$h{val}\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "v2_g3_leading_colons_const_fat_arrow_undef",
+            r#"use constant K => "val"; my %h = (::K => 2); print "$h{val}\n"; BEGIN { undef &K; }"#,
+        ),
+        // G4: phase blocks in sub-tail do-blocks must not be compiled 3x by wantarray tail splitting (PT-01).
+        (
+            "v2_g4_sub_tail_unitcheck_once",
+            r#"BEGIN {} sub f { do { UNITCHECK { print "UC|" } "Z" } } my $r = f(); print "$r\n";"#,
+        ),
+        (
+            "v2_g4_sub_tail_check_once",
+            r#"BEGIN {} sub f { do { CHECK { print "CK|" } "Z" } } my $r = f(); print "$r\n";"#,
+        ),
+        (
+            "v2_g4_sub_tail_init_once",
+            r#"BEGIN {} sub f { do { INIT { print "IN|" } "Z" } } my $r = f(); print "$r\n";"#,
+        ),
+        (
+            "v2_g4_sub_tail_end_can_precompile_once",
+            r#"sub f { do { END { print "E|" } "Z" } } my $r = f(); print "$r\n";"#,
+        ),
+        // G5: `my sub` is runtime-initialized and must not be callable during BEGIN (PT-01).
+        (
+            "v2_g5_my_sub_not_callable_in_begin",
+            r#"use feature "lexical_subs"; sub f { "PKG" } { my sub f { "LEX" } my $r; BEGIN { $r = f(); } print "$r|", f(), "\n"; }"#,
+        ),
+        (
+            "v2_g5_state_sub_callable_in_begin_still_works",
+            r#"use feature "lexical_subs", "state"; { state sub f () { 10 } my $r; BEGIN { $r = f(); } print "$r|", f / 2, "\n"; }"#,
+        ),
+        // G6: %^H{feature_*} requires Perl 5.34 $^H custom feature bits (0x3c00_0000) (PT-01, SE-03).
+        (
+            "v2_g6_bare_hh_feature_fc_ignored",
+            r#"sub fc { "U:$_[0]" } BEGIN { $^H{feature_fc} = 1; } print fc("AB"), "\n";"#,
+        ),
+        (
+            "v2_g6_bare_hh_feature_say_ignored",
+            r#"sub say { "U:@_" } BEGIN { $^H{feature_say} = 1; } print say("AB"), "\n";"#,
+        ),
+        (
+            "v2_g6_localize_hh_only_feature_fc_ignored",
+            r#"sub fc { "U:$_[0]" } BEGIN { $^H |= 0x00020000; $^H{feature_fc} = 1; } print fc("AB"), "\n";"#,
+        ),
+        (
+            "v2_g6_custom_feature_mask_enables_fc",
+            r#"sub fc { "U:$_[0]" } BEGIN { $^H |= 0x3c020000; $^H{feature_fc} = 1; } my $r = fc("AB"); print "$r\n";"#,
+        ),
+    ];
+
+    for (name, code) in cases {
+        assert_diff_matches_perl(name, code);
+    }
+}
