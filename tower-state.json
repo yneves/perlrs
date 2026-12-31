@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T21:06:36.475Z",
-  "seq": 2437,
+  "updatedAt": "2026-12-31T21:07:46.130Z",
+  "seq": 2438,
   "clearances": [
-    {
-      "id": "clr-0306374c09ef",
-      "flightId": "w13a-blitz",
-      "flightName": "w13a-blitz",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/stdlib.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T21:05:17.816Z",
-      "initialAcquiredAtMs": 1798751117816,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T21:10:17.816Z",
-      "expiresAtMs": 1798751417816,
-      "missionId": null
-    },
     {
       "id": "clr-5e4338a39d42",
       "flightId": "w13a-rxlib",
