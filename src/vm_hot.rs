@@ -2576,9 +2576,13 @@ impl VmHotExt for Vm {
                         Op::Concat { dst, a, b } => {
                             let va = regs[a as usize];
                             let vb = regs[b as usize];
+                            let no_qr_interp = self
+                                .qr_interp_closures
+                                .as_ref()
+                                .is_none_or(|m| m.is_empty());
                             // Zero-copy in-place append: `$s .= $rhs` / `$s = $s . $rhs` when `dst == a` and `rc == 1`!
                             // Unblessed `HeapObj::Str` + ASCII `TAG_SSTR` cannot be overloaded, undef, or regex-interp.
-                            if dst == a && a != b && va.is_heap() && self.taint_mode == 0 {
+                            if no_qr_interp && dst == a && a != b && va.is_heap() && self.taint_mode == 0 {
                                 if let Some((bb, bl)) = vb.as_small_str() {
                                     if let Some(aid) = va.as_heap() {
                                         if heap.rc_of(aid) == 1 && bb[..bl].is_ascii() {
@@ -2631,7 +2635,7 @@ impl VmHotExt for Vm {
                                     continue;
                                 }
                             }
-                            if dst != a && a != b && va.is_heap() && self.taint_mode == 0 {
+                            if no_qr_interp && dst != a && a != b && va.is_heap() && self.taint_mode == 0 {
                                 if !has_tied_scalars
                                     && fast_concat_inplace_store_cell(
                                         heap,
@@ -2706,7 +2710,11 @@ impl VmHotExt for Vm {
                         }
                         Op::ConcatConst { dst, str_idx, src, is_suffix } => {
                             let vb = regs[src as usize];
-                            if is_suffix && dst != src && vb.is_heap() && self.taint_mode == 0 {
+                            let no_qr_interp = self
+                                .qr_interp_closures
+                                .as_ref()
+                                .is_none_or(|m| m.is_empty());
+                            if no_qr_interp && is_suffix && dst != src && vb.is_heap() && self.taint_mode == 0 {
                                 if !has_tied_scalars
                                     && fast_concat_inplace_store_cell(
                                         heap,

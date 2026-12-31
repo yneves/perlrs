@@ -24130,7 +24130,7 @@ fn parse_simple_pipe_cmd(raw: &str, sysops: &dyn SysOps) -> Option<(String, Vec<
 #[inline(never)]
 fn build_perl_command_req(
     cmd: &str,
-    env_overrides: Vec<(String, Option<String>)>,
+    env_overrides: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     stdin: StdioMode,
     stdout: StdioMode,
     stderr: StdioMode,

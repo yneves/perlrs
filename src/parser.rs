@@ -1702,7 +1702,7 @@ impl<'a> Parser<'a> {
                 let is_const_my_lexsub = is_my_lexsub
                     && (self.const_subs.contains(name)
                         || (proto.as_deref() == Some("") && is_const_sub_body(body)));
-                if !is_phase_sub && !in_enclosing_sub && (!is_my_lexsub || is_const_my_lexsub) {
+                if !is_phase_sub && (!in_enclosing_sub || is_const_my_lexsub) && (!is_my_lexsub || is_const_my_lexsub) {
                     let lexicals = self.build_ct_lexicals();
                     let host_stmt = if self.warn_closure_on && stmts_contain_subdef(body) {
                         let mut body_with_warn = Vec::with_capacity(body.len() + 1);

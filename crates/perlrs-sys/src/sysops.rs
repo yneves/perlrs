@@ -180,7 +180,7 @@ pub struct CommandSpawnRequest {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
-    pub env_overrides: Vec<(String, Option<String>)>,
+    pub env_overrides: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub stdin: StdioMode,
     pub stdout: StdioMode,
     pub stderr: StdioMode,
@@ -795,12 +795,30 @@ impl SysOps for HostSysOps {
             cmd.current_dir(cwd);
         }
         for (k, v) in &req.env_overrides {
-            match v {
-                Some(val) => {
-                    cmd.env(k, val);
+            #[cfg(unix)]
+            {
+                use std::ffi::OsStr;
+                use std::os::unix::ffi::OsStrExt;
+                let ok = OsStr::from_bytes(k);
+                match v {
+                    Some(val) => {
+                        cmd.env(ok, OsStr::from_bytes(val));
+                    }
+                    None => {
+                        cmd.env_remove(ok);
+                    }
                 }
-                None => {
-                    cmd.env_remove(k);
+            }
+            #[cfg(not(unix))]
+            {
+                let ks = String::from_utf8_lossy(k);
+                match v {
+                    Some(val) => {
+                        cmd.env(ks.as_ref(), String::from_utf8_lossy(val).as_ref());
+                    }
+                    None => {
+                        cmd.env_remove(ks.as_ref());
+                    }
                 }
             }
         }
@@ -823,12 +841,13 @@ impl SysOps for HostSysOps {
                 cmd.current_dir(cwd);
             }
             for (k, v) in &req.env_overrides {
+                let ok = OsStr::from_bytes(k);
                 match v {
                     Some(val) => {
-                        cmd.env(k, val);
+                        cmd.env(ok, OsStr::from_bytes(val));
                     }
                     None => {
-                        cmd.env_remove(k);
+                        cmd.env_remove(ok);
                     }
                 }
             }
@@ -866,7 +885,21 @@ impl SysOps for HostSysOps {
     }
 
     fn env_vars(&self) -> SysResult<Vec<(String, String)>> {
-        Ok(std::env::vars().collect())
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            Ok(std::env::vars_os()
+                .map(|(k, v)| {
+                    let ks: String = k.as_bytes().iter().map(|&b| b as char).collect();
+                    let vs: String = v.as_bytes().iter().map(|&b| b as char).collect();
+                    (ks, vs)
+                })
+                .collect())
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(std::env::vars().collect())
+        }
     }
 
     fn env_var(&self, key: &str) -> SysResult<Option<String>> {

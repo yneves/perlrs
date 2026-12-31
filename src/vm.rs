@@ -8917,7 +8917,6 @@ impl Vm {
     }
 
     pub fn set_perl_sub_at(&mut self, pkg: SymId, name: SymId, func_id: u32, line: u32) {
-        self.anonymized_stashes.remove(&pkg);
         let proto_stub_str = self.subs.get(func_id as usize).and_then(|s| {
             if s.ops.len() == 1
                 && matches!(s.ops[0], Op::Return { src: 0, has_val: false, from_list: false })
@@ -12918,34 +12917,33 @@ impl Vm {
     }
 
     #[inline(never)]
-    pub fn perl_env_overrides(&self) -> Vec<(String, Option<String>)> {
+    pub fn perl_env_overrides(&self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
         #[inline]
-        fn env_raw_to_os_str(s: &str) -> String {
-            if !s.is_ascii() && s.chars().all(|c| (c as u32) <= 0xFF) {
-                let raw: Vec<u8> = s.chars().map(|c| c as u8).collect();
-                if let Ok(utf8) = String::from_utf8(raw) {
-                    return utf8;
-                }
+        fn env_str_to_raw_bytes(s: &str) -> Vec<u8> {
+            if s.chars().all(|c| (c as u32) <= 0xFF) {
+                s.chars().map(|c| c as u8).collect()
+            } else {
+                s.as_bytes().to_vec()
             }
-            s.to_owned()
         }
         let mut overrides = Vec::new();
         if let Some(env_id) = self.get_global_hash_opt(SymId::MAIN, SymId::ENV) {
             if let Some(HeapObj::Hash(m)) = self.heap.get(env_id) {
-                let mut present = HashSet::new();
+                let mut present: HashSet<Vec<u8>> = HashSet::new();
                 for (k, v) in m.entries_vec() {
                     if v.is_defined(&self.heap) {
                         let vs = v.to_perl_string(&self.heap, &self.interner).into_owned();
-                        let os_k = env_raw_to_os_str(&k);
-                        let os_v = env_raw_to_os_str(&vs);
+                        let os_k = env_str_to_raw_bytes(&k);
+                        let os_v = env_str_to_raw_bytes(&vs);
                         present.insert(os_k.clone());
                         overrides.push((os_k, Some(os_v)));
                     }
                 }
                 if let Ok(host_vars) = self.sysops.env_vars() {
                     for (hk, _) in host_vars {
-                        if !present.contains(&hk) {
-                            overrides.push((hk, None));
+                        let hkb = env_str_to_raw_bytes(&hk);
+                        if !present.contains(&hkb) {
+                            overrides.push((hkb, None));
                         }
                     }
                 }
@@ -53762,7 +53760,7 @@ impl Vm {
             return false;
         };
         let mut cur_dst = dst;
-        let end = (ip + 64).min(ops.len());
+        let end = (ip + 256).min(ops.len());
         for next in &ops[ip..end] {
             match *next {
                 Op::MatchRegexDyn { pat_reg, .. }
@@ -53796,6 +53794,7 @@ impl Vm {
                 }
                 Op::CallBuiltin { id, .. } if id == BuiltinId::Split as u16 => return true,
                 Op::PushList { src } if src == cur_dst => return true,
+                Op::PushList { .. } | Op::ClearList => {}
                 Op::Move { dst: d, src }
                 | Op::Deref { dst: d, src, .. }
                 | Op::MakeScalarRef { dst: d, src } => {
@@ -53810,7 +53809,12 @@ impl Vm {
                 | Op::LoadCell { dst: d, .. }
                 | Op::LoadStr { dst: d, .. }
                 | Op::LoadConst { dst: d, .. }
-                | Op::LoadUndef { dst: d } => {
+                | Op::LoadUndef { dst: d }
+                | Op::CallNamed { dst: d, .. }
+                | Op::CallBuiltin { dst: d, .. }
+                | Op::CallMethod { dst: d, .. }
+                | Op::GetGlobalContainer { dst: d, .. }
+                | Op::IndexGet { dst: d, .. } => {
                     if d == cur_dst {
                         return false;
                     }
