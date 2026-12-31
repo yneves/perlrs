@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T17:49:14.056Z",
-  "seq": 2335,
-  "clearances": [
-    {
-      "id": "clr-aecb60193090",
-      "flightId": "wave5-ucd-stash-univ",
-      "flightName": "wave5-ucd-stash-univ",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T17:49:14.056Z",
-      "initialAcquiredAtMs": 1798739354056,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T17:54:14.056Z",
-      "expiresAtMs": 1798739654056,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T17:49:51.325Z",
+  "seq": 2336,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-efc6b5ce3b",
