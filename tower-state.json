@@ -1,9 +1,34 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T19:40:21.225Z",
-  "seq": 2400,
-  "clearances": [],
+  "updatedAt": "2026-12-31T19:46:22.541Z",
+  "seq": 2401,
+  "clearances": [
+    {
+      "id": "clr-950d429cd0bc",
+      "flightId": "land-w10",
+      "flightName": "land-w10",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T19:46:22.541Z",
+      "initialAcquiredAtMs": 1798746382541,
+      "renewCount": 0,
+      "ownerPid": 65949,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T19:51:22.541Z",
+      "expiresAtMs": 1798746682541,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-b4afa30099",
