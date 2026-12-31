@@ -39329,6 +39329,7 @@ struct VmCompileTimeHost<'a> {
     any_strict_seen: bool,
     pending_strict_errors: Vec<(Option<(SymId, u8, SymId)>, String)>,
     utf8_source_decoded: bool,
+    saw_use_utf8: bool,
     cur_state: crate::ast::CompiledHintState,
     exited: bool,
     source_may_svreadonly: bool,
@@ -39498,6 +39499,7 @@ impl<'a> VmCompileTimeHost<'a> {
             any_strict_seen: false,
             pending_strict_errors: Vec::new(),
             utf8_source_decoded,
+            saw_use_utf8: false,
             cur_state,
             exited: false,
             source_may_svreadonly,
@@ -39942,7 +39944,8 @@ impl<'a> VmCompileTimeHost<'a> {
         st.bytes_mode = (h_bits & 0x0008) != 0;
         st.integer_mode = (h_bits & 0x0001) != 0;
         st.utf8_mode = (h_bits & 0x0080_0000) != 0;
-        st.utf8_from_hint_h = st.utf8_mode && !self.vm.has_inc("utf8.pm");
+        st.utf8_from_hint_h =
+            st.utf8_mode && !self.utf8_source_decoded && (!self.in_eval || !self.saw_use_utf8);
 
         let hh_flag = |vm: &Vm, key: &str| -> bool {
             vm.interner
@@ -41903,6 +41906,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         remaining_source: &str,
     ) -> Result<crate::ast::CompileTimeSnapshot, String> {
         self.validate_preceding_strict(pkg, preceding_stmts, in_scope_lexicals, line)?;
+        if !negated && module == "utf8" {
+            self.saw_use_utf8 = true;
+        }
         let stmt = crate::ast::Stmt {
             kind: crate::ast::StmtKind::Use {
                 negated,

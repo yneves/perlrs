@@ -1511,6 +1511,10 @@ fn diff_round5_audit_g27_to_g32_regressions() {
     let m2 = td.join("m2.pl");
     let m3 = td.join("m3.pl");
     let m4 = td.join("m4.pl");
+    let l_use_utf8 = td.join("l_use_utf8.pl");
+    let m5 = td.join("m5.pl");
+    let m6 = td.join("m6.pl");
+    let m7 = td.join("m7.pl");
     std::fs::write(
         &u_pm,
         "package U;\nBEGIN { $^H |= 0x00800000; }\nsub val { my $s = \"é\"; my $u = uc($s); (utf8::is_utf8($s)?\"U\":\"B\").\"|\".ord($u) }\n1;\n"
@@ -1533,6 +1537,8 @@ fn diff_round5_audit_g27_to_g32_regressions() {
         b"BEGIN { $^H |= 0x00800000; }\nmy $s = \"\xff\";\n1;\n",
     )
     .expect("write l.pl");
+    std::fs::write(&l_use_utf8, b"use utf8;\nmy $s = \"\xff\";\n1;\n")
+        .expect("write l_use_utf8.pl");
     std::fs::write(&m1, b"# \xff\nBEGIN { require U; }\nprint U::val(), \"\\n\";\n")
         .expect("write m1.pl");
     let mut m2_bytes = b"# \xff\nmy $r = do \"".to_vec();
@@ -1553,6 +1559,25 @@ fn diff_round5_audit_g27_to_g32_regressions() {
         .as_bytes(),
     )
     .expect("write m4.pl");
+    std::fs::write(
+        &m5,
+        "use utf8;\nmy $x = \"é\";\nBEGIN { require L; }\nprint \"OK\\n\";\n".as_bytes(),
+    )
+    .expect("write m5.pl");
+    std::fs::write(
+        &m6,
+        "use utf8;\nmy $x = \"é\";\neval { require L; };\nprint(($@ ? \"ERR\" : \"NOERR\"), \"|\", length($x), \"\\n\");\n".as_bytes(),
+    )
+    .expect("write m6.pl");
+    std::fs::write(
+        &m7,
+        format!(
+            "use utf8;\nmy $x = \"é\";\nmy $r = do \"{}\";\nprint((defined($r) ? \"DEF\" : \"UNDEF\"), \"|\", ($@ ? \"ERR\" : \"NOERR\"), \"|\", length($x), \"\\n\");\n",
+            l_use_utf8.display()
+        )
+        .as_bytes(),
+    )
+    .expect("write m7.pl");
 
     let inc_arg = td.to_string_lossy().into_owned();
     for (label, script) in [
@@ -1560,6 +1585,9 @@ fn diff_round5_audit_g27_to_g32_regressions() {
         ("g28_l1_do_u8", &m2),
         ("g28_u8_req_l1", &m3),
         ("g28_u8_do_l1", &m4),
+        ("g28_use_utf8_main_req_l1", &m5),
+        ("g28_use_utf8_main_rt_req_l1", &m6),
+        ("g28_use_utf8_main_do_l1_use_utf8", &m7),
     ] {
         let sp = script.to_string_lossy().into_owned();
         let (p_out, p_err, p_rc) = run_bin("perl", &["-I", &inc_arg, &sp]);
