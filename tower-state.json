@@ -1,50 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T11:20:13.765Z",
-  "seq": 2192,
-  "clearances": [
-    {
-      "id": "clr-6bf382daa739",
-      "flightId": "land-r7-g28-g33",
-      "flightName": "land-r7-g28-g33",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T11:20:13.765Z",
-      "initialAcquiredAtMs": 1798716013765,
-      "renewCount": 0,
-      "ownerPid": 76422,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T11:25:13.765Z",
-      "expiresAtMs": 1798716313765,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T11:20:17.747Z",
+  "seq": 2193,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-6fab6106f3",
-      "ts": "2026-12-27T15:38:53.316Z",
-      "kind": "LANDED",
-      "flightId": "land-wave4",
-      "headSha": "e6cf2fc5aa593506691b22247375fbf6a97737a9",
-      "zones": [
-        "crates/perlrs-core/Cargo.toml",
-        "crates/perlrs-vm/Cargo.toml",
-        "src/value.rs",
-        "src/vm.rs",
-        "tests/unit_core.rs"
-      ],
-      "summary": "Flight land-wave4 landed e6cf2fc5 touching zones [crates/perlrs-core/Cargo.toml, crates/perlrs-vm/Cargo.toml, src/value.rs, src/vm.rs, tests/unit_core.rs]"
-    },
     {
       "id": "ntm-ccf6d9029a",
       "ts": "2026-12-27T15:40:17.132Z",
@@ -2928,6 +2888,21 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r6-lexconst-fh landed ba93ba5f touching zones [src/parser.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-cc0218ca83",
+      "ts": "2026-12-31T11:20:17.747Z",
+      "kind": "LANDED",
+      "flightId": "land-r7-g28-g33",
+      "headSha": "81ef7188294736d1611eca5fb6ac7e4ef26fd468",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r7-g28-g33 landed 81ef7188 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
