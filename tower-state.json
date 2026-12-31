@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T02:50:25.896Z",
-  "seq": 2091,
-  "clearances": [],
+  "updatedAt": "2026-12-31T02:51:21.908Z",
+  "seq": 2092,
+  "clearances": [
+    {
+      "id": "clr-5377264437be",
+      "flightId": "land-r6-cfor-elsif-strict",
+      "flightName": "land-r6-cfor-elsif-strict",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/parser.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T02:51:21.908Z",
+      "initialAcquiredAtMs": 1798685481908,
+      "renewCount": 0,
+      "ownerPid": 89251,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T02:56:21.908Z",
+      "expiresAtMs": 1798685781908,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-4d1b6574ca",
