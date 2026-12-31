@@ -1,51 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T23:31:52.409Z",
-  "seq": 2499,
-  "clearances": [
-    {
-      "id": "clr-f20b87592d54",
-      "flightId": "land-w17",
-      "flightName": "land-w17",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "crates/perlrs-sys/src/sysops.rs",
-        "src/builtins.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T23:31:52.409Z",
-      "initialAcquiredAtMs": 1798759912409,
-      "renewCount": 0,
-      "ownerPid": 28076,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T23:36:52.409Z",
-      "expiresAtMs": 1798760212409,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T23:32:04.756Z",
+  "seq": 2500,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-0c7cef3f89",
-      "ts": "2026-12-28T02:08:18.886Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v3-r3-g55-g59",
-      "headSha": "7685efbca5f25dc6b165b47785206838cbf99765",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v3-r3-g55-g59 landed 7685efbc touching zones [src/builtins.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-526e914506",
       "ts": "2026-12-28T02:34:24.281Z",
@@ -2858,6 +2817,21 @@
         "src/vm.rs"
       ],
       "summary": "Flight w16-vm landed aa55693c touching zones [src/builtins.rs, src/vm.rs]"
+    },
+    {
+      "id": "ntm-d8abf036b6",
+      "ts": "2026-12-31T23:32:04.756Z",
+      "kind": "LANDED",
+      "flightId": "land-w17",
+      "headSha": "6e4695f89c44ba037ebb3bdc21bf5955692a83ba",
+      "zones": [
+        "crates/perlrs-sys/src/sysops.rs",
+        "src/builtins.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "summary": "Flight land-w17 landed 6e4695f8 touching zones [crates/perlrs-sys/src/sysops.rs, src/builtins.rs, src/parser.rs, src/vm.rs, src/vm_hot.rs]"
     }
   ],
   "waiters": []
