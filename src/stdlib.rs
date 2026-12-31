@@ -18902,6 +18902,7 @@ enum RetNode {
         blessed: Option<String>,
         has_code_eval: bool,
         code_closures: Vec<(usize, bool, bool)>,
+        raw_code_blocks: Vec<(String, bool, bool)>,
     },
     Glob {
         pkg_name: String,
@@ -19591,6 +19592,7 @@ fn serialize_ret_gc_id(
                     blessed,
                     has_code_eval: re.has_code_eval(),
                     code_closures,
+                    raw_code_blocks: re.raw_code_blocks().to_vec(),
                 }
             }
             HeapObj::Glob(g) => RetNode::Glob {
@@ -19948,10 +19950,16 @@ fn graft_return_packet(vm: &mut Vm, pkt: ThreadReturnPacket) -> VmResult<Vec<Val
                 tainted,
                 blessed,
                 has_code_eval,
+                raw_code_blocks,
                 ..
             } => {
                 let compiled = if *has_code_eval || crate::regex_vm::has_code_eval_sentinel(pattern) {
-                    CompiledRegex::compile_with_eval(pattern, *flags, true)
+                    CompiledRegex::compile_with_eval_opts(pattern, *flags, true, true).map(|mut rx| {
+                        if rx.raw_code_blocks().is_empty() && !raw_code_blocks.is_empty() {
+                            rx.set_raw_code_blocks(raw_code_blocks.clone());
+                        }
+                        rx
+                    })
                 } else {
                     CompiledRegex::compile(pattern, *flags)
                 }

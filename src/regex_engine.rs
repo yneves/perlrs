@@ -16971,6 +16971,7 @@ impl CompiledRegex {
     ) -> Result<(Option<crate::regex_vm::MiniMatch>, Option<String>), String> {
         let saved_armed = ctx.postponed_collect_armed;
         let saved_ends = ctx.postponed_ends.take();
+        let saved_verb = ctx.postponed_verb.take();
         ctx.postponed_collect_armed = false;
         let res = match &self.backend {
             RegexBackend::Mini(prog) => {
@@ -17002,6 +17003,7 @@ impl CompiledRegex {
         };
         ctx.postponed_collect_armed = saved_armed;
         ctx.postponed_ends = saved_ends;
+        ctx.postponed_verb = saved_verb;
         let res = res?;
         if let Some(ref m) = res.0 {
             ctx.last_closed_capture = m.last_closed_capture;
@@ -17259,12 +17261,17 @@ impl CompiledRegex {
             RegexBackend::Mini(prog) => {
                 Some(prog.find_all_ends_anchored_ctx(text, start_byte, &self.capture_names, ctx))
             }
-            RegexBackend::AnchoredGMini(prog) => Some(
-                prog.find_all_ends_anchored_ctx(&text[start_byte..], 0, &self.capture_names, ctx)
+            RegexBackend::AnchoredGMini(prog) => {
+                let ends: Vec<usize> = prog
+                    .find_all_ends_anchored_ctx(&text[start_byte..], 0, &self.capture_names, ctx)
                     .into_iter()
                     .map(|e| e + start_byte)
-                    .collect(),
-            ),
+                    .collect();
+                if let Some(crate::regex_vm::PostponedVerb::Skip(p)) = ctx.postponed_verb {
+                    ctx.postponed_verb = Some(crate::regex_vm::PostponedVerb::Skip(p + start_byte));
+                }
+                Some(ends)
+            }
             _ => {
                 let (normalized, _, _, _, has_huge_quant) =
                     normalize_perl_regex_with_locale(&self.pattern, self.flags, ctx.locale_is_utf8);

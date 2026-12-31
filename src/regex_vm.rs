@@ -122,6 +122,14 @@ impl Default for RegexBudget {
     }
 }
 
+/// Backtracking control verb propagated out of a postponed `(??{...})` subpattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostponedVerb {
+    Prune,
+    Commit,
+    Skip(usize),
+}
+
 /// Explicit per-match execution context replacing global/TLS regex state
 /// (`LOCALE_IS_UTF8`, `DEFAULT_MATCH_IS_UTF8`, `POSTPONED_ENDS_SLOT`,
 /// `MATCH_WARNINGS`, `CURRENT_EVAL_LAST_CLOSED`, and `LAST_MATCH_META`).
@@ -137,6 +145,7 @@ pub struct MatchContext {
     pub failed_regerror: Option<String>,
     pub postponed_collect_armed: bool,
     pub postponed_ends: Option<Vec<usize>>,
+    pub postponed_verb: Option<PostponedVerb>,
     /// When `Some(start)`, reject zero-width top-level matches starting at `start`
     /// so scalar `/g` zero-width retries advance cleanly without bypassing `RegexBudget`.
     pub require_nonempty_at: Option<usize>,
@@ -166,6 +175,7 @@ impl Default for MatchContext {
             failed_regerror: None,
             postponed_collect_armed: false,
             postponed_ends: None,
+            postponed_verb: None,
             require_nonempty_at: None,
             fallback_bytes_added: 0,
             max_bt_bytes: 0,
@@ -7257,7 +7267,7 @@ impl MiniProg {
         let mut last_failed_mark: Option<u32> = None;
         let mut state = self.new_state(start_byte);
         let mut collector = (Vec::<usize>::new(), HashSet::<usize>::default());
-        let _ = self.exec_at(
+        let outcome = self.exec_at(
             text,
             0,
             start_byte,
@@ -7272,6 +7282,12 @@ impl MiniProg {
             None,
             Some(&mut collector),
         );
+        match outcome {
+            MiniOutcome::Prune => ctx.postponed_verb = Some(PostponedVerb::Prune),
+            MiniOutcome::Commit => ctx.postponed_verb = Some(PostponedVerb::Commit),
+            MiniOutcome::Skip(skip_pos) => ctx.postponed_verb = Some(PostponedVerb::Skip(skip_pos)),
+            _ => {}
+        }
         collector.0
     }
 
@@ -8940,6 +8956,7 @@ impl MiniProg {
                     let prev_eval_last_closed = mctx.eval_last_closed_capture;
                     let prev_postponed_armed = mctx.postponed_collect_armed;
                     let prev_postponed_ends = mctx.postponed_ends.take();
+                    let prev_postponed_verb = mctx.postponed_verb.take();
                     mctx.eval_last_closed_capture = state.last_closed_capture;
                     mctx.postponed_collect_armed = false;
                     let step = match ctx.hook.eval_block(
@@ -8960,6 +8977,7 @@ impl MiniProg {
                             mctx.eval_last_closed_capture = prev_eval_last_closed;
                             mctx.postponed_collect_armed = prev_postponed_armed;
                             mctx.postponed_ends = prev_postponed_ends;
+                            mctx.postponed_verb = prev_postponed_verb;
                             ctx.depth -= 1;
                             break 'exec MiniOutcome::Error(e);
                         }
@@ -8967,6 +8985,7 @@ impl MiniProg {
                     mctx.eval_last_closed_capture = prev_eval_last_closed;
                     mctx.postponed_collect_armed = prev_postponed_armed;
                     mctx.postponed_ends = prev_postponed_ends;
+                    mctx.postponed_verb = prev_postponed_verb;
                     let mark_len = ctx.marks.len();
                     ctx.marks.push(step.undo_mark);
                     let prev_reg_val = state.last_reg_val;
@@ -8987,12 +9006,15 @@ impl MiniProg {
                             let keep_marks = ctx.marks.len();
                             let saved_armed = mctx.postponed_collect_armed;
                             let saved_ends = mctx.postponed_ends.take();
+                            let saved_verb = mctx.postponed_verb.take();
                             let saved_req_nonempty = mctx.require_nonempty_at.take();
                             mctx.postponed_collect_armed = true;
                             let post_res = ctx.hook.match_postponed_all(tok, text, pos, g_pos, mctx);
                             let collected_ends = mctx.postponed_ends.take();
+                            let collected_verb = mctx.postponed_verb.take();
                             mctx.postponed_collect_armed = saved_armed;
                             mctx.postponed_ends = saved_ends;
+                            mctx.postponed_verb = saved_verb;
                             mctx.require_nonempty_at = saved_req_nonempty;
                             ctx.depth -= 1;
                             if mctx.budget.is_exhausted() {
@@ -9022,6 +9044,21 @@ impl MiniProg {
                                             prev_reg_val,
                                             saved_caps: None,
                                         });
+                                        if let Some(verb) = collected_verb {
+                                            match verb {
+                                                PostponedVerb::Prune => {
+                                                    bt_stack.push(MiniBtFrame::VerbPrune);
+                                                }
+                                                PostponedVerb::Commit => {
+                                                    bt_stack.push(MiniBtFrame::VerbCommit);
+                                                }
+                                                PostponedVerb::Skip(skip_pos) => {
+                                                    bt_stack.push(MiniBtFrame::VerbSkip {
+                                                        skip_pos,
+                                                    });
+                                                }
+                                            }
+                                        }
                                         let cur_trail_len = trail.len() as u32;
                                         for &alt_end in rest_ends.iter().rev() {
                                             bt_stack.push(MiniBtFrame::Choice {
@@ -9086,6 +9123,7 @@ impl MiniProg {
                     let prev_eval_last_closed = mctx.eval_last_closed_capture;
                     let prev_postponed_armed = mctx.postponed_collect_armed;
                     let prev_postponed_ends = mctx.postponed_ends.take();
+                    let prev_postponed_verb = mctx.postponed_verb.take();
                     mctx.eval_last_closed_capture = state.last_closed_capture;
                     mctx.postponed_collect_armed = false;
                     let step = match ctx.hook.eval_block(
@@ -9106,6 +9144,7 @@ impl MiniProg {
                             mctx.eval_last_closed_capture = prev_eval_last_closed;
                             mctx.postponed_collect_armed = prev_postponed_armed;
                             mctx.postponed_ends = prev_postponed_ends;
+                            mctx.postponed_verb = prev_postponed_verb;
                             ctx.depth -= 1;
                             break 'exec MiniOutcome::Error(e);
                         }
@@ -9113,6 +9152,7 @@ impl MiniProg {
                     mctx.eval_last_closed_capture = prev_eval_last_closed;
                     mctx.postponed_collect_armed = prev_postponed_armed;
                     mctx.postponed_ends = prev_postponed_ends;
+                    mctx.postponed_verb = prev_postponed_verb;
                     let mark_len = ctx.marks.len();
                     ctx.marks.push(step.undo_mark);
                     let prev_reg_val = state.last_reg_val;
