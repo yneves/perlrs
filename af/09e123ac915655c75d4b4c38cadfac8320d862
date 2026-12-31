@@ -1,0 +1,17 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "w16-comp-std",
+  "clearanceId": "clr-d6b89c1e01c5",
+  "commitSha": "af09e123ac915655c75d4b4c38cadfac8320d862",
+  "treeSha": "638e8fc2280f74d4c1bbbdb1eb058fbc9f2d1a16",
+  "zones": [
+    "src/compiler.rs",
+    "src/stdlib.rs"
+  ],
+  "mapHash": "42b88b3add8a9225950dc12d5e004cf9fa49877b1975ad33fe9b37eaeaebac27",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-31T23:18:31.704Z"
+}
