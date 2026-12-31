@@ -7299,10 +7299,28 @@ fn is_builtin_ref_context(vm: &Vm) -> bool {
     let Some(Op::CallBuiltin { dst, .. }) = sub.ops.get(call_ip).copied() else {
         return false;
     };
-    matches!(
+    if matches!(
         sub.ops.get(frame.ip).copied(),
         Some(Op::MakeScalarRef { src, .. } | Op::MakeRef { src, .. }) if src == dst
-    )
+    ) {
+        return true;
+    }
+    if let Some(Op::NewArrayFromList { dst: arr_r }) = sub.ops.get(frame.ip).copied() {
+        let end = (frame.ip + 12).min(sub.ops.len());
+        for k in (frame.ip + 1)..end {
+            if let Op::IndexGet { dst: el_r, target, is_hash: false, .. } = sub.ops[k] {
+                if target == arr_r
+                    && matches!(
+                        sub.ops.get(k + 1).copied(),
+                        Some(Op::MakeScalarRef { src, .. } | Op::MakeRef { src, .. }) if src == el_r
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[inline(never)]
@@ -7584,6 +7602,14 @@ fn builtin_untie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 if crate::stdlib::is_internal_shared_proxy(vm, obj) {
                     return Ok(Value::UNDEF);
                 }
+                if vm
+                    .rare_state
+                    .as_deref()
+                    .is_some_and(|r| r.active_tied_fetch_cids.contains(&cid))
+                {
+                    vm.remove_tied_scalar(cid);
+                    return Ok(Value::ONE);
+                }
                 vm.heap.retain(obj);
                 let inner_refs = count_tied_inner_refs(vm, obj).saturating_sub(1);
                 let cnt_val = Value::from_i48_unchecked(inner_refs as i64);
@@ -7654,7 +7680,17 @@ fn builtin_tied(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         return Ok(Value::UNDEF);
     };
     let obj_opt = match target {
-        TieTarget::Scalar(cid) => vm.get_tied_scalar(cid),
+        TieTarget::Scalar(cid) => {
+            if vm
+                .rare_state
+                .as_deref()
+                .is_some_and(|r| r.active_tied_fetch_cids.contains(&cid))
+            {
+                None
+            } else {
+                vm.get_tied_scalar(cid)
+            }
+        }
         TieTarget::Array(aid) => vm.tied_arrays.get_live(aid, &vm.heap),
         TieTarget::Hash(hid) => {
             if let Some(o) = vm.tied_hashes.get_live(hid, &vm.heap) {
@@ -22153,17 +22189,35 @@ fn is_core_sub_ref_context(vm: &Vm) -> bool {
         Some(Op::CallNamed { dst, .. } | Op::CallValue { dst, .. } | Op::CallBuiltin { dst, .. }) => dst,
         _ => return false,
     };
-    matches!(
+    if matches!(
         sub.ops.get(frame.ip).copied(),
         Some(Op::MakeScalarRef { src, .. } | Op::MakeRef { src, .. }) if src == call_dst
-    )
+    ) {
+        return true;
+    }
+    if let Some(Op::NewArrayFromList { dst: arr_r }) = sub.ops.get(frame.ip).copied() {
+        let end = (frame.ip + 12).min(sub.ops.len());
+        for k in (frame.ip + 1)..end {
+            if let Op::IndexGet { dst: el_r, target, is_hash: false, .. } = sub.ops[k] {
+                if target == arr_r
+                    && matches!(
+                        sub.ops.get(k + 1).copied(),
+                        Some(Op::MakeScalarRef { src, .. } | Op::MakeRef { src, .. }) if src == el_r
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cold]
 #[inline(never)]
 fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
     if let Some(&a0) = args.first() {
-        let eff = read_lvalue_slot(vm, a0).deref_cell(&vm.heap);
+        let eff = vm.deref_lvalue_elem(a0).deref_cell(&vm.heap);
         if let Some(tid) = eff.as_blessable_or_target(&vm.heap) {
             match vm.heap.get(tid) {
                 Some(HeapObj::ScalarCell(_)) => {
@@ -22296,6 +22350,13 @@ fn core_sub_undef(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 _ => {}
             }
         }
+    }
+    if vm.next_call_lvalue || vm.frames.last().is_some_and(|f| f.expect_lvalue) {
+        vm.next_call_lvalue = false;
+        let cid = vm.heap.alloc_cell(Value::UNDEF);
+        let rv = vm.heap.alloc_ref(cid);
+        vm.heap.release_id(cid);
+        return Ok(rv);
     }
     if is_core_sub_ref_context(vm) {
         let undef_id = vm.get_sv_const_cell(0);
@@ -22558,9 +22619,15 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
         "pos" => {
             let target = args
                 .first()
-                .and_then(|&v| read_lvalue_slot(vm, v).deref_cell(&vm.heap).as_ref_target(&vm.heap))
+                .and_then(|&v| {
+                    vm.deref_lvalue_elem(v)
+                        .deref_cell(&vm.heap)
+                        .as_ref_target(&vm.heap)
+                })
                 .map(Value::from_heap)
-                .unwrap_or_else(|| Value::from_heap(vm.underscore_cell));
+                .unwrap_or_else(|| {
+                    Value::from_heap(vm.ensure_global_scalar_cell(SymId::MAIN, SymId::UNDERSCORE))
+                });
             break 'core_dispatch builtin_pos_cold(vm, &[target]);
         }
         "substr" if (args.len() == 2 || args.len() == 3) && vm.frames.last().is_some_and(|f| f.expect_lvalue) => {
@@ -22663,7 +22730,13 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
         }
         "read" | "sysread" | "recv" => {
             if let Some(second) = args.get_mut(1) {
-                if let Some(tid) = read_lvalue_slot(vm, *second).deref_cell(&vm.heap).as_ref_target(&vm.heap) {
+                if let Some(tid) = vm
+                    .deref_lvalue_elem(*second)
+                    .deref_cell(&vm.heap)
+                    .as_ref_target(&vm.heap)
+                {
+                    vm.heap.retain_id(tid);
+                    vm.heap.release(*second);
                     *second = Value::from_heap(tid);
                 }
             }

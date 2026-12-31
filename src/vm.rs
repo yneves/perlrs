@@ -1350,6 +1350,7 @@ pub struct VmRareState {
     pub queued_init_ids: Vec<u32>,
     pub pending_require_frame: Option<(String, Option<String>)>,
     pub active_tied_store_cids: Vec<GcId>,
+    pub active_tied_fetch_cids: Vec<GcId>,
 }
 
 pub struct Vm {
@@ -3838,6 +3839,12 @@ impl Vm {
         if !self.list_buf.is_empty() {
             for v in self.list_buf.drain(..) {
                 self.heap.release(v);
+            }
+        }
+        if self.heap.has_any_destroy {
+            self.release_eval_only_closure_upvals_cold();
+            if !self.heap.pending_destroys.is_empty() {
+                self.drain_destroys();
             }
         }
         let ends = std::mem::take(&mut self.end_ids);
@@ -9597,6 +9604,31 @@ impl Vm {
         ctx: Context,
     ) -> Option<VmResult<Value>> {
         let eff_obj = tie_obj.deref_cell(&self.heap);
+        if !eff_obj.is_defined(&self.heap) {
+            let mname = self.interner.resolve(method);
+            if mname == "UNTIE" || mname == "DESTROY" {
+                return None;
+            }
+            return Some(Err(self.err_at(&format!(
+                "Can't call method \"{}\" on an undefined value",
+                mname
+            ))));
+        }
+        if eff_obj.as_ref_target(&self.heap).is_some()
+            && eff_obj
+                .as_blessable_or_target(&self.heap)
+                .and_then(|id| self.heap.blessed(id))
+                .is_none()
+        {
+            let mname = self.interner.resolve(method);
+            if mname == "UNTIE" || mname == "DESTROY" {
+                return None;
+            }
+            return Some(Err(self.err_at(&format!(
+                "Can't call method \"{}\" on unblessed reference",
+                mname
+            ))));
+        }
         let tid = eff_obj.as_blessable_or_target(&self.heap)?;
         let pkg = self.heap.blessed(tid)?;
         let mro = self.linear_isa(pkg);
@@ -9640,44 +9672,52 @@ impl Vm {
             self.heap.retain_id(cid);
             return Ok(Value::from_heap(cid));
         }
-        if let Some(tie_obj) = self.tied_scalars.get_live(cid, &self.heap) {
-            let eff_obj = tie_obj.deref_cell(&self.heap);
-            let fetch_sym = self.interner.intern("FETCH");
-            let pkg = eff_obj.as_blessable_or_target(&self.heap).and_then(|id| self.heap.blessed(id));
-            if let Some(p) = pkg {
-                let mro = self.linear_isa(p);
-                if let Some(mval) = mro.iter().find_map(|&c| self.find_sub_in_pkg(c, fetch_sym)) {
-                    let saved_list = std::mem::take(&mut self.list_buf);
-                    let saved_lw = self.list_written;
-                    self.heap.retain(eff_obj);
-                    let res = self.call_value(mval, vec![eff_obj], Context::Scalar);
-                    for v in self.list_buf.drain(..) {
-                        self.heap.release(v);
-                    }
-                    self.list_buf = saved_list;
-                    self.list_written = saved_lw;
-                    if let Ok(val) = res {
-                        if self.is_forced_warn_flag_cell(cid) {
-                            self.heap.release(val);
-                            if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
-                                self.heap.cell_set(cid, Value::ONE);
+        if !self
+            .rare_state
+            .as_deref()
+            .is_some_and(|r| r.active_tied_fetch_cids.contains(&cid))
+        {
+            if let Some(tie_obj) = self.tied_scalars.get_live(cid, &self.heap) {
+                let eff_obj = tie_obj.deref_cell(&self.heap);
+                let fetch_sym = self.interner.intern("FETCH");
+                let pkg = eff_obj.as_blessable_or_target(&self.heap).and_then(|id| self.heap.blessed(id));
+                if let Some(p) = pkg {
+                    let mro = self.linear_isa(p);
+                    if let Some(mval) = mro.iter().find_map(|&c| self.find_sub_in_pkg(c, fetch_sym)) {
+                        let saved_list = std::mem::take(&mut self.list_buf);
+                        let saved_lw = self.list_written;
+                        self.heap.retain(eff_obj);
+                        self.rare_mut().active_tied_fetch_cids.push(cid);
+                        let res = self.call_value(mval, vec![eff_obj], Context::Scalar);
+                        self.rare_mut().active_tied_fetch_cids.pop();
+                        for v in self.list_buf.drain(..) {
+                            self.heap.release(v);
+                        }
+                        self.list_buf = saved_list;
+                        self.list_written = saved_lw;
+                        if let Ok(val) = res {
+                            if self.is_forced_warn_flag_cell(cid) {
+                                self.heap.release(val);
+                                if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_))) {
+                                    self.heap.cell_set(cid, Value::ONE);
+                                }
+                                return Ok(Value::ONE);
                             }
-                            return Ok(Value::ONE);
+                            if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_)))
+                                && self.tied_scalars.get_live(cid, &self.heap).is_none()
+                            {
+                                self.heap.cell_set(cid, val);
+                            }
+                            return Ok(val);
                         }
-                        if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_)))
-                            && self.tied_scalars.get_live(cid, &self.heap).is_none()
-                        {
-                            self.heap.cell_set(cid, val);
-                        }
-                        return Ok(val);
+                        return res;
                     }
-                    return res;
                 }
+                if self.is_forced_warn_flag_cell(cid) {
+                    return Ok(Value::ONE);
+                }
+                return Ok(Value::UNDEF);
             }
-            if self.is_forced_warn_flag_cell(cid) {
-                return Ok(Value::ONE);
-            }
-            return Ok(Value::UNDEF);
         }
         if self.is_forced_warn_flag_cell(cid) {
             return Ok(Value::ONE);
@@ -10547,6 +10587,9 @@ impl Vm {
                     }
                     if let Some(HeapObj::ScalarCell(inner)) = self.heap.get(container) {
                         return *inner;
+                    }
+                    if key.is_undef() && matches!(self.heap.get(container), Some(HeapObj::Glob(_))) {
+                        return Value::from_heap(container);
                     }
                     if key.is_undef()
                         && container != id
@@ -14777,7 +14820,9 @@ impl Vm {
 
     #[inline(never)]
     fn record_scalar_ic4(&mut self, pkg: SymId, name: SymId, cid: GcId) {
-        if self.is_readonly_match_scalar_name(pkg, name) {
+        if self.is_readonly_match_scalar_name(pkg, name)
+            || matches!(self.heap.get(cid), Some(HeapObj::Glob(_)))
+        {
             return;
         }
         for e in &mut self.scalar_ic4 {
@@ -17548,6 +17593,9 @@ impl Vm {
                     } else if let Some(HeapObj::LvalueSubstr { target, offset, len, is_vec }) = self.heap.get(cid) {
                         let (t, o, l, iv) = (*target, *offset, crate::gc::decode_lvalue_len(*len), *is_vec);
                         self.read_lvalue_substr_id(cid, t, o, l, iv)?
+                    } else if matches!(self.heap.get(cid), Some(HeapObj::Glob(_))) {
+                        self.heap.retain_id(cid);
+                        Value::from_heap(cid)
                     } else if !self.tied_scalars.is_empty() {
                         self.read_cell_maybe_tied(cid)?
                     } else {
@@ -17733,6 +17781,8 @@ impl Vm {
                     {
                         let v = self.read_cell_maybe_tied(cid)?;
                         self.set_reg_owned(base, dst, v);
+                    } else if matches!(self.heap.get(cid), Some(HeapObj::Glob(_))) {
+                        self.set_reg(base, dst, Value::from_heap(cid));
                     } else {
                         if !(is_caret_match_var
                             || self.is_readonly_match_scalar_name(pkg, name)
@@ -18511,7 +18561,10 @@ impl Vm {
                     match self.heap.get(raw_id) {
                         Some(HeapObj::LvalueElem { container, key, is_hash: false })
                             if key.is_undef()
-                                && matches!(self.heap.get(*container), Some(HeapObj::ScalarCell(_))) =>
+                                && matches!(
+                                    self.heap.get(*container),
+                                    Some(HeapObj::ScalarCell(_) | HeapObj::Glob(_))
+                                ) =>
                         {
                             *container
                         }
@@ -18537,7 +18590,10 @@ impl Vm {
                 let existing_target = v.as_heap().and_then(|id| match self.heap.get(id) {
                     Some(HeapObj::LvalueElem { container, key, is_hash: false })
                         if key.is_undef()
-                            && matches!(self.heap.get(*container), Some(HeapObj::ScalarCell(_))) =>
+                            && matches!(
+                                self.heap.get(*container),
+                                Some(HeapObj::ScalarCell(_) | HeapObj::Glob(_))
+                            ) =>
                     {
                         Some(*container)
                     }
@@ -19631,7 +19687,18 @@ impl Vm {
                             }
                             _ => Value::UNDEF,
                         };
-                        let out = self.deref_lvalue_owned(raw)?;
+                        let preserve_cell = raw.as_heap().is_some_and(|rid| {
+                            matches!(self.heap.get(rid), Some(HeapObj::ScalarCell(_)))
+                        }) && matches!(
+                            self.subs[fid].ops.get(ip),
+                            Some(Op::MakeScalarRef { src, .. } | Op::MakeRef { src, .. }) if *src == dst
+                        );
+                        let out = if preserve_cell {
+                            self.heap.retain(raw);
+                            raw
+                        } else {
+                            self.deref_lvalue_owned(raw)?
+                        };
                         self.set_reg_owned(base, dst, out);
                         if let Some(ov) = ov_opt { self.heap.release(ov); }
                         return Ok(());
@@ -23415,9 +23482,12 @@ impl Vm {
                 "utf8" => (1u32 << 7, false, warn_flags::UTF8, warn_flags::UTF8_OFF),
                 _ => (0u32, false, !warn_flags::SPECIAL_BITS, 0u32),
             };
-            if (hbit != 0 && (hint_off & hbit) != 0)
-                || (special_off != 0 && (wmask & special_off) != 0)
-            {
+            let suppressed = if cat == "digit" && strict_default {
+                (hint_off & ((1u32 << 2) | (1u32 << 3))) == ((1u32 << 2) | (1u32 << 3))
+            } else {
+                hbit != 0 && (hint_off & hbit) != 0
+            };
+            if suppressed || (special_off != 0 && (wmask & special_off) != 0) {
                 continue;
             }
             let enabled = default_on
@@ -23432,7 +23502,12 @@ impl Vm {
                     self.current_file(),
                     self.current_line()
                 );
-                if hbit != 0 && (hint_fatal & hbit) != 0 {
+                let fatal_mask = if cat == "digit" && strict_default {
+                    (1u32 << 2) | (1u32 << 3)
+                } else {
+                    hbit
+                };
+                if fatal_mask != 0 && (hint_fatal & fatal_mask) != 0 {
                     return Err(full);
                 }
                 self.emit_runtime_warning(full)?;
@@ -24759,9 +24834,11 @@ impl Vm {
             per_compile_cache.insert(name.to_owned(), out.clone());
             out
         };
-        let warnings = crate::regex_engine::with_charname_resolver(&mut resolver, || {
-            crate::regex_engine::collect_regex_compile_warnings(pat, flags)
-        });
+        let warnings = crate::regex_engine::collect_regex_compile_warnings_with_resolver(
+            pat,
+            flags,
+            Some(&mut resolver),
+        );
         self.heap.release(cb);
         warnings
     }
@@ -24791,6 +24868,7 @@ impl Vm {
                 .map_err(|e| self.format_regex_compile_err(e));
         };
         self.heap.retain(cb);
+        let loc_u8 = self.is_posix_locale_utf8();
         let mut per_compile_cache: HashMap<String, Result<Option<String>, String>> =
             HashMap::new();
         let mut resolver = |name: &str| -> Result<Option<String>, String> {
@@ -24819,17 +24897,17 @@ impl Vm {
             per_compile_cache.insert(name.to_owned(), out.clone());
             out
         };
-        let compiled = crate::regex_engine::with_charname_resolver(&mut resolver, || {
-            if is_static {
-                if allow_sentinels {
-                    CompiledRegex::compile_static_with_sentinels(pat, flags)
-                } else {
-                    CompiledRegex::compile_static(pat, flags)
-                }
+        let compiled = if !allow_sentinels && !pat.contains("(?{") && !pat.contains("(??{") {
+            CompiledRegex::compile_with_options(pat, flags, loc_u8, Some(&mut resolver))
+        } else if is_static {
+            if allow_sentinels {
+                CompiledRegex::compile_static_with_sentinels(pat, flags)
             } else {
-                CompiledRegex::compile_with_eval_opts(pat, flags, allow_eval, allow_sentinels)
+                CompiledRegex::compile_static(pat, flags)
             }
-        });
+        } else {
+            CompiledRegex::compile_with_eval_opts(pat, flags, allow_eval, allow_sentinels)
+        };
         self.heap.release(cb);
         self.last_charname_cache = Some((pat.to_owned(), per_compile_cache));
         compiled
@@ -33061,6 +33139,7 @@ impl Vm {
             SubEntry::Native(f) => {
                 let args = self.build_goto_native_args_cold(fidx);
                 let call_ctx = self.frames[fidx].call_ctx;
+                let popped = self.pop_frame();
                 self.list_written = false;
                 let r = self.invoke_native_sub(f, &args, call_ctx);
                 if r.is_ok() && !self.deleted_array_slots.is_empty() && crate::stdlib::native_wants_lvalue(f) {
@@ -33078,7 +33157,6 @@ impl Vm {
                     self.list_buf.push(val);
                     self.list_written = true;
                 }
-                let popped = self.pop_frame();
                 if popped.return_to_host {
                     return Ok(Some(val));
                 }
@@ -45290,6 +45368,112 @@ impl Vm {
         }
         for uid in to_release {
             self.heap.release_id(uid);
+        }
+
+        // Release file-scope `__perlrs_plex_*` lexicals that were hoisted only because
+        // of a string `eval` and are not directly referenced by any END block or live sub.
+        fn collect_referenced_globals(
+            subs: &[CompiledSub],
+            fid: usize,
+            refs: &mut HashSet<(SymId, SymId)>,
+            visited: &mut HashSet<usize>,
+        ) {
+            if !visited.insert(fid) {
+                return;
+            }
+            let Some(sub) = subs.get(fid) else { return };
+            let mut children: Vec<usize> = Vec::new();
+            for op in &sub.ops {
+                match *op {
+                    Op::LoadGlobal { pkg, name, .. }
+                    | Op::StoreGlobal { pkg, name, .. }
+                    | Op::GetGlobalContainer { pkg, name, .. } => {
+                        refs.insert((pkg, name));
+                    }
+                    Op::MakeClosure { proto_idx, .. } => {
+                        if let Some(&cfid) = sub.sub_protos.get(proto_idx as usize) {
+                            children.push(cfid as usize);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cfid in children {
+                collect_referenced_globals(subs, cfid, refs, visited);
+            }
+        }
+
+        let plex_entries: Vec<(SymId, SymId, GcId)> = self
+            .stashes
+            .iter()
+            .filter_map(|(&(pkg, name), &gid)| {
+                if self.interner.resolve(name).starts_with("__perlrs_plex_") {
+                    Some((pkg, name, gid))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !plex_entries.is_empty() {
+            let mut direct_refs: HashSet<(SymId, SymId)> = HashSet::new();
+            let mut visited_subs: HashSet<usize> = HashSet::new();
+            for &eid in &self.end_ids {
+                collect_referenced_globals(&self.subs, eid as usize, &mut direct_refs, &mut visited_subs);
+            }
+            for &gid in self.stashes.values() {
+                if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
+                    if let Some(cv) = g.code.and_then(|v| v.as_heap()) {
+                        if let Some(HeapObj::Closure { func_id, .. }) = self.heap.get(cv) {
+                            if (*func_id & 0x8000_0000) == 0 {
+                                collect_referenced_globals(
+                                    &self.subs,
+                                    *func_id as usize,
+                                    &mut direct_refs,
+                                    &mut visited_subs,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for (pkg, name, gid) in plex_entries {
+                if direct_refs.contains(&(pkg, name)) {
+                    continue;
+                }
+                let (sc, ar, ha) = match self.heap.get(gid) {
+                    Some(HeapObj::Glob(g)) => (g.scalar, g.array, g.hash),
+                    _ => (None, None, None),
+                };
+                if let Some(cid) = sc {
+                    if matches!(self.heap.get(cid), Some(HeapObj::ScalarCell(_)))
+                        && !self.tied_scalars.contains_live(cid, &self.heap)
+                    {
+                        self.heap.cell_set(cid, Value::UNDEF);
+                    }
+                }
+                if let Some(aid) = ar {
+                    if !self.tied_arrays.contains_live(aid, &self.heap) {
+                        let old: Vec<Value> = match self.heap.get_mut(aid) {
+                            Some(HeapObj::Array(v)) => std::mem::take(v),
+                            _ => Vec::new(),
+                        };
+                        for v in old {
+                            self.heap.release(v);
+                        }
+                    }
+                }
+                if let Some(hid) = ha {
+                    if !self.tied_hashes.contains_live(hid, &self.heap) {
+                        let old: Vec<Value> = match self.heap.get_mut(hid) {
+                            Some(HeapObj::Hash(h)) => std::mem::take(h).into_values_vec(),
+                            _ => Vec::new(),
+                        };
+                        for v in old {
+                            self.heap.release(v);
+                        }
+                    }
+                }
+            }
         }
     }
 
