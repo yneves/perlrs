@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T17:13:31.315Z",
-  "seq": 2318,
+  "updatedAt": "2026-12-31T17:14:39.496Z",
+  "seq": 2319,
   "clearances": [
     {
       "id": "clr-298cdeacddfd",
@@ -27,6 +27,25 @@
       "ownerHost": "host-664a173f0b81",
       "expiresAt": "2026-12-31T17:18:31.315Z",
       "expiresAtMs": 1798737511315,
+      "missionId": null
+    },
+    {
+      "id": "clr-7743e3be11de",
+      "flightId": "wave3-gc",
+      "flightName": "wave3-gc",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/gc.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T17:14:39.496Z",
+      "initialAcquiredAtMs": 1798737279496,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T17:19:39.496Z",
+      "expiresAtMs": 1798737579496,
       "missionId": null
     }
   ],
