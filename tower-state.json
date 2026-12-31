@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T21:51:25.243Z",
-  "seq": 2456,
-  "clearances": [
-    {
-      "id": "clr-e1136dff10ee",
-      "flightId": "w14-re-std",
-      "flightName": "w14-re-std",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "491bacf98794ed6feb164d1a853c02d8a775df78",
-      "zones": [
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T21:51:25.243Z",
-      "initialAcquiredAtMs": 1798753885243,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T21:56:25.243Z",
-      "expiresAtMs": 1798754185243,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T21:51:30.585Z",
+  "seq": 2457,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-3b0620c448",
-      "ts": "2026-12-27T20:49:45.869Z",
-      "kind": "LANDED",
-      "flightId": "land-final-g12-g13",
-      "headSha": "1906ba66e28709228ef6a9946e504b3a9ea26f68",
-      "zones": [
-        "src/builtins.rs",
-        "src/gc.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-g12-g13 landed 1906ba66 touching zones [src/builtins.rs, src/gc.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-39c62b02fc",
       "ts": "2026-12-27T21:28:16.748Z",
@@ -2900,6 +2863,19 @@
         "src/vm.rs"
       ],
       "summary": "Flight land-w13 landed 491bacf9 touching zones [crates/perlrs-regex-vm/src/lib.rs, src/builtins.rs, src/compiler.rs, src/lexer.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs]"
+    },
+    {
+      "id": "ntm-db73b55c1d",
+      "ts": "2026-12-31T21:51:30.585Z",
+      "kind": "LANDED",
+      "flightId": "w14-re-std",
+      "headSha": "8d5d3a31a15dc5933cea62c9269000ce76f7be58",
+      "zones": [
+        "src/regex_engine.rs",
+        "src/regex_vm.rs",
+        "src/stdlib.rs"
+      ],
+      "summary": "Flight w14-re-std landed 8d5d3a31 touching zones [src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs]"
     }
   ],
   "waiters": []
