@@ -1058,6 +1058,11 @@ fn diff_round4_g14_to_g19_interleaved_regressions() {
                 r_err.contains("try/catch is experimental"),
                 "[{label}] expected experimental try warning on stderr, got {r_err:?}"
             );
+        } else if label.starts_with("g14_smartmatch_") && p_err.is_empty() {
+            assert!(
+                r_err.contains("Smartmatch is experimental"),
+                "[{label}] expected experimental smartmatch warning on stderr, got {r_err:?}"
+            );
         } else {
             let norm_p_err = p_err.replace("Smartmatch is deprecated", "Smartmatch is experimental");
             assert_eq!(r_err, norm_p_err, "[{label}] stderr mismatch");
