@@ -1,61 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T15:15:50.829Z",
-  "seq": 2262,
-  "clearances": [
-    {
-      "id": "clr-383711bf6a69",
-      "flightId": "land-ci-perl542-smartmatch",
-      "flightName": "land-ci-perl542-smartmatch",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T15:15:50.829Z",
-      "initialAcquiredAtMs": 1798730150829,
-      "renewCount": 0,
-      "ownerPid": 29391,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T15:20:50.829Z",
-      "expiresAtMs": 1798730450829,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T15:15:59.124Z",
+  "seq": 2263,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-9d5eac16d0",
-      "ts": "2026-12-27T17:03:01.696Z",
-      "kind": "LANDED",
-      "flightId": "land-portability-23targets",
-      "headSha": "eb9651e0625155707001faddc7a13a575ac380dd",
-      "zones": [
-        ".github/workflows/ci.yml",
-        ".github/workflows/release.yml",
-        "Cargo.toml",
-        "README.md",
-        "build.rs",
-        "crates/perlrs-compiler/Cargo.toml",
-        "crates/perlrs-core/Cargo.toml",
-        "crates/perlrs-frontend/Cargo.toml",
-        "crates/perlrs-regex-vm/Cargo.toml",
-        "crates/perlrs-sys/Cargo.toml",
-        "crates/perlrs-vm-hot/Cargo.toml",
-        "crates/perlrs-vm/Cargo.toml",
-        "docs/portability.md",
-        "scripts/check-targets.sh",
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/perlfunc_ext.rs",
-        "src/platform.rs",
-        "src/stdlib.rs",
-        "tests/portability.rs"
-      ],
-      "summary": "Flight land-portability-23targets landed eb9651e0 touching zones [.github/workflows/ci.yml, .github/workflows/release.yml, Cargo.toml, README.md, build.rs, crates/perlrs-compiler/Cargo.toml, crates/perlrs-core/Cargo.toml, crates/perlrs-frontend/Cargo.toml, crates/perlrs-regex-vm/Cargo.toml, crates/perlrs-sys/Cargo.toml, crates/perlrs-vm-hot/Cargo.toml, crates/perlrs-vm/Cargo.toml, docs/portability.md, scripts/check-targets.sh, src/compiler.rs, src/gc.rs, src/perlfunc_ext.rs, src/platform.rs, src/stdlib.rs, tests/portability.rs]"
-    },
     {
       "id": "ntm-f3858ebb1a",
       "ts": "2026-12-27T17:08:54.144Z",
@@ -2912,6 +2861,17 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-ci-perl540-smartmatch landed d94c6102 touching zones [tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-6a21746ca6",
+      "ts": "2026-12-31T15:15:59.124Z",
+      "kind": "LANDED",
+      "flightId": "land-ci-perl542-smartmatch",
+      "headSha": "5237456558e0419e03c304fd4766e13bd0ac8689",
+      "zones": [
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-ci-perl542-smartmatch landed 52374565 touching zones [tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
