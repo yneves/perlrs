@@ -1,8 +1,8 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T20:02:33.078Z",
-  "seq": 2407,
+  "updatedAt": "2026-12-31T20:05:57.549Z",
+  "seq": 2408,
   "clearances": [
     {
       "id": "clr-2f2e71770e43",
@@ -22,10 +22,10 @@
       "upstreamZones": [],
       "acquiredAt": "2026-12-31T20:02:33.078Z",
       "initialAcquiredAtMs": 1798747353078,
-      "renewCount": 0,
+      "renewCount": 1,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T20:07:33.078Z",
-      "expiresAtMs": 1798747653078,
+      "expiresAt": "2026-12-31T20:10:57.549Z",
+      "expiresAtMs": 1798747857549,
       "missionId": null
     }
   ],
