@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T15:15:59.124Z",
-  "seq": 2263,
-  "clearances": [],
+  "updatedAt": "2026-12-31T15:31:10.091Z",
+  "seq": 2264,
+  "clearances": [
+    {
+      "id": "clr-4fd7c61fc3b4",
+      "flightId": "perf-hot-guards",
+      "flightName": "perf-hot-guards",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/cli.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T15:31:10.091Z",
+      "initialAcquiredAtMs": 1798731070091,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T15:36:10.091Z",
+      "expiresAtMs": 1798731370091,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-f3858ebb1a",
