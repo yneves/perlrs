@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T21:51:36.604Z",
-  "seq": 2459,
-  "clearances": [],
+  "updatedAt": "2026-12-31T21:51:38.646Z",
+  "seq": 2460,
+  "clearances": [
+    {
+      "id": "clr-8fd6a6261666",
+      "flightId": "w14-comp",
+      "flightName": "w14-comp",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "491bacf98794ed6feb164d1a853c02d8a775df78",
+      "zones": [
+        "src/compiler.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T21:51:38.646Z",
+      "initialAcquiredAtMs": 1798753898646,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T21:56:38.646Z",
+      "expiresAtMs": 1798754198646,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-4cfb1d54f6",
