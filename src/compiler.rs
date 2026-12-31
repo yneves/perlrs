@@ -13916,7 +13916,8 @@ impl<'a> Compiler<'a> {
         {
             return Ok(());
         }
-        let bctx = if ctx == Context::List && !stmts_is_list_capable(stmts) {
+        let demote_scalar = ctx == Context::List && !stmts_is_list_capable(stmts);
+        let bctx = if demote_scalar {
             Context::Scalar
         } else {
             ctx
@@ -13925,6 +13926,10 @@ impl<'a> Compiler<'a> {
         let saved_peak = self.cur().peak_reg;
         self.cur().peak_reg = mark;
         self.compile_block_stmts(stmts, bctx, dst, true)?;
+        if demote_scalar {
+            self.cur().sub.emit(Op::ClearList, line);
+            self.cur().sub.emit(Op::PushList { src: dst }, line);
+        }
         let do_peak = self.cur().peak_reg;
         self.cur().peak_reg = saved_peak.max(do_peak);
         if do_peak > mark && dst < mark && !stmts.is_empty() {
@@ -35264,10 +35269,10 @@ fn expr_is_list_capable(e: &Expr) -> bool {
         | ExprKind::Qx(_)
         | ExprKind::Call { .. }
         | ExprKind::MethodCall { .. }
-        | ExprKind::DoBlock(_)
         | ExprKind::DoFile(_)
         | ExprKind::EvalBlock(_)
         | ExprKind::EvalStr(_) | ExprKind::EvalBytes(_) => true,
+        ExprKind::DoBlock(bs) => stmts_is_list_capable(bs),
         ExprKind::Return(Some(v)) => expr_is_list_capable(v),
         ExprKind::Binary { op: BinOp::Repeat, lhs, .. } => is_list_repeat_lhs(lhs),
         ExprKind::Binary { op: BinOp::Assign, lhs, .. } => matches!(

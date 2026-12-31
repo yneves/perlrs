@@ -34,10 +34,35 @@ fn assert_diff_matches_perl(label: &str, code: &str) {
             got_out, exp_out,
             "[{label}] stdout mismatch:\ncode:\n{code}\nperlrs: {got_out:?}\nperl:   {exp_out:?}"
         );
+        if exp_err.is_empty() {
+            assert!(
+                !got_err.contains("syntax error")
+                    && !got_err.contains("Missing right")
+                    && !got_err.contains("compilation aborted")
+                    && !got_err.contains('\0'),
+                "[{label}] unexpected compile error on stderr when perl stderr is empty:\ncode:\n{code}\nperlrs stderr: {got_err:?}"
+            );
+        }
     } else {
+        assert_eq!(
+            got_out, exp_out,
+            "[{label}] stdout mismatch on error exit:\ncode:\n{code}\nperlrs: {got_out:?}\nperl:   {exp_out:?}"
+        );
         assert!(
             !got_err.contains('\0'),
             "[{label}] internal NUL sentinel leaked into stderr: {got_err:?}"
+        );
+    }
+}
+
+fn assert_diff_matches_perl_strict_stderr(label: &str, code: &str) {
+    assert_diff_matches_perl(label, code);
+    let (_, got_err, got_rc) = run_bin(PERLRS_BIN, &["-e", code]);
+    let (_, exp_err, exp_rc) = run_bin("perl", &["-e", code]);
+    if exp_rc == 0 && got_rc == 0 && exp_err.is_empty() {
+        assert!(
+            got_err.is_empty(),
+            "[{label}] unexpected stderr when perl stderr is empty:\ncode:\n{code}\nperlrs stderr: {got_err:?}"
         );
     }
 }
@@ -1875,7 +1900,7 @@ fn diff_round6_audit_g33_to_g36_regressions() {
     ];
 
     for (name, code) in cases {
-        assert_diff_matches_perl(name, code);
+        assert_diff_matches_perl_strict_stderr(name, code);
     }
 }
 
@@ -1996,7 +2021,7 @@ fn diff_v2_round1_g1_to_g6_regressions() {
     ];
 
     for (name, code) in cases {
-        assert_diff_matches_perl(name, code);
+        assert_diff_matches_perl_strict_stderr(name, code);
     }
 }
 
@@ -2141,6 +2166,182 @@ fn diff_v2_round2_g7_to_g13_regressions() {
     ];
 
     for (name, code) in cases {
-        assert_diff_matches_perl(name, code);
+        assert_diff_matches_perl_strict_stderr(name, code);
+    }
+}
+
+#[test]
+fn diff_v2_r3_gaps_g9_g11_g14_g15_g16() {
+    let cases: &[(&str, &str)] = &[
+        // G9: sub-parser BEGIN { exit 0 } inside bracket/brace constructs produces clean empty stderr (PT-01).
+        (
+            "v2_r3_g9_qq_arrayref_trailing_syntax_err",
+            r#"my $s = "@{[ do { BEGIN { print qq{BYE\n}; exit 0 } 1 } ]}" . + ;"#,
+        ),
+        (
+            "v2_r3_g9_qq_arrayref_trailing_stmt",
+            r#"my $s = "@{[ do { BEGIN { print qq{BYE\n}; exit 0 } 1 } ]}"; print "NO\n";"#,
+        ),
+        (
+            "v2_r3_g9_subst_e_arrayref",
+            r#"my $x="a"; $x =~ s/a/[ do { BEGIN { print "BYE\n"; exit 0 } 1 } ]/e;"#,
+        ),
+        (
+            "v2_r3_g9_regex_code_arrayref",
+            r#"use re "eval"; "a" =~ /(?{ my $r = [ do { BEGIN { print "BYE\n"; exit 0 } 1 } ] })/;"#,
+        ),
+        (
+            "v2_r3_g9_qq_array_subscript",
+            r#"my @a; my $s = "$a[do { BEGIN { print qq{BYE\n}; exit 0 } 0 }]";"#,
+        ),
+        (
+            "v2_r3_g9_qq_hash_subscript",
+            r#"my %h; my $s = "$h{do { BEGIN { print qq{BYE\n}; exit 0 } 'k' }}";"#,
+        ),
+        (
+            "v2_r3_g9_qq_two_interp_blocks",
+            r#"my $s = "@{[ do { BEGIN { print qq{BYE\n}; exit 0 } 1 } ]} @{[ do { BEGIN { print qq{NO\n} } 1 } ]}";"#,
+        ),
+        // G11: source_needs_compile_time_host recognizes :prototype(), attributes, and # comments before () (PT-01, PT-02).
+        (
+            "v2_r3_g11_attr_prototype_div",
+            r#"sub K :prototype() { 42 } print K / 2, "\n";"#,
+        ),
+        (
+            "v2_r3_g11_attr_lvalue_prototype_div",
+            r#"sub K :lvalue :prototype() { 42 } print K / 2, "\n";"#,
+        ),
+        (
+            "v2_r3_g11_attr_prototype_const_fold",
+            r#"sub K :prototype() { 42 } my $a = K; *K = sub { 99 }; print "$a:", K, "\n";"#,
+        ),
+        (
+            "v2_r3_g11_comment_before_proto_const_fold",
+            "sub K # c\n () { 42 } my $a = K; *K = sub { 99 }; print \"$a:\", K, \"\\n\";",
+        ),
+        (
+            "v2_r3_g11_comment_between_sub_and_name",
+            "sub # c\n K () { 42 } print K / 2, \"\\n\";",
+        ),
+        // G14: pending_bareword_diags defers to TokenKind::LexError under exact_feature_mode (PT-01).
+        (
+            "v2_r3_g14_sub_say_then_use_feature_say_uc",
+            r#"sub say () { 30 } { use feature "say"; say uc("hi"); } print say / 2, "\n";"#,
+        ),
+        (
+            "v2_r3_g14_sub_say_then_use_feature_say_stdout",
+            r#"sub say () { 30 } { use feature "say"; say STDOUT "hi"; } print say / 2, "\n";"#,
+        ),
+        (
+            "v2_r3_g14_sub_fc_then_use_feature_fc_uc",
+            r#"sub fc () { 20 } { use feature "fc"; print fc uc("AB"), ":"; } print fc / 2, "\n";"#,
+        ),
+        (
+            "v2_r3_g14_sub_evalbytes_then_use_feature_evalbytes",
+            r#"sub evalbytes () { 30 } sub f { "6*7" } { use feature "evalbytes"; print evalbytes f(), ":"; } print evalbytes / 2, "\n";"#,
+        ),
+        (
+            "v2_r3_g14_const_redefined_to_unary_in_begin",
+            r#"sub K () { 42 } BEGIN { no warnings "redefine", "prototype"; *K = sub ($) { "U:$_[0]" }; } print K uc("hi"), "\n";"#,
+        ),
+        (
+            "v2_r3_g14_begin_exit_before_bareword_after_str",
+            r#"BEGIN { print "BYE\n"; exit 0 } "foo"bar;"#,
+        ),
+        (
+            "v2_r3_g14_begin_die_before_bareword_after_str",
+            r#"BEGIN { print "RAN\n"; die "BOOM\n" } "foo"bar;"#,
+        ),
+        (
+            "v2_r3_g14_begin_side_effect_before_bareword_after_str",
+            r#"BEGIN { print "SIDE_EFFECT\n" } "foo"bar;"#,
+        ),
+        (
+            "v2_r3_g14_filter_rewrites_bareword_after_str",
+            "BEGIN { $INC{\"F14.pm\"} = 1; package F14; use Filter::Util::Call; sub import { filter_add(sub { my $s = filter_read(); s/\"foo\"bar/\"foobar\"/g if $s > 0; $s }); } }\nuse F14;\nprint \"foo\"bar, \"\\n\";\n",
+        ),
+        // G15: unterminated EOF heredoc defers to TokenKind::LexError under exact_feature_mode (PT-01).
+        (
+            "v2_r3_g15_begin_exit_before_unterminated_eof_heredoc",
+            r#"BEGIN { print "BYE\n"; exit 0 } my $x = <<'EOF';"#,
+        ),
+        (
+            "v2_r3_g15_begin_die_before_unterminated_eof_heredoc",
+            r#"BEGIN { print "RAN\n"; die "BOOM\n" } my $x = <<'EOF';"#,
+        ),
+        // G16: format argument lines execute BEGIN at most once on syntax error or exit (PT-01).
+        (
+            "v2_r3_g16_format_trailing_plus_err_once",
+            "format STDOUT =\n@<<<\ndo { BEGIN { print \"ONCE\\n\" } 1 } +\n.\nwrite;\n",
+        ),
+        (
+            "v2_r3_g16_format_trailing_plus_next_line_once",
+            "format STDOUT =\n@<<<\ndo { BEGIN { print \"ONCE\\n\" } 10 } +\n20\n.\nwrite;\n",
+        ),
+        (
+            "v2_r3_g16_format_braced_multiline_once",
+            "format STDOUT =\n@<<<\n{\n  do { BEGIN { print \"ONCE\\n\" } 10 } +\n  20\n}\n.\nwrite;\n",
+        ),
+        (
+            "v2_r3_g16_format_braced_multi_stmt_nested_do",
+            "format STDOUT =\n@<<<\n{\n  my $x = 1;\n  do { BEGIN { print \"ONCE\\n\" } $x + 1 }\n}\n.\nwrite;\n",
+        ),
+        (
+            "v2_r3_g14_print_const_fh_uc_arg",
+            r#"use constant K => "STDOUT"; print K uc("hi"), "\n";"#,
+        ),
+        (
+            "v2_r3_g14_nonprint_const_bareword_err",
+            r#"use constant K => 42; my $x = K uc("hi");"#,
+        ),
+        (
+            "v2_r3_g16_format_arrayref_begin_exit_once_clean_stderr",
+            "format STDOUT =\n@<<<\n[ do { BEGIN { print \"BYE\\n\"; exit 0 } \"ok\" } ]->[0]\n.\nwrite;\n",
+        ),
+    ];
+
+    for (name, code) in cases {
+        assert_diff_matches_perl_strict_stderr(name, code);
+    }
+
+    // G15 Filter::Util::Call EOF heredoc cases via raw stdin (no `-e` synthetic trailing newline).
+    use std::io::Write;
+    use std::process::Stdio;
+    let stdin_cases: &[(&str, &str)] = &[
+        (
+            "v2_r3_g15_filter_eof_no_trailing_nl",
+            "BEGIN { $INC{\"F15S.pm\"} = 1; package F15S; use Filter::Util::Call; my $done = 0; sub import { filter_add(sub { my $s = filter_read(); if ($s == 0 && !$done) { $done = 1; $_ = \"\\nhello\\nEND_HD\\n\"; return 1; } $s }); } }\nuse F15S;\nmy $x = <<'END_HD'; print $x;",
+        ),
+        (
+            "v2_r3_g15_filter_appends_missing_terminator_at_eof",
+            "BEGIN { $INC{\"F15T.pm\"} = 1; package F15T; use Filter::Util::Call; my $done = 0; sub import { filter_add(sub { my $s = filter_read(); if ($s == 0 && !$done) { $done = 1; $_ = \"END_HD\\n\"; return 1; } $s }); } }\nuse F15T;\nmy $x = <<'END_HD'; print $x;\nhello\n",
+        ),
+    ];
+    let run_stdin = |bin: &str, src: &str| {
+        let mut child = Command::new(bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn failed");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(src.as_bytes())
+            .expect("write stdin");
+        let out = child.wait_with_output().expect("wait");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code().unwrap_or(-1),
+        )
+    };
+    for (name, src) in stdin_cases {
+        let (got_o, got_e, got_rc) = run_stdin(PERLRS_BIN, src);
+        let (exp_o, exp_e, exp_rc) = run_stdin("perl", src);
+        assert_eq!(got_rc, exp_rc, "[{name}] rc mismatch: {got_e}");
+        assert_eq!(got_o, exp_o, "[{name}] stdout mismatch");
+        assert_eq!(got_e, exp_e, "[{name}] stderr mismatch");
     }
 }

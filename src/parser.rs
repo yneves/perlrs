@@ -244,7 +244,7 @@ impl<'a> Parser<'a> {
             lexer.enable_spans();
         }
         if caller_feature_fc {
-            lexer.set_saw_feature_fc(true);
+            lexer.set_feature_fc(true);
         }
         let (tokens, data_section, raw_lex_warnings, token_spans) = lexer
             .tokenize_all_with_warnings_and_spans()
@@ -2187,6 +2187,8 @@ impl<'a> Parser<'a> {
     fn expect_token(&mut self, kind: &TokenKind, msg: &str) -> Result<Token, String> {
         if self.at(kind) {
             Ok(self.bump())
+        } else if let TokenKind::LexError(ref e) = self.peek().kind {
+            Err(e.clone())
         } else if self.at(&TokenKind::Eof) && matches!(kind, TokenKind::RBrace | TokenKind::RBracket) {
             Err(self.missing_right_bracket_eof_err())
         } else {
@@ -13653,11 +13655,10 @@ impl<'a> Parser<'a> {
         };
         if use_ct {
             self.ct_host = parser.ct_host.take();
-        }
-        let mut stmts = parse_res?;
-        if use_ct {
             self.tmp_counter = parser.tmp_counter;
             self.begin_count = parser.begin_count;
+            self.next_ct_scope_id = parser.next_ct_scope_id;
+            self.next_ct_decl_id = parser.next_ct_decl_id;
             if parser.exited_in_begin {
                 self.exited_in_begin = true;
                 let resume_char = self
@@ -13667,9 +13668,11 @@ impl<'a> Parser<'a> {
                     .unwrap_or(self.source_chars.len());
                 self.prune_lex_diags_from(resume_char);
                 self.pos = self.tokens.len().saturating_sub(1);
+                return Ok(Vec::new());
             }
-            self.next_ct_scope_id = parser.next_ct_scope_id;
-            self.next_ct_decl_id = parser.next_ct_decl_id;
+        }
+        let mut stmts = parse_res?;
+        if use_ct {
             if let Some(snap_res) = pop_snap {
                 let snap = snap_res?;
                 if !stmts.is_empty() {
@@ -13909,11 +13912,10 @@ impl<'a> Parser<'a> {
         })();
         if use_ct {
             self.ct_host = parser.ct_host.take();
-        }
-        let expr = parse_res?;
-        if use_ct {
             self.tmp_counter = parser.tmp_counter;
             self.begin_count = parser.begin_count;
+            self.next_ct_scope_id = parser.next_ct_scope_id;
+            self.next_ct_decl_id = parser.next_ct_decl_id;
             if parser.exited_in_begin {
                 self.exited_in_begin = true;
                 let resume_char = self
@@ -13923,10 +13925,13 @@ impl<'a> Parser<'a> {
                     .unwrap_or(self.source_chars.len());
                 self.prune_lex_diags_from(resume_char);
                 self.pos = self.tokens.len().saturating_sub(1);
+                return Ok(Expr {
+                    kind: ExprKind::Undef,
+                    line: base_line,
+                });
             }
-            self.next_ct_scope_id = parser.next_ct_scope_id;
-            self.next_ct_decl_id = parser.next_ct_decl_id;
         }
+        let expr = parse_res?;
         let persistent_changed = (use_ct && parser.begin_count != old_begin_count)
             || parser.declared_subs != self.declared_subs
             || parser.sub_protos != self.sub_protos
@@ -13988,6 +13993,9 @@ impl<'a> Parser<'a> {
         let mut out = Vec::with_capacity(raw_parts.len());
         let mut cur_line = base_line;
         for part in raw_parts {
+            if self.exited_in_begin {
+                break;
+            }
             match part {
                 RawInterpPart::Lit(s) => {
                     cur_line = cur_line
@@ -14102,6 +14110,9 @@ impl<'a> Parser<'a> {
         let mut out = Vec::with_capacity(raw_parts.len());
         let mut cur_line = base_line;
         for part in raw_parts {
+            if self.exited_in_begin {
+                break;
+            }
             match part {
                 RawInterpPart::Lit(s) => {
                     cur_line = cur_line.saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
@@ -14297,6 +14308,9 @@ impl<'a> Parser<'a> {
         let mut out = Vec::with_capacity(raw_parts.len());
         let mut cur_line = base_line;
         for part in raw_parts {
+            if self.exited_in_begin {
+                break;
+            }
             match part {
                 RawInterpPart::Lit(s) => {
                     cur_line = cur_line.saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
@@ -14420,6 +14434,9 @@ impl<'a> Parser<'a> {
         let mut code_blocks = Vec::with_capacity(spans.len());
         let mut cursor = 0usize;
         for (sp_idx, sp) in spans.into_iter().enumerate() {
+            if self.exited_in_begin {
+                break;
+            }
             let raw_code = &pattern[sp.code_start..sp.code_end];
             let block_line = base_line.saturating_add(sp.line_offset);
             let stmts = match self.parse_sub_source_with_context(raw_code, block_line) {
@@ -15127,6 +15144,13 @@ impl<'a> Parser<'a> {
                 let expr_start_idx = idx;
                 let mut expr_line = raw_lines[idx].trim().to_owned();
                 idx += 1;
+                if self.ct_host.is_some() {
+                    while idx < raw_lines.len() && format_line_has_unclosed_delims(&expr_line) {
+                        expr_line.push('\n');
+                        expr_line.push_str(raw_lines[idx]);
+                        idx += 1;
+                    }
+                }
                 let exprs = loop {
                     let mut arg_line = base_line
                         .saturating_add(1)
@@ -15135,6 +15159,7 @@ impl<'a> Parser<'a> {
                     if trimmed.is_empty() {
                         break Vec::new();
                     }
+                    let mut was_braced = false;
                     if trimmed.starts_with('{') && trimmed.ends_with('}') {
                         let mut depth = 0i32;
                         let mut wraps_all = true;
@@ -15151,6 +15176,7 @@ impl<'a> Parser<'a> {
                             }
                         }
                         if wraps_all && depth == 0 {
+                            was_braced = true;
                             let inner_raw = &trimmed[1..trimmed.len() - 1];
                             let lead_ws_end = inner_raw.len() - inner_raw.trim_start().len();
                             let lead_nl = inner_raw[..lead_ws_end]
@@ -15162,60 +15188,45 @@ impl<'a> Parser<'a> {
                         }
                     }
                     if self.ct_host.is_some() {
-                        if idx < raw_lines.len() {
-                            match self.parse_sub_expr_inner(trimmed, arg_line, false) {
-                                Ok(_) => {
-                                    let e = self.parse_sub_expr_inner(trimmed, arg_line, true)?;
-                                    break flatten_comma_exprs(e);
-                                }
-                                Err(_) => {
-                                    if self.parse_sub_source_inner(trimmed, arg_line, false).is_ok() {
-                                        let stmts =
-                                            self.parse_sub_source_inner(trimmed, arg_line, true)?;
-                                        break vec![Expr {
-                                            kind: ExprKind::DoBlock(stmts),
-                                            line: arg_line,
-                                        }];
+                        if was_braced {
+                            let mut stmts =
+                                self.parse_sub_source_inner(trimmed, arg_line, true)?;
+                            if self.exited_in_begin {
+                                return Ok(out);
+                            }
+                            let mut non_sync_idx: Option<usize> = None;
+                            let mut multiple = false;
+                            for (si, st) in stmts.iter().enumerate() {
+                                if !matches!(
+                                    st.kind,
+                                    StmtKind::Empty | StmtKind::CompiledHintSync(_)
+                                ) {
+                                    if non_sync_idx.is_some() {
+                                        multiple = true;
+                                        break;
                                     }
-                                    let has_ct_kw = trimmed.contains("BEGIN")
-                                        || trimmed.contains("use")
-                                        || trimmed.contains("no");
-                                    if has_ct_kw && !format_line_has_unclosed_delims(trimmed) {
-                                        match self.parse_sub_expr_inner(trimmed, arg_line, true) {
-                                            Ok(e) => break flatten_comma_exprs(e),
-                                            Err(_) => {
-                                                if let Ok(stmts) = self.parse_sub_source_inner(
-                                                    trimmed, arg_line, true,
-                                                ) {
-                                                    break vec![Expr {
-                                                        kind: ExprKind::DoBlock(stmts),
-                                                        line: arg_line,
-                                                    }];
-                                                }
-                                            }
+                                    non_sync_idx = Some(si);
+                                }
+                            }
+                            if !multiple {
+                                if let Some(si) = non_sync_idx {
+                                    if matches!(stmts[si].kind, StmtKind::Expr(_)) {
+                                        if let StmtKind::Expr(e) = stmts.swap_remove(si).kind {
+                                            break flatten_comma_exprs(e);
                                         }
                                     }
-                                    expr_line.push('\n');
-                                    expr_line.push_str(raw_lines[idx]);
-                                    idx += 1;
-                                    continue;
                                 }
                             }
+                            break vec![Expr {
+                                kind: ExprKind::DoBlock(stmts),
+                                line: arg_line,
+                            }];
                         } else {
-                            match self.parse_sub_expr_inner(trimmed, arg_line, true) {
-                                Ok(e) => break flatten_comma_exprs(e),
-                                Err(err) => {
-                                    if let Ok(stmts) =
-                                        self.parse_sub_source_inner(trimmed, arg_line, true)
-                                    {
-                                        break vec![Expr {
-                                            kind: ExprKind::DoBlock(stmts),
-                                            line: arg_line,
-                                        }];
-                                    }
-                                    return Err(err);
-                                }
+                            let e = self.parse_sub_expr_inner(trimmed, arg_line, true)?;
+                            if self.exited_in_begin {
+                                return Ok(out);
                             }
+                            break flatten_comma_exprs(e);
                         }
                     }
                     match self.parse_sub_expr_inner(trimmed, arg_line, false) {
@@ -15449,7 +15460,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Vec<InterpPart>, String> {
         let mut out = Vec::with_capacity(raw_parts.len());
         let mut i = 0usize;
-        while i < raw_parts.len() {
+        while i < raw_parts.len() && !self.exited_in_begin {
             match &raw_parts[i] {
                 RawInterpPart::Lit(s) => {
                     out.push(InterpPart::Lit(s.clone()));

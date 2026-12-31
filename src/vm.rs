@@ -39365,10 +39365,22 @@ pub fn source_needs_compile_time_host(source: &str) -> bool {
             && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
             && !(bytes[i + 3].is_ascii_alphanumeric() || bytes[i + 3] == b'_')
         {
-            let mut j = i + 3;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
+            let skip_ws_and_comments = |mut k: usize| -> usize {
+                loop {
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'#' {
+                        while k < bytes.len() && bytes[k] != b'\n' {
+                            k += 1;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                k
+            };
+            let mut j = skip_ws_and_comments(i + 3);
             while j < bytes.len()
                 && (bytes[j].is_ascii_alphanumeric()
                     || bytes[j] == b'_'
@@ -39377,10 +39389,8 @@ pub fn source_needs_compile_time_host(source: &str) -> bool {
             {
                 j += 1;
             }
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'(' {
+            j = skip_ws_and_comments(j);
+            if j < bytes.len() && (bytes[j] == b'(' || bytes[j] == b':') {
                 return true;
             }
         }
