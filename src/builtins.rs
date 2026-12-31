@@ -6981,7 +6981,16 @@ fn call_builtin_ext(
         BuiltinId::Format => {
             if args.len() >= 2 {
                 let fname = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
-                let (pkg, sym) = split_pkg_sym(vm, &fname);
+                let (mut pkg, sym) = split_pkg_sym(vm, &fname);
+                if !fname.contains("::")
+                    && !fname.contains('\'')
+                    && matches!(
+                        fname.as_str(),
+                        "STDOUT" | "STDERR" | "STDIN" | "ARGV" | "ARGVOUT" | "ENV" | "INC" | "SIG" | "_"
+                    )
+                {
+                    pkg = SymId::MAIN;
+                }
                 let sks = vm.interner.resolve(sym).to_owned();
                 vm.check_stash_write_allowed(pkg, &sks)?;
                 let closure = args[1];

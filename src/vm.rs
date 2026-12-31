@@ -35758,6 +35758,14 @@ impl Vm {
                     let (fpkg, fsym) = if let Some((p, s)) = fname.rsplit_once("::") {
                         let pp = if p.is_empty() { "main" } else { p };
                         (self.interner.intern(pp), self.interner.intern(s))
+                    } else if let Some((p, s)) = fname.rsplit_once('\'') {
+                        let pp = if p.is_empty() { "main" } else { p };
+                        (self.interner.intern(pp), self.interner.intern(s))
+                    } else if matches!(
+                        fname.as_str(),
+                        "STDOUT" | "STDERR" | "STDIN" | "ARGV" | "ARGVOUT" | "ENV" | "INC" | "SIG" | "_"
+                    ) {
+                        (SymId::MAIN, self.interner.intern(&fname))
                     } else {
                         (self.current_package(), self.interner.intern(&fname))
                     };
@@ -42074,6 +42082,14 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             let (fpkg, fsym) = if let Some((p, s)) = name.rsplit_once("::") {
                 let pp = if p.is_empty() { "main" } else { p };
                 (self.vm.interner.intern(pp), self.vm.interner.intern(s))
+            } else if let Some((p, s)) = name.rsplit_once('\'') {
+                let pp = if p.is_empty() { "main" } else { p };
+                (self.vm.interner.intern(pp), self.vm.interner.intern(s))
+            } else if matches!(
+                name.as_str(),
+                "STDOUT" | "STDERR" | "STDIN" | "ARGV" | "ARGVOUT" | "ENV" | "INC" | "SIG" | "_"
+            ) {
+                (SymId::MAIN, self.vm.interner.intern(name))
             } else {
                 (pkg_sym, self.vm.interner.intern(name))
             };

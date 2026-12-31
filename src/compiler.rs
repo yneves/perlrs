@@ -8657,14 +8657,13 @@ impl<'a> Compiler<'a> {
                             .iter()
                             .position(|(cregs, _)| upval_local_regs.iter().all(|r| cregs.contains(r)))
                         {
-                            let qual_name = if name.contains("::")
-                                || name.contains('\'')
-                                || matches!(
-                                    name.as_str(),
-                                    "STDOUT" | "STDERR" | "STDIN" | "ARGV" | "ARGVOUT" | "ENV" | "INC" | "SIG" | "_"
-                                )
-                            {
+                            let qual_name = if name.contains("::") || name.contains('\'') {
                                 name.clone()
+                            } else if matches!(
+                                name.as_str(),
+                                "STDOUT" | "STDERR" | "STDIN" | "ARGV" | "ARGVOUT" | "ENV" | "INC" | "SIG" | "_"
+                            ) {
+                                format!("main::{}", name)
                             } else {
                                 format!("{}::{}", self.interner.resolve(pkg), name)
                             };

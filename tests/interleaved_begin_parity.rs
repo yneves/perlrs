@@ -3187,6 +3187,18 @@ fn diff_v2_r6_gaps_g28_to_g33() {
             "v3_r6_g8_pkg_bar_if_my_format_stdout_forces_main",
             "package Bar; if (my $x = 0) { format STDOUT =\n@<<<\n$x\n.\n} else { write; }\n",
         ),
+        (
+            "v4_r1_g1_pkg_bar_if_my_format_stdout_main_qualified",
+            "package Bar; if (my $x = 0) { format STDOUT =\n@<<<\n$x\n.\n} else { $~ = \"main::STDOUT\"; write; }\n",
+        ),
+        (
+            "v4_r1_g1_pkg_bar_format_stdout_main_qualified_direct",
+            "package Bar; my $x = 0; format STDOUT =\n@<<<\n$x\n.\n$~ = \"main::STDOUT\"; write;\n",
+        ),
+        (
+            "v4_r1_g1_pkg_bar_format_stdout_bar_qualified_undef",
+            "package Bar; if (my $x = 0) { format STDOUT =\n@<<<\n$x\n.\n} else { eval { $~ = \"Bar::STDOUT\"; write; }; print ($@ ? \"NO_BAR_STDOUT\\n\" : \"BAD\\n\"); }\n",
+        ),
     ];
 
     for (name, code) in cases {
