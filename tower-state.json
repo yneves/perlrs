@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T23:49:54.717Z",
-  "seq": 2511,
-  "clearances": [
-    {
-      "id": "clr-e9c05fb3cf1e",
-      "flightId": "land-w20",
-      "flightName": "land-w20",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/stdlib.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T23:49:54.717Z",
-      "initialAcquiredAtMs": 1798760994717,
-      "renewCount": 0,
-      "ownerPid": 9121,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T23:54:54.717Z",
-      "expiresAtMs": 1798761294717,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T23:50:03.693Z",
+  "seq": 2512,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-de9ed1e8bc",
-      "ts": "2026-12-28T03:39:48.929Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v4-r1-g67-g69",
-      "headSha": "27402005df81d56213a63e45c1e353301e1732e4",
-      "zones": [
-        "src/builtins.rs",
-        "src/regex_vm.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v4-r1-g67-g69 landed 27402005 touching zones [src/builtins.rs, src/regex_vm.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-10d95ca8ee",
       "ts": "2026-12-28T04:09:54.274Z",
@@ -2847,6 +2810,18 @@
         "src/vm.rs"
       ],
       "summary": "Flight land-w19 landed 8d5660fd touching zones [src/builtins.rs, src/vm.rs]"
+    },
+    {
+      "id": "ntm-bbf421ab30",
+      "ts": "2026-12-31T23:50:03.693Z",
+      "kind": "LANDED",
+      "flightId": "land-w20",
+      "headSha": "d26d47b0c95d10ed0259c4e7ce6893f046177449",
+      "zones": [
+        "src/compiler.rs",
+        "src/stdlib.rs"
+      ],
+      "summary": "Flight land-w20 landed d26d47b0 touching zones [src/compiler.rs, src/stdlib.rs]"
     }
   ],
   "waiters": []
