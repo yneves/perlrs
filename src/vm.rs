@@ -1324,6 +1324,10 @@ pub struct VmRareState {
     pub foreach_ro_restore: HashMap<GcId, (u32, u32)>,
     pub eval_begin_upvals: Vec<GcId>,
     pub end_block_upvals: HashMap<u32, Vec<GcId>>,
+    pub lvalue_subs: Vec<(SymId, SymId)>,
+    pub lvalue_kv_slice_subs: Vec<(SymId, SymId, bool)>,
+    pub active_format_decl: HashMap<(SymId, SymId), (SymId, u32)>,
+    pub in_ct_format_def: bool,
     pub pending_inplace: Vec<PendingInplaceEntry>,
     pub fh_var_labels: HashMap<(GcId, u32), String>,
     pub pending_local_err: Option<String>,
@@ -5820,6 +5824,7 @@ impl Vm {
     ) -> VmResult<()> {
         let utf8_source_decoded = self.pending_utf8_source_decoded;
         self.pending_utf8_source_decoded = false;
+        self.record_lvalue_subs(&compiled.lvalue_subs_out, &compiled.lvalue_kv_slice_subs_out);
         let utf8_const_strs = compiled.utf8_const_strs;
         let mut file_only_sub_counts: HashMap<SymId, usize> = HashMap::new();
         let check_typed = !compiled.typed_my_classes.is_empty();
@@ -35731,6 +35736,41 @@ impl Vm {
         };
         let fmt_sync_args: Option<(String, Value)> = if bid == BuiltinId::Format && args.len() >= 2 {
             let fname = args[0].to_perl_string(&self.heap, &self.interner).into_owned();
+            let skip_stale_format = !self
+                .rare_state
+                .as_deref()
+                .is_some_and(|r| r.in_ct_format_def)
+                && {
+                    let (fpkg, fsym) = if let Some((p, s)) = fname.rsplit_once("::") {
+                        let pp = if p.is_empty() { "main" } else { p };
+                        (self.interner.intern(pp), self.interner.intern(s))
+                    } else {
+                        (self.current_package(), self.interner.intern(&fname))
+                    };
+                    let cur_file = self
+                        .frames
+                        .last()
+                        .map(|f| self.subs[f.func_id as usize].file)
+                        .unwrap_or(SymId::EMPTY);
+                    let cur_line = self.current_line();
+                    self.rare_state
+                        .as_deref()
+                        .and_then(|r| r.active_format_decl.get(&(fpkg, fsym)).copied())
+                        .is_some_and(|decl| decl != (cur_file, cur_line))
+                };
+            if skip_stale_format {
+                self.overload_taint_seen = prev_ov_taint;
+                for a in args.drain(..) {
+                    if a.is_heap() {
+                        self.heap.release(a);
+                    }
+                }
+                if self.list_buf.is_empty() && args.capacity() > self.list_buf.capacity() {
+                    self.list_buf = args;
+                }
+                self.set_reg_owned(base, dst, Value::ONE);
+                return Ok(());
+            }
             let clo = args[1];
             self.heap.retain(clo);
             Some((fname, clo))
@@ -39247,6 +39287,27 @@ impl Vm {
         }
     }
 
+    fn record_lvalue_subs(
+        &mut self,
+        lvals: &[(SymId, SymId)],
+        kv_lvals: &[(SymId, SymId, bool)],
+    ) {
+        if lvals.is_empty() && kv_lvals.is_empty() {
+            return;
+        }
+        let rare = self.rare_mut();
+        for &lv in lvals {
+            if !rare.lvalue_subs.contains(&lv) {
+                rare.lvalue_subs.push(lv);
+            }
+        }
+        for &klv in kv_lvals {
+            if !rare.lvalue_kv_slice_subs.contains(&klv) {
+                rare.lvalue_kv_slice_subs.push(klv);
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn install_end_blocks_only(&mut self, compiled: crate::compiler::CompiledProgram) -> VmResult<()> {
@@ -39621,6 +39682,16 @@ impl<'a> VmCompileTimeHost<'a> {
         } else {
             !source.is_ascii() && !vm.source_is_raw_latin1
         };
+        let init_lvalue_subs = vm
+            .rare_state
+            .as_deref()
+            .map(|r| r.lvalue_subs.clone())
+            .unwrap_or_default();
+        let init_lvalue_kv_slice_subs = vm
+            .rare_state
+            .as_deref()
+            .map(|r| r.lvalue_kv_slice_subs.clone())
+            .unwrap_or_default();
         let mut host = Self {
             vm,
             file_name: file_name.to_owned(),
@@ -39635,8 +39706,8 @@ impl<'a> VmCompileTimeHost<'a> {
             defined_const_subs: Vec::new(),
             undef_const_subs: Vec::new(),
             known_undef_subs: Vec::new(),
-            lvalue_subs: Vec::new(),
-            lvalue_kv_slice_subs: Vec::new(),
+            lvalue_subs: init_lvalue_subs,
+            lvalue_kv_slice_subs: init_lvalue_kv_slice_subs,
             our_vars: Vec::new(),
             our_var_counts: Vec::new(),
             scope_stack: Vec::new(),
@@ -41611,6 +41682,8 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             self.vm.has_arg_lvalue_writer = true;
             self.vm.has_perl_arg_lvalue_writer = true;
         }
+        self.vm
+            .record_lvalue_subs(&compiled.lvalue_subs_out, &compiled.lvalue_kv_slice_subs_out);
         for lv in compiled.lvalue_subs_out {
             if !self.lvalue_subs.contains(&lv) {
                 self.lvalue_subs.push(lv);
@@ -41813,8 +41886,30 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         } else {
             self.build_ct_upvals_for_fid(main_fid)
         };
-        self.vm
-            .exec_func(main_fid, Vec::new(), main_upvals, Context::Void)?;
+        if let crate::ast::StmtKind::FormatDef { name, .. } = &stmt.kind {
+            let (fpkg, fsym) = if let Some((p, s)) = name.rsplit_once("::") {
+                let pp = if p.is_empty() { "main" } else { p };
+                (self.vm.interner.intern(pp), self.vm.interner.intern(s))
+            } else {
+                (pkg_sym, self.vm.interner.intern(name))
+            };
+            let file_sym = self.vm.interner.intern(&self.file_name);
+            self.vm
+                .rare_mut()
+                .active_format_decl
+                .insert((fpkg, fsym), (file_sym, stmt.line));
+        }
+        let prev_in_ct_fmt = self
+            .vm
+            .rare_state
+            .as_deref()
+            .is_some_and(|r| r.in_ct_format_def);
+        self.vm.rare_mut().in_ct_format_def = true;
+        let exec_res = self
+            .vm
+            .exec_func(main_fid, Vec::new(), main_upvals, Context::Void);
+        self.vm.rare_mut().in_ct_format_def = prev_in_ct_fmt;
+        exec_res?;
         Ok(())
     }
 
@@ -41944,6 +42039,8 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             self.vm.has_arg_lvalue_writer = true;
             self.vm.has_perl_arg_lvalue_writer = true;
         }
+        self.vm
+            .record_lvalue_subs(&compiled.lvalue_subs_out, &compiled.lvalue_kv_slice_subs_out);
         for lv in compiled.lvalue_subs_out {
             if !self.lvalue_subs.contains(&lv) {
                 self.lvalue_subs.push(lv);

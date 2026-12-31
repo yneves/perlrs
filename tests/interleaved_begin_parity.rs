@@ -2809,6 +2809,79 @@ fn diff_v2_r6_gaps_g28_to_g33() {
             "v2_r6_g33_const_sub_with_format_def",
             "use feature \"lexical_subs\"; my sub K () { format STDOUT =\n@<<<\n\"hi\"\n.\n42 } BEGIN { print K(), \"\\n\"; }",
         ),
+        // V3 R1 residual closures G1-G4 (PT-01).
+        (
+            "v3_r1_g1_call_earlier_sub_after_later_format",
+            "sub f { format STDOUT =\n@<<<\n\"sub\"\n.\n}\nformat STDOUT =\n@<<<\n\"later\"\n.\nf();\nwrite;\n",
+        ),
+        (
+            "v3_r1_g1_call_earlier_anon_sub_after_later_format",
+            "my $s = sub { format STDOUT =\n@<<<\n\"anon\"\n.\n};\nformat STDOUT =\n@<<<\n\"later\"\n.\n$s->();\nwrite;\n",
+        ),
+        (
+            "v3_r1_g1_call_earlier_my_sub_after_later_format",
+            "use feature \"lexical_subs\";\nmy sub f { format STDOUT =\n@<<<\n\"ms\"\n.\n}\nformat STDOUT =\n@<<<\n\"later\"\n.\nf();\nwrite;\n",
+        ),
+        (
+            "v3_r1_g1_call_earlier_sub_after_later_sub_format",
+            "sub f { format STDOUT =\n@<<<\n\"sub1\"\n.\n}\nsub g { format STDOUT =\n@<<<\n\"sub2\"\n.\n}\nf();\nwrite;\n",
+        ),
+        (
+            "v3_r1_g1_call_earlier_sub_my_var_after_later_format",
+            "sub f { my $x = shift; format STDOUT =\n@<<<\n$x\n.\n}\nformat STDOUT =\n@<<<\n\"later\"\n.\nf(\"sub\");\nwrite;\n",
+        ),
+        (
+            "v3_r1_g1_eval_sub_then_later_format",
+            "eval \"sub f { format STDOUT =\\n@<<<\\n\\\"sub\\\"\\n.\\n}\\nformat STDOUT =\\n@<<<\\n\\\"later\\\"\\n.\\nf();\\nwrite;\\n\"; die $@ if $@;\n",
+        ),
+        (
+            "v3_r1_g2_escaped_nl_subst_postderef_qq",
+            "use v5.24;\nmy $s = \"a\";\n$s =~ s/a/\\n\\n\\n@{[ do { BEGIN { print __LINE__, \",\" } q(b) } ]}/;\n",
+        ),
+        (
+            "v3_r1_g2_escaped_nl_dquote_postderef_qq",
+            "use feature \"postderef_qq\";\nmy $s = \"a\\n\\n\\n@{[ do { BEGIN { print __LINE__, q(,) } q(b) } ]}\";\n",
+        ),
+        (
+            "v3_r1_g2_escaped_nl_dquote_default",
+            "my $s = \"a\\n\\n\\n@{[ do { BEGIN { print __LINE__, q(,) } q(b) } ]}\";\n",
+        ),
+        (
+            "v3_r1_g2_escaped_nl_heredoc_postderef_qq",
+            "use feature \"postderef_qq\";\nmy $s = <<\"EOF\";\na\\n\\n@{[ do { BEGIN { print __LINE__, q(,) } q(b) } ]}\nEOF\n",
+        ),
+        (
+            "v3_r1_g2_escaped_nl_heredoc_default",
+            "my $s = <<\"EOF\";\na\\n\\n@{[ do { BEGIN { print __LINE__, q(,) } q(b) } ]}\nEOF\n",
+        ),
+        (
+            "v3_r1_g2_escaped_x0a_dquote_postderef_qq",
+            "use feature \"postderef_qq\";\nmy $s = \"a\\x0a\\x0a@{[ do { BEGIN { print __LINE__, q(,) } q(b) } ]}\";\n",
+        ),
+        (
+            "v3_r1_g2_escaped_012_dquote_postderef_qq",
+            "use feature \"postderef_qq\";\nmy $s = \"a\\012\\012@{[ do { BEGIN { print __LINE__, q(,) } q(b) } ]}\";\n",
+        ),
+        (
+            "v3_r1_g3_eval_my_lvalue_proto_bare",
+            "use feature \"lexical_subs\"; my $v = 10; my sub f () :lvalue { $v } eval q{ f = 42; print f / 2, \"\\n\"; }; die $@ if $@;",
+        ),
+        (
+            "v3_r1_g3_eval_my_lvalue_proto_parens",
+            "use feature \"lexical_subs\"; my $v = 10; my sub f () :lvalue { $v } eval q{ f() = 42; print f / 2, \"\\n\"; }; die $@ if $@;",
+        ),
+        (
+            "v3_r1_g3_eval_my_lvalue_signatures",
+            "use feature \"lexical_subs\", \"signatures\"; no warnings \"experimental::signatures\"; my $v = 10; my sub f :prototype() :lvalue () { $v } eval q{ f = 42; print f / 2, \"\\n\"; }; die $@ if $@;",
+        ),
+        (
+            "v3_r1_g3_eval_pkg_lvalue_proto_bare",
+            "my $v = 10; sub f () :lvalue { $v } eval q{ f = 42; print f / 2, \"\\n\"; }; die $@ if $@;",
+        ),
+        (
+            "v3_r1_g4_outer_const_my_sub_with_inner_const_my_sub",
+            "use feature \"lexical_subs\"; my sub K () { my sub inner () { 1 } 42 } BEGIN { print K / 2, \"\\n\"; }",
+        ),
     ];
 
     for (name, code) in cases {

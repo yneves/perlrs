@@ -144,6 +144,7 @@ pub enum RawInterpPart {
     CaseMode(CaseMode),
     CustomCharName(String), // \N{name} not in built-in Unicode table; resolve via $^H{charnames}
     Utf8Mark,               // string contained a \N{...} escape and carries the UTF-8 flag
+    LineAdvance(u32),       // literal source newlines in preceding literal segment (excludes escaped \n/\x0a/\012)
 }
 
 #[derive(Clone, Debug)]
@@ -6686,9 +6687,40 @@ fn scan_interp_bracket_end_char(chars: &[char], open_char_idx: usize) -> Option<
 
 #[inline(never)]
 fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
+    #[inline]
+    fn flush_lit_with_lines(
+        parts: &mut Vec<RawInterpPart>,
+        lit: &mut String,
+        lit_raw_newlines: &mut u32,
+        in_regex: bool,
+    ) {
+        if !lit.is_empty() {
+            parts.push(RawInterpPart::Lit(std::mem::take(lit)));
+        }
+        if !in_regex && *lit_raw_newlines > 0 {
+            parts.push(RawInterpPart::LineAdvance(std::mem::take(lit_raw_newlines)));
+        }
+    }
+    #[inline]
+    fn sync_cold_helper_lines(
+        parts: &mut Vec<RawInterpPart>,
+        prev_len: usize,
+        lit_raw_newlines: &mut u32,
+        in_regex: bool,
+    ) {
+        if !in_regex && *lit_raw_newlines > 0 && parts.len() > prev_len {
+            let ins = if matches!(parts.get(prev_len), Some(RawInterpPart::Lit(_))) {
+                prev_len + 1
+            } else {
+                prev_len
+            };
+            parts.insert(ins, RawInterpPart::LineAdvance(std::mem::take(lit_raw_newlines)));
+        }
+    }
     let chars: Vec<char> = raw.chars().collect();
     let mut parts = Vec::new();
     let mut lit = String::new();
+    let mut lit_raw_newlines: u32 = 0;
     let mut i = 0;
     let mut in_quote_or_case = false;
     let mut after_single_case = false;
@@ -6761,6 +6793,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 }
                 '0'..='7' | 'N' | 'o' | 'c' | 'x' | 'u' | 'l' | 'U' | 'L' | 'F' | 'Q' | 'E'
                 | 'f' | 'b' | 'a' | 'e' => {
+                    let prev_len = parts.len();
                     interp_backslash_rare_cold(
                         &chars,
                         &mut i,
@@ -6771,10 +6804,14 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                         &mut in_quote_or_case,
                         &mut after_single_case,
                     );
+                    sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines, in_regex);
                 }
                 other => {
                     if in_regex {
                         lit.push('\\');
+                    }
+                    if other == '\n' {
+                        lit_raw_newlines = lit_raw_newlines.saturating_add(1);
                     }
                     lit.push(other);
                 }
@@ -6811,9 +6848,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                     }
                 }
                 if let Some(end) = fast_end.or_else(|| scan_interp_brace_end_char(raw, &chars, i + 1)) {
-                    if !lit.is_empty() {
-                        parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                    }
+                    flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
                     let inner: String = chars[i + 2..end - 1].iter().collect();
                     let trimmed = inner.trim();
                     let is_caret_scalar = trimmed.starts_with('^')
@@ -6898,12 +6933,16 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
             }
             // Caret variables: $^X, $^O, $^V, etc.
             if next == '^' && i + 2 < chars.len() && chars[i + 2].is_ascii_alphabetic() {
+                let prev_len = parts.len();
                 interp_dollar_caret_cold(&chars, &mut i, &mut lit, &mut parts);
+                sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines, in_regex);
                 continue;
             }
             // $$ref scalar deref interpolation (including `$$ref{key}`, `$$ref[0]`) vs $$ (PID)
             if next == '$' {
+                let prev_len = parts.len();
                 interp_dollar_dollar_cold(&chars, &mut i, &mut lit, &mut parts);
+                sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines, in_regex);
                 continue;
             }
             // $#arr, $#-, $#+, $#{^CAPTURE}, $#{arr}, $#{$ref} interpolation
@@ -6914,7 +6953,9 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                     || chars[i + 2] == '{'
                     || matches!(chars[i + 2], '-' | '+'))
             {
+                let prev_len = parts.len();
                 if interp_dollar_hash_cold(raw, &chars, &mut i, &mut lit, &mut parts) {
+                    sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines, in_regex);
                     continue;
                 }
             }
@@ -6934,9 +6975,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                         | '-' | ']' | '~' | '^' | '=' | '%' | ';' | '<' | '>'
                 )
             {
-                if !lit.is_empty() {
-                    parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                }
+                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
                 let start = i;
                 i += 1;
                 let mut name = String::new();
@@ -7045,7 +7084,9 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
         }
 
         if ch == '@' && i + 1 < chars.len() && chars[i + 1] == '{' {
+            let prev_len = parts.len();
             interp_at_brace_cold(raw, &chars, &mut i, in_regex, &mut lit, &mut parts);
+            sync_cold_helper_lines(&mut parts, prev_len, &mut lit_raw_newlines, in_regex);
             continue;
         }
 
@@ -7055,9 +7096,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 && i + 2 < chars.len()
                 && (chars[i + 2].is_ascii_alphabetic() || chars[i + 2] == '_' || chars[i + 2] == '{')
             {
-                if !lit.is_empty() {
-                    parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                }
+                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
                 let start_a = i;
                 i += 2;
                 if chars[i] == '{' {
@@ -7089,9 +7128,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 || next == '_'
                 || (next == ':' && chars.get(i + 2) == Some(&':'))
             {
-                if !lit.is_empty() {
-                    parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                }
+                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
                 let start_a = i;
                 i += 1;
                 let mut name = String::new();
@@ -7136,9 +7173,7 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 parts.push(RawInterpPart::VarArray(name));
                 continue;
             } else if next.is_ascii_digit() {
-                if !lit.is_empty() {
-                    parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                }
+                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
                 i += 1;
                 let mut digits = String::new();
                 while i < chars.len() && chars[i].is_ascii_digit() {
@@ -7148,15 +7183,16 @@ fn tokenize_interp_impl(raw: &str, in_regex: bool) -> Vec<RawInterpPart> {
                 parts.push(RawInterpPart::VarArray(digits));
                 continue;
             } else if next == '+' || next == '-' {
-                if !lit.is_empty() {
-                    parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
-                }
+                flush_lit_with_lines(&mut parts, &mut lit, &mut lit_raw_newlines, in_regex);
                 i += 2;
                 parts.push(RawInterpPart::VarArray(next.to_string()));
                 continue;
             }
         }
 
+        if ch == '\n' {
+            lit_raw_newlines = lit_raw_newlines.saturating_add(1);
+        }
         lit.push(ch);
         i += 1;
     }

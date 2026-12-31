@@ -41,6 +41,7 @@ struct LexSubEntry {
     fq_name: String,
     is_our: bool,
     is_my: bool,
+    is_lvalue: bool,
     scope_depth: usize,
     decl_anon_depth: u32,
 }
@@ -1654,6 +1655,9 @@ impl<'a> Parser<'a> {
                             sub_state.cleared_sub_protos.push(fq_name.clone());
                         }
                         sub_state.added_sub_protos.push((fq_name, clean_proto));
+                        if is_my_lexsub {
+                            sub_state.from_my_lexsub = true;
+                        }
                         if let Some(cur) = self.enclosing_stmts.last_mut() {
                             cur.push(Stmt {
                                 kind: StmtKind::CompiledHintSync(Box::new(sub_state)),
@@ -4012,6 +4016,7 @@ impl<'a> Parser<'a> {
                         fq_name: fq.clone(),
                         is_our: true,
                         is_my: false,
+                        is_lvalue: false,
                         scope_depth: self.block_depth,
                         decl_anon_depth: 0,
                     },
@@ -4055,6 +4060,7 @@ impl<'a> Parser<'a> {
                         fq_name: fq.clone(),
                         is_our: false,
                         is_my: lk == DeclKind::My,
+                        is_lvalue: false,
                         scope_depth: self.block_depth,
                         decl_anon_depth: self.anon_sub_depth,
                     },
@@ -4156,7 +4162,10 @@ impl<'a> Parser<'a> {
         }
         if self.eat(&TokenKind::Semi) || self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
             self.register_declared_sub(&emit_name, proto.as_deref());
-            if let Some((short, entry)) = lex_binding {
+            if let Some((short, mut entry)) = lex_binding {
+                entry.is_lvalue = proto
+                    .as_deref()
+                    .is_some_and(|p| p == "\x01lvalue" || p.starts_with("\x01lvalue:"));
                 Rc::make_mut(&mut self.lex_subs).insert(short, entry);
             }
             if !sub_cattrs.is_empty() {
@@ -4187,7 +4196,10 @@ impl<'a> Parser<'a> {
         self.named_sub_depth = self.named_sub_depth.saturating_sub(1);
         let user_body = user_body_res?;
         self.register_declared_sub(&emit_name, proto.as_deref());
-        if let Some((short, entry)) = lex_binding {
+        if let Some((short, mut entry)) = lex_binding {
+            entry.is_lvalue = proto
+                .as_deref()
+                .is_some_and(|p| p == "\x01lvalue" || p.starts_with("\x01lvalue:"));
             Rc::make_mut(&mut self.lex_subs).insert(short, entry);
         }
         if !sub_cattrs.is_empty() {
@@ -11933,6 +11945,9 @@ impl<'a> Parser<'a> {
                                 }
                             }
                         }
+                        if entry.is_lvalue {
+                            prefix.push_str(" :lvalue");
+                        }
                         prefix.push_str("; ");
                         if self.warn_closure_on
                             && entry.is_my
@@ -14002,9 +14017,10 @@ impl<'a> Parser<'a> {
             }
             match part {
                 RawInterpPart::Lit(s) => {
-                    cur_line = cur_line
-                        .saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
                     out.push(InterpPart::Lit(s));
+                }
+                RawInterpPart::LineAdvance(n) => {
+                    cur_line = cur_line.saturating_add(n);
                 }
                 RawInterpPart::VarScalar(name) => out.push(InterpPart::Expr(mk_var(name, cur_line))),
                 RawInterpPart::VarArray(name) => out.push(InterpPart::Expr(Expr {
@@ -14119,8 +14135,10 @@ impl<'a> Parser<'a> {
             }
             match part {
                 RawInterpPart::Lit(s) => {
-                    cur_line = cur_line.saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
                     out.push(InterpPart::Lit(s));
+                }
+                RawInterpPart::LineAdvance(n) => {
+                    cur_line = cur_line.saturating_add(n);
                 }
                 RawInterpPart::VarScalar(name) => out.push(InterpPart::Expr(Expr {
                     kind: ExprKind::Var {
@@ -14317,8 +14335,10 @@ impl<'a> Parser<'a> {
             }
             match part {
                 RawInterpPart::Lit(s) => {
-                    cur_line = cur_line.saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
                     out.push(InterpPart::Lit(s));
+                }
+                RawInterpPart::LineAdvance(n) => {
+                    cur_line = cur_line.saturating_add(n);
                 }
                 RawInterpPart::VarScalar(name) => out.push(InterpPart::Expr(Expr {
                     kind: ExprKind::Var {
@@ -15093,7 +15113,7 @@ impl<'a> Parser<'a> {
                     RawInterpPart::CustomCharName(name) => {
                         out.push(InterpPart::Lit(format!("N{{{}}}", name)));
                     }
-                    RawInterpPart::Utf8Mark => {}
+                    RawInterpPart::Utf8Mark | RawInterpPart::LineAdvance(_) => {}
                 }
             }
             Some(out)
@@ -15573,9 +15593,11 @@ impl<'a> Parser<'a> {
         while i < raw_parts.len() && !self.exited_in_begin {
             match &raw_parts[i] {
                 RawInterpPart::Lit(s) => {
-                    cur_line =
-                        cur_line.saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
                     out.push(InterpPart::Lit(s.clone()));
+                    i += 1;
+                }
+                RawInterpPart::LineAdvance(n) => {
+                    cur_line = cur_line.saturating_add(*n);
                     i += 1;
                 }
                 RawInterpPart::VarArray(name) => {
@@ -15683,9 +15705,6 @@ impl<'a> Parser<'a> {
                                     let idx_src = &after_open[..close_idx];
                                     let idx_expr =
                                         self.parse_sub_expr_with_context(idx_src, cur_line)?;
-                                    cur_line = cur_line.saturating_add(
-                                        idx_src.bytes().filter(|&b| b == b'\n').count() as u32,
-                                    );
                                     expr = Expr {
                                         kind: ExprKind::Slice {
                                             target: Box::new(Expr {
@@ -15727,10 +15746,6 @@ impl<'a> Parser<'a> {
                                     } else {
                                         self.parse_sub_expr_with_context(key_src, key_line)?
                                     };
-                                    cur_line = cur_line.saturating_add(
-                                        raw_key_slice.bytes().filter(|&b| b == b'\n').count()
-                                            as u32,
-                                    );
                                     expr = Expr {
                                         kind: ExprKind::Slice {
                                             target: Box::new(Expr {
@@ -15875,8 +15890,6 @@ impl<'a> Parser<'a> {
                     }
                     out.push(InterpPart::Expr(expr));
                     if let Some(rem) = trailing_lit {
-                        cur_line = cur_line
-                            .saturating_add(rem.bytes().filter(|&b| b == b'\n').count() as u32);
                         out.push(InterpPart::Lit(rem));
                     }
                 }
@@ -18263,7 +18276,7 @@ pub fn convert_raw_interp_regex(raw_parts: Vec<RawInterpPart>) -> Result<Vec<Int
             RawInterpPart::CustomCharName(name) => {
                 out.push(InterpPart::Lit(format!("N{{{}}}", name)));
             }
-            RawInterpPart::Utf8Mark => {}
+            RawInterpPart::Utf8Mark | RawInterpPart::LineAdvance(_) => {}
         }
     }
     Ok(out)
@@ -20710,11 +20723,11 @@ fn is_const_sub_body(body: &[Stmt]) -> bool {
         match &stmt.kind {
             StmtKind::Empty
             | StmtKind::SetFile(_)
-            | StmtKind::CompiledHintSync(_)
             | StmtKind::PhaseBlock { .. }
             | StmtKind::Package { block: None, .. }
             | StmtKind::FormatDef { .. }
             | StmtKind::SubDecl { .. } => {}
+            StmtKind::CompiledHintSync(st) if !st.from_my_lexsub => {}
             StmtKind::SubDef { name, .. } if !name.starts_with("__perlrs_lexsub_m") => {}
             StmtKind::Expr(e) if is_const_sub_expr(e) => {
                 saw_expr = true;

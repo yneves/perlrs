@@ -515,6 +515,7 @@ pub struct CompiledHintState {
     pub preinstalled_unitcheck_ids: Vec<u32>,
     pub preinstalled_check_ids: Vec<u32>,
     pub preinstalled_init_ids: Vec<u32>,
+    pub from_my_lexsub: bool,
 }
 
 /// Post-evaluation snapshot returned by `CompileTimeHost` to `Parser` at statement
