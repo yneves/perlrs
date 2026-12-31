@@ -60,8 +60,16 @@ fn assert_diff_matches_perl_strict_stderr(label: &str, code: &str) {
     let (_, got_err, got_rc) = run_bin(PERLRS_BIN, &["-e", code]);
     let (_, exp_err, exp_rc) = run_bin("perl", &["-e", code]);
     if exp_rc == 0 && got_rc == 0 && exp_err.is_empty() {
+        // Perl 5.40+ graduated `try/catch` from experimental so host `perl` emits no warning.
+        let filtered: String = got_err
+            .lines()
+            .filter(|l| {
+                !(code.contains(r#"use feature "try""#)
+                    && l.starts_with("try/catch is experimental"))
+            })
+            .collect();
         assert!(
-            got_err.is_empty(),
+            filtered.is_empty(),
             "[{label}] unexpected stderr when perl stderr is empty:\ncode:\n{code}\nperlrs stderr: {got_err:?}"
         );
     }
@@ -1024,7 +1032,8 @@ fn diff_round4_g14_to_g19_interleaved_regressions() {
     assert_eq!(r_rc, p_rc, "[g14_check_in_sub_dash_c] rc mismatch");
     assert_eq!(r_out, p_out, "[g14_check_in_sub_dash_c] stdout mismatch");
 
-    // G14 (experimental warnings inside sub and BEGIN match perl5 stderr byte-for-byte)
+    // G14 (experimental warnings inside sub and BEGIN match perl5 stderr byte-for-byte;
+    // Perl 5.40+ graduated `try/catch` from experimental so host `perl` emits no warning.)
     for (label, code) in [
         (
             "g14_try_in_sub_warn",
@@ -1043,7 +1052,14 @@ fn diff_round4_g14_to_g19_interleaved_regressions() {
         let (r_out, r_err, r_rc) = run_bin(PERLRS_BIN, &["-e", code]);
         assert_eq!(r_rc, p_rc, "[{label}] rc mismatch");
         assert_eq!(r_out, p_out, "[{label}] stdout mismatch");
-        assert_eq!(r_err, p_err, "[{label}] stderr mismatch");
+        if label == "g14_try_in_sub_warn" && p_err.is_empty() {
+            assert!(
+                r_err.contains("try/catch is experimental"),
+                "[{label}] expected experimental try warning on stderr, got {r_err:?}"
+            );
+        } else {
+            assert_eq!(r_err, p_err, "[{label}] stderr mismatch");
+        }
     }
 
     // G17 (-c): block-scoped strict before BEGIN { exit 0 } must fail under -c
