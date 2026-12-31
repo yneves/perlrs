@@ -1417,6 +1417,7 @@ pub struct Vm {
     pub cg_require_done_mod: Option<SymId>,
     pub pending_utf8_source_decoded: bool,
     pub source_is_raw_latin1: bool,
+    pub source_is_utf16: bool,
     pub warnings_import_seq: u64,
     pub warnings_unimport_seq: u64,
     pub module_reg_err: Option<String>,
@@ -1712,6 +1713,7 @@ impl Vm {
             cg_require_done_mod: None,
             pending_utf8_source_decoded: false,
             source_is_raw_latin1: false,
+            source_is_utf16: false,
             warnings_import_seq: 0,
             warnings_unimport_seq: 0,
             module_reg_err: None,
@@ -7172,8 +7174,15 @@ impl Vm {
             }
         }
         if let (Some(source), Some(data)) = (source_for_data, data_section) {
-            let full = source.as_bytes().to_vec();
-            let pos = full.len().saturating_sub(data.len()) as u64;
+            let (full, pos) = if self.source_is_raw_latin1 {
+                let full: Vec<u8> = source.chars().map(|c| c as u8).collect();
+                let pos = full.len().saturating_sub(data.chars().count()) as u64;
+                (full, pos)
+            } else {
+                let full = source.as_bytes().to_vec();
+                let pos = full.len().saturating_sub(data.len()) as u64;
+                (full, pos)
+            };
             let io_id = self.heap.alloc(HeapObj::Io(Box::new(IoObj::from_in_memory_read_at(full, pos))));
             if data_pkg == SymId::MAIN {
                 self.data_io = Some(io_id);
@@ -8908,6 +8917,7 @@ impl Vm {
     }
 
     pub fn set_perl_sub_at(&mut self, pkg: SymId, name: SymId, func_id: u32, line: u32) {
+        self.anonymized_stashes.remove(&pkg);
         let proto_stub_str = self.subs.get(func_id as usize).and_then(|s| {
             if s.ops.len() == 1
                 && matches!(s.ops[0], Op::Return { src: 0, has_val: false, from_list: false })
@@ -12909,6 +12919,16 @@ impl Vm {
 
     #[inline(never)]
     pub fn perl_env_overrides(&self) -> Vec<(String, Option<String>)> {
+        #[inline]
+        fn env_raw_to_os_str(s: &str) -> String {
+            if !s.is_ascii() && s.chars().all(|c| (c as u32) <= 0xFF) {
+                let raw: Vec<u8> = s.chars().map(|c| c as u8).collect();
+                if let Ok(utf8) = String::from_utf8(raw) {
+                    return utf8;
+                }
+            }
+            s.to_owned()
+        }
         let mut overrides = Vec::new();
         if let Some(env_id) = self.get_global_hash_opt(SymId::MAIN, SymId::ENV) {
             if let Some(HeapObj::Hash(m)) = self.heap.get(env_id) {
@@ -12916,8 +12936,10 @@ impl Vm {
                 for (k, v) in m.entries_vec() {
                     if v.is_defined(&self.heap) {
                         let vs = v.to_perl_string(&self.heap, &self.interner).into_owned();
-                        present.insert(k.clone());
-                        overrides.push((k, Some(vs)));
+                        let os_k = env_raw_to_os_str(&k);
+                        let os_v = env_raw_to_os_str(&vs);
+                        present.insert(os_k.clone());
+                        overrides.push((os_k, Some(os_v)));
                     }
                 }
                 if let Ok(host_vars) = self.sysops.env_vars() {
@@ -17997,6 +18019,19 @@ impl Vm {
                     }
                 };
                 self.set_reg(base, dst, Value::from_heap(id));
+                if pkg == SymId::MAIN
+                    && matches!(sigil, GlobalSigil::Scalar | GlobalSigil::Array | GlobalSigil::Hash)
+                    && self.interner.resolve(name).starts_with("__perlrs_plex_ct_")
+                    && matches!(
+                        self.subs[fid].ops.get(ip.saturating_sub(2)),
+                        Some(Op::StoreGlobal { sigil: GlobalSigil::Scalar, pkg: p2, name: tsym, .. })
+                            if *p2 == pkg
+                                && self.interner.resolve(*tsym).strip_suffix("_taken")
+                                    == Some(self.interner.resolve(name))
+                    )
+                {
+                    self.maybe_detach_stolen_plex_cold(fid, pkg, name, sigil);
+                }
             }
             Op::SaveLocalGlobal { sigil, pkg, name } => {
                 self.check_stash_new_glob_allowed(pkg, name)?;
@@ -23090,6 +23125,7 @@ impl Vm {
                 self.exec_apply_case_modes_op(base, dst)?;
             }
             Op::SetPackage { pkg } => {
+                self.anonymized_stashes.remove(&pkg);
                 self.frames[fidx].package = pkg;
                 self.current_pkg = pkg;
             }
@@ -29284,8 +29320,6 @@ impl Vm {
                 self.apply_frame_re_flags_hint(&mut fl);
             }
             let pat_tainted = self.taint_mode > 0 && pv_tainted;
-            let allow_re_eval = self.current_frame_re_eval_hint()
-                || self.is_qr_re_eval_trusted_cold(None, Some(pv));
             let has_recode_closures = _recode_rx_idx.is_some_and(|ridx| {
                 self.subs
                     .get(fid)
@@ -29313,6 +29347,8 @@ impl Vm {
                     qr_interp_full = Some((untrusted, shifted));
                 }
             }
+            let allow_re_eval = self.current_frame_re_eval_hint()
+                || self.is_qr_re_eval_trusted_cold(None, Some(pv));
             let trusted_qr_eval = matches!(qr_interp_full, Some((false, _)));
             let has_re_eval = if trusted_qr_eval {
                 true
@@ -43029,6 +43065,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         new_pkg: &str,
         version: Option<&str>,
     ) -> crate::ast::CompileTimeSnapshot {
+        if let Some(ps) = self.vm.interner.get(new_pkg) {
+            self.vm.anonymized_stashes.remove(&ps);
+        }
         if let Some(ver) = version {
             let pkg_sym = self.vm.interner.intern(new_pkg);
             let ver_sym = self.vm.interner.intern("VERSION");
@@ -47052,6 +47091,7 @@ impl Vm {
                 let init_imp: Vec<(SymId, SymId)> =
                     self.builtin_override_subs.iter().copied().collect();
                 let raw_utf8_src = !source.is_ascii() && !self.source_is_raw_latin1;
+                let is_utf16_src = self.source_is_utf16;
                 let mut host = VmCompileTimeHost::new(
                     self,
                     eff_file,
@@ -47070,7 +47110,7 @@ impl Vm {
                     &extra_subs,
                     &[],
                     &init_pkg_name,
-                    false,
+                    is_utf16_src,
                     false,
                     raw_utf8_src,
                     &mut host,
@@ -47118,7 +47158,14 @@ impl Vm {
                 exited,
             )
         } else {
-            let prog = if !extra_subs.is_empty() {
+            let prog = if self.source_is_utf16 {
+                match Parser::parse_source_with_subs_utf8(source, &extra_subs, true) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return self.handle_parse_error_with_begins(err, Vec::new(), eff_file, pkg, warn_on);
+                    }
+                }
+            } else if !extra_subs.is_empty() {
                 match Parser::parse_source_with_subs(source, &extra_subs) {
                     Ok(p) => p,
                     Err(_) => match Parser::parse_source_partial(source) {
@@ -47520,7 +47567,7 @@ impl Vm {
         search_dirs: bool,
         set_in_hook: bool,
         taint_op: &str,
-    ) -> VmResult<Result<(String, String, Option<Value>, bool), i32>> {
+    ) -> VmResult<Result<(String, String, Option<Value>, bool, bool), i32>> {
         let Some(inc_id) = self.get_global_array_opt(SymId::MAIN, SymId::INC) else {
             return Ok(Err(2));
         };
@@ -47671,7 +47718,7 @@ impl Vm {
                         }
                     };
                     cleanup(self, tied_state, plain_raw);
-                    return Ok(Ok((src, p.to_owned(), Some(entry), false)));
+                    return Ok(Ok((src, p.to_owned(), Some(entry), false, false)));
                 }
                 for it in ret_items {
                     self.heap.release(it);
@@ -47703,6 +47750,7 @@ impl Vm {
                         "1;\n".to_owned(),
                         "<native:Config_heavy.pl>".to_owned(),
                         None,
+                        false,
                         false,
                     )));
                 }
@@ -47739,8 +47787,8 @@ impl Vm {
                     } else {
                         full
                     };
-                    let (decoded, raw_l1) = self.decode_require_source_bytes_ex(&bytes);
-                    return Ok(Ok((decoded, reported_name, None, raw_l1)));
+                    let (decoded, raw_l1, is_utf16) = self.decode_require_source_bytes_full(&bytes);
+                    return Ok(Ok((decoded, reported_name, None, raw_l1, is_utf16)));
                 }
                 Err(e) => {
                     let raw = e.errno();
@@ -47808,15 +47856,15 @@ impl Vm {
             return Ok(());
         }
         let is_explicit = !is_ref && (p.starts_with('/') || p.starts_with("./") || p.starts_with("../"));
-        let found_res: VmResult<Result<(String, String, Option<Value>, bool), i32>> = if is_explicit {
+        let found_res: VmResult<Result<(String, String, Option<Value>, bool, bool), i32>> = if is_explicit {
             let path = std::path::Path::new(&p);
             if self.sysops.is_dir(path) {
                 Ok(Err(21)) // EISDIR
             } else {
                 match self.sysops.read_file(path) {
                     Ok(bytes) => {
-                        let (decoded, raw_l1) = decode_perl_source_bytes_ex(&bytes);
-                        Ok(Ok((decoded, p.clone(), None, raw_l1)))
+                        let (decoded, raw_l1, is_utf16) = decode_perl_source_bytes_full(&bytes);
+                        Ok(Ok((decoded, p.clone(), None, raw_l1, is_utf16)))
                     }
                     Err(e) => {
                         let direct_eno = e.errno();
@@ -47845,7 +47893,7 @@ impl Vm {
             }
         };
         match found {
-            Ok((src, file_name, hook_entry, file_raw_l1)) => {
+            Ok((src, file_name, hook_entry, file_raw_l1, file_is_utf16)) => {
                 if let Some(entry) = hook_entry {
                     if !self.has_inc_checked(&p)? {
                         let set_res = self.set_inc_checked(&p, entry);
@@ -47862,9 +47910,12 @@ impl Vm {
                 };
                 let saved_hints = self.save_and_clear_live_hints();
                 let saved_raw_l1 = self.source_is_raw_latin1;
+                let saved_utf16 = self.source_is_utf16;
                 self.source_is_raw_latin1 = file_raw_l1;
+                self.source_is_utf16 = file_is_utf16;
                 let run_res = self.run_source_in_file_ctx(&src, &file_name, self.frame_at(fidx).package, eff_ctx);
                 self.source_is_raw_latin1 = saved_raw_l1;
+                self.source_is_utf16 = saved_utf16;
                 self.restore_and_release_live_hints(saved_hints);
                 match run_res {
                     Ok(v) => {
@@ -48049,16 +48100,19 @@ impl Vm {
                         ));
                     }
                 };
-                let (src, file_raw_l1) = self.decode_require_source_bytes_ex(&bytes);
+                let (src, file_raw_l1, file_is_utf16) = self.decode_require_source_bytes_full(&bytes);
                 let pv = self.heap.alloc_str(spec.clone());
                 let set_res = self.set_inc_checked(&spec, pv);
                 self.heap.release(pv);
                 set_res?;
                 let saved_hints = self.save_and_clear_live_hints();
                 let saved_raw_l1 = self.source_is_raw_latin1;
+                let saved_utf16 = self.source_is_utf16;
                 self.source_is_raw_latin1 = file_raw_l1;
+                self.source_is_utf16 = file_is_utf16;
                 let res = self.run_require_source_in_file(&src, &spec, self.frame_at(fidx).package, &spec);
                 self.source_is_raw_latin1 = saved_raw_l1;
+                self.source_is_utf16 = saved_utf16;
                 self.restore_and_release_live_hints(saved_hints);
                 let v = res?;
                 if !v.is_truthy(&self.heap) {
@@ -48075,7 +48129,7 @@ impl Vm {
                 return Ok(());
             }
             match self.search_inc_for_file(raw_val, &spec, false, true, "dependency in require")? {
-                Ok((src, file_name, hook_entry, file_raw_l1)) => {
+                Ok((src, file_name, hook_entry, file_raw_l1, file_is_utf16)) => {
                     if let Some(entry) = hook_entry {
                         if !self.has_inc_checked(&spec)? {
                             let set_res = self.set_inc_checked(&spec, entry);
@@ -48092,9 +48146,12 @@ impl Vm {
                     }
                     let saved_hints = self.save_and_clear_live_hints();
                     let saved_raw_l1 = self.source_is_raw_latin1;
+                    let saved_utf16 = self.source_is_utf16;
                     self.source_is_raw_latin1 = file_raw_l1;
+                    self.source_is_utf16 = file_is_utf16;
                     let res = self.run_require_source_in_file(&src, &file_name, self.frame_at(fidx).package, &spec);
                     self.source_is_raw_latin1 = saved_raw_l1;
+                    self.source_is_utf16 = saved_utf16;
                     self.restore_and_release_live_hints(saved_hints);
                     let v = res?;
                     if !v.is_truthy(&self.heap) {
@@ -48133,7 +48190,7 @@ impl Vm {
                 self.set_reg_owned(base, dst, Value::ONE);
             } else {
                 match self.search_inc_for_file(raw_val, &spec, true, true, "dependency in require")? {
-                    Ok((src, file_name, hook_entry, file_raw_l1)) => {
+                    Ok((src, file_name, hook_entry, file_raw_l1, file_is_utf16)) => {
                         if let Some(entry) = hook_entry {
                             if !self.has_inc_checked(&spec)? {
                                 let set_res = self.set_inc_checked(&spec, entry);
@@ -48150,9 +48207,12 @@ impl Vm {
                         }
                         let saved_hints = self.save_and_clear_live_hints();
                         let saved_raw_l1 = self.source_is_raw_latin1;
+                        let saved_utf16 = self.source_is_utf16;
                         self.source_is_raw_latin1 = file_raw_l1;
+                        self.source_is_utf16 = file_is_utf16;
                         let res = self.run_require_source_in_file(&src, &file_name, self.frame_at(fidx).package, &spec);
                         self.source_is_raw_latin1 = saved_raw_l1;
+                        self.source_is_utf16 = saved_utf16;
                         self.restore_and_release_live_hints(saved_hints);
                         let v = res?;
                         if !v.is_truthy(&self.heap) {
@@ -49116,6 +49176,10 @@ impl Vm {
     #[inline(never)]
     pub fn decode_require_source_bytes_ex(&mut self, bytes: &[u8]) -> (String, bool) {
         decode_perl_source_bytes_ex(bytes)
+    }
+
+    pub fn decode_require_source_bytes_full(&mut self, bytes: &[u8]) -> (String, bool, bool) {
+        decode_perl_source_bytes_full(bytes)
     }
 
     #[inline(never)]
@@ -53253,11 +53317,19 @@ pub fn decode_perl_source_bytes(bytes: &[u8]) -> String {
 /// Like `decode_perl_source_bytes`, also returning `true` when input bytes were not
 /// valid UTF-8 and fell back to 1-byte-per-char raw Latin-1 decoding.
 pub fn decode_perl_source_bytes_ex(bytes: &[u8]) -> (String, bool) {
+    let (s, raw_l1, _) = decode_perl_source_bytes_full(bytes);
+    (s, raw_l1)
+}
+
+/// Like `decode_perl_source_bytes_ex`, also returning `true` as the third element when
+/// the input was decoded from UTF-16BE or UTF-16LE (with or without BOM), which in Perl 5
+/// implicitly enables UTF-8 source semantics (`use utf8`).
+pub fn decode_perl_source_bytes_full(bytes: &[u8]) -> (String, bool, bool) {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         let rest = &bytes[3..];
         return match std::str::from_utf8(rest) {
-            Ok(s) => (s.to_owned(), false),
-            Err(_) => (rest.iter().map(|&b| b as char).collect(), true),
+            Ok(s) => (s.to_owned(), false, false),
+            Err(_) => (rest.iter().map(|&b| b as char).collect(), true, false),
         };
     }
     if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 && bytes.len() % 2 == 0 {
@@ -53265,14 +53337,14 @@ pub fn decode_perl_source_bytes_ex(bytes: &[u8]) -> (String, bool) {
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
-        return (String::from_utf16_lossy(&units), false);
+        return (String::from_utf16_lossy(&units), false, true);
     }
     if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 && bytes.len() % 2 == 0 {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        return (String::from_utf16_lossy(&units), false);
+        return (String::from_utf16_lossy(&units), false, true);
     }
     if bytes.len() >= 4
         && bytes.len() % 2 == 0
@@ -53285,7 +53357,7 @@ pub fn decode_perl_source_bytes_ex(bytes: &[u8]) -> (String, bool) {
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
-        return (String::from_utf16_lossy(&units), false);
+        return (String::from_utf16_lossy(&units), false, true);
     }
     if bytes.len() >= 4
         && bytes.len() % 2 == 0
@@ -53298,11 +53370,11 @@ pub fn decode_perl_source_bytes_ex(bytes: &[u8]) -> (String, bool) {
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        return (String::from_utf16_lossy(&units), false);
+        return (String::from_utf16_lossy(&units), false, true);
     }
     match std::str::from_utf8(bytes) {
-        Ok(s) => (s.to_owned(), false),
-        Err(_) => (bytes.iter().map(|&b| b as char).collect(), true),
+        Ok(s) => (s.to_owned(), false, false),
+        Err(_) => (bytes.iter().map(|&b| b as char).collect(), true, false),
     }
 }
 
@@ -53780,14 +53852,85 @@ impl Vm {
         vals.iter().any(|&v| self.val_has_qr_closures(v))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn maybe_detach_stolen_plex_cold(&mut self, cur_fid: usize, pkg: SymId, name: SymId, sigil: GlobalSigil) {
+        let begin_sym = self.interner.get("BEGIN");
+        for (idx, sub) in self.subs.iter().enumerate() {
+            if idx != cur_fid && begin_sym.is_some_and(|b| sub.name == b) {
+                continue;
+            }
+            if sub
+                .eval_envs
+                .iter()
+                .flatten()
+                .any(|d| d.global_alias == Some((pkg, name)))
+            {
+                return;
+            }
+            for op in &sub.ops {
+                let refs_name = match *op {
+                    Op::LoadGlobal { pkg: p, name: n, .. }
+                    | Op::StoreGlobal { pkg: p, name: n, .. }
+                    | Op::SaveLocalGlobal { pkg: p, name: n, .. } => p == pkg && n == name,
+                    Op::GetGlobalContainer { pkg: p, name: n, .. } => idx != cur_fid && p == pkg && n == name,
+                    _ => false,
+                };
+                if refs_name {
+                    return;
+                }
+            }
+        }
+        let Some(&gid) = self.stashes.get(&(pkg, name)) else {
+            return;
+        };
+        let mut released_id: Option<GcId> = None;
+        let mut is_empty = false;
+        if let Some(HeapObj::Glob(g)) = self.heap.get_mut(gid) {
+            match sigil {
+                GlobalSigil::Scalar => released_id = g.scalar.take(),
+                GlobalSigil::Array => released_id = g.array.take(),
+                GlobalSigil::Hash => released_id = g.hash.take(),
+                _ => {}
+            }
+            is_empty = g.scalar.is_none()
+                && g.array.is_none()
+                && g.hash.is_none()
+                && g.code.is_none()
+                && g.io.is_none()
+                && g.format.is_none();
+        }
+        if let Some(rid) = released_id {
+            self.heap.release_id(rid);
+        }
+        if is_empty {
+            if let Some(removed_gid) = self.stashes.remove(&(pkg, name)) {
+                self.heap.release_id(removed_gid);
+            }
+        }
+    }
+
     #[inline(never)]
     pub(crate) fn lookup_qr_interp_info(&self, v: Value) -> Option<bool> {
         let id = v.as_heap()?;
         let gen = self.heap.slot_gen(id);
-        self.qr_interp_closures
+        let &(_, untrusted, ref stored_raw, _) = self
+            .qr_interp_closures
             .as_ref()
-            .and_then(|m| m.get(&(id, gen)))
-            .map(|&(_, untrusted, _, _)| untrusted)
+            .and_then(|m| m.get(&(id, gen)))?;
+        if let Some(HeapObj::Str(cur)) = self.heap.get(id) {
+            if cur == stored_raw {
+                return Some(untrusted);
+            }
+            if !stored_raw.is_empty() {
+                if let Some(suffix) = cur.strip_prefix(stored_raw.as_str()) {
+                    let suf_untrusted = pattern_has_active_re_eval(suffix, RegexFlags::default());
+                    return Some(untrusted || suf_untrusted);
+                }
+            }
+            return None;
+        }
+        Some(untrusted)
     }
 
     #[inline(never)]
@@ -53800,6 +53943,16 @@ impl Vm {
             .and_then(|m| m.get(&(id, gen)))?;
         if stored_raw == raw_pat {
             Some((*untrusted, compile_pat.clone()))
+        } else if !stored_raw.is_empty() {
+            if let Some(suffix) = raw_pat.strip_prefix(stored_raw.as_str()) {
+                let suf_untrusted = pattern_has_active_re_eval(suffix, RegexFlags::default());
+                let mut combined = String::with_capacity(compile_pat.len() + suffix.len());
+                combined.push_str(compile_pat);
+                combined.push_str(&crate::regex_vm::escape_code_eval_sentinels(suffix));
+                Some((*untrusted || suf_untrusted, combined))
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -53819,6 +53972,74 @@ impl Vm {
             self.heap.retain_id(cid);
         }
         self.heap.qr_code_closures.insert(dst_qr_id, list);
+    }
+
+    #[inline(never)]
+    fn expand_qr_raw_code_sentinels(v: Value, s: &str, closures_len: usize, heap: &Heap) -> String {
+        if !s.as_bytes().contains(&0x01) {
+            return s.to_owned();
+        }
+        let raw_blocks = v.as_blessable_or_target(heap).and_then(|id| match heap.get(id) {
+            Some(HeapObj::Regex(rx)) if !rx.raw_code_blocks().is_empty() => Some(rx.raw_code_blocks()),
+            _ => None,
+        });
+        let Some(raw_blocks) = raw_blocks else {
+            return s.to_owned();
+        };
+        if !raw_blocks.iter().enumerate().any(|(i, (c, _, _))| i >= closures_len && !c.is_empty()) {
+            return s.to_owned();
+        }
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == 0x01 {
+                if bytes.get(i + 1) == Some(&0x01) {
+                    out.push_str("\x01\x01");
+                    i += 2;
+                    continue;
+                }
+                let rest = &s[i..];
+                let prefix = if rest.starts_with("\x01REEVAL:") {
+                    Some("\x01REEVAL:")
+                } else if rest.starts_with("\x01REPOST:") {
+                    Some("\x01REPOST:")
+                } else if rest.starts_with("\x01RECOND:") {
+                    Some("\x01RECOND:")
+                } else {
+                    None
+                };
+                if let Some(p) = prefix {
+                    let after = &rest[p.len()..];
+                    if let Some(end_rel) = after.find('\x01') {
+                        let digits = &after[..end_rel];
+                        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                            if let Ok(idx) = digits.parse::<usize>() {
+                                if idx >= closures_len {
+                                    if let Some((code, is_post, _is_cond)) = raw_blocks.get(idx) {
+                                        if !code.is_empty() {
+                                            if *is_post {
+                                                out.push_str("(??{");
+                                            } else {
+                                                out.push_str("(?{");
+                                            }
+                                            out.push_str(code);
+                                            out.push_str("})");
+                                            i += p.len() + end_rel + 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
     }
 
     #[inline(never)]
@@ -54026,7 +54247,8 @@ impl Vm {
                 .and_then(|id| self.heap.qr_code_closures.get(&id).cloned());
             if let Some(list) = qr_list {
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
-                let shifted = Self::shift_re_eval_sentinels(&s, merged.len());
+                let expanded = Self::expand_qr_raw_code_sentinels(v, &s, list.len(), &self.heap);
+                let shifted = Self::shift_re_eval_sentinels(&expanded, merged.len());
                 out.push_str(&shifted);
                 compile_out.push_str(&shifted);
                 for (cid, is_post, is_cond) in list {
@@ -54039,11 +54261,19 @@ impl Vm {
                 let gen = self.heap.slot_gen(id);
                 self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned()
             });
-            if let Some((list, ent_untrusted, _ent_raw, ent_compile)) = interp_entry {
+            if let Some((list, ent_untrusted, ent_raw, ent_compile)) = interp_entry {
                 untrusted |= ent_untrusted;
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
                 let shifted = Self::shift_re_eval_sentinels(&s, merged.len());
-                let shifted_compile = Self::shift_re_eval_sentinels(&ent_compile, merged.len());
+                let mut shifted_compile = Self::shift_re_eval_sentinels(&ent_compile, merged.len());
+                if s != ent_raw && !ent_raw.is_empty() {
+                    if let Some(suffix) = s.strip_prefix(ent_raw.as_str()) {
+                        if pattern_has_active_re_eval(suffix, RegexFlags::default()) {
+                            untrusted = true;
+                        }
+                        shifted_compile.push_str(&crate::regex_vm::escape_code_eval_sentinels(suffix));
+                    }
+                }
                 out.push_str(&shifted);
                 compile_out.push_str(&shifted_compile);
                 for (cid, is_post, is_cond) in list {
@@ -54416,7 +54646,17 @@ impl Vm {
         let mut shifted_out = String::with_capacity(pat.len());
         let mut qr_only_offset = 0usize;
         let mut untrusted = false;
+        let mut any_re_eval_trusted = false;
         for (v, is_const_lit) in parts {
+            if !is_const_lit
+                && self.is_qr_re_eval_trusted_cold(
+                    v.as_blessable_or_target(&self.heap)
+                        .filter(|id| matches!(self.heap.get(*id), Some(HeapObj::Regex(_)))),
+                    Some(v),
+                )
+            {
+                any_re_eval_trusted = true;
+            }
             let qr_list = if is_const_lit {
                 None
             } else {
@@ -54425,10 +54665,11 @@ impl Vm {
             };
             if let Some(list) = qr_list {
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
+                let expanded = Self::expand_qr_raw_code_sentinels(v, &s, list.len(), &self.heap);
                 let raw_shifted = Self::shift_re_eval_sentinels(&s, qr_only_offset);
                 raw_check.push_str(&raw_shifted);
                 qr_only_offset += list.len();
-                let shifted = Self::shift_re_eval_sentinels(&s, merged.len());
+                let shifted = Self::shift_re_eval_sentinels(&expanded, merged.len());
                 shifted_out.push_str(&shifted);
                 for (cid, is_post, is_cond) in list {
                     self.heap.retain_id(cid);
@@ -54444,13 +54685,21 @@ impl Vm {
                     self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned()
                 })
             };
-            if let Some((list, ent_untrusted, _ent_raw, ent_compile)) = interp_entry {
+            if let Some((list, ent_untrusted, ent_raw, ent_compile)) = interp_entry {
                 untrusted |= ent_untrusted;
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
                 let raw_shifted = Self::shift_re_eval_sentinels(&s, qr_only_offset);
                 raw_check.push_str(&raw_shifted);
                 qr_only_offset += list.len();
-                let shifted = Self::shift_re_eval_sentinels(&ent_compile, merged.len());
+                let mut shifted = Self::shift_re_eval_sentinels(&ent_compile, merged.len());
+                if s != ent_raw && !ent_raw.is_empty() {
+                    if let Some(suffix) = s.strip_prefix(ent_raw.as_str()) {
+                        if pattern_has_active_re_eval(suffix, RegexFlags::default()) {
+                            untrusted = true;
+                        }
+                        shifted.push_str(&crate::regex_vm::escape_code_eval_sentinels(suffix));
+                    }
+                }
                 shifted_out.push_str(&shifted);
                 for (cid, is_post, is_cond) in list {
                     self.heap.retain_id(cid);
@@ -54483,6 +54732,9 @@ impl Vm {
             return None;
         }
         if let Some(id) = pv.as_heap() {
+            if any_re_eval_trusted {
+                self.mark_qr_re_eval_trusted_cold(id);
+            }
             let gen = self.heap.slot_gen(id);
             if let Some((old_list, _, _, _)) = self
                 .qr_interp_closures
@@ -54597,8 +54849,9 @@ impl Vm {
             if let Some(list) = qr_list {
                 any_qr = true;
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
+                let expanded = Self::expand_qr_raw_code_sentinels(v, &s, list.len(), &self.heap);
                 raw_check.push_str(&s);
-                let shifted = Self::shift_re_eval_sentinels(&s, merged.len());
+                let shifted = Self::shift_re_eval_sentinels(&expanded, merged.len());
                 shifted_out.push_str(&shifted);
                 for (cid, is_post, is_cond) in list {
                     self.heap.retain_id(cid);
@@ -54614,12 +54867,20 @@ impl Vm {
                     self.qr_interp_closures.as_ref().and_then(|m| m.get(&(id, gen))).cloned()
                 })
             };
-            if let Some((list, ent_untrusted, _ent_raw, ent_compile)) = interp_entry {
+            if let Some((list, ent_untrusted, ent_raw, ent_compile)) = interp_entry {
                 any_qr = true;
                 untrusted |= ent_untrusted;
                 let s = Self::qr_raw_perl_string(v, &self.heap, &self.interner);
                 raw_check.push_str(&s);
-                let shifted = Self::shift_re_eval_sentinels(&ent_compile, merged.len());
+                let mut shifted = Self::shift_re_eval_sentinels(&ent_compile, merged.len());
+                if s != ent_raw && !ent_raw.is_empty() {
+                    if let Some(suffix) = s.strip_prefix(ent_raw.as_str()) {
+                        if pattern_has_active_re_eval(suffix, RegexFlags::default()) {
+                            untrusted = true;
+                        }
+                        shifted.push_str(&crate::regex_vm::escape_code_eval_sentinels(suffix));
+                    }
+                }
                 shifted_out.push_str(&shifted);
                 for (cid, is_post, is_cond) in list {
                     self.heap.retain_id(cid);
@@ -54819,6 +55080,7 @@ impl Vm {
         let mut list_items: Vec<Value> = Vec::new();
         let mut last_match_res: Option<crate::regex_engine::MatchResult> = None;
         let mut last_reg_val_id: Option<usize> = None;
+        let mut last_closed_capture: Option<usize> = None;
         let mut last_end = start;
         let target_is_ref = target_val.is_some_and(|tv| {
             if let Some(id) = tv.as_heap() {
@@ -54885,6 +55147,7 @@ impl Vm {
                 };
                 any_match = true;
                 last_reg_val_id = mm.last_reg_val;
+                last_closed_capture = mctx.last_closed_capture;
                 last_end = mm.full_span.1;
                 if let Some(ref mk) = mm.regmark {
                     hook.vm.set_reg_verb_pair("REGMARK", "REGERROR", mk)?;
@@ -54992,6 +55255,15 @@ impl Vm {
         }
         self.charge_mctx_steps(steps_delta)?;
         self.drain_regex_match_warnings()?;
+        if let Some(mk) = mctx.regmark.take() {
+            self.pos_map.last_regmark = Some(mk);
+        }
+        if let Some(err) = mctx.failed_regerror.take() {
+            self.pos_map.last_regerror = Some(err);
+        }
+        if let Some(lc) = last_closed_capture {
+            self.pos_map.last_closed_capture = Some(lc);
+        }
         if is_global_list {
             for old in self.list_buf.drain(..) {
                 self.heap.release(old);
