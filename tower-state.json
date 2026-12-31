@@ -1,46 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T05:12:43.080Z",
-  "seq": 2113,
-  "clearances": [
-    {
-      "id": "clr-b44cd7df027c",
-      "flightId": "land-g33-g36",
-      "flightName": "land-g33-g36",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T05:12:43.080Z",
-      "initialAcquiredAtMs": 1798693963080,
-      "renewCount": 0,
-      "ownerPid": 50138,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T05:17:43.080Z",
-      "expiresAtMs": 1798694263080,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T05:12:47.305Z",
+  "seq": 2114,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-c4980af01f",
-      "ts": "2026-12-27T15:23:39.692Z",
-      "kind": "LANDED",
-      "flightId": "sec-12",
-      "headSha": "42bc032d15464584f4e9e608cfeb9a67d6051f2b",
-      "zones": [
-        "src/cli.rs",
-        "src/lib.rs"
-      ],
-      "summary": "Flight sec-12 landed 42bc032d touching zones [src/cli.rs, src/lib.rs]"
-    },
     {
       "id": "ntm-4d35c57bc9",
       "ts": "2026-12-27T15:25:06.770Z",
@@ -2902,6 +2866,20 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r6-g28-utf8 landed f56d7df8 touching zones [src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-f377ef812c",
+      "ts": "2026-12-31T05:12:47.305Z",
+      "kind": "LANDED",
+      "flightId": "land-g33-g36",
+      "headSha": "ab32316ee8d7ae632cb4e4dec8aaf31ae43d988e",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-g33-g36 landed ab32316e touching zones [src/compiler.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
