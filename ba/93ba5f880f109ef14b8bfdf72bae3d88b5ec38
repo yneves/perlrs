@@ -1,0 +1,17 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-r6-lexconst-fh",
+  "clearanceId": "clr-e841f7d12329",
+  "commitSha": "ba93ba5f880f109ef14b8bfdf72bae3d88b5ec38",
+  "treeSha": "6ac989044770958b2f0246d9fe9d364f5edd49ee",
+  "zones": [
+    "src/parser.rs",
+    "tests/interleaved_begin_parity.rs"
+  ],
+  "mapHash": "42b88b3add8a9225950dc12d5e004cf9fa49877b1975ad33fe9b37eaeaebac27",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-31T10:28:31.348Z"
+}
