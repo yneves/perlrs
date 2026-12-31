@@ -3162,6 +3162,31 @@ fn diff_v2_r6_gaps_g28_to_g33() {
             "v3_r5_g7_while_our_in_begin",
             "use strict; $main::x = \"G\"; my $i = 0; while (our $x = ($i++ == 0 ? \"A\" : 0)) { BEGIN { print \"B:$x\\n\"; } print \"R:$x\\n\"; }",
         ),
+        // V3 R6 closure G8 (PT-01).
+        (
+            "v3_r6_g8_pkg_bar_branch_pkg_main_no_phantom_bar_foo",
+            "package Bar; open my $fh, \">\", \\my $out; select $fh; $~ = \"Bar::FOO\"; if (my $x = 0) { package main; format FOO =\nMAIN_FOO\n.\n} else { eval { write }; print STDOUT ($@ ? \"NO_BAR\\n\" : \"HAD_BAR:$out\\n\"); }\n",
+        ),
+        (
+            "v3_r6_g8_pkg_bar_branch_pkg_main_binds_main_foo",
+            "package Bar; open my $fh, \">\", \\my $out; select $fh; $~ = \"main::FOO\"; if (my $x = 0) { package main; format FOO =\nMAIN_FOO:@<<<\n$x\n.\n} else { write; } select STDOUT; print $out;\n",
+        ),
+        (
+            "v3_r6_g8_pkg_bar_elsif_pkg_main_binds_main_foo",
+            "package Bar; open my $fh, \">\", \\my $out; select $fh; $~ = \"main::FOO\"; if (my $x = 1) { write; } elsif (my $y = 0) { package main; format FOO =\nE:@<<<\n$x\n.\n} select STDOUT; print $out;\n",
+        ),
+        (
+            "v3_r6_g8_if_my_do_block_format",
+            "if (my $x = 0) { do { format STDOUT =\n@<<<\n$x\n.\n }; } else { write; }\n",
+        ),
+        (
+            "v3_r6_g8_if_my_eval_block_format",
+            "if (my $x = 0) { eval { format STDOUT =\n@<<<\n$x\n.\n }; } else { write; }\n",
+        ),
+        (
+            "v3_r6_g8_pkg_bar_if_my_format_stdout_forces_main",
+            "package Bar; if (my $x = 0) { format STDOUT =\n@<<<\n$x\n.\n} else { write; }\n",
+        ),
     ];
 
     for (name, code) in cases {

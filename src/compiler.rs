@@ -8657,7 +8657,13 @@ impl<'a> Compiler<'a> {
                             .iter()
                             .position(|(cregs, _)| upval_local_regs.iter().all(|r| cregs.contains(r)))
                         {
-                            let qual_name = if name.contains("::") || pkg == SymId::MAIN {
+                            let qual_name = if name.contains("::")
+                                || name.contains('\'')
+                                || matches!(
+                                    name.as_str(),
+                                    "STDOUT" | "STDERR" | "STDIN" | "ARGV" | "ARGVOUT" | "ENV" | "INC" | "SIG" | "_"
+                                )
+                            {
                                 name.clone()
                             } else {
                                 format!("{}::{}", self.interner.resolve(pkg), name)
@@ -35771,27 +35777,111 @@ fn stmts_is_list_capable(stmts: &[Stmt]) -> bool {
 }
 
 fn stmts_contain_format(stmts: &[Stmt]) -> bool {
+    fn interp_has_fmt(parts: &[InterpPart]) -> bool {
+        parts.iter().any(|p| matches!(p, InterpPart::Expr(e) if expr_has_fmt(e)))
+    }
+    fn expr_has_fmt(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::DoBlock(bs) | ExprKind::EvalBlock(bs) => bs.iter().any(stmt_has_fmt),
+            ExprKind::Binary { lhs, rhs, .. } => expr_has_fmt(lhs) || expr_has_fmt(rhs),
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Deref { operand, .. }
+            | ExprKind::RefLastIdx(operand)
+            | ExprKind::UndefTarget(operand)
+            | ExprKind::Qx(operand)
+            | ExprKind::DoFile(operand)
+            | ExprKind::EvalStr(operand)
+            | ExprKind::EvalBytes(operand)
+            | ExprKind::GotoSub(operand)
+            | ExprKind::Require(operand)
+            | ExprKind::Return(Some(operand))
+            | ExprKind::Readline(Some(operand))
+            | ExprKind::Decl { target: operand, .. } => expr_has_fmt(operand),
+            ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
+                items.iter().any(expr_has_fmt)
+            }
+            ExprKind::InterpStr(parts) => interp_has_fmt(parts),
+            ExprKind::Call { callee, filehandle, args } => {
+                expr_has_fmt(callee)
+                    || filehandle.as_deref().is_some_and(expr_has_fmt)
+                    || args.iter().any(expr_has_fmt)
+            }
+            ExprKind::MethodCall { invocant, method, args, .. } => {
+                expr_has_fmt(invocant)
+                    || matches!(method, MethodName::Dynamic(m) if expr_has_fmt(m))
+                    || args.iter().any(expr_has_fmt)
+            }
+            ExprKind::Ternary { cond, then_expr, else_expr } => {
+                expr_has_fmt(cond) || expr_has_fmt(then_expr) || expr_has_fmt(else_expr)
+            }
+            ExprKind::TernaryChain { branches, else_expr } => {
+                branches.iter().any(|(c, t, _)| expr_has_fmt(c) || expr_has_fmt(t))
+                    || expr_has_fmt(else_expr)
+            }
+            ExprKind::Index { target, index, .. } => expr_has_fmt(target) || expr_has_fmt(index),
+            ExprKind::Slice { target, indices, .. } => expr_has_fmt(target) || expr_has_fmt(indices),
+            ExprKind::Match { target, regex, .. } => {
+                target.as_deref().is_some_and(expr_has_fmt)
+                    || regex.interp_parts.as_deref().is_some_and(interp_has_fmt)
+            }
+            ExprKind::Subst { target, subst, .. } => {
+                target.as_deref().is_some_and(expr_has_fmt)
+                    || subst.pattern_interp.as_deref().is_some_and(interp_has_fmt)
+                    || subst.replace_interp.as_deref().is_some_and(interp_has_fmt)
+                    || subst.replace_eval.as_ref().is_some_and(expr_has_fmt)
+            }
+            ExprKind::Translit { target, .. } => target.as_deref().is_some_and(expr_has_fmt),
+            ExprKind::Qr(rx) => rx.interp_parts.as_deref().is_some_and(interp_has_fmt),
+            ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
+                let boe = match block_or_expr {
+                    BlockOrExpr::Block(bs) => bs.iter().any(stmt_has_fmt),
+                    BlockOrExpr::Expr(be) => expr_has_fmt(be),
+                };
+                boe || list.iter().any(expr_has_fmt)
+            }
+            ExprKind::Sort { cmp, list, .. } => {
+                matches!(cmp, Some(SortCmp::Block(bs)) if bs.iter().any(stmt_has_fmt))
+                    || list.iter().any(expr_has_fmt)
+            }
+            _ => false,
+        }
+    }
     fn stmt_has_fmt(s: &Stmt) -> bool {
         match &s.kind {
             StmtKind::FormatDef { .. } => true,
+            StmtKind::Expr(e) => expr_has_fmt(e),
             StmtKind::Block(bs) => bs.iter().any(stmt_has_fmt),
-            StmtKind::If { then_block, elsifs, else_block, .. }
-            | StmtKind::Unless { then_block, elsifs, else_block, .. } => {
-                then_block.iter().any(stmt_has_fmt)
-                    || elsifs.iter().any(|(_, b)| b.iter().any(stmt_has_fmt))
+            StmtKind::If { cond, then_block, elsifs, else_block }
+            | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+                expr_has_fmt(cond)
+                    || then_block.iter().any(stmt_has_fmt)
+                    || elsifs.iter().any(|(ec, b)| expr_has_fmt(ec) || b.iter().any(stmt_has_fmt))
                     || else_block.as_ref().is_some_and(|b| b.iter().any(stmt_has_fmt))
             }
-            StmtKind::While { body, continue_block, .. }
-            | StmtKind::CFor { body, continue_block, .. }
-            | StmtKind::Foreach { body, continue_block, .. } => {
-                body.iter().any(stmt_has_fmt)
+            StmtKind::While { cond, body, continue_block, .. } => {
+                expr_has_fmt(cond)
+                    || body.iter().any(stmt_has_fmt)
                     || continue_block.as_ref().is_some_and(|b| b.iter().any(stmt_has_fmt))
             }
-            StmtKind::Given { body, .. } | StmtKind::When { body, .. } => body.iter().any(stmt_has_fmt),
+            StmtKind::CFor { init, cond, step, body, continue_block, .. } => {
+                init.as_deref().is_some_and(expr_has_fmt)
+                    || cond.as_deref().is_some_and(expr_has_fmt)
+                    || step.as_deref().is_some_and(expr_has_fmt)
+                    || body.iter().any(stmt_has_fmt)
+                    || continue_block.as_ref().is_some_and(|b| b.iter().any(stmt_has_fmt))
+            }
+            StmtKind::Foreach { list, body, continue_block, .. } => {
+                expr_has_fmt(list)
+                    || body.iter().any(stmt_has_fmt)
+                    || continue_block.as_ref().is_some_and(|b| b.iter().any(stmt_has_fmt))
+            }
+            StmtKind::Given { topic, body } => expr_has_fmt(topic) || body.iter().any(stmt_has_fmt),
+            StmtKind::When { cond, body } => expr_has_fmt(cond) || body.iter().any(stmt_has_fmt),
             StmtKind::TryCatch { try_body, catch_body, .. } => {
                 try_body.iter().any(stmt_has_fmt) || catch_body.iter().any(stmt_has_fmt)
             }
-            StmtKind::Labeled { stmt, .. } | StmtKind::Modifier { stmt, .. } => stmt_has_fmt(stmt),
+            StmtKind::Labeled { stmt, .. } => stmt_has_fmt(stmt),
+            StmtKind::Modifier { stmt, expr, .. } => stmt_has_fmt(stmt) || expr_has_fmt(expr),
             _ => false,
         }
     }
