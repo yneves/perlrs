@@ -484,6 +484,7 @@ pub struct CompiledHintState {
     pub smartmatch_warn_off: bool,
     pub no_warn_declared_refs: bool,
     pub no_warn_refaliasing: bool,
+    pub no_warn_illegalproto: bool,
     pub strict_flags: u8,
     pub strict_ever_enabled: u8,
     pub strict_explicit: u8,

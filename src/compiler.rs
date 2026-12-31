@@ -11559,12 +11559,6 @@ impl<'a> Compiler<'a> {
             let msg = self.err_at(":const is experimental", line);
             self.compile_warnings.push(msg);
         }
-        if let Some(ref p) = clean_proto {
-            if !is_signature_not_proto(p) {
-                let full_name = format!("{}::__ANON__", self.interner.resolve(pkg));
-                self.maybe_emit_proto_warning(&full_name, p, line);
-            }
-        }
         let simple_var_or_const_body = matches!(
             body,
             [Stmt {
@@ -16818,6 +16812,34 @@ impl<'a> Compiler<'a> {
                             Op::MakeLvalueVec { dst: lv_r, target: tr, off: off_r, bits: bits_r },
                             line,
                         );
+                        self.cur().sub.emit(Op::MakeRef { dst, src: lv_r }, line);
+                        self.cur().free_to(mark);
+                    }
+                    ExprKind::Call { callee, args, filehandle: None }
+                        if matches!(&callee.kind, ExprKind::Bareword(w) if w == "pos")
+                            && args.len() <= 1 =>
+                    {
+                        let mark = self.cur().next_reg;
+                        let tr = self.cur().alloc_reg();
+                        if let Some(a0) = args.first() {
+                            if is_mutable_substr_target(a0) {
+                                self.compile_lvalue_cell_to_reg(a0, tr, line)?;
+                            } else {
+                                self.compile_expr(a0, Context::Scalar, tr)?;
+                            }
+                        } else {
+                            self.cur().sub.emit(
+                                Op::GetGlobalContainer {
+                                    dst: tr,
+                                    sigil: GlobalSigil::Scalar,
+                                    pkg: SymId::MAIN,
+                                    name: SymId::UNDERSCORE,
+                                },
+                                line,
+                            );
+                        }
+                        let lv_r = self.cur().alloc_reg();
+                        self.cur().sub.emit(Op::GetPos { dst: lv_r, target: tr }, line);
                         self.cur().sub.emit(Op::MakeRef { dst, src: lv_r }, line);
                         self.cur().free_to(mark);
                     }
@@ -26539,7 +26561,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     (self.cur().package, self.interner.intern(name))
                 };
-                self.record_global_mention(target as *const Expr as usize, VarSigil::Glob, pkg, sym, line);
+                self.record_our_mention(pkg, sym, line);
                 self.cur().sub.emit(
                     Op::StoreGlobal {
                         sigil: GlobalSigil::Glob,
@@ -32089,7 +32111,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     (self.cur().package, self.interner.intern(name))
                 };
-                self.record_global_mention(lhs as *const Expr as usize, VarSigil::Glob, pkg, sym, line);
+                self.record_our_mention(pkg, sym, line);
                 self.cur().sub.emit(
                     Op::StoreGlobal {
                         sigil: GlobalSigil::Glob,
@@ -32654,7 +32676,13 @@ impl<'a> Compiler<'a> {
                 | ExprKind::Deref { sigil: VarSigil::Hash, .. } => {
                     self.compile_hash_kv_lvalue_list_cold(it, line)?;
                 }
-                ExprKind::Index { .. } => {
+                ExprKind::Index { target, .. }
+                    if !matches!(
+                        target.kind,
+                        ExprKind::Var { sigil: VarSigil::Glob, .. }
+                            | ExprKind::Deref { sigil: VarSigil::Glob, .. }
+                    ) =>
+                {
                     self.emit_lvalue_cell_arg(it, line)?;
                 }
                 ExprKind::Slice { is_kv: false, target, indices, is_hash } => {

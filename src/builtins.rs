@@ -21689,7 +21689,9 @@ fn core_sub_caller(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
         let pkg = vm.interner.resolve(caller.package).to_owned();
         let callee_sub = &vm.subs[callee.func_id as usize];
         let sub_raw = vm.interner.resolve(callee_sub.name);
-        let (sub_name, has_args, eval_text, is_req) = if callee.eval_text.is_some() {
+        let (sub_name, has_args, eval_text, is_req) = if callee.is_require {
+            ("(eval)".to_owned(), false, callee.eval_text.clone(), Some("1".to_owned()))
+        } else if callee.eval_text.is_some() {
             ("(eval)".to_owned(), false, callee.eval_text.clone(), None)
         } else if sub_raw == "__eval__" {
             ("(eval)".to_owned(), false, None, None)

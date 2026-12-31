@@ -24,6 +24,7 @@ SPARSE_PATHS=(
     cpan/Perl-OSType/lib
     cpan/Math-BigInt/lib
     cpan/version/lib
+    cpan/experimental/lib
     ext/IPC-Open3/lib
 )
 
@@ -33,7 +34,7 @@ if [ ! -d "$DEST/.git" ] || [ ! -d "$DEST/t/base" ]; then
     git clone --depth 1 --branch "$TAG" --filter=blob:none --sparse https://github.com/Perl/perl5.git "$DEST"
 fi
 
-if [ ! -f "$DEST/lib/strict.pm" ] || [ ! -f "$DEST/dist/Exporter/lib/Exporter.pm" ] || [ ! -f "$DEST/cpan/parent/lib/parent.pm" ] || [ ! -f "$DEST/cpan/version/lib/version.pm" ] || [ ! -f "$DEST/dist/if/if.pm" ]; then
+if [ ! -f "$DEST/lib/strict.pm" ] || [ ! -f "$DEST/dist/Exporter/lib/Exporter.pm" ] || [ ! -f "$DEST/cpan/parent/lib/parent.pm" ] || [ ! -f "$DEST/cpan/version/lib/version.pm" ] || [ ! -f "$DEST/cpan/experimental/lib/experimental.pm" ] || [ ! -f "$DEST/dist/if/if.pm" ]; then
     echo "Ensuring t/, regen/, lib/, and pure-Perl dist/cpan core libs in $DEST ..."
     git -C "$DEST" sparse-checkout set --cone "${SPARSE_PATHS[@]}"
     git -C "$DEST" checkout -- lib/
@@ -56,6 +57,7 @@ for src_lib in \
     "$DEST/cpan/Perl-OSType/lib" \
     "$DEST/cpan/Math-BigInt/lib" \
     "$DEST/cpan/version/lib" \
+    "$DEST/cpan/experimental/lib" \
     "$DEST/ext/IPC-Open3/lib"
 do
     if [ -d "$src_lib" ]; then

@@ -2471,7 +2471,10 @@ impl Lexer {
                     self.expect_term = false;
                     self.prev_word = None;
                     TokenKind::Diamond(inner)
-                } else if expect && self.exact_feature_mode {
+                } else if expect
+                    && self.exact_feature_mode
+                    && !matches!(self.tokens.last().map(|t| &t.kind), Some(TokenKind::Shl))
+                {
                     return Err(format!("Unterminated <> operator at - line {}.\n", line));
                 } else {
                     self.bump();

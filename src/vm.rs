@@ -148,6 +148,8 @@ pub struct CallFrame {
     pub warnings_mask: u32,
     pub return_to_host: bool,
     pub eval_text: Option<String>,
+    pub is_require: bool,
+    pub saved_warn_bits: Option<String>,
     pub method_ctx: Option<(SymId, SymId, SymId)>,
     pub callee_id: Option<GcId>,
     pub prev_list_written: bool,
@@ -4083,7 +4085,9 @@ impl Vm {
         self.pending_utf8_source_decoded = saved_utf8_dec;
         let _ = inst_res?;
         for w in &deferred_once_warnings {
-            let _ = self.write_stderr(w.as_bytes());
+            if !self.is_once_warning_imported_cold(w) {
+                let _ = self.write_stderr(w.as_bytes());
+            }
         }
         if self.re_debug {
             self.emit_split_re_debug_compile(offset as usize);
@@ -4388,6 +4392,84 @@ impl Vm {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn is_once_warning_imported_cold(&self, w: &str) -> bool {
+        let Some(rest) = w.strip_prefix("Name \"") else {
+            return false;
+        };
+        let Some((fq, _)) = rest.split_once("\" used only once: possible typo ") else {
+            return false;
+        };
+        let Some((pkg_s, name_s)) = fq.rsplit_once("::") else {
+            return false;
+        };
+        let Some(pkg) = self.interner.get(pkg_s) else {
+            return false;
+        };
+        let Some(sym) = self.interner.get(name_s) else {
+            return false;
+        };
+        self.vars_imported.contains(&(pkg, b'$', sym))
+            || self.vars_imported.contains(&(pkg, b'@', sym))
+            || self.vars_imported.contains(&(pkg, b'%', sym))
+            || self.vars_imported.contains(&(pkg, b'&', sym))
+    }
+
+    #[inline(never)]
+    pub fn run_require_source_in_file(
+        &mut self,
+        source: &str,
+        file_name: &str,
+        pkg: SymId,
+        req_spec: &str,
+    ) -> VmResult<Value> {
+        let file_sym = self.interner.intern(file_name);
+        let req_fid = self.subs.len() as u32;
+        let mut req_sub = CompiledSub::new(req_fid, SymId::MAIN, pkg, file_sym);
+        req_sub.is_eval = true;
+        self.subs.push(req_sub);
+        let base_reg = self.regs.len();
+        let arg_base = self.arg_stack.len();
+        let warnings_mask = self.frames.last().map_or(0, |f| f.warnings_mask);
+        let saved_warn_bits = self
+            .require_compile_hints
+            .as_deref()
+            .and_then(|stk| stk.last())
+            .and_then(|slot| slot.as_ref())
+            .map(|(_, _, wb)| *wb)
+            .filter(|wb| wb.is_defined(&self.heap))
+            .map(|wb| wb.to_perl_string(&self.heap, &self.interner).into_owned());
+        let prev_lw = self.list_written;
+        self.frames.push(CallFrame {
+            func_id: req_fid,
+            ip: 0,
+            base_reg,
+            dst_reg: None,
+            call_ctx: Context::Scalar,
+            arg_base,
+            arg_orig_base: arg_base,
+            arg_len: 0,
+            args_id: None,
+            upvalues: Vec::new(),
+            local_undo_mark: self.local_undo.len(),
+            local_marks_len: self.local_marks.len(),
+            package: pkg,
+            warnings_mask,
+            return_to_host: true,
+            eval_text: Some(req_spec.to_owned()),
+            is_require: true,
+            saved_warn_bits,
+            method_ctx: None,
+            callee_id: None,
+            prev_list_written: prev_lw,
+            expect_lvalue: false,
+        });
+        let res = self.run_source_in_file(source, file_name, pkg);
+        self.frames.pop();
+        res
+    }
+
     #[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_hot,regular,pure_instructions")]
     pub fn run_source_in_file(&mut self, source: &str, file_name: &str, pkg: SymId) -> VmResult<Value> {
         let override_name = if file_name != "-e"
@@ -4483,7 +4565,9 @@ impl Vm {
         let (_, main_id) =
             self.install_compiled_program(compiled, pkg, file_name, Some(source), true, true)?;
         for w in &deferred_once_warnings {
-            let _ = self.write_stderr(w.as_bytes());
+            if !self.is_once_warning_imported_cold(w) {
+                let _ = self.write_stderr(w.as_bytes());
+            }
         }
         if self.require_compile_hints.is_some() {
             self.restore_require_compile_hints_before_run();
@@ -12524,11 +12608,18 @@ impl Vm {
         let Some(caller_idx) = self.frames.len().checked_sub(2 + depth) else {
             return (0, self.heap.alloc_str(String::new()), Value::UNDEF);
         };
+        let req_saved_wb: Option<String> = self
+            .frames
+            .get(caller_idx + 1)
+            .filter(|f| f.is_require)
+            .and_then(|f| f.saved_warn_bits.clone());
         let Some(slot) = self.frame_hint_slot(caller_idx) else {
-            return (0, self.heap.alloc_str(String::new()), Value::UNDEF);
+            let wb_str = req_saved_wb.unwrap_or_default();
+            return (0, self.heap.alloc_str(wb_str), Value::UNDEF);
         };
         let Some((bits, entries)) = self.hint_snapshots.get(slot as usize) else {
-            return (0, self.heap.alloc_str(String::new()), Value::UNDEF);
+            let wb_str = req_saved_wb.unwrap_or_default();
+            return (0, self.heap.alloc_str(wb_str), Value::UNDEF);
         };
         let bits = *bits;
         let cloned: Vec<(String, Value)> = entries.clone();
@@ -12546,6 +12637,11 @@ impl Vm {
             self.heap.retain(v);
             h.insert(k, v);
             count += 1;
+        }
+        if warn_bits_str.is_empty() {
+            if let Some(swb) = req_saved_wb {
+                warn_bits_str = swb;
+            }
         }
         let bitmask_v = self.heap.alloc_str(warn_bits_str);
         if count == 0 {
@@ -14428,6 +14524,8 @@ impl Vm {
             warnings_mask,
             return_to_host,
             eval_text: None,
+            is_require: false,
+            saved_warn_bits: None,
             method_ctx: None,
             callee_id: None,
             prev_list_written: prev_lw,
@@ -15333,7 +15431,14 @@ impl Vm {
             let forwarded_args = caller_ip >= 2
                 && matches!(caller_sub.ops.get(caller_ip - 2), Some(Op::LoadArgsArray { .. }))
                 && matches!(caller_sub.ops.get(caller_ip - 1), Some(Op::ArrayToList { .. }));
-            let (sub_name, has_args, eval_text, is_req) = if callee_sub.is_eval {
+            let (sub_name, has_args, eval_text, is_req) = if callee.is_require {
+                (
+                    "(eval)".to_owned(),
+                    false,
+                    callee.eval_text.clone().or_else(|| Some(String::new())),
+                    Some("1".to_owned()),
+                )
+            } else if callee_sub.is_eval {
                 (
                     "(eval)".to_owned(),
                     false,
@@ -16779,11 +16884,21 @@ impl Vm {
                         for e in &mut self.container_ic4 { e.1 = SymId::EMPTY; }
                         for e in &mut self.scalar_ic4 { e.0 = SymId::EMPTY; }
                         if slot_kind == 4 {
+                            self.vars_imported.insert((pkg, b'&', name));
                             self.set_sub_val(pkg, name, Value::from_heap(tid));
                             self.record_builtin_override_sub_if_imported(pkg, name);
                         } else if slot_kind == 5 {
                             self.set_glob_io(pkg, name, tid);
                         } else {
+                            let sig_byte = match slot_kind {
+                                1 => b'$',
+                                2 => b'@',
+                                3 => b'%',
+                                _ => 0,
+                            };
+                            if sig_byte != 0 {
+                                self.vars_imported.insert((pkg, sig_byte, name));
+                            }
                             let dst_gid = self.get_or_create_glob(pkg, name);
                             self.heap.retain_id(tid);
                             let old_id = if let Some(HeapObj::Glob(dg)) = self.heap.get_mut(dst_gid) {
@@ -41135,6 +41250,7 @@ impl<'a> VmCompileTimeHost<'a> {
                 (wb_bytes[15] & 0x04) == 0 || (warn_off_bits & (1 << 10)) != 0;
             st.no_warn_declared_refs =
                 (wb_bytes[16] & 0x10) == 0 || (warn_off_bits & (1 << 9)) != 0;
+            st.no_warn_illegalproto = (wb_bytes[11] & 0x40) == 0;
             let live_mask = self.vm.decode_live_warning_bits_mask();
             let mut eff_mask = live_mask;
             if (live_mask & warn_flags::REDEFINE) == 0 {
@@ -41167,7 +41283,12 @@ impl<'a> VmCompileTimeHost<'a> {
             st.warnings_mask = eff_mask;
             st.uses_warnings = (live_mask & !warn_flags::SPECIAL_BITS) != 0;
         } else {
-            let mut eff_mask = if self.warn_on {
+            let warn_active = self.warn_on
+                || self
+                    .vm
+                    .get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG)
+                    .is_truthy(&self.vm.heap);
+            let mut eff_mask = if warn_active {
                 warn_flags::ALL
             } else {
                 0
@@ -41182,7 +41303,7 @@ impl<'a> VmCompileTimeHost<'a> {
                 eff_mask |= warn_flags::LOCALE;
             }
             st.warnings_mask = eff_mask;
-            st.uses_warnings = self.warn_on;
+            st.uses_warnings = warn_active;
         }
 
         let mut snap = if self.vm.has_live_h_glob() {
@@ -42038,6 +42159,9 @@ impl<'a> VmCompileTimeHost<'a> {
             }
         };
         for w in &compiled.compile_warnings {
+            if self.vm.is_once_warning_imported_cold(w) {
+                continue;
+            }
             if let Err(e) = self.vm.emit_runtime_warning(w.clone()) {
                 if use_filter_stream {
                     crate::stdlib::filter_util_pop_stream(self.vm);
@@ -42590,6 +42714,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             }
         };
         for w in &compiled.compile_warnings {
+            if self.vm.is_once_warning_imported_cold(w) {
+                continue;
+            }
             self.vm.emit_runtime_warning(w.clone())?;
         }
         if !compiled.deferred_strict_errors.is_empty() {
@@ -43024,6 +43151,9 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             }
         };
         for w in &compiled.compile_warnings {
+            if self.vm.is_once_warning_imported_cold(w) {
+                continue;
+            }
             self.vm.emit_runtime_warning(w.clone())?;
         }
         if !compiled.deferred_strict_errors.is_empty() {
@@ -46277,7 +46407,9 @@ impl Vm {
         let (_, main_id) =
             self.install_compiled_program(compiled, pkg, eff_file, Some(source), true, true)?;
         for w in &deferred_once_warnings {
-            let _ = self.write_stderr(w.as_bytes());
+            if !self.is_once_warning_imported_cold(w) {
+                let _ = self.write_stderr(w.as_bytes());
+            }
         }
         if self.require_compile_hints.is_some() {
             self.restore_require_compile_hints_before_run();
@@ -47146,7 +47278,7 @@ impl Vm {
                 let saved_hints = self.save_and_clear_live_hints();
                 let saved_raw_l1 = self.source_is_raw_latin1;
                 self.source_is_raw_latin1 = file_raw_l1;
-                let res = self.run_source_in_file(&src, &spec, self.frame_at(fidx).package);
+                let res = self.run_require_source_in_file(&src, &spec, self.frame_at(fidx).package, &spec);
                 self.source_is_raw_latin1 = saved_raw_l1;
                 self.restore_and_release_live_hints(saved_hints);
                 let v = res?;
@@ -47182,7 +47314,7 @@ impl Vm {
                     let saved_hints = self.save_and_clear_live_hints();
                     let saved_raw_l1 = self.source_is_raw_latin1;
                     self.source_is_raw_latin1 = file_raw_l1;
-                    let res = self.run_source_in_file(&src, &file_name, self.frame_at(fidx).package);
+                    let res = self.run_require_source_in_file(&src, &file_name, self.frame_at(fidx).package, &spec);
                     self.source_is_raw_latin1 = saved_raw_l1;
                     self.restore_and_release_live_hints(saved_hints);
                     let v = res?;
@@ -47240,7 +47372,7 @@ impl Vm {
                         let saved_hints = self.save_and_clear_live_hints();
                         let saved_raw_l1 = self.source_is_raw_latin1;
                         self.source_is_raw_latin1 = file_raw_l1;
-                        let res = self.run_source_in_file(&src, &file_name, self.frame_at(fidx).package);
+                        let res = self.run_require_source_in_file(&src, &file_name, self.frame_at(fidx).package, &spec);
                         self.source_is_raw_latin1 = saved_raw_l1;
                         self.restore_and_release_live_hints(saved_hints);
                         let v = res?;
@@ -56491,6 +56623,8 @@ mod re_eval_lane4_tests {
             warnings_mask: 0,
             return_to_host: true,
             eval_text: None,
+            is_require: false,
+            saved_warn_bits: None,
             method_ctx: None,
             callee_id: None,
             prev_list_written: false,

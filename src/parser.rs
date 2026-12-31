@@ -80,6 +80,7 @@ pub struct Parser<'a> {
     no_warn_refaliasing: bool,
     no_warn_try: bool,
     no_warn_illegalproto: bool,
+    warn_illegalproto_on: bool,
     no_warn_smartmatch: bool,
     warn_redefine_on: bool,
     no_warn_redefine: bool,
@@ -356,6 +357,7 @@ impl<'a> Parser<'a> {
             no_warn_refaliasing: false,
             no_warn_try: false,
             no_warn_illegalproto: false,
+            warn_illegalproto_on: false,
             no_warn_smartmatch: false,
             warn_redefine_on: false,
             no_warn_redefine: false,
@@ -711,7 +713,8 @@ impl<'a> Parser<'a> {
             no_warn_declared_refs: init_snap.state.no_warn_declared_refs,
             no_warn_refaliasing: init_snap.state.no_warn_refaliasing,
             no_warn_try: (init_snap.state.warnings_mask & (1 << 20)) != 0,
-            no_warn_illegalproto: false,
+            no_warn_illegalproto: init_snap.state.no_warn_illegalproto,
+            warn_illegalproto_on: (init_snap.state.warnings_mask & (1 << 10)) != 0,
             no_warn_smartmatch: init_snap.state.smartmatch_warn_off,
             warn_redefine_on: false,
             no_warn_redefine: false,
@@ -1781,6 +1784,8 @@ impl<'a> Parser<'a> {
         self.no_warn_declared_refs = s.no_warn_declared_refs;
         self.no_warn_refaliasing = s.no_warn_refaliasing;
         self.no_warn_try = (s.warnings_mask & (1 << 20)) != 0;
+        self.no_warn_illegalproto = s.no_warn_illegalproto;
+        self.warn_illegalproto_on = (s.warnings_mask & (1 << 10)) != 0;
         if snap.exited {
             self.exited_in_begin = true;
             let resume_char = self
@@ -2030,6 +2035,7 @@ impl<'a> Parser<'a> {
             no_warn_refaliasing: false,
             no_warn_try: false,
             no_warn_illegalproto: false,
+            warn_illegalproto_on: false,
             no_warn_smartmatch: false,
             warn_redefine_on: false,
             no_warn_redefine: false,
@@ -2486,6 +2492,7 @@ impl<'a> Parser<'a> {
         let saved_no_warn_refaliasing = self.no_warn_refaliasing;
         let saved_no_warn_try = self.no_warn_try;
         let saved_no_warn_illegalproto = self.no_warn_illegalproto;
+        let saved_warn_illegalproto_on = self.warn_illegalproto_on;
         let saved_no_warn_smartmatch = self.no_warn_smartmatch;
         let saved_warn_redefine_on = self.warn_redefine_on;
         let saved_no_warn_redefine = self.no_warn_redefine;
@@ -2583,6 +2590,7 @@ impl<'a> Parser<'a> {
         self.no_warn_refaliasing = saved_no_warn_refaliasing;
         self.no_warn_try = saved_no_warn_try;
         self.no_warn_illegalproto = saved_no_warn_illegalproto;
+        self.warn_illegalproto_on = saved_warn_illegalproto_on;
         self.no_warn_smartmatch = saved_no_warn_smartmatch;
         self.warn_redefine_on = saved_warn_redefine_on;
         self.no_warn_redefine = saved_no_warn_redefine;
@@ -6308,6 +6316,11 @@ impl<'a> Parser<'a> {
 
     fn parse_paren_list_iter(&mut self, first: Expr, line: u32) -> Result<Expr, String> {
         let mut items: Vec<Expr> = vec![first];
+        let mut last_pragma_guard_idx: Option<usize> = if is_paren_pragma_guard(&items[0]) {
+            Some(0)
+        } else {
+            None
+        };
         let mut frames: Vec<(usize, u32)> = Vec::new();
         let mut after_sep = false;
 
@@ -6333,18 +6346,22 @@ impl<'a> Parser<'a> {
                 if self.at(&TokenKind::RParen) {
                     self.bump();
                     if let Some((start_idx, open_line)) = frames.pop() {
+                        let has_guard = last_pragma_guard_idx.is_some_and(|idx| idx >= start_idx);
                         if matches!(
                             self.peek().kind,
                             TokenKind::Comma | TokenKind::FatArrow | TokenKind::RParen
-                        ) && !items[start_idx..].iter().any(is_paren_pragma_guard)
+                        ) && !has_guard
                         {
                             continue;
                         }
                         let sub_items: Vec<Expr> = items.drain(start_idx..).collect();
+                        if last_pragma_guard_idx.is_some_and(|idx| idx >= start_idx) {
+                            last_pragma_guard_idx = items.iter().rposition(is_paren_pragma_guard);
+                        }
                         let force_list = matches!(self.peek().kind, TokenKind::Ident(ref w) if w == "x")
                             || self.at(&TokenKind::LBracket)
                             || self.at(&TokenKind::Eq)
-                            || sub_items.iter().any(is_paren_pragma_guard);
+                            || has_guard;
                         let sub_expr = if sub_items.len() == 1 && !force_list {
                             sub_items.into_iter().next().unwrap()
                         } else {
@@ -6354,6 +6371,9 @@ impl<'a> Parser<'a> {
                             }
                         };
                         let full = self.parse_expr_rest(sub_expr, 16)?;
+                        if is_paren_pragma_guard(&full) {
+                            last_pragma_guard_idx = Some(items.len());
+                        }
                         items.push(full);
                         continue;
                     } else {
@@ -6385,6 +6405,9 @@ impl<'a> Parser<'a> {
                 let start_idx = frames.last().map(|&(idx, _)| idx).unwrap_or(0);
                 let cur_line = frames.last().map(|&(_, l)| l).unwrap_or(line);
                 let frame_items: Vec<Expr> = items.drain(start_idx..).collect();
+                if last_pragma_guard_idx.is_some_and(|idx| idx >= start_idx) {
+                    last_pragma_guard_idx = items.iter().rposition(is_paren_pragma_guard);
+                }
                 if self.expr_depth + frame_items.len() > 200 {
                     return Err(self.expr_depth_overflow_err());
                 }
@@ -6408,6 +6431,9 @@ impl<'a> Parser<'a> {
                     self.expect_token(&TokenKind::RParen, "')'")?;
                 }
                 for it in flatten_comma(folded) {
+                    if is_paren_pragma_guard(&it) {
+                        last_pragma_guard_idx = Some(items.len());
+                    }
                     items.push(it);
                 }
                 continue;
@@ -6428,10 +6454,16 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 let inner_first = self.parse_expr(16)?;
+                if is_paren_pragma_guard(&inner_first) {
+                    last_pragma_guard_idx = Some(items.len());
+                }
                 items.push(inner_first);
                 continue;
             }
             let next_item = self.parse_expr(16)?;
+            if is_paren_pragma_guard(&next_item) {
+                last_pragma_guard_idx = Some(items.len());
+            }
             items.push(next_item);
         }
     }
@@ -9862,6 +9894,31 @@ impl<'a> Parser<'a> {
             if self.at(&TokenKind::LParen) {
                 return Err(self.err_at_near("syntax error", self.line(), "("));
             }
+            if !self.no_warn_illegalproto && (self.ct_host.is_none() || self.warn_illegalproto_on) {
+                if let Some(ref p) = proto {
+                    let clean_p = if p == "\x01lvalue" {
+                        None
+                    } else if let Some(rest) = p.strip_prefix("\x01lvalue:") {
+                        Some(rest)
+                    } else {
+                        Some(p.as_str())
+                    };
+                    if let Some(cp) = clean_p {
+                        let prev_wlen = self.lex_warnings.len();
+                        self.maybe_push_extra_proto_warnings("anonymous subroutine", cp, line);
+                        if self.ct_host.is_some() && self.lex_warnings.len() == prev_wlen {
+                            self.emit_lex_sub_proto_warning_cold("anonymous subroutine", cp, line);
+                        }
+                        if self.ct_host.is_some() && self.lex_warnings.len() > prev_wlen {
+                            let drained: Vec<(u32, String)> =
+                                self.lex_warnings.drain(prev_wlen..).collect();
+                            for (wline, wmsg) in drained {
+                                self.push_illegalproto_warning_begin_cold(&wmsg, wline)?;
+                            }
+                        }
+                    }
+                }
+            }
         }
         if !self.at(&TokenKind::LBrace) {
             if self.at(&TokenKind::Eof) && self.brace_deref_depth > 0 {
@@ -11434,6 +11491,35 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
+                Ok(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Bareword(word.to_owned()),
+                            line,
+                        }),
+                        args,
+                        filehandle: Some(Box::new(fh)),
+                    },
+                    line,
+                })
+            })());
+        }
+        if matches!(word, "system" | "exec")
+            && matches!(self.peek().kind, TokenKind::VarScalar(_))
+            && self.peek_at_starts_print_arg(1)
+        {
+            return Some((|| {
+                let TokenKind::VarScalar(vname) = self.bump().kind else {
+                    unreachable!()
+                };
+                let fh = Expr {
+                    kind: ExprKind::Var {
+                        sigil: VarSigil::Scalar,
+                        name: vname,
+                    },
+                    line,
+                };
+                let args = flatten_comma(self.parse_expr(11)?);
                 Ok(Expr {
                     kind: ExprKind::Call {
                         callee: Box::new(Expr {
@@ -13974,6 +14060,7 @@ impl<'a> Parser<'a> {
             no_warn_refaliasing: self.no_warn_refaliasing,
             no_warn_try: self.no_warn_try,
             no_warn_illegalproto: self.no_warn_illegalproto,
+            warn_illegalproto_on: self.warn_illegalproto_on,
             no_warn_smartmatch: self.no_warn_smartmatch,
             warn_redefine_on: self.warn_redefine_on,
             no_warn_redefine: self.no_warn_redefine,
@@ -14282,6 +14369,7 @@ impl<'a> Parser<'a> {
             no_warn_refaliasing: self.no_warn_refaliasing,
             no_warn_try: self.no_warn_try,
             no_warn_illegalproto: self.no_warn_illegalproto,
+            warn_illegalproto_on: self.warn_illegalproto_on,
             no_warn_smartmatch: self.no_warn_smartmatch,
             warn_redefine_on: self.warn_redefine_on,
             no_warn_redefine: self.no_warn_redefine,
@@ -17002,6 +17090,43 @@ impl<'a> Parser<'a> {
             _ => return None,
         };
         Some(self.err_at_near("Version control conflict marker", line, marker))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_illegalproto_warning_begin_cold(&mut self, msg: &str, line: u32) -> Result<(), String> {
+        let full_msg = format!("{} at {} line {}.\n", msg, self.current_file, line);
+        let body = vec![Stmt {
+            kind: StmtKind::Expr(Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Bareword("warn".to_owned()),
+                        line,
+                    }),
+                    args: vec![Expr {
+                        kind: ExprKind::Str(full_msg),
+                        line,
+                    }],
+                    filehandle: None,
+                },
+                line,
+            }),
+            line,
+        }];
+        if let Some(host) = self.ct_host.as_deref_mut() {
+            let cur_pkg = self.current_package.clone();
+            let _ = host.on_begin_block(&cur_pkg, &body, line, &[], &[], "")?;
+            return Ok(());
+        }
+        let warn_stmt = Stmt {
+            kind: StmtKind::PhaseBlock {
+                phase: "BEGIN".to_owned(),
+                body,
+            },
+            line,
+        };
+        self.pending_after_stmts.push(warn_stmt);
+        Ok(())
     }
 
     #[cold]

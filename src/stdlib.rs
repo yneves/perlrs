@@ -592,6 +592,13 @@ fn load_module_slow(
     let inc_key = format!("{}.pm", mod_name.replace("::", "/"));
 
     if !already_loaded {
+        if mod_name == "version" {
+            let vpkg = vm.interner.intern("version");
+            let new_sym = vm.interner.intern("new");
+            if vm.find_sub_in_pkg(vpkg, new_sym).is_none() {
+                ensure_core_version_loaded(vm);
+            }
+        }
         // Walk `@INC` in exact array order per Perl 5 `require` semantics:
         // - Supports tied `@INC` (FETCHSIZE/FETCH) and tied scalar elements inside `@INC`.
         // - Supports CODEREF, unblessed ARRAYREF (`[$code, @args]`), and blessed object (`->INC`).
@@ -747,7 +754,7 @@ fn load_module_slow(
                         vm.heap.release(entry);
                     }
                     let saved_hints = vm.save_and_clear_live_hints();
-                    let run_res = vm.run_source_in_file(&src, &inc_key, SymId::MAIN);
+                    let run_res = vm.run_require_source_in_file(&src, &inc_key, SymId::MAIN, &inc_key);
                     vm.restore_and_release_live_hints(saved_hints);
                     cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                     let mod_ret = run_res?;
@@ -834,7 +841,7 @@ fn load_module_slow(
                     let saved_hints = vm.save_and_clear_live_hints();
                     let saved_raw_l1 = vm.source_is_raw_latin1;
                     vm.source_is_raw_latin1 = mod_raw_l1;
-                    let run_res = vm.run_source_in_file(&code, &path, SymId::MAIN);
+                    let run_res = vm.run_require_source_in_file(&code, &path, SymId::MAIN, &inc_key);
                     vm.source_is_raw_latin1 = saved_raw_l1;
                     vm.restore_and_release_live_hints(saved_hints);
                     cleanup_inc(vm, &mut tied_state, &mut plain_raw);
@@ -3969,7 +3976,9 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             }
             register_native(vm, pkg, "S_IMODE", fcntl_s_imode, false);
             register_native(vm, pkg, "S_IFMT", fcntl_s_ifmt, true);
-            register_export_ok(vm, pkg, &["S_IMODE"]);
+            register_native(vm, pkg, "F_GETPIPE_SZ", fcntl_getpipe_sz, false);
+            register_native(vm, pkg, "F_SETPIPE_SZ", fcntl_setpipe_sz, false);
+            register_export_ok(vm, pkg, &["S_IMODE", "F_GETPIPE_SZ", "F_SETPIPE_SZ"]);
             register_export_tag(vm, pkg, "flock", &["LOCK_SH", "LOCK_EX", "LOCK_NB", "LOCK_UN"]);
             register_export_tag(vm, pkg, "seek", &["SEEK_SET", "SEEK_CUR", "SEEK_END"]);
             register_export_tag(vm, pkg, "mode", &["S_IFMT", "S_IFIFO", "S_IFCHR", "S_IFDIR", "S_IFBLK", "S_IFREG", "S_IFLNK", "S_IFSOCK", "S_IMODE"]);
@@ -5475,6 +5484,30 @@ fn fcntl_s_ifmt(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
         Ok(Value::from_i48_unchecked(mode & 0o170000))
     } else {
         Ok(Value::from_i48_unchecked(0o170000))
+    }
+}
+
+fn fcntl_getpipe_sz(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = vm;
+        Ok(Value::from_i48_unchecked(1032))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(vm.err_at_cur("Your vendor has not defined Fcntl macro F_GETPIPE_SZ, used"))
+    }
+}
+
+fn fcntl_setpipe_sz(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = vm;
+        Ok(Value::from_i48_unchecked(1031))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(vm.err_at_cur("Your vendor has not defined Fcntl macro F_SETPIPE_SZ, used"))
     }
 }
 
@@ -7868,6 +7901,35 @@ fn populate_warnings_bits_hash(vm: &mut Vm) {
     let last_sym = vm.interner.intern("LAST_BIT");
     if !vm.get_global_scalar(SymId::WARNINGS, last_sym).is_defined(&vm.heap) {
         vm.set_global_scalar(SymId::WARNINGS, last_sym, Value::from_i48_unchecked(168));
+    }
+    let offs_sym = vm.interner.intern("Offsets");
+    let offs_hid = vm.get_global_hash(SymId::WARNINGS, offs_sym);
+    if !vm.is_readonly(offs_hid)
+        && !vm.is_hash_restricted(offs_hid)
+        && !vm.tied_hashes.contains_live(offs_hid, &vm.heap)
+    {
+        const OFFSETS: &[(&str, i64)] = &[
+            ("all", 0), ("closure", 2), ("deprecated", 4), ("exiting", 6),
+            ("glob", 8), ("io", 10), ("closed", 12), ("exec", 14),
+            ("layer", 16), ("newline", 18), ("pipe", 20), ("unopened", 22),
+            ("misc", 24), ("numeric", 26), ("once", 28), ("overflow", 30),
+            ("pack", 32), ("portable", 34), ("recursion", 36), ("redefine", 38),
+            ("regexp", 40), ("severe", 42), ("debugging", 44), ("inplace", 46),
+            ("internal", 48), ("malloc", 50), ("signal", 52), ("substr", 54),
+            ("syntax", 56), ("ambiguous", 58), ("bareword", 60), ("digit", 62),
+            ("parenthesis", 64), ("precedence", 66), ("printf", 68), ("prototype", 70),
+            ("qw", 72), ("reserved", 74), ("semicolon", 76), ("taint", 78),
+            ("threads", 80), ("uninitialized", 82), ("unpack", 84), ("untie", 86),
+            ("utf8", 88), ("void", 90), ("imprecision", 92), ("illegalproto", 94),
+            ("experimental", 106),
+        ];
+        if let Some(HeapObj::Hash(m)) = vm.heap.get_mut(offs_hid) {
+            for &(k, off) in OFFSETS {
+                if m.get(k).is_none() {
+                    m.insert(k.to_owned(), Value::from_i48_unchecked(off));
+                }
+            }
+        }
     }
 }
 
