@@ -1,46 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T09:35:33.693Z",
-  "seq": 2169,
-  "clearances": [
-    {
-      "id": "clr-6936360144e1",
-      "flightId": "land-v2-r4-gaps",
-      "flightName": "land-v2-r4-gaps",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T09:35:33.693Z",
-      "initialAcquiredAtMs": 1798709733693,
-      "renewCount": 0,
-      "ownerPid": 82148,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T09:40:33.693Z",
-      "expiresAtMs": 1798710033693,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T09:35:36.506Z",
+  "seq": 2170,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-6e36e6bbf4",
-      "ts": "2026-12-27T15:33:13.123Z",
-      "kind": "LANDED",
-      "flightId": "land-wasm-imports",
-      "headSha": "06238564623f8e40d25d09cfe78fac5bc6cb3d51",
-      "zones": [
-        "src/cli.rs",
-        "src/vm_hot.rs"
-      ],
-      "summary": "Flight land-wasm-imports landed 06238564 touching zones [src/cli.rs, src/vm_hot.rs]"
-    },
     {
       "id": "ntm-0065ed392c",
       "ts": "2026-12-27T15:34:46.209Z",
@@ -2919,6 +2883,20 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-v2-r3-gaps landed 89c84567 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-25533a70f1",
+      "ts": "2026-12-31T09:35:36.506Z",
+      "kind": "LANDED",
+      "flightId": "land-v2-r4-gaps",
+      "headSha": "98373941dd388c01367dc238d07d7bd73f61c0b3",
+      "zones": [
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-v2-r4-gaps landed 98373941 touching zones [src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
