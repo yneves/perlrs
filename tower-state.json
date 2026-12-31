@@ -1,49 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T12:44:28.851Z",
-  "seq": 2214,
-  "clearances": [
-    {
-      "id": "clr-f2a48f99e712",
-      "flightId": "land-r10-g8-g10",
-      "flightName": "land-r10-g8-g10",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T12:44:28.851Z",
-      "initialAcquiredAtMs": 1798721068851,
-      "renewCount": 0,
-      "ownerPid": 40703,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T12:49:28.851Z",
-      "expiresAtMs": 1798721368851,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T12:44:31.859Z",
+  "seq": 2215,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-1039c22bd4",
-      "ts": "2026-12-27T15:59:55.274Z",
-      "kind": "LANDED",
-      "flightId": "land-r2-core-sys",
-      "headSha": "9909bf9b1cdbdea2bb552f0fef1506e92200fe44",
-      "zones": [
-        "crates/perlrs-sys/src/sysops.rs",
-        "src/gc.rs",
-        "src/value.rs",
-        "src/vm_hot.rs"
-      ],
-      "summary": "Flight land-r2-core-sys landed 9909bf9b touching zones [crates/perlrs-sys/src/sysops.rs, src/gc.rs, src/value.rs, src/vm_hot.rs]"
-    },
     {
       "id": "ntm-7670312cc6",
       "ts": "2026-12-27T16:05:05.096Z",
@@ -2929,6 +2890,21 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r9-g5-g7 landed 1581c905 touching zones [src/ast.rs, src/compiler.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-cbad80d448",
+      "ts": "2026-12-31T12:44:31.859Z",
+      "kind": "LANDED",
+      "flightId": "land-r10-g8-g10",
+      "headSha": "f09ea712cdc7a1a2c1df62ee527501936484f7b6",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r10-g8-g10 landed f09ea712 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
