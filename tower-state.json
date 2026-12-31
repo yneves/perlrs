@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T06:46:31.691Z",
-  "seq": 2125,
-  "clearances": [
-    {
-      "id": "clr-386e005d28de",
-      "flightId": "land-v2-g1-g6",
-      "flightName": "land-v2-g1-g6",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T06:46:31.691Z",
-      "initialAcquiredAtMs": 1798699591691,
-      "renewCount": 0,
-      "ownerPid": 72224,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T06:51:31.691Z",
-      "expiresAtMs": 1798699891691,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T06:46:38.006Z",
+  "seq": 2126,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-4d35c57bc9",
-      "ts": "2026-12-27T15:25:06.770Z",
-      "kind": "LANDED",
-      "flightId": "land-platform-miri-gid",
-      "headSha": "50c4471a158596b3d56dd9e037966b105da2b851",
-      "zones": [
-        "src/platform.rs"
-      ],
-      "summary": "Flight land-platform-miri-gid landed 50c4471a touching zones [src/platform.rs]"
-    },
     {
       "id": "ntm-11dbb859e9",
       "ts": "2026-12-27T15:26:06.474Z",
@@ -2906,6 +2869,22 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-g33-g36 landed ab32316e touching zones [src/compiler.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-74ae3c4e4a",
+      "ts": "2026-12-31T06:46:38.006Z",
+      "kind": "LANDED",
+      "flightId": "land-v2-g1-g6",
+      "headSha": "2cacefe3b4ef4993a0fe210d38d07629bfd9232d",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-v2-g1-g6 landed 2cacefe3 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
