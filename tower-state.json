@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T03:37:48.841Z",
-  "seq": 2097,
-  "clearances": [],
+  "updatedAt": "2026-12-31T03:39:32.665Z",
+  "seq": 2098,
+  "clearances": [
+    {
+      "id": "clr-3392d883d68a",
+      "flightId": "r6-cg-cfold",
+      "flightName": "r6-cg-cfold",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T03:39:32.665Z",
+      "initialAcquiredAtMs": 1798688372665,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T03:44:32.665Z",
+      "expiresAtMs": 1798688672665,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-8055399f87",
