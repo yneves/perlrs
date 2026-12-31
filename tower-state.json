@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T19:05:22.912Z",
-  "seq": 2387,
-  "clearances": [
-    {
-      "id": "clr-9909d764787e",
-      "flightId": "land-wave9",
-      "flightName": "land-wave9",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/stdlib.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T19:05:22.912Z",
-      "initialAcquiredAtMs": 1798743922912,
-      "renewCount": 0,
-      "ownerPid": 17474,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T19:10:22.912Z",
-      "expiresAtMs": 1798744222912,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T19:05:31.754Z",
+  "seq": 2388,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-96cb6d3266",
-      "ts": "2026-12-27T19:07:07.426Z",
-      "kind": "LANDED",
-      "flightId": "land-video-studio-v2",
-      "headSha": "1505187470f28fa649b0bbfc5975ad3121f60e95",
-      "zones": [
-        "research/scripts/extract_replay_feed.py",
-        "research/scripts/render_trajectory.py"
-      ],
-      "summary": "Flight land-video-studio-v2 landed 15051874 touching zones [research/scripts/extract_replay_feed.py, research/scripts/render_trajectory.py]"
-    },
     {
       "id": "ntm-b4afa30099",
       "ts": "2026-12-27T19:13:59.527Z",
@@ -2904,6 +2867,21 @@
         "src/vm.rs"
       ],
       "summary": "Flight land-wave8 landed b134e1ca touching zones [src/builtins.rs, src/cli.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs]"
+    },
+    {
+      "id": "ntm-df674944dd",
+      "ts": "2026-12-31T19:05:31.754Z",
+      "kind": "LANDED",
+      "flightId": "land-wave9",
+      "headSha": "cb2d59a8dcd15ba4076f36e6eb8ca58983d2e4dc",
+      "zones": [
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/stdlib.rs",
+        "src/vm.rs"
+      ],
+      "summary": "Flight land-wave9 landed cb2d59a8 touching zones [src/builtins.rs, src/compiler.rs, src/lexer.rs, src/stdlib.rs, src/vm.rs]"
     }
   ],
   "waiters": []
