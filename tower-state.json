@@ -1,63 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T20:27:34.826Z",
-  "seq": 2424,
-  "clearances": [
-    {
-      "id": "clr-3ff3b79f068d",
-      "flightId": "land-w11",
-      "flightName": "land-w11",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "scripts/fetch-perl5-tests.sh",
-        "src/ast.rs",
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T20:27:34.826Z",
-      "initialAcquiredAtMs": 1798748854826,
-      "renewCount": 0,
-      "ownerPid": 53290,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T20:32:34.826Z",
-      "expiresAtMs": 1798749154826,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T20:27:47.527Z",
+  "seq": 2425,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-56638a25a2",
-      "ts": "2026-12-27T19:18:47.889Z",
-      "kind": "LANDED",
-      "flightId": "land-docs-governance",
-      "headSha": "72a24ce666973bd977d6e0b95f529c404e617f70",
-      "zones": [
-        ".github/workflows/ci.yml",
-        "AGENTS.md",
-        "CONTRIBUTING.md",
-        "README.md",
-        "SECURITY.md",
-        "docs/README.md",
-        "docs/architecture",
-        "docs/code",
-        "docs/guides",
-        "docs/iso",
-        "docs/spec",
-        "fbw/repo.map.fbw",
-        "scripts/check-docs.mjs",
-        "scripts/verify-iso.sh"
-      ],
-      "summary": "Flight land-docs-governance landed 72a24ce6 touching zones [.github/workflows/ci.yml, AGENTS.md, CONTRIBUTING.md, README.md, SECURITY.md, docs/README.md, docs/architecture, docs/code, docs/guides, docs/iso, docs/spec, fbw/repo.map.fbw, scripts/check-docs.mjs, scripts/verify-iso.sh]"
-    },
     {
       "id": "ntm-d58136c021",
       "ts": "2026-12-27T19:21:10.718Z",
@@ -2911,6 +2858,25 @@
         "src/vm.rs"
       ],
       "summary": "Flight land-w10 landed c5de9f00 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs]"
+    },
+    {
+      "id": "ntm-6bd3890b65",
+      "ts": "2026-12-31T20:27:47.527Z",
+      "kind": "LANDED",
+      "flightId": "land-w11",
+      "headSha": "dcbab9075cc8cdca013e0ee3d28dcbdf3357b4d4",
+      "zones": [
+        "scripts/fetch-perl5-tests.sh",
+        "src/ast.rs",
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "summary": "Flight land-w11 landed dcbab907 touching zones [scripts/fetch-perl5-tests.sh, src/ast.rs, src/builtins.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs]"
     }
   ],
   "waiters": []
