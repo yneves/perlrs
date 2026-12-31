@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T19:03:47.624Z",
-  "seq": 2385,
-  "clearances": [
-    {
-      "id": "clr-dbab55d7923f",
-      "flightId": "wave9c-perlio",
-      "flightName": "wave9c-perlio",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/stdlib.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T19:03:47.624Z",
-      "initialAcquiredAtMs": 1798743827624,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T19:08:47.624Z",
-      "expiresAtMs": 1798744127624,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T19:04:12.434Z",
+  "seq": 2386,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-96cb6d3266",
