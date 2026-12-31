@@ -1,55 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T21:25:26.210Z",
-  "seq": 2450,
-  "clearances": [
-    {
-      "id": "clr-6a7fb9bf23b0",
-      "flightId": "land-w13",
-      "flightName": "land-w13",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "crates/perlrs-regex-vm/src/lib.rs",
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T21:25:26.210Z",
-      "initialAcquiredAtMs": 1798752326210,
-      "renewCount": 0,
-      "ownerPid": 65792,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T21:30:26.210Z",
-      "expiresAtMs": 1798752626210,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T21:25:36.987Z",
+  "seq": 2451,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-cd00dca232",
-      "ts": "2026-12-27T20:09:29.901Z",
-      "kind": "LANDED",
-      "flightId": "land-final-r5-g10-g11",
-      "headSha": "093fc1fc33088b9f6ef2ba6d29a4d922ee7aaa9c",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/parser.rs",
-        "src/regex_engine.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-r5-g10-g11 landed 093fc1fc touching zones [src/builtins.rs, src/compiler.rs, src/gc.rs, src/parser.rs, src/regex_engine.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-3b0620c448",
       "ts": "2026-12-27T20:49:45.869Z",
@@ -2906,6 +2861,23 @@
         "src/vm.rs"
       ],
       "summary": "Flight land-w12 landed 66559746 touching zones [src/builtins.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs]"
+    },
+    {
+      "id": "ntm-b854a1072c",
+      "ts": "2026-12-31T21:25:36.987Z",
+      "kind": "LANDED",
+      "flightId": "land-w13",
+      "headSha": "491bacf98794ed6feb164d1a853c02d8a775df78",
+      "zones": [
+        "crates/perlrs-regex-vm/src/lib.rs",
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/regex_vm.rs",
+        "src/stdlib.rs",
+        "src/vm.rs"
+      ],
+      "summary": "Flight land-w13 landed 491bacf9 touching zones [crates/perlrs-regex-vm/src/lib.rs, src/builtins.rs, src/compiler.rs, src/lexer.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs]"
     }
   ],
   "waiters": []
