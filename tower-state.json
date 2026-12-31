@@ -1,46 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T21:51:38.646Z",
-  "seq": 2460,
-  "clearances": [
-    {
-      "id": "clr-8fd6a6261666",
-      "flightId": "w14-comp",
-      "flightName": "w14-comp",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "491bacf98794ed6feb164d1a853c02d8a775df78",
-      "zones": [
-        "src/compiler.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T21:51:38.646Z",
-      "initialAcquiredAtMs": 1798753898646,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T21:56:38.646Z",
-      "expiresAtMs": 1798754198646,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T21:51:42.643Z",
+  "seq": 2461,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-4cfb1d54f6",
-      "ts": "2026-12-27T21:50:40.172Z",
-      "kind": "LANDED",
-      "flightId": "land-final-r3-g15-g19-g20-g21",
-      "headSha": "ae43861b6a51d526c62c1cc0c8dd0c8bdaea93c0",
-      "zones": [
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-r3-g15-g19-g20-g21 landed ae43861b touching zones [src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-5c13519ed6",
       "ts": "2026-12-27T22:25:57.631Z",
@@ -2891,6 +2855,17 @@
         "src/parser.rs"
       ],
       "summary": "Flight w14-front landed ae0679c2 touching zones [src/lexer.rs, src/parser.rs]"
+    },
+    {
+      "id": "ntm-b4b0a2e364",
+      "ts": "2026-12-31T21:51:42.643Z",
+      "kind": "LANDED",
+      "flightId": "w14-comp",
+      "headSha": "d39a916fc4c7de146aeaa1b1741c792f678eea0d",
+      "zones": [
+        "src/compiler.rs"
+      ],
+      "summary": "Flight w14-comp landed d39a916f touching zones [src/compiler.rs]"
     }
   ],
   "waiters": []
