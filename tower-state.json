@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T02:43:47.828Z",
-  "seq": 2088,
-  "clearances": [
-    {
-      "id": "clr-0d9d67b6d321",
-      "flightId": "land-r6-const-nlv",
-      "flightName": "land-r6-const-nlv",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T02:43:47.828Z",
-      "initialAcquiredAtMs": 1798685027828,
-      "renewCount": 0,
-      "ownerPid": 64488,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T02:48:47.828Z",
-      "expiresAtMs": 1798685327828,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T02:43:52.766Z",
+  "seq": 2089,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-1cb7b2f60a",
-      "ts": "2026-12-27T14:49:54.759Z",
-      "kind": "LANDED",
-      "flightId": "sec-13",
-      "headSha": "e3524be065bf3368aef6c71776baca7618d9af23",
-      "zones": [
-        "proofs/kani/gc_hash_bounds.rs",
-        "proofs/kani/ipc_bounds.rs",
-        "proofs/kani/value_nanbox.rs",
-        "proofs/verus/gc_slot_invariants.rs",
-        "proofs/z3/jit_arm64_tv.py",
-        "scripts/verify-formal.sh"
-      ],
-      "summary": "Flight sec-13 landed e3524be0 touching zones [proofs/kani/gc_hash_bounds.rs, proofs/kani/ipc_bounds.rs, proofs/kani/value_nanbox.rs, proofs/verus/gc_slot_invariants.rs, proofs/z3/jit_arm64_tv.py, scripts/verify-formal.sh]"
-    },
     {
       "id": "ntm-4d1b6574ca",
       "ts": "2026-12-27T14:52:05.448Z",
@@ -2904,6 +2866,18 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r6-g27-g32 landed e61d8cb4 touching zones [src/ast.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-87ec4cfcc1",
+      "ts": "2026-12-31T02:43:52.766Z",
+      "kind": "LANDED",
+      "flightId": "land-r6-const-nlv",
+      "headSha": "fa02a063c1fc12ce85afc8d0ca53282233f388ab",
+      "zones": [
+        "src/compiler.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r6-const-nlv landed fa02a063 touching zones [src/compiler.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
