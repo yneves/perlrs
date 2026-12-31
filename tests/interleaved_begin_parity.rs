@@ -1999,3 +1999,140 @@ fn diff_v2_round1_g1_to_g6_regressions() {
         assert_diff_matches_perl(name, code);
     }
 }
+
+#[test]
+fn diff_v2_round2_g7_to_g13_regressions() {
+    let cases: &[(&str, &str)] = &[
+        // G7: Heredoc + speculative lex error later on the same line (PT-01, PT-02).
+        (
+            "v2_g7_use_const_heredoc_and_slash_div_same_line",
+            "use constant K => <<'EOF'; print K / 2, \"\\n\";\n42\nEOF\n",
+        ),
+        (
+            "v2_g7_begin_heredoc_and_slash_div_same_line",
+            "BEGIN { my $h = <<'EOF'; *K = sub () { $h + 0 }; } print K / 2, \"\\n\";\n42\nEOF\n",
+        ),
+        (
+            "v2_g7_scoped_fc_heredoc_and_sub_fc_slash_div_same_line",
+            "{ use feature 'fc'; my $x = <<'EOF'; print fc($x); } sub fc () { 42 } print fc / 2, \"\\n\";\nAB\nEOF\n",
+        ),
+        (
+            "v2_g7_indented_heredoc_use_const_slash_div",
+            "use constant K => <<~'EOF'; print K / 2, \"\\n\";\n    42\n    EOF\n",
+        ),
+        // G8: Main unqualified subs/consts must not leak into non-main packages on relex (PT-01, SE-03).
+        (
+            "v2_g8_main_const_no_leak_into_pkg_stmt",
+            r#"BEGIN {} sub K () { 42 } package Foo; sub K ($) { $_[0] ? "Y" : "N" } $_ = "abc"; print K /b/, "\n";"#,
+        ),
+        (
+            "v2_g8_main_const_no_leak_into_pkg_block",
+            r#"BEGIN {} sub K () { 42 } { package Foo; sub K ($) { $_[0] ? "Y" : "N" } $_ = "abc"; print K /b/, ":"; } print K / 2, "\n";"#,
+        ),
+        (
+            "v2_g8_main_const_no_leak_into_pkg_begin_proto",
+            r#"sub K () { 42 } { package Foo; BEGIN { *K = sub ($) { $_[0] ? "Y" : "N" } } $_ = "abc"; print K /b/, ":"; } print K / 2, "\n";"#,
+        ),
+        // G9: Sub-parser named sub pre-install before BEGIN and BEGIN { exit } parent abort (PT-01).
+        (
+            "v2_g9_subst_e_sub_before_begin",
+            r#"my $x="a"; $x =~ s/a/sub foo { 42 } BEGIN { print "B=", foo(), "\n" } "ok"/e; print "R=$x\n";"#,
+        ),
+        (
+            "v2_g9_qq_interp_sub_before_begin",
+            r#"my $s = qq{@{[ do { sub foo { 42 } BEGIN { print "B=", foo(), "\n" } "ok" } ]}}; print "R=$s\n";"#,
+        ),
+        (
+            "v2_g9_regex_code_sub_before_begin",
+            r#"use re "eval"; "a" =~ /a(?{ sub foo { 42 } BEGIN { print "B=", foo(), "\n" } })/; print "done\n";"#,
+        ),
+        (
+            "v2_g9_qq_interp_begin_exit_suppresses_trailing_syntax_err",
+            r#"my $s = "@{[ do { BEGIN { print qq{BYE\n}; exit 0 } 1 } ]}" . + ;"#,
+        ),
+        (
+            "v2_g9_subst_e_begin_exit_suppresses_trailing_syntax_err",
+            r#"my $x = "a"; $x =~ s/a/BEGIN { print "BYE\n"; exit 0 } 1/e; {{{{ SYNTAX ERROR"#,
+        ),
+        // G10: format arg lines evaluate BEGIN interleaved once and splice-relex tail (PT-01).
+        (
+            "v2_g10_format_begin_runs_once",
+            "format STDOUT =\n@<<<\ndo { BEGIN { print \"FB\\n\" } \"ok\" }\n.\nwrite;\n",
+        ),
+        (
+            "v2_g10_format_begin_const_relex_tail",
+            "BEGIN {}\nformat STDOUT =\n@<<<\ndo { BEGIN { *K = sub () { 42 } } \"ok\" }\n.\nwrite;\nprint K / 2, \"\\n\";\n",
+        ),
+        // G11: Prototype/const propagation & folding without BEGIN/use/no (PT-01, PT-02).
+        (
+            "v2_g11_pkg_block_const_no_begin",
+            r#"package A { sub K () { 42 } } print A::K / 2, "\n";"#,
+        ),
+        (
+            "v2_g11_subst_e_const_no_begin",
+            r#"my $x="a"; $x =~ s/a/sub K () { 42 } 1/e; print K / 2, "\n";"#,
+        ),
+        (
+            "v2_g11_qq_interp_const_no_begin",
+            r#"my $s = "@{[ do { sub K () { 42 } 1 } ]}"; print K / 2, "\n";"#,
+        ),
+        (
+            "v2_g11_regex_code_const_no_begin",
+            r#"my $x = "a"; $x =~ /(?{ sub K () { 42 } })/; print K / 2, "\n";"#,
+        ),
+        (
+            "v2_g11_const_fold_no_begin",
+            r#"sub K () { 42 } my $a = K; *K = sub () { 99 }; print "$a:", K, "\n";"#,
+        ),
+        // G12: Package-qualified hash subscript and hash slice keys are not auto-quoted (PT-01).
+        (
+            "v2_g12_qual_const_hash_subscript",
+            r#"package P; use constant K => "x"; package main; my %h = (x => 2, "P::K" => 1); print "$h{P::K}\n";"#,
+        ),
+        (
+            "v2_g12_qual_const_hash_slice",
+            r#"package P; use constant K => "x"; package main; my %h = (x => 2, "P::K" => 1); print join(",", @h{P::K}), "\n";"#,
+        ),
+        (
+            "v2_g12_qual_hash_key_strict_subs_rejected",
+            r#"use strict "subs"; my %h = ("P::K" => 1); print "$h{P::K}\n";"#,
+        ),
+        (
+            "v2_g12_leading_colons_hash_key",
+            r#"use constant K => "x"; my %h = (x => 7, "::K" => 1); print "$h{::K}\n";"#,
+        ),
+        // G13: Compact numbered $^H feature bundles 0x0400_0000..0x1400_0000 (PT-01, SE-03).
+        (
+            "v2_g13_caret_h_bundle_510_say",
+            r#"BEGIN { $^H |= 0x04000000; } say "hi";"#,
+        ),
+        (
+            "v2_g13_caret_h_bundle_516_fc",
+            r#"BEGIN { $^H |= 0x0c000000; } print fc("ABC"), "\n";"#,
+        ),
+        (
+            "v2_g13_caret_h_bundle_516_evalbytes",
+            r#"BEGIN { $^H |= 0x0c000000; } print evalbytes("3 + 4"), "\n";"#,
+        ),
+        (
+            "v2_g13_caret_h_bundle_516_then_use_feature_preserves_fc",
+            r#"BEGIN { $^H |= 0x0c000000; } use feature "signatures"; print fc("XYZ"), "\n";"#,
+        ),
+        (
+            "v2_g13_caret_h_bundle_516_then_no_feature_fc",
+            r#"sub fc { "U:$_[0]" } BEGIN { $^H |= 0x0c000000; } no feature "fc"; print fc("ABC"), "\n";"#,
+        ),
+        (
+            "v2_g13_caret_h_bundle_516_eval_inherits_fc",
+            r#"BEGIN { $^H |= 0x0c000000; } print eval q{ fc("DEF") }, "\n";"#,
+        ),
+        (
+            "v2_g13_caret_h_bundle_528_bitwise",
+            r#"BEGIN { $^H |= 0x14000000; } print unpack("H*", "A" &. "C"), "\n";"#,
+        ),
+    ];
+
+    for (name, code) in cases {
+        assert_diff_matches_perl(name, code);
+    }
+}

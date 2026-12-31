@@ -3929,8 +3929,7 @@ impl Vm {
         let warn_on = warnings
             || self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
-        let use_interleaved =
-            source.contains("BEGIN") || source.contains("use") || source.contains("no");
+        let use_interleaved = source_needs_compile_time_host(source);
         let saved_end_len = self.end_ids.len();
         let (compiled, exited_in_begin) = if use_interleaved {
             let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
@@ -4353,8 +4352,7 @@ impl Vm {
         let warn_on = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
         let emit_dbg = (debug_flags & 0x02) != 0 && !is_devel_dbg_mod;
-        let compiled = if source.contains("BEGIN") || source.contains("use") || source.contains("no")
-        {
+        let compiled = if source_needs_compile_time_host(source) {
             match self.compile_source_interleaved_cold(source, eff_file, file_name, pkg, warn_on, emit_dbg) {
                 Ok(Some(c)) => c,
                 Ok(None) => return Ok(Value::UNDEF),
@@ -4762,17 +4760,17 @@ impl Vm {
         let emit_dbg = (self.get_caret_p_bits() & 0x02) != 0;
         let warn_flag = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let caller_wmask = self.caller_warnings_mask(0);
-        let caller_hh_features_active = self
+        let caller_h_bits = self
             .interner
             .get("^H")
-            .is_some_and(|hs| {
-                let h = self
-                    .get_global_scalar(SymId::MAIN, hs)
-                    .to_i64(&self.heap);
-                (h & 0x3c00_0000) == 0x3c00_0000
-            });
-        let (caller_feature_fc, caller_feature_state) = if caller_hh_features_active {
-            self.interner
+            .map(|hs| self.get_global_scalar(SymId::MAIN, hs).to_i64(&self.heap))
+            .unwrap_or(0);
+        let caller_feat_bundle = ((caller_h_bits as u64) & 0x3c00_0000) >> 26;
+        let (caller_feature_fc, caller_feature_state) = match caller_feat_bundle {
+            1..=2 => (false, true),
+            3..=5 => (true, true),
+            15 => self
+                .interner
                 .get("^H")
                 .and_then(|hs| self.stashes.get(&(SymId::MAIN, hs)).copied())
                 .and_then(|gid| match self.heap.get(gid) {
@@ -4790,9 +4788,8 @@ impl Vm {
                     )),
                     _ => None,
                 })
-                .unwrap_or((false, false))
-        } else {
-            (false, false)
+                .unwrap_or((false, false)),
+            _ => (false, false),
         };
         let eval_pkg = self.interner.resolve(pkg).to_owned();
         let keep_fc_proto_for_no_feature =
@@ -6623,8 +6620,31 @@ impl Vm {
                     let hint_active = |key: &str| -> bool {
                         self.hint_snapshots
                             .get((hint_base + *slot) as usize)
-                            .is_some_and(|(_, m)| {
-                                m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap))
+                            .is_some_and(|(h_bits, m)| {
+                                if key.starts_with("feature_") {
+                                    let bundle = ((*h_bits as u64) & 0x3c00_0000) >> 26;
+                                    match bundle {
+                                        15 => m
+                                            .iter()
+                                            .any(|(k, v)| k == key && v.is_truthy(&self.heap)),
+                                        1..=5 => match key {
+                                            "feature_say"
+                                            | "feature_state"
+                                            | "feature_switch" => true,
+                                            "feature_unicode_strings" => bundle >= 2,
+                                            "feature_fc"
+                                            | "feature_current_sub"
+                                            | "feature_evalbytes"
+                                            | "feature_unicode_eval" => bundle >= 3,
+                                            "feature_postderef_qq" => bundle >= 4,
+                                            "feature_bitwise" => bundle >= 5,
+                                            _ => false,
+                                        },
+                                        _ => false,
+                                    }
+                                } else {
+                                    m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap))
+                                }
                             })
                     };
                     let cond_matches = |expr: &str| -> bool {
@@ -6656,17 +6676,11 @@ impl Vm {
                         continue;
                     }
                     if let Some(raw_key) = feat_key.strip_prefix("strict_subs_active:") {
-                        let (h_bits, active) = self
+                        let h_bits = self
                             .hint_snapshots
                             .get((hint_base + *slot) as usize)
-                            .map_or((0, false), |(b, m)| {
-                                (
-                                    *b,
-                                    m.iter()
-                                        .any(|(k, v)| k == raw_key && v.is_truthy(&self.heap)),
-                                )
-                            });
-                        if active && (h_bits & 0x0200) != 0 {
+                            .map_or(0, |(b, _)| *b);
+                        if hint_active(raw_key) && (h_bits & 0x0200) != 0 {
                             return Err(msg.clone());
                         }
                         continue;
@@ -6675,16 +6689,11 @@ impl Vm {
                         if let Some((sig_s, raw_key)) = rest.split_once(':') {
                             let want_active = raw_key.starts_with('!');
                             let key = raw_key.strip_prefix('!').unwrap_or(raw_key);
-                            let (h_bits, active) = self
+                            let h_bits = self
                                 .hint_snapshots
                                 .get((hint_base + *slot) as usize)
-                                .map_or((0, false), |(b, m)| {
-                                    (
-                                        *b,
-                                        m.iter()
-                                            .any(|(k, v)| k == key && v.is_truthy(&self.heap)),
-                                    )
-                                });
+                                .map_or(0, |(b, _)| *b);
+                            let active = hint_active(key);
                             if active == want_active && (h_bits & 0x0400) != 0 {
                                 let imported = if let (Some(&(vpkg, vsym)), Some(&sig_byte)) =
                                     (sub_fallback.as_ref(), sig_s.as_bytes().first())
@@ -6704,12 +6713,7 @@ impl Vm {
                         }
                     }
                     if let Some(raw_key) = feat_key.strip_prefix("!feature_or_sub:") {
-                        let active = self
-                            .hint_snapshots
-                            .get((hint_base + *slot) as usize)
-                            .is_some_and(|(_, m)| {
-                                m.iter().any(|(k, v)| k == raw_key && v.is_truthy(&self.heap))
-                            });
+                        let active = hint_active(raw_key);
                         let sub_def = sub_fallback
                             .as_ref()
                             .is_some_and(|&(fpkg, fsym)| subs_defined_at_slot.contains(&(*slot, fpkg, fsym)));
@@ -6719,12 +6723,7 @@ impl Vm {
                         continue;
                     }
                     if let Some(raw_key) = feat_key.strip_prefix("!no_feature_with_sub:") {
-                        let active = self
-                            .hint_snapshots
-                            .get((hint_base + *slot) as usize)
-                            .is_some_and(|(_, m)| {
-                                m.iter().any(|(k, v)| k == raw_key && v.is_truthy(&self.heap))
-                            });
+                        let active = hint_active(raw_key);
                         let sub_def = sub_fallback
                             .as_ref()
                             .is_some_and(|&(fpkg, fsym)| subs_defined_at_slot.contains(&(*slot, fpkg, fsym)));
@@ -6738,34 +6737,12 @@ impl Vm {
                             continue;
                         }
                     }
-                    if let Some(strict_key) = feat_key.strip_prefix("strict_subs_active:") {
-                        let (h_bits, active) = self
-                            .hint_snapshots
-                            .get((hint_base + *slot) as usize)
-                            .map_or((0, false), |(b, m)| {
-                                (
-                                    *b,
-                                    m.iter()
-                                        .any(|(k, v)| k == strict_key && v.is_truthy(&self.heap)),
-                                )
-                            });
-                        if active && (h_bits & 0x0200) != 0 {
-                            return Err(msg.clone());
-                        }
-                        continue;
-                    }
                     if let Some(strict_key) = feat_key.strip_prefix("strict_subs:") {
-                        let (h_bits, active) = self
+                        let h_bits = self
                             .hint_snapshots
                             .get((hint_base + *slot) as usize)
-                            .map_or((0, false), |(b, m)| {
-                                (
-                                    *b,
-                                    m.iter()
-                                        .any(|(k, v)| k == strict_key && v.is_truthy(&self.heap)),
-                                )
-                            });
-                        if !active && (h_bits & 0x0200) != 0 {
+                            .map_or(0, |(b, _)| *b);
+                        if !hint_active(strict_key) && (h_bits & 0x0200) != 0 {
                             return Err(msg.clone());
                         }
                         continue;
@@ -6774,14 +6751,7 @@ impl Vm {
                         Some(k) => (true, k),
                         None => (false, feat_key.as_str()),
                     };
-                    let active = self
-                        .hint_snapshots
-                        .get((hint_base + *slot) as usize)
-                        .is_some_and(|(_, m)| {
-                            m.iter().any(|(k, v)| {
-                                k == raw_key && v.is_truthy(&self.heap)
-                            })
-                        });
+                    let active = hint_active(raw_key);
                     if if invert { active } else { !active } {
                         return Err(msg.clone());
                     }
@@ -10862,8 +10832,31 @@ impl Vm {
             let hint_active = |key: &str| -> bool {
                 self.hint_snapshots
                     .get(*slot as usize)
-                    .is_some_and(|(_, m)| {
-                        m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap))
+                    .is_some_and(|(h_bits, m)| {
+                        if key.starts_with("feature_") {
+                            let bundle = ((*h_bits as u64) & 0x3c00_0000) >> 26;
+                            match bundle {
+                                15 => m
+                                    .iter()
+                                    .any(|(k, v)| k == key && v.is_truthy(&self.heap)),
+                                1..=5 => match key {
+                                    "feature_say"
+                                    | "feature_state"
+                                    | "feature_switch" => true,
+                                    "feature_unicode_strings" => bundle >= 2,
+                                    "feature_fc"
+                                    | "feature_current_sub"
+                                    | "feature_evalbytes"
+                                    | "feature_unicode_eval" => bundle >= 3,
+                                    "feature_postderef_qq" => bundle >= 4,
+                                    "feature_bitwise" => bundle >= 5,
+                                    _ => false,
+                                },
+                                _ => false,
+                            }
+                        } else {
+                            m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap))
+                        }
                     })
             };
             let cond_matches = |expr: &str| -> bool {
@@ -10901,16 +10894,11 @@ impl Vm {
                 continue;
             }
             if let Some(raw_key) = feat_key.strip_prefix("strict_subs_active:") {
-                let (h_bits, active) = self
+                let h_bits = self
                     .hint_snapshots
                     .get(*slot as usize)
-                    .map_or((0, false), |(b, m)| {
-                        (
-                            *b,
-                            m.iter().any(|(k, v)| k == raw_key && v.is_truthy(&self.heap)),
-                        )
-                    });
-                if active && (h_bits & 0x0200) != 0 {
+                    .map_or(0, |(b, _)| *b);
+                if hint_active(raw_key) && (h_bits & 0x0200) != 0 {
                     return Err(msg.clone());
                 }
                 continue;
@@ -10919,15 +10907,11 @@ impl Vm {
                 if let Some((sig_s, raw_key)) = rest.split_once(':') {
                     let want_active = raw_key.starts_with('!');
                     let key = raw_key.strip_prefix('!').unwrap_or(raw_key);
-                    let (h_bits, active) = self
+                    let h_bits = self
                         .hint_snapshots
                         .get(*slot as usize)
-                        .map_or((0, false), |(b, m)| {
-                            (
-                                *b,
-                                m.iter().any(|(k, v)| k == key && v.is_truthy(&self.heap)),
-                            )
-                        });
+                        .map_or(0, |(b, _)| *b);
+                    let active = hint_active(key);
                     if active == want_active && (h_bits & 0x0400) != 0 {
                         let imported = if let (Some(&(vpkg, vsym)), Some(&sig_byte)) =
                             (sub_fallback.as_ref(), sig_s.as_bytes().first())
@@ -39360,6 +39344,51 @@ struct VmCompileTimeHost<'a> {
 /// references, without false-positiving on comments or substrings like `"evaluations"`.
 #[cold]
 #[inline(never)]
+pub fn source_needs_compile_time_host(source: &str) -> bool {
+    if source.contains("BEGIN")
+        || source.contains("use")
+        || source.contains("no")
+        || source.contains("UNITCHECK")
+        || source.contains("CHECK")
+        || source.contains("INIT")
+        || source.contains("END")
+        || source.contains("format")
+    {
+        return true;
+    }
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b's'
+            && bytes[i + 1] == b'u'
+            && bytes[i + 2] == b'b'
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && !(bytes[i + 3].is_ascii_alphanumeric() || bytes[i + 3] == b'_')
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || bytes[j] == b'_'
+                    || bytes[j] == b':'
+                    || bytes[j] == b'\'')
+            {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn source_may_mention_svreadonly(src: &str) -> bool {
     if src.contains("SvREADONLY") || src.contains("Internals") {
         return true;
@@ -39974,9 +40003,18 @@ impl<'a> VmCompileTimeHost<'a> {
                 })
                 .is_some_and(|v| v.is_truthy(&vm.heap))
         };
-        let hh_features_active = (h_bits & 0x3c00_0000) == 0x3c00_0000;
+        let feat_bundle = ((h_bits as u64) & 0x3c00_0000) >> 26;
+        let hh_features_active = feat_bundle == 15;
         let hh_feat = |vm: &Vm, key: &str| -> bool { hh_features_active && hh_flag(vm, key) };
-        st.feature_fc = hh_feat(self.vm, "feature_fc");
+        let bundle_say = matches!(feat_bundle, 1..=5);
+        let bundle_state = matches!(feat_bundle, 1..=5);
+        let bundle_unicode_strings = matches!(feat_bundle, 2..=5);
+        let bundle_fc = matches!(feat_bundle, 3..=5);
+        let bundle_current_sub = matches!(feat_bundle, 3..=5);
+        let bundle_evalbytes = matches!(feat_bundle, 3..=5);
+        let bundle_postderef_qq = matches!(feat_bundle, 4..=5);
+        let bundle_bitwise = feat_bundle == 5;
+        st.feature_fc = bundle_fc || hh_feat(self.vm, "feature_fc");
         let cur_pkg_sym_for_fc = self.vm.interner.intern(current_pkg);
         let cg_pkg_sym = self.vm.interner.get("CORE::GLOBAL");
         st.fc_overridden = self.vm.interner.get("fc").is_some_and(|fc_sym| {
@@ -40005,18 +40043,22 @@ impl<'a> VmCompileTimeHost<'a> {
             st.overridden_builtins.sort();
             st.overridden_builtins.dedup();
         }
-        st.feature_say = hh_feat(self.vm, "feature_say");
-        st.feature_state = hh_feat(self.vm, "feature_state");
-        st.feature_bitwise = hh_feat(self.vm, "feature_bitwise") || self.vm.initial_bitwise;
-        st.feature_unicode_strings = hh_feat(self.vm, "feature_unicode_strings");
-        st.feature_current_sub =
-            hh_feat(self.vm, "feature_current_sub") || self.vm.initial_current_sub;
-        st.feature_evalbytes = hh_feat(self.vm, "feature_evalbytes");
+        st.feature_say = bundle_say || hh_feat(self.vm, "feature_say");
+        st.feature_state = bundle_state || hh_feat(self.vm, "feature_state");
+        st.feature_bitwise =
+            bundle_bitwise || hh_feat(self.vm, "feature_bitwise") || self.vm.initial_bitwise;
+        st.feature_unicode_strings =
+            bundle_unicode_strings || hh_feat(self.vm, "feature_unicode_strings");
+        st.feature_current_sub = bundle_current_sub
+            || hh_feat(self.vm, "feature_current_sub")
+            || self.vm.initial_current_sub;
+        st.feature_evalbytes = bundle_evalbytes || hh_feat(self.vm, "feature_evalbytes");
         st.feature_try = hh_feat(self.vm, "feature_try");
         st.feature_signatures = hh_feat(self.vm, "feature_signatures");
         st.feature_declared_refs = hh_feat(self.vm, "feature_declared_refs");
         st.feature_refaliasing = hh_feat(self.vm, "feature_refaliasing");
-        st.feature_postderef_qq = hh_feat(self.vm, "feature_postderef_qq");
+        st.feature_postderef_qq =
+            bundle_postderef_qq || hh_feat(self.vm, "feature_postderef_qq");
         st.re_eval_mode = (h_bits & 0x0020_0000) != 0 || hh_flag(self.vm, "re/eval");
         let cur_pkg_sym = self.vm.interner.intern(current_pkg);
         st.mro_c3 = self.vm.mro_c3_pkgs.contains(&cur_pkg_sym) || self.vm.initial_mro_c3;
@@ -44720,8 +44762,7 @@ impl Vm {
         let extra_subs = self.collect_known_subs_for_source(source, pkg);
         let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
         let emit_dbg = (debug_flags & 0x02) != 0 && !is_devel_dbg_mod;
-        let use_interleaved =
-            source.contains("BEGIN") || source.contains("use") || source.contains("no");
+        let use_interleaved = source_needs_compile_time_host(source);
         let (compiled, exited_in_begin) = if use_interleaved {
             let init_pkg_name = self.interner.resolve(pkg).to_owned();
             let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {

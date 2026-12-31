@@ -530,6 +530,11 @@ impl Lexer {
         current_pkg: &str,
     ) {
         self.current_package = current_pkg.to_owned();
+        let pkg_prefix = if current_pkg != "main" {
+            Some(format!("{}::", current_pkg))
+        } else {
+            None
+        };
         for sub in declared {
             let short = if let Some(s) = sub.strip_prefix("main::") {
                 if current_pkg == "main" {
@@ -537,9 +542,15 @@ impl Lexer {
                 } else {
                     sub.as_str()
                 }
-            } else if current_pkg != "main" {
-                let prefix = format!("{}::", current_pkg);
-                sub.strip_prefix(&prefix).unwrap_or(sub.as_str())
+            } else if let Some(ref prefix) = pkg_prefix {
+                if let Some(s) = sub.strip_prefix(prefix.as_str()) {
+                    s
+                } else if !sub.contains("::") {
+                    // Bare unqualified names belong to `main` (never leak into other packages).
+                    continue;
+                } else {
+                    sub.as_str()
+                }
             } else {
                 sub.as_str()
             };
@@ -565,6 +576,11 @@ impl Lexer {
         consts: &std::collections::HashSet<String>,
         current_pkg: &str,
     ) {
+        let pkg_prefix = if current_pkg != "main" {
+            Some(format!("{}::", current_pkg))
+        } else {
+            None
+        };
         for sub in consts {
             let short = if let Some(s) = sub.strip_prefix("main::") {
                 if current_pkg == "main" {
@@ -572,9 +588,15 @@ impl Lexer {
                 } else {
                     sub.as_str()
                 }
-            } else if current_pkg != "main" {
-                let prefix = format!("{}::", current_pkg);
-                sub.strip_prefix(&prefix).unwrap_or(sub.as_str())
+            } else if let Some(ref prefix) = pkg_prefix {
+                if let Some(s) = sub.strip_prefix(prefix.as_str()) {
+                    s
+                } else if !sub.contains("::") {
+                    // Bare unqualified names belong to `main` (never leak into other packages).
+                    continue;
+                } else {
+                    sub.as_str()
+                }
             } else {
                 sub.as_str()
             };
@@ -704,25 +726,39 @@ impl Lexer {
         String,
     > {
         loop {
+            let pre_pos = self.pos;
+            let pre_line = self.line;
             let tok = match self.next_token() {
                 Ok(t) => t,
                 Err(e) if self.exact_feature_mode && !self.tokens.is_empty() => {
                     let err_line = self.line;
+                    let err_start = self.cur_tok_start + self.char_offset;
+                    let err_end = self.pos + self.char_offset;
+                    if !self.pending_heredocs.is_empty() {
+                        // A speculative lex error later on the same line as a heredoc
+                        // introducer (e.g. `use constant K => <<'EOF'; print K / 2;`)
+                        // may have scanned past `\n` to EOF (e.g. unterminated `/`).
+                        // Rewind to pre_pos, advance to the line's `\n`, and collect
+                        // pending heredocs so earlier tokens are patched and their body
+                        // ranges are recorded for post-splice skipping.
+                        self.pos = pre_pos;
+                        self.line = pre_line;
+                        while let Some(ch) = self.bump() {
+                            if ch == '\n' {
+                                break;
+                            }
+                        }
+                        let _ = self.collect_heredocs();
+                    }
                     if self.track_spans {
-                        self.token_spans.push((
-                            self.cur_tok_start + self.char_offset,
-                            self.pos + self.char_offset,
-                        ));
+                        self.token_spans.push((err_start, err_end));
                     }
                     self.tokens.push(Token {
                         kind: TokenKind::LexError(e),
                         line: err_line,
                     });
                     if self.track_spans {
-                        self.token_spans.push((
-                            self.pos + self.char_offset,
-                            self.pos + self.char_offset,
-                        ));
+                        self.token_spans.push((err_end, err_end));
                     }
                     self.tokens.push(Token {
                         kind: TokenKind::Eof,

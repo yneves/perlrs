@@ -1686,11 +1686,7 @@ impl<'a> Parser<'a> {
                     return Ok(());
                 }
                 let is_my_lexsub = name.starts_with("__perlrs_lexsub_m");
-                if !is_phase_sub
-                    && !is_my_lexsub
-                    && !stmts_have_format(body)
-                    && self.sub_parse_depth == 0
-                {
+                if !is_phase_sub && !is_my_lexsub && !stmts_have_format(body) {
                     let lexicals = self.build_ct_lexicals();
                     let installed = {
                         let Some(host) = self.ct_host.as_deref_mut() else {
@@ -6956,7 +6952,7 @@ impl<'a> Parser<'a> {
     fn parse_hash_slice_key_expr(&mut self) -> Result<Expr, String> {
         let line = self.line();
         if let TokenKind::Ident(s) = self.peek().kind.clone() {
-            if self.peek_at(1).kind == TokenKind::RBrace {
+            if !s.contains("::") && self.peek_at(1).kind == TokenKind::RBrace {
                 self.bump();
                 return Ok(Expr {
                     kind: ExprKind::Str(s),
@@ -6977,10 +6973,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_hash_key_expr(&mut self) -> Result<Expr, String> {
-        // Auto-quote bare identifier inside `{key}` (e.g. `$h{foo}`)
+        // Auto-quote bare unqualified identifier inside `{key}` (e.g. `$h{foo}`)
         let line = self.line();
         if let TokenKind::Ident(s) = self.peek().kind.clone() {
-            if self.peek_at(1).kind == TokenKind::RBrace {
+            if !s.contains("::") && self.peek_at(1).kind == TokenKind::RBrace {
                 self.bump();
                 return Ok(Expr {
                     kind: ExprKind::Str(s),
@@ -13662,7 +13658,16 @@ impl<'a> Parser<'a> {
         if use_ct {
             self.tmp_counter = parser.tmp_counter;
             self.begin_count = parser.begin_count;
-            self.exited_in_begin |= parser.exited_in_begin;
+            if parser.exited_in_begin {
+                self.exited_in_begin = true;
+                let resume_char = self
+                    .token_spans
+                    .get(self.pos)
+                    .map(|&(s, _)| s)
+                    .unwrap_or(self.source_chars.len());
+                self.prune_lex_diags_from(resume_char);
+                self.pos = self.tokens.len().saturating_sub(1);
+            }
             self.next_ct_scope_id = parser.next_ct_scope_id;
             self.next_ct_decl_id = parser.next_ct_decl_id;
             if let Some(snap_res) = pop_snap {
@@ -13675,23 +13680,23 @@ impl<'a> Parser<'a> {
                 }
                 let _ = parser.apply_compile_time_snapshot(&snap, false);
             }
-            let persistent_changed = parser.begin_count != old_begin_count
-                || parser.declared_subs != self.declared_subs
-                || parser.sub_protos != self.sub_protos
-                || parser.const_subs != self.const_subs
-                || parser.overridden_builtins != self.overridden_builtins
-                || parser.fc_overridden != self.fc_overridden
-                || parser.declared_packages != self.declared_packages;
-            if persistent_changed {
-                self.declared_subs = parser.declared_subs;
-                self.sub_protos = parser.sub_protos;
-                self.const_subs = parser.const_subs;
-                self.overridden_builtins = parser.overridden_builtins;
-                self.fc_overridden = parser.fc_overridden;
-                self.declared_packages = parser.declared_packages;
-                if !self.at(&TokenKind::Eof) && !self.source_chars.is_empty() {
-                    self.splice_relex_tail(None, false)?;
-                }
+        }
+        let persistent_changed = (use_ct && parser.begin_count != old_begin_count)
+            || parser.declared_subs != self.declared_subs
+            || parser.sub_protos != self.sub_protos
+            || parser.const_subs != self.const_subs
+            || parser.overridden_builtins != self.overridden_builtins
+            || parser.fc_overridden != self.fc_overridden
+            || parser.declared_packages != self.declared_packages;
+        if persistent_changed {
+            self.declared_subs = parser.declared_subs;
+            self.sub_protos = parser.sub_protos;
+            self.const_subs = parser.const_subs;
+            self.overridden_builtins = parser.overridden_builtins;
+            self.fc_overridden = parser.fc_overridden;
+            self.declared_packages = parser.declared_packages;
+            if !self.exited_in_begin && !self.at(&TokenKind::Eof) && !self.source_chars.is_empty() {
+                self.splice_relex_tail(None, false)?;
             }
         }
         Ok(stmts)
@@ -13887,6 +13892,9 @@ impl<'a> Parser<'a> {
         };
         let parse_res: Result<Expr, String> = (|| {
             let expr = parser.parse_expr(0)?;
+            if parser.exited_in_begin {
+                return Ok(expr);
+            }
             if !parser.deferred_errors.is_empty() {
                 return Err(parser.format_deferred_errors_cold());
             }
@@ -13906,26 +13914,35 @@ impl<'a> Parser<'a> {
         if use_ct {
             self.tmp_counter = parser.tmp_counter;
             self.begin_count = parser.begin_count;
-            self.exited_in_begin |= parser.exited_in_begin;
+            if parser.exited_in_begin {
+                self.exited_in_begin = true;
+                let resume_char = self
+                    .token_spans
+                    .get(self.pos)
+                    .map(|&(s, _)| s)
+                    .unwrap_or(self.source_chars.len());
+                self.prune_lex_diags_from(resume_char);
+                self.pos = self.tokens.len().saturating_sub(1);
+            }
             self.next_ct_scope_id = parser.next_ct_scope_id;
             self.next_ct_decl_id = parser.next_ct_decl_id;
-            let persistent_changed = parser.begin_count != old_begin_count
-                || parser.declared_subs != self.declared_subs
-                || parser.sub_protos != self.sub_protos
-                || parser.const_subs != self.const_subs
-                || parser.overridden_builtins != self.overridden_builtins
-                || parser.fc_overridden != self.fc_overridden
-                || parser.declared_packages != self.declared_packages;
-            if persistent_changed {
-                self.declared_subs = parser.declared_subs;
-                self.sub_protos = parser.sub_protos;
-                self.const_subs = parser.const_subs;
-                self.overridden_builtins = parser.overridden_builtins;
-                self.fc_overridden = parser.fc_overridden;
-                self.declared_packages = parser.declared_packages;
-                if !self.at(&TokenKind::Eof) && !self.source_chars.is_empty() {
-                    self.splice_relex_tail(None, false)?;
-                }
+        }
+        let persistent_changed = (use_ct && parser.begin_count != old_begin_count)
+            || parser.declared_subs != self.declared_subs
+            || parser.sub_protos != self.sub_protos
+            || parser.const_subs != self.const_subs
+            || parser.overridden_builtins != self.overridden_builtins
+            || parser.fc_overridden != self.fc_overridden
+            || parser.declared_packages != self.declared_packages;
+        if persistent_changed {
+            self.declared_subs = parser.declared_subs;
+            self.sub_protos = parser.sub_protos;
+            self.const_subs = parser.const_subs;
+            self.overridden_builtins = parser.overridden_builtins;
+            self.fc_overridden = parser.fc_overridden;
+            self.declared_packages = parser.declared_packages;
+            if !self.exited_in_begin && !self.at(&TokenKind::Eof) && !self.source_chars.is_empty() {
+                self.splice_relex_tail(None, false)?;
             }
         }
         Ok(expr)
@@ -15142,6 +15159,63 @@ impl<'a> Parser<'a> {
                                 .count() as u32;
                             arg_line = arg_line.saturating_add(lead_nl);
                             trimmed = inner_raw.trim().trim_end_matches(';').trim();
+                        }
+                    }
+                    if self.ct_host.is_some() {
+                        if idx < raw_lines.len() {
+                            match self.parse_sub_expr_inner(trimmed, arg_line, false) {
+                                Ok(_) => {
+                                    let e = self.parse_sub_expr_inner(trimmed, arg_line, true)?;
+                                    break flatten_comma_exprs(e);
+                                }
+                                Err(_) => {
+                                    if self.parse_sub_source_inner(trimmed, arg_line, false).is_ok() {
+                                        let stmts =
+                                            self.parse_sub_source_inner(trimmed, arg_line, true)?;
+                                        break vec![Expr {
+                                            kind: ExprKind::DoBlock(stmts),
+                                            line: arg_line,
+                                        }];
+                                    }
+                                    let has_ct_kw = trimmed.contains("BEGIN")
+                                        || trimmed.contains("use")
+                                        || trimmed.contains("no");
+                                    if has_ct_kw && !format_line_has_unclosed_delims(trimmed) {
+                                        match self.parse_sub_expr_inner(trimmed, arg_line, true) {
+                                            Ok(e) => break flatten_comma_exprs(e),
+                                            Err(_) => {
+                                                if let Ok(stmts) = self.parse_sub_source_inner(
+                                                    trimmed, arg_line, true,
+                                                ) {
+                                                    break vec![Expr {
+                                                        kind: ExprKind::DoBlock(stmts),
+                                                        line: arg_line,
+                                                    }];
+                                                }
+                                            }
+                                        }
+                                    }
+                                    expr_line.push('\n');
+                                    expr_line.push_str(raw_lines[idx]);
+                                    idx += 1;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            match self.parse_sub_expr_inner(trimmed, arg_line, true) {
+                                Ok(e) => break flatten_comma_exprs(e),
+                                Err(err) => {
+                                    if let Ok(stmts) =
+                                        self.parse_sub_source_inner(trimmed, arg_line, true)
+                                    {
+                                        break vec![Expr {
+                                            kind: ExprKind::DoBlock(stmts),
+                                            line: arg_line,
+                                        }];
+                                    }
+                                    return Err(err);
+                                }
+                            }
                         }
                     }
                     match self.parse_sub_expr_inner(trimmed, arg_line, false) {
@@ -18513,6 +18587,37 @@ fn is_unparen_unary_op(w: &str) -> bool {
 #[inline(never)]
 fn format_line_has_fields(line: &str) -> bool {
     line.bytes().any(|b| b == b'@' || b == b'^')
+}
+
+fn format_line_has_unclosed_delims(s: &str) -> bool {
+    let mut paren = 0i32;
+    let mut brace = 0i32;
+    let mut brack = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    for &b in s.as_bytes() {
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            b'[' => brack += 1,
+            b']' => brack -= 1,
+            _ => {}
+        }
+    }
+    quote.is_some() || paren > 0 || brace > 0 || brack > 0
 }
 
 #[cold]

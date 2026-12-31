@@ -828,6 +828,7 @@ pub struct Compiler<'a> {
     pub compile_warnings: Vec<String>,
     pub emit_debug_lines: bool,
     suppress_debug_line_ptr: usize,
+    suppress_phase_blocks: bool,
     compile_depth: usize,
     program_has_svreadonly: bool,
     begin_require_resolver: Option<&'a dyn Fn(&str) -> Option<String>>,
@@ -909,6 +910,7 @@ impl<'a> Compiler<'a> {
             allow_bareword_expr: false,
             emit_debug_lines: false,
             suppress_debug_line_ptr: 0,
+            suppress_phase_blocks: false,
             compile_depth: 0,
             program_has_svreadonly: false,
             bareword_fh_ptrs: HashSet::new(),
@@ -1499,12 +1501,16 @@ impl<'a> Compiler<'a> {
         for st in stmts {
             match &st.kind {
                 StmtKind::FormatDef { name, lines } => {
-                    if !in_nested_sub {
-                        self.compile_stmt(st, Context::Void, dst)?;
+                    let prev_suppress = self.suppress_phase_blocks;
+                    self.suppress_phase_blocks = true;
+                    let res = if !in_nested_sub {
+                        self.compile_stmt(st, Context::Void, dst)
                     } else {
                         let stmt_ptr = st as *const Stmt as usize;
-                        self.compile_hoisted_nested_format(name, lines, st.line, stmt_ptr, enclosing_lexicals, dst)?;
-                    }
+                        self.compile_hoisted_nested_format(name, lines, st.line, stmt_ptr, enclosing_lexicals, dst)
+                    };
+                    self.suppress_phase_blocks = prev_suppress;
+                    res?;
                 }
                 StmtKind::SubDef { name, body, .. } => {
                     if in_nested_sub && name.starts_with("__perlrs_lexsub_") {
@@ -3845,7 +3851,12 @@ impl<'a> Compiler<'a> {
             | StmtKind::Labeled { .. }
             | StmtKind::SubDecl { .. } => self.compile_stmt_cold(stmt, ctx, dst),
             StmtKind::PhaseBlock { phase, body } => {
-                self.compile_stmt_phase_block(phase, body)
+                if self.suppress_phase_blocks {
+                    self.cur().sub.emit(Op::LoadUndef { dst }, line);
+                    Ok(())
+                } else {
+                    self.compile_stmt_phase_block(phase, body)
+                }
             }
             StmtKind::If {
                 cond,
@@ -12927,13 +12938,17 @@ impl<'a> Compiler<'a> {
                         w.as_str(),
                         "STDIN" | "STDOUT" | "STDERR" | "ARGV" | "ARGVOUT" | "DATA"
                     )
-                    && !w.contains("::")
+                    && !w.ends_with("::")
                     && (BuiltinId::from_name(w).is_none()
                         || (w == "fc" && !self.cur().saw_use_feature_fc)
                         || (w == "say" && !self.cur().saw_use_feature_say))
                 {
                     let msg = self.err_bareword_strict_subs_cold(w, line);
-                    let wsym = self.interner.intern(w);
+                    let (chk_pkg, chk_sym) = if w.contains("::") {
+                        self.split_qualified(w)
+                    } else {
+                        (cur_pkg, self.interner.intern(w))
+                    };
                     if !self
                         .deferred_strict_errors
                         .iter()
@@ -12942,7 +12957,7 @@ impl<'a> Compiler<'a> {
                         self.deferred_strict_errors.push((
                             self.active_hint_slot,
                             0x0200,
-                            Some((cur_pkg, b'&', wsym)),
+                            Some((chk_pkg, b'&', chk_sym)),
                             msg,
                         ));
                     }

@@ -7863,6 +7863,33 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                 }
                 out
             };
+            let prev_bundle = {
+                let h = vm.get_global_scalar(SymId::MAIN, h_sym).to_i64(&vm.heap);
+                ((h as u64) & 0x3c00_0000) >> 26
+            };
+            let mut bundle_seed: Vec<(&'static str, Option<&'static str>)> = Vec::new();
+            if matches!(prev_bundle, 1..=5) {
+                bundle_seed.push(("feature_say", Some("1")));
+                bundle_seed.push(("feature_state", Some("1")));
+                bundle_seed.push(("feature_switch", Some("1")));
+                if prev_bundle >= 2 {
+                    bundle_seed.push(("feature_unicode_strings", Some("1")));
+                }
+                if prev_bundle >= 3 {
+                    bundle_seed.push(("feature_fc", Some("1")));
+                    bundle_seed.push(("feature_current_sub", Some("1")));
+                    bundle_seed.push(("feature_evalbytes", Some("1")));
+                }
+                if prev_bundle >= 4 {
+                    bundle_seed.push(("feature_postderef_qq", Some("1")));
+                }
+                if prev_bundle >= 5 {
+                    bundle_seed.push(("feature_bitwise", Some("1")));
+                }
+            }
+            for (k, _) in &bundle_seed {
+                vm.check_hash_write_allowed(hid, k)?;
+            }
             for (k, v) in &ops {
                 if v.is_some() {
                     vm.check_hash_write_allowed(hid, k)?;
@@ -7871,6 +7898,9 @@ fn apply_core_pragma_op(vm: &mut Vm, mod_name: &str, negated: bool, raw_args: &[
                 }
             }
             pragma_update_hints_bits(vm, 0x3c02_0000, 0)?;
+            for (k, v) in bundle_seed {
+                vm.set_live_hint_str_checked(k, v)?;
+            }
             for (k, v) in ops {
                 vm.set_live_hint_str_checked(&k, v)?;
             }
