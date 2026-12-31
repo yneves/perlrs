@@ -1,46 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T09:00:42.716Z",
-  "seq": 2161,
-  "clearances": [
-    {
-      "id": "clr-a0837950793d",
-      "flightId": "land-v2-r3-gaps",
-      "flightName": "land-v2-r3-gaps",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T09:00:42.716Z",
-      "initialAcquiredAtMs": 1798707642716,
-      "renewCount": 0,
-      "ownerPid": 45326,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T09:05:42.716Z",
-      "expiresAtMs": 1798707942716,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T09:00:45.808Z",
+  "seq": 2162,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-86a22b57d9",
-      "ts": "2026-12-27T15:31:59.765Z",
-      "kind": "LANDED",
-      "flightId": "sec-15",
-      "headSha": "4eb6e3c7f187113a0f87410591df16fc2ce79480",
-      "zones": [
-        "src/stdlib.rs"
-      ],
-      "summary": "Flight sec-15 landed 4eb6e3c7 touching zones [src/stdlib.rs]"
-    },
     {
       "id": "ntm-6e36e6bbf4",
       "ts": "2026-12-27T15:33:13.123Z",
@@ -2916,6 +2880,21 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-g13-no-feature landed 0cdc2646 touching zones [src/stdlib.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-22a1ce44ca",
+      "ts": "2026-12-31T09:00:45.808Z",
+      "kind": "LANDED",
+      "flightId": "land-v2-r3-gaps",
+      "headSha": "89c845671bfb391667d218f3633e2851e71ccc4d",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-v2-r3-gaps landed 89c84567 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
