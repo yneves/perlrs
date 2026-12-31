@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T02:32:15.000Z",
-  "seq": 2078,
-  "clearances": [
-    {
-      "id": "clr-ef7b95eb139f",
-      "flightId": "r6-final-seal",
-      "flightName": "r6-final-seal",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/parser.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T02:32:15.000Z",
-      "initialAcquiredAtMs": 1798684335000,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T02:37:15.000Z",
-      "expiresAtMs": 1798684635000,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T02:33:08.479Z",
+  "seq": 2079,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-d542656b41",
