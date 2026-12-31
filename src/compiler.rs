@@ -7914,8 +7914,14 @@ impl<'a> Compiler<'a> {
                         (false, Some(p.as_str()))
                     };
                     if is_lv {
-                        if self.is_defined_non_lvalue_sub(pkg, short) {
-                            if self.cur().uses_warnings {
+                        let already_defined_non_lv = self.is_defined_non_lvalue_sub(pkg, short)
+                            || (self.pre_snapshotted_hints
+                                && !self.lvalue_subs.contains(&(pkg, short))
+                                && self.known_bareword_subs
+                                    .get(&pkg)
+                                    .is_some_and(|s| s.contains(self.interner.resolve(short))));
+                        if already_defined_non_lv {
+                            if self.cur().uses_warnings && !self.pre_snapshotted_hints {
                                 self.compile_warnings.push(self.err_at("lvalue attribute ignored after the subroutine has been defined", line));
                             }
                         } else {
@@ -19738,7 +19744,8 @@ impl<'a> Compiler<'a> {
                     || !self.initial_proto_subs.is_empty()
                     || !self.sub_protos.is_empty()
                     || !self.known_defined_const_subs.is_empty()
-                    || !self.undef_const_subs.is_empty())
+                    || !self.undef_const_subs.is_empty()
+                    || !self.known_bareword_subs.is_empty())
                 {
                     if let Some((nlv_pkg, nlv_sym)) = self.expr_known_non_lvalue_sub_call(lhs) {
                         return Err(self.format_non_lvalue_assign_err(nlv_pkg, nlv_sym, rhs, line));
@@ -21487,7 +21494,8 @@ impl<'a> Compiler<'a> {
             || !self.initial_proto_subs.is_empty()
             || !self.sub_protos.is_empty()
             || !self.known_defined_const_subs.is_empty()
-            || !self.undef_const_subs.is_empty())
+            || !self.undef_const_subs.is_empty()
+            || !self.known_bareword_subs.is_empty())
         {
             if let Some((nlv_pkg, nlv_sym)) = self.expr_known_non_lvalue_sub_call(lhs) {
                 return Err(self.format_non_lvalue_assign_err(nlv_pkg, nlv_sym, rhs, line));
@@ -26049,6 +26057,7 @@ impl<'a> Compiler<'a> {
             && self.sub_protos.is_empty()
             && self.known_defined_const_subs.is_empty()
             && self.undef_const_subs.is_empty()
+            && self.known_bareword_subs.is_empty()
         {
             return None;
         }
@@ -26070,11 +26079,13 @@ impl<'a> Compiler<'a> {
         } else {
             (self.cur().package, self.interner.intern(name))
         };
+        let short_str = self.interner.resolve(short);
         if (self.is_defined_non_lvalue_sub(pkg, short)
             || self.initial_proto_subs.contains(&(pkg, short))
             || self.sub_protos.contains_key(&(pkg, short))
             || self.known_defined_const_subs.contains(&(pkg, short))
-            || self.undef_const_subs.contains(&(pkg, short)))
+            || self.undef_const_subs.contains(&(pkg, short))
+            || self.known_bareword_subs.get(&pkg).is_some_and(|s| s.contains(short_str)))
             && !self.lvalue_subs.contains(&(pkg, short))
         {
             Some((pkg, short))

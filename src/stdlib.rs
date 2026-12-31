@@ -606,6 +606,9 @@ fn load_module_slow(
             register_native_if_absent(vm, bpkg, "ord", bytes_ord, false);
             register_native_if_absent(vm, bpkg, "index", bytes_index, false);
             register_native_if_absent(vm, bpkg, "rindex", bytes_rindex, false);
+        } else if mod_name == "overload" {
+            let opkg = vm.interner.intern("overload");
+            register_native_if_absent(vm, opkg, "_resolve_qr", overload_resolve_qr, false);
         }
         // Walk `@INC` in exact array order per Perl 5 `require` semantics:
         // - Supports tied `@INC` (FETCHSIZE/FETCH) and tied scalar elements inside `@INC`.
