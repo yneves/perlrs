@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T14:08:41.014Z",
-  "seq": 2248,
-  "clearances": [
-    {
-      "id": "clr-9dc39bedfe94",
-      "flightId": "land-r14-g1-stdout",
-      "flightName": "land-r14-g1-stdout",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T14:08:41.014Z",
-      "initialAcquiredAtMs": 1798726121014,
-      "renewCount": 0,
-      "ownerPid": 28930,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T14:13:41.014Z",
-      "expiresAtMs": 1798726421014,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T14:08:43.849Z",
+  "seq": 2249,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-a8b1b50c44",
-      "ts": "2026-12-27T16:25:48.450Z",
-      "kind": "LANDED",
-      "flightId": "land-r3-g7-g8",
-      "headSha": "08282ef3e7d32ad9b804dee3c46bbb44af53dbe4",
-      "zones": [
-        "src/builtins.rs",
-        "src/cli.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-r3-g7-g8 landed 08282ef3 touching zones [src/builtins.rs, src/cli.rs, src/vm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-46b2d1a5b6",
       "ts": "2026-12-27T16:37:59.329Z",
@@ -2921,6 +2883,20 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r13-g8 landed 1b9434ef touching zones [src/builtins.rs, src/compiler.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-0c5b8c6af6",
+      "ts": "2026-12-31T14:08:43.849Z",
+      "kind": "LANDED",
+      "flightId": "land-r14-g1-stdout",
+      "headSha": "beec5c6eec2c277b4ea4fb1d461a702b9a026158",
+      "zones": [
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r14-g1-stdout landed beec5c6e touching zones [src/builtins.rs, src/compiler.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
