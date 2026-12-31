@@ -1,46 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T22:53:19.251Z",
-  "seq": 2468,
-  "clearances": [
-    {
-      "id": "clr-36cbac8fb2bd",
-      "flightId": "w15-re-std",
-      "flightName": "w15-re-std",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "018feed3f714528c58afd78245e328fefb76823d",
-      "zones": [
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T22:53:19.251Z",
-      "initialAcquiredAtMs": 1798757599251,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T22:58:19.251Z",
-      "expiresAtMs": 1798757899251,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T22:53:24.710Z",
+  "seq": 2469,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-cfe05d8295",
-      "ts": "2026-12-27T22:44:12.003Z",
-      "kind": "LANDED",
-      "flightId": "land-final-r5-g22-g24-g25-g26",
-      "headSha": "5110bf9dd22a5de3bcd502769464eccaf417f030",
-      "zones": [
-        "src/regex_engine.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-r5-g22-g24-g25-g26 landed 5110bf9d touching zones [src/regex_engine.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-ca2d2e32fd",
       "ts": "2026-12-27T23:07:20.929Z",
@@ -2884,6 +2848,19 @@
         "src/vm.rs"
       ],
       "summary": "Flight w14-vm landed 018feed3 touching zones [src/builtins.rs, src/vm.rs]"
+    },
+    {
+      "id": "ntm-66a2a66047",
+      "ts": "2026-12-31T22:53:24.710Z",
+      "kind": "LANDED",
+      "flightId": "w15-re-std",
+      "headSha": "558af56795d9a1995de0cdc2256e6a9ac4c5c712",
+      "zones": [
+        "src/regex_engine.rs",
+        "src/regex_vm.rs",
+        "src/stdlib.rs"
+      ],
+      "summary": "Flight w15-re-std landed 558af567 touching zones [src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs]"
     }
   ],
   "waiters": []
