@@ -320,7 +320,14 @@ fn resolve_io_from_glob_name_scalar_cold(vm: &Vm, raw: &str) -> Option<GcId> {
     if clean.is_empty() {
         return None;
     }
-    let (pkg_opt, sym) = if let Some((p, s)) = clean.rsplit_once("::") {
+    let ctrl_norm: Option<String> = if clean.len() == 1 && clean.as_bytes()[0] < 0x20 {
+        let ch = (clean.as_bytes()[0] + b'@') as char;
+        Some(format!("^{}", ch))
+    } else {
+        None
+    };
+    let eff_clean = ctrl_norm.as_deref().unwrap_or(clean);
+    let (pkg_opt, sym) = if let Some((p, s)) = eff_clean.rsplit_once("::") {
         let psym = if p.is_empty() {
             SymId::MAIN
         } else {
@@ -328,7 +335,7 @@ fn resolve_io_from_glob_name_scalar_cold(vm: &Vm, raw: &str) -> Option<GcId> {
         };
         (Some(psym), vm.interner.get(s)?)
     } else {
-        (None, vm.interner.get(clean)?)
+        (None, vm.interner.get(eff_clean)?)
     };
     let pkgs: [SymId; 2] = match pkg_opt {
         Some(p) => [p, p],
@@ -7317,7 +7324,8 @@ fn builtin_tie(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         TieTarget::Hash(hid) => {
             let gen = vm.heap.gen_of(hid);
             if vm.is_readonly(hid)
-                || vm.is_named_capture_hash(hid)
+                || hid == vm.capture_hash_id
+                || hid == vm.capture_all_hash_id
                 || vm.restricted_hashes.contains_key(&(hid, gen))
             {
                 return Err(vm.err_at("Modification of a read-only value attempted"));
@@ -9967,6 +9975,51 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                 }
             }
         } else {
+            let glob_alias_name: Option<String> = extract_glob_gc_id(vm, target_val).and_then(|gid| {
+                let (gpkg, gname) = match vm.heap.get(gid) {
+                    Some(HeapObj::Glob(g)) => (g.package, g.name),
+                    _ => return None,
+                };
+                // If `*some_glob = 1` aliased a stash slot to `*main::1`, Perl reports
+                // the original stash glob name from the call site (`Op::LoadGlobal { sigil: Glob }`).
+                let mut aliased: Option<(SymId, SymId)> = None;
+                if let Some(frame) = vm.frames.last() {
+                    if let Some(sub) = vm.subs.get(frame.func_id as usize) {
+                        let cur_ip = frame.ip.saturating_sub(1);
+                        let start = cur_ip.saturating_sub(8);
+                        for op in sub.ops[start..cur_ip].iter().rev() {
+                            if let crate::bytecode::Op::LoadGlobal {
+                                sigil: crate::bytecode::GlobalSigil::Glob,
+                                pkg,
+                                name,
+                                ..
+                            } = *op
+                            {
+                                aliased = Some((pkg, name));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if aliased.is_none() {
+                    for (&(sp, sn), &sgid) in &vm.stashes {
+                        if sgid == gid && (sp != gpkg || sn != gname) {
+                            aliased = Some((sp, sn));
+                            break;
+                        }
+                    }
+                }
+                let (dp, dn) = aliased.unwrap_or((gpkg, gname));
+                let ns = vm.interner.resolve(dn);
+                if dp == SymId::MAIN {
+                    Some(ns.to_owned())
+                } else {
+                    Some(format!("{}::{}", vm.interner.resolve(dp), ns))
+                }
+            });
+            if let Some(gdisp) = glob_alias_name {
+                bad_fh_name = Some(gdisp);
+            } else {
             let (ts, ts_t) = match arg_to_pathname_tainted(vm, target_val) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -10020,6 +10073,7 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
                     .unwrap_or(&ts)
                     .to_owned();
                 bad_fh_name = Some(display);
+            }
             }
         }
 
@@ -21673,18 +21727,33 @@ fn core_sub_caller(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Value>
         Some(_) => Value::FALSE,
         None => Value::UNDEF,
     };
+    let mut bitmask_str = String::new();
     let (h_bits, h_ref) = if let Some((bits, h_entries)) = hslot.and_then(|s| vm.hint_snapshots.get(s as usize)).cloned() {
         let mut map = crate::gc::PerlHash::new();
+        let mut count = 0usize;
         for (k, v) in h_entries {
+            if k == "__perlrs_warn_bits" {
+                bitmask_str = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                continue;
+            }
+            if k.starts_with("__perlrs_") {
+                continue;
+            }
             vm.heap.retain(v);
             map.insert(k, v);
+            count += 1;
         }
-        (bits, vm.heap.alloc_hash_ref(map))
+        let href = if count == 0 {
+            Value::UNDEF
+        } else {
+            vm.heap.alloc_hash_ref(map)
+        };
+        (bits, href)
     } else {
         (0i64, Value::UNDEF)
     };
     let bv = Value::from_i64(h_bits, &mut vm.heap);
-    let bitmask_v = vm.heap.alloc_str(String::new());
+    let bitmask_v = vm.heap.alloc_str(bitmask_str);
     vm.list_buf.extend_from_slice(&[pv, fv, lv, sv, hv, wv, ev, rv, bv, bitmask_v, h_ref]);
     vm.list_written = true;
     Ok(Value::from_i48_unchecked(11))
@@ -21726,9 +21795,15 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
         return Ok(Value::UNDEF);
     }
     let raw_bytes = perl_str_to_raw_bytes(&s, false);
-    let code = match String::from_utf8(raw_bytes.clone()) {
-        Ok(utf8_s) => utf8_s,
-        Err(_) => raw_bytes_to_perl_str(&raw_bytes),
+    // `evalbytes` always treats its source as raw bytes (Latin-1 code units 0..255),
+    // ignoring outer `use utf8;` unless `use utf8;` is explicitly present inside the eval.
+    let code = if raw_bytes.windows(8).any(|w| w == b"use utf8") {
+        match String::from_utf8(raw_bytes.clone()) {
+            Ok(utf8_s) => utf8_s,
+            Err(_) => raw_bytes_to_perl_str(&raw_bytes),
+        }
+    } else {
+        raw_bytes_to_perl_str(&raw_bytes)
     };
     let caller_hint_snap: Option<(i64, Vec<(String, Value)>)> = vm.frames.last().and_then(|frame| {
         let caller_sub = vm.subs.get(frame.func_id as usize)?;
@@ -21787,7 +21862,7 @@ fn core_sub_evalbytes(vm: &mut Vm, args: &[Value], ctx: Context) -> VmResult<Val
         for e in &mut vm.container_ic4 {
             e.1 = SymId::EMPTY;
         }
-        let bits_v = Value::from_i64(bits, &mut vm.heap);
+        let bits_v = Value::from_i64(bits & !0x0080_0000, &mut vm.heap);
         vm.set_global_scalar(SymId::MAIN, h_sym, bits_v);
         vm.heap.release(bits_v);
         saved_hints = Some((saved_h_scalar, old_hh_id));
@@ -23720,6 +23795,13 @@ fn warn_each_after_insert(vm: &mut Vm) {
 #[cold]
 #[inline(never)]
 fn is_syscalls_warnings_off(vm: &Vm) -> bool {
+    if let Some(wb) = vm.current_frame_hint_str("__perlrs_warn_bits") {
+        // In Perl 5.34.1 warnings.pm, 'syscalls' is bit offset 114 (byte 14, bit 2 = 0x04).
+        let b14 = wb.chars().nth(14).map(|c| c as u8).unwrap_or(0);
+        if !wb.is_empty() && (b14 & 0x04) == 0 {
+            return true;
+        }
+    }
     let warn_sym = vm.interner.get("warnings");
     let Some(wsym) = warn_sym else {
         return false;

@@ -3356,6 +3356,7 @@ pub fn execute_cli(args: &[String]) -> i32 {
 
     let can_precompile = cfg.preload_mods.is_empty()
         && cfg.debugger.is_none()
+        && !cfg.source_is_raw_latin1
         && !crate::vm::source_needs_compile_time_host(&source);
     let (mut vm, res, is_precompile_err) = if can_precompile {
         // Parse & compile before allocating Vm/Heap so transient lexer/AST/compiler

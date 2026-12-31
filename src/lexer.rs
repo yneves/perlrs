@@ -567,6 +567,13 @@ impl Lexer {
             if !self.declared_subs_lex.iter().any(|s| s == short) {
                 self.declared_subs_lex.push(short.to_owned());
             }
+            if short.starts_with('v')
+                && short.len() > 1
+                && short[1..].bytes().all(|b| b.is_ascii_digit() || b == b'_')
+                && !self.declared_v_subs.iter().any(|s| s == short)
+            {
+                self.declared_v_subs.push(short.to_owned());
+            }
             if short != sub.as_str() && !self.declared_subs_lex.iter().any(|s| s == sub) {
                 self.declared_subs_lex.push(sub.clone());
             }
@@ -618,6 +625,13 @@ impl Lexer {
             }
             if !self.declared_subs_lex.iter().any(|s| s == short) {
                 self.declared_subs_lex.push(short.to_owned());
+            }
+            if short.starts_with('v')
+                && short.len() > 1
+                && short[1..].bytes().all(|b| b.is_ascii_digit() || b == b'_')
+                && !self.declared_v_subs.iter().any(|s| s == short)
+            {
+                self.declared_v_subs.push(short.to_owned());
             }
             if short != sub.as_str() && !self.declared_subs_lex.iter().any(|s| s == sub) {
                 self.declared_subs_lex.push(sub.clone());
@@ -2004,7 +2018,13 @@ impl Lexer {
                 if indirect_regex
                     || (expect
                         && !(self.peek_at(1) == Some('/')
-                            && matches!(self.prev_word.as_deref(), Some("shift") | Some("pop") | Some("undef"))))
+                            && (matches!(
+                                self.prev_word.as_deref(),
+                                Some("shift" | "pop" | "undef" | "getc" | "pos" | "readlink" | "umask")
+                            ) || matches!(
+                                self.tokens.last().map(|t| &t.kind),
+                                Some(TokenKind::FileTest(_))
+                            ))))
                 {
                     // Bare regex literal `/pattern/flags`
                     let (pattern, flags) = self.read_regex_literal()?;

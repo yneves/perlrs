@@ -78,6 +78,7 @@ pub struct Parser<'a> {
     feature_unicode_strings: bool,
     no_warn_declared_refs: bool,
     no_warn_refaliasing: bool,
+    no_warn_try: bool,
     no_warn_illegalproto: bool,
     no_warn_smartmatch: bool,
     warn_redefine_on: bool,
@@ -353,6 +354,7 @@ impl<'a> Parser<'a> {
             feature_unicode_strings: false,
             no_warn_declared_refs: false,
             no_warn_refaliasing: false,
+            no_warn_try: false,
             no_warn_illegalproto: false,
             no_warn_smartmatch: false,
             warn_redefine_on: false,
@@ -708,6 +710,7 @@ impl<'a> Parser<'a> {
             feature_unicode_strings: init_snap.state.feature_unicode_strings,
             no_warn_declared_refs: init_snap.state.no_warn_declared_refs,
             no_warn_refaliasing: init_snap.state.no_warn_refaliasing,
+            no_warn_try: (init_snap.state.warnings_mask & (1 << 20)) != 0,
             no_warn_illegalproto: false,
             no_warn_smartmatch: init_snap.state.smartmatch_warn_off,
             warn_redefine_on: false,
@@ -1777,6 +1780,7 @@ impl<'a> Parser<'a> {
         self.no_warn_smartmatch = s.smartmatch_warn_off;
         self.no_warn_declared_refs = s.no_warn_declared_refs;
         self.no_warn_refaliasing = s.no_warn_refaliasing;
+        self.no_warn_try = (s.warnings_mask & (1 << 20)) != 0;
         if snap.exited {
             self.exited_in_begin = true;
             let resume_char = self
@@ -2024,6 +2028,7 @@ impl<'a> Parser<'a> {
             feature_unicode_strings: false,
             no_warn_declared_refs: false,
             no_warn_refaliasing: false,
+            no_warn_try: false,
             no_warn_illegalproto: false,
             no_warn_smartmatch: false,
             warn_redefine_on: false,
@@ -2479,6 +2484,7 @@ impl<'a> Parser<'a> {
         let saved_unicode_strings = self.feature_unicode_strings;
         let saved_no_warn_declared_refs = self.no_warn_declared_refs;
         let saved_no_warn_refaliasing = self.no_warn_refaliasing;
+        let saved_no_warn_try = self.no_warn_try;
         let saved_no_warn_illegalproto = self.no_warn_illegalproto;
         let saved_no_warn_smartmatch = self.no_warn_smartmatch;
         let saved_warn_redefine_on = self.warn_redefine_on;
@@ -2575,6 +2581,7 @@ impl<'a> Parser<'a> {
         self.feature_unicode_strings = saved_unicode_strings;
         self.no_warn_declared_refs = saved_no_warn_declared_refs;
         self.no_warn_refaliasing = saved_no_warn_refaliasing;
+        self.no_warn_try = saved_no_warn_try;
         self.no_warn_illegalproto = saved_no_warn_illegalproto;
         self.no_warn_smartmatch = saved_no_warn_smartmatch;
         self.warn_redefine_on = saved_warn_redefine_on;
@@ -2675,6 +2682,32 @@ impl<'a> Parser<'a> {
             self.expect_token(&TokenKind::RParen, "')'")?;
             let catch_lex = [(VarSigil::Scalar, catch_var.clone())];
             let catch_body = self.parse_block_with_lexicals(&catch_lex, true)?;
+            if !self.no_warn_try {
+                let make_warn = |wline: u32| Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword("warn".to_owned()),
+                                line: wline,
+                            }),
+                            args: vec![Expr {
+                                kind: ExprKind::Str("try/catch is experimental".to_owned()),
+                                line: wline,
+                            }],
+                            filehandle: None,
+                        },
+                        line: wline,
+                    }),
+                    line: wline,
+                };
+                self.pending_begin_stmts.push(Stmt {
+                    kind: StmtKind::PhaseBlock {
+                        phase: "BEGIN".to_owned(),
+                        body: vec![make_warn(line), make_warn(catch_line)],
+                    },
+                    line,
+                });
+            }
             return Ok(Some(Stmt {
                 kind: StmtKind::TryCatch {
                     try_body,
@@ -8692,6 +8725,7 @@ impl<'a> Parser<'a> {
                     || word == "CORE::require"
                     || word == "CORE::fc"
                     || word == "CORE::say"
+                    || word == "CORE::state"
                     || word == "CORE::dump"
                     || word == "CORE::not"
                     || word == "CORE::glob"
@@ -10306,6 +10340,7 @@ impl<'a> Parser<'a> {
                 line,
             }),
             "my" | "our" | "local" => self.parse_word_decl(&word, line),
+            "CORE::state" => self.parse_word_decl("state", line),
             "state" if self.feature_state_builtin() || (!self.in_eval && !self.exact_compile_time && !self.lex_subs.contains_key("state")) => {
                 self.parse_word_decl(&word, line)
             }
@@ -13833,6 +13868,7 @@ impl<'a> Parser<'a> {
             feature_unicode_strings: self.feature_unicode_strings,
             no_warn_declared_refs: self.no_warn_declared_refs,
             no_warn_refaliasing: self.no_warn_refaliasing,
+            no_warn_try: self.no_warn_try,
             no_warn_illegalproto: self.no_warn_illegalproto,
             no_warn_smartmatch: self.no_warn_smartmatch,
             warn_redefine_on: self.warn_redefine_on,
@@ -14140,6 +14176,7 @@ impl<'a> Parser<'a> {
             feature_unicode_strings: self.feature_unicode_strings,
             no_warn_declared_refs: self.no_warn_declared_refs,
             no_warn_refaliasing: self.no_warn_refaliasing,
+            no_warn_try: self.no_warn_try,
             no_warn_illegalproto: self.no_warn_illegalproto,
             no_warn_smartmatch: self.no_warn_smartmatch,
             warn_redefine_on: self.warn_redefine_on,

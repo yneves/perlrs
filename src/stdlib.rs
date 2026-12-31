@@ -6249,17 +6249,41 @@ fn fb_dirname(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
 }
 
 fn fs_catfile(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
-    let mut pb = std::path::PathBuf::new();
+    let mut parts: Vec<String> = Vec::with_capacity(args.len());
     for (i, &a) in args.iter().enumerate() {
-        if i == 0 {
-            let s = stdlib_val_to_string(vm, a)?;
-            if s == "File::Spec" { continue; }
-            pb.push(s);
+        let s = stdlib_val_to_string(vm, a)?;
+        if i == 0 && (s == "File::Spec" || s == "File::Spec::Unix") {
+            continue;
+        }
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        return Ok(vm.heap.alloc_str(String::new()));
+    }
+    #[cfg(windows)]
+    let sep = '\\';
+    #[cfg(not(windows))]
+    let sep = '/';
+    let joined = parts.join(&sep.to_string());
+    // Collapse consecutive separators and strip trailing separator (preserving root "/"),
+    // matching File::Spec::Unix->canonpath(join('/', @_)).
+    let mut out = String::with_capacity(joined.len());
+    let mut prev_sep = false;
+    for ch in joined.chars() {
+        if ch == sep {
+            if !prev_sep {
+                out.push(ch);
+                prev_sep = true;
+            }
         } else {
-            pb.push(stdlib_val_to_string(vm, a)?);
+            out.push(ch);
+            prev_sep = false;
         }
     }
-    Ok(vm.heap.alloc_str(pb.to_string_lossy().into_owned()))
+    while out.len() > 1 && out.ends_with(sep) {
+        out.pop();
+    }
+    Ok(vm.heap.alloc_str(out))
 }
 
 fn fs_curdir(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {

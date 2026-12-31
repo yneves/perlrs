@@ -4194,7 +4194,9 @@ impl Vm {
             let mut resolved_owned: Option<String> = None;
             if !cls.ends_with("::") {
                 let csym = self.interner.intern(cls);
-                if self.const_subs.contains(&(cur_pkg, csym)) {
+                let is_const = self.const_subs.contains(&(cur_pkg, csym))
+                    || self.sub_proto_cache.get(&(cur_pkg, csym)).map(String::as_str) == Some("");
+                if is_const {
                     if let Some(cv) = self.find_sub_in_pkg(cur_pkg, csym) {
                         self.heap.retain(cv);
                         if let Ok(val) = self.call_value(cv, Vec::new(), Context::Scalar) {
@@ -4405,7 +4407,7 @@ impl Vm {
         let warn_on = self.get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG).is_truthy(&self.heap);
         let is_devel_dbg_mod = eff_file.contains("Devel/") && eff_file.ends_with(".pm");
         let emit_dbg = (debug_flags & 0x02) != 0 && !is_devel_dbg_mod;
-        let compiled = if source_needs_compile_time_host(source) {
+        let compiled = if self.source_is_raw_latin1 || source_needs_compile_time_host(source) {
             match self.compile_source_interleaved_cold(source, eff_file, file_name, pkg, warn_on, emit_dbg) {
                 Ok(Some(c)) => c,
                 Ok(None) => return Ok(Value::UNDEF),
@@ -6721,7 +6723,8 @@ impl Vm {
                                             "feature_fc"
                                             | "feature_current_sub"
                                             | "feature_evalbytes"
-                                            | "feature_unicode_eval" => bundle >= 3,
+                                            | "feature_unicode_eval"
+                                            | "feature_unieval" => bundle >= 3,
                                             "feature_postderef_qq" => bundle >= 4,
                                             "feature_bitwise" => bundle >= 5,
                                             _ => false,
@@ -9445,6 +9448,7 @@ impl Vm {
                 || id == self.minus_hash_id
                 || id == self.capture_hash_id
                 || id == self.capture_all_hash_id)
+            && self.tied_hashes.get_live(id, &self.heap).is_none()
     }
 
     #[inline(always)]
@@ -11047,7 +11051,8 @@ impl Vm {
                                     "feature_fc"
                                     | "feature_current_sub"
                                     | "feature_evalbytes"
-                                    | "feature_unicode_eval" => bundle >= 3,
+                                    | "feature_unicode_eval"
+                                    | "feature_unieval" => bundle >= 3,
                                     "feature_postderef_qq" => bundle >= 4,
                                     "feature_bitwise" => bundle >= 5,
                                     _ => false,
@@ -11540,7 +11545,13 @@ impl Vm {
     #[inline(never)]
     pub fn resolve_io_id(&self, v: Value) -> Option<GcId> {
         if let Some((b, l)) = v.as_small_str() {
-            let name = std::str::from_utf8(&b[..l]).unwrap_or("");
+            let raw_name = std::str::from_utf8(&b[..l]).unwrap_or("");
+            let ctrl_norm: Option<String> = if raw_name.len() == 1 && raw_name.as_bytes()[0] < 0x20 {
+                Some(format!("^{}", (raw_name.as_bytes()[0] + b'@') as char))
+            } else {
+                None
+            };
+            let name = ctrl_norm.as_deref().unwrap_or(raw_name);
             let sym = self.interner.get(name)?;
             if let Some(&gid) = self.stashes.get(&(self.current_package(), sym)) {
                 if let Some(HeapObj::Glob(g)) = self.heap.get(gid) {
@@ -11565,7 +11576,13 @@ impl Vm {
                     return self.resolve_io_id(Value::from_heap(*tid));
                 }
                 Some(HeapObj::ScalarCell(inner)) => return self.resolve_io_id(*inner),
-                Some(HeapObj::Str(name)) => {
+                Some(HeapObj::Str(raw_name)) => {
+                    let ctrl_norm: Option<String> = if raw_name.len() == 1 && raw_name.as_bytes()[0] < 0x20 {
+                        Some(format!("^{}", (raw_name.as_bytes()[0] + b'@') as char))
+                    } else {
+                        None
+                    };
+                    let name = ctrl_norm.as_deref().unwrap_or(raw_name.as_str());
                     if let Some(pos) = name.rfind("::") {
                         let p = &name[..pos];
                         let n = &name[pos + 2..];
@@ -12416,24 +12433,26 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn caller_hints_at(&mut self, depth: usize) -> (i64, Value) {
+    fn caller_hints_at(&mut self, depth: usize) -> (i64, Value, Value) {
         let Some(caller_idx) = self.frames.len().checked_sub(2 + depth) else {
-            return (0, Value::UNDEF);
+            return (0, self.heap.alloc_str(String::new()), Value::UNDEF);
         };
         let Some(slot) = self.frame_hint_slot(caller_idx) else {
-            return (0, Value::UNDEF);
+            return (0, self.heap.alloc_str(String::new()), Value::UNDEF);
         };
         let Some((bits, entries)) = self.hint_snapshots.get(slot as usize) else {
-            return (0, Value::UNDEF);
+            return (0, self.heap.alloc_str(String::new()), Value::UNDEF);
         };
         let bits = *bits;
-        if entries.is_empty() {
-            return (bits, Value::UNDEF);
-        }
-        let mut h = PerlHash::new();
         let cloned: Vec<(String, Value)> = entries.clone();
+        let mut warn_bits_str = String::new();
+        let mut h = PerlHash::new();
         let mut count = 0usize;
         for (k, v) in cloned {
+            if k == "__perlrs_warn_bits" {
+                warn_bits_str = v.to_perl_string(&self.heap, &self.interner).into_owned();
+                continue;
+            }
             if k.starts_with("__perlrs_") {
                 continue;
             }
@@ -12441,13 +12460,14 @@ impl Vm {
             h.insert(k, v);
             count += 1;
         }
+        let bitmask_v = self.heap.alloc_str(warn_bits_str);
         if count == 0 {
-            return (bits, Value::UNDEF);
+            return (bits, bitmask_v, Value::UNDEF);
         }
         let hid = self.heap.alloc_hash_from(h);
         let rv = self.heap.alloc_ref(hid);
         self.heap.release_id(hid);
-        (bits, rv)
+        (bits, bitmask_v, rv)
     }
 
     #[cold]
@@ -26026,8 +26046,14 @@ impl Vm {
             } else {
                 active_rx.find_from_with_ctx(text, pos, &mut mctx)
             }) else {
+                if let Some(err) = mctx.failed_regerror.take() {
+                    self.pos_map.last_regerror = Some(err);
+                }
                 break;
             };
+            if let Some(mk) = mctx.regmark.take() {
+                self.pos_map.last_regmark = Some(mk);
+            }
             let copy_from = if count == 0 { 0 } else { pos };
             if m.full_span.0 < copy_from {
                 break;
@@ -35709,9 +35735,8 @@ impl Vm {
                             None => Value::UNDEF,
                         };
                         self.list_buf.extend_from_slice(&[pv, fv, lv, sv, hv, wv, ev, rv]);
-                        let (h_bits, h_ref) = self.caller_hints_at(depth);
+                        let (h_bits, bitmask_v, h_ref) = self.caller_hints_at(depth);
                         let bv = Value::from_i64(h_bits, &mut self.heap);
-                        let bitmask_v = self.heap.alloc_str(String::new());
                         self.list_buf.extend_from_slice(&[bv, bitmask_v, h_ref]);
                         self.list_written = true;
                         self.set_reg_owned(base, dst, Value::from_i48_unchecked(11));
@@ -38599,7 +38624,28 @@ impl Vm {
                 }
             }
         }
-        let caller_utf8 = if is_bytes { false } else { self.subs[fid].uses_utf8 };
+        let caller_hint_slot = self.frame_hint_slot(fidx);
+        let (caller_hint_utf8, caller_unicode_eval) = if let Some(slot) = caller_hint_slot {
+            if let Some((bits, entries)) = self.hint_snapshots.get(slot as usize) {
+                let h_utf8 = (*bits & 0x0080_0000) != 0;
+                let feat_bundle = (*bits >> 26) & 0x0f;
+                let unieval = matches!(feat_bundle, 3..=5)
+                    || entries.iter().any(|(k, v)| {
+                        (k == "feature_unieval" || k == "feature_unicode_eval")
+                            && v.is_truthy(&self.heap)
+                    });
+                (h_utf8, unieval)
+            } else {
+                (self.subs[fid].uses_utf8, false)
+            }
+        } else {
+            (self.subs[fid].uses_utf8, false)
+        };
+        let caller_utf8 = if is_bytes || caller_unicode_eval {
+            false
+        } else {
+            caller_hint_utf8
+        };
         if caller_utf8
             && !is_bytes
             && !src_is_utf8
@@ -38647,8 +38693,17 @@ impl Vm {
         let saved_live_wb = self.snapshot_live_warning_bits();
         let saved_live_hints = if !self.hint_snapshots.is_empty() || self.has_live_h_glob() {
             let s = self.snapshot_live_hints();
-            if let Some(slot) = self.frame_hint_slot(fidx) {
+            if let Some(slot) = caller_hint_slot {
                 self.apply_hint_snapshot_to_live(slot);
+                if is_bytes || caller_unicode_eval {
+                    let h_sym = self.interner.intern("^H");
+                    let cur_h = self.get_global_scalar(SymId::MAIN, h_sym).to_i64(&self.heap);
+                    if (cur_h & 0x0080_0000) != 0 {
+                        let nv = Value::from_i64(cur_h & !0x0080_0000, &mut self.heap);
+                        self.set_global_scalar(SymId::MAIN, h_sym, nv);
+                        self.heap.release(nv);
+                    }
+                }
             } else {
                 self.clear_live_hints_only();
             }
@@ -38672,7 +38727,11 @@ impl Vm {
             }
         }
         let eff_ctx = self.effective_call_ctx(fidx, ip, dst, ctx);
-        let eval_utf8 = caller_utf8 || (!is_bytes && (src_is_utf8 || code.chars().any(|c| (c as u32) > 0xFF)));
+        let eval_utf8 = if caller_unicode_eval {
+            !is_bytes && code.chars().any(|c| (c as u32) > 0xFF)
+        } else {
+            caller_utf8 || (!is_bytes && (src_is_utf8 || code.chars().any(|c| (c as u32) > 0xFF)))
+        };
         let prev_eval_upvals = if env_upvals.is_empty() && self.rare_state.is_none() { Vec::new() } else { std::mem::replace(&mut self.rare_mut().eval_begin_upvals, env_upvals.clone()) };
         let prev_eval_ours = if env_our_vars.is_empty() && self.rare_state.is_none() { Vec::new() } else { std::mem::replace(&mut self.rare_mut().eval_our_vars, env_our_vars) };
         let saved_utf8_dec = self.pending_utf8_source_decoded;
@@ -40977,6 +41036,9 @@ impl<'a> VmCompileTimeHost<'a> {
             if (live_mask & warn_flags::UTF8) == 0 {
                 eff_mask |= warn_flags::UTF8_OFF;
             }
+            if (wb_bytes[18] & 0x10) == 0 {
+                eff_mask |= warn_flags::TRY_OFF;
+            }
             if st.feature_unicode_strings {
                 eff_mask |= warn_flags::UNICODE_STRINGS;
             }
@@ -42177,10 +42239,12 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
 
     fn on_typed_my(&mut self, cls: &str, line: u32) -> Result<(), String> {
         let empty_counts = HashMap::new();
+        let cur_pkg = self.vm.current_package();
+        let cur_pkg_str = self.vm.interner.resolve(cur_pkg).to_owned();
         self.vm.validate_typed_my_classes_at(
-            &[(cls.to_owned(), "main".to_owned(), line, 0)],
+            &[(cls.to_owned(), cur_pkg_str, line, 0)],
             Some(0),
-            SymId::MAIN,
+            cur_pkg,
             &empty_counts,
         )
     }
