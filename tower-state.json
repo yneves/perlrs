@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T23:18:26.113Z",
-  "seq": 2480,
-  "clearances": [
-    {
-      "id": "clr-d6b89c1e01c5",
-      "flightId": "w16-comp-std",
-      "flightName": "w16-comp-std",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "2d082644ec8b3958fd7c5c0a6f45b2eccf9d8ea6",
-      "zones": [
-        "src/compiler.rs",
-        "src/stdlib.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T23:18:26.113Z",
-      "initialAcquiredAtMs": 1798759106113,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T23:23:26.113Z",
-      "expiresAtMs": 1798759406113,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T23:18:31.782Z",
+  "seq": 2481,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-6b0a4a6d4e",
-      "ts": "2026-12-28T00:29:42.153Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v2-r4-g39-g41",
-      "headSha": "232d226399187f293b950ea11e93e28a0a88858d",
-      "zones": [
-        "src/builtins.rs",
-        "src/gc.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v2-r4-g39-g41 landed 232d2263 touching zones [src/builtins.rs, src/gc.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-49c55f3576",
       "ts": "2026-12-28T00:52:29.925Z",
@@ -2873,6 +2835,18 @@
         "src/vm.rs"
       ],
       "summary": "Flight w15-vm landed 2d082644 touching zones [src/builtins.rs, src/cli.rs, src/vm.rs]"
+    },
+    {
+      "id": "ntm-8cc93b598d",
+      "ts": "2026-12-31T23:18:31.782Z",
+      "kind": "LANDED",
+      "flightId": "w16-comp-std",
+      "headSha": "af09e123ac915655c75d4b4c38cadfac8320d862",
+      "zones": [
+        "src/compiler.rs",
+        "src/stdlib.rs"
+      ],
+      "summary": "Flight w16-comp-std landed af09e123 touching zones [src/compiler.rs, src/stdlib.rs]"
     }
   ],
   "waiters": []
