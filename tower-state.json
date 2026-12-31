@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T16:58:58.312Z",
-  "seq": 2308,
-  "clearances": [
-    {
-      "id": "clr-9231d05a4686",
-      "flightId": "wave1-vm-bridge",
-      "flightName": "wave1-vm-bridge",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/stdlib.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T16:58:58.312Z",
-      "initialAcquiredAtMs": 1798736338312,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T17:03:58.312Z",
-      "expiresAtMs": 1798736638312,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T16:59:26.172Z",
+  "seq": 2309,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-2d4f225a7b",
