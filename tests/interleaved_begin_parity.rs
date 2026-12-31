@@ -1309,3 +1309,320 @@ fn diff_round5_g20_to_g26_interleaved_regressions() {
         assert_diff_matches_perl(name, code);
     }
 }
+
+#[test]
+fn diff_round5_audit_g27_to_g32_regressions() {
+    let cases: &[(&str, &str)] = &[
+        // G27: sub BEGIN / main::BEGIN / Foo::BEGIN / { sub BEGIN } / sub main::END / UNITCHECK / CHECK / INIT (PT-01).
+        (
+            "g27_sub_begin_order",
+            r#"sub BEGIN { print "B1\n"; } BEGIN { print "B2\n"; } print "R\n";"#,
+        ),
+        (
+            "g27_sub_begin_const_div",
+            r#"sub BEGIN { *K = sub () { 10 }; } print K / 2, "\n";"#,
+        ),
+        (
+            "g27_sub_begin_override_feature",
+            r#"sub BEGIN { $INC{"feature.pm"}=1; *feature::import=sub{}; } use feature "fc"; print fc("A"), "\n";"#,
+        ),
+        (
+            "g27_sub_main_begin",
+            r#"sub main::BEGIN { print "B1\n"; } print "R\n";"#,
+        ),
+        (
+            "g27_sub_foo_begin",
+            r#"sub Foo::BEGIN { print "B1:", __PACKAGE__, "\n"; } print "R\n";"#,
+        ),
+        (
+            "g27_block_sub_begin",
+            r#"use strict; { sub BEGIN { print "BB\n"; } } print "R\n";"#,
+        ),
+        (
+            "g27_sub_main_end",
+            r#"sub main::END { print "E1\n"; } print "R\n";"#,
+        ),
+        (
+            "g27_sub_foo_end_before_die",
+            r#"sub Foo::END { print "E1\n"; } BEGIN { die "BOOM\n"; }"#,
+        ),
+        (
+            "g27_sub_in_sub_end_before_die",
+            r#"sub f { sub END { print "SUB_END\n"; } } BEGIN { die "BOOM\n"; }"#,
+        ),
+        (
+            "g27_sub_main_unitcheck_check_init",
+            r#"sub main::UNITCHECK { print "U1\n"; } sub main::CHECK { print "C1\n"; } sub main::INIT { print "I1\n"; } BEGIN { print "B1\n"; } print "R\n";"#,
+        ),
+        (
+            "g27_strict_before_sub_main_begin",
+            r#"use strict; $undecl = 1; sub main::BEGIN { print "RAN\n"; exit 0; }"#,
+        ),
+        // G28 sibling: raw UTF-8 regex body under $^H |= 0x00800000 inside string eval (PT-01).
+        (
+            "g28_eval_regex_utf8_hint",
+            r#"eval qq{ BEGIN { \$^H |= 0x00800000; } my \$s = "\xc3\xa9"; print((\$s =~ /^\xc3\xa9\$/ ? "MATCH" : "NO"), "\n"); }; print "ERR:$@" if $@;"#,
+        ),
+        // G29: parse-time constant folding across later BEGIN undef/delete/redef (PT-01).
+        (
+            "g29_undef_const",
+            r#"use constant K => 10; print K, "\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g29_undef_const_paren",
+            r#"use constant K => 10; print K(), "\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g29_redef_const_glob",
+            r#"use constant K => 10; print K, "|"; BEGIN { no warnings "redefine"; *K = sub () { 20 }; } print K, "\n";"#,
+        ),
+        (
+            "g29_redef_const_glob_then_undef",
+            r#"use constant K => 10; print K, "|"; BEGIN { no warnings "redefine"; *K = sub () { 20 }; } print K, "|"; BEGIN { undef &K; } print defined(&K) ? "D" : "U", "\n";"#,
+        ),
+        (
+            "g29_delete_const_then_redef",
+            r#"use constant K => 10; print K / 2, "|"; BEGIN { delete $main::{K}; } sub K { "S:".join(",",@_) } print K("a","b"), "\n";"#,
+        ),
+        (
+            "g29_sub_proto0_undef_redef",
+            r#"sub f () { 10 } print f / 2, "|"; BEGIN { undef &f; *f = sub { join(",", @_) }; } print f("a", "b"), "\n";"#,
+        ),
+        (
+            "g29_const_hash_autoquote",
+            r#"use constant K => 10; my %h = (K => 1, 10 => 2); print "$h{K}|$h{+K}|$h{K()}\n"; BEGIN { undef &K; }"#,
+        ),
+        (
+            "g29_arrayref_const_undef",
+            r#"use constant A => [1, 2]; print A->[0], "\n"; BEGIN { undef &A; }"#,
+        ),
+        (
+            "g29_list_const_undef",
+            r#"use constant L => (1, 2); print join(",", L), "\n"; BEGIN { undef &L; }"#,
+        ),
+        (
+            "g29_cross_utf8_const_undef",
+            "use utf8; use constant E => \"é\"; no utf8; print ord(E), \"\\n\"; BEGIN { undef &E; }",
+        ),
+        // G30: evalbytes overrides via use subs and *CORE::GLOBAL::evalbytes (PT-01).
+        (
+            "g30_cg_evalbytes_proto0_div",
+            r#"use feature "evalbytes"; BEGIN { *CORE::GLOBAL::evalbytes = sub () { 10 }; } print evalbytes / 2, "\n";"#,
+        ),
+        (
+            "g30_use_subs_evalbytes_proto0_div",
+            r#"use feature "evalbytes"; use subs "evalbytes"; sub evalbytes () { 10 } print evalbytes / 2, "\n";"#,
+        ),
+        (
+            "g30_use_subs_evalbytes_unparen_and_paren",
+            r#"use feature "evalbytes"; use subs "evalbytes"; sub evalbytes { "EB:".join(",", @_) } print evalbytes "A", "B"; print "|", evalbytes("C", "D"), "\n";"#,
+        ),
+        (
+            "g30_cg_evalbytes_unparen_and_paren",
+            r#"use feature "evalbytes"; BEGIN { *CORE::GLOBAL::evalbytes = sub { "CG:".join(",", @_) }; } print evalbytes "A", "B"; print "|", evalbytes("C", "D"), "\n";"#,
+        ),
+        (
+            "g30_core_evalbytes_bypass",
+            r#"use feature "evalbytes"; use subs "evalbytes"; sub evalbytes { "OV" } print evalbytes("x"), "|", CORE::evalbytes("1+2"), "\n";"#,
+        ),
+        // G31: strict validation before expression-nested do/eval/sub BEGIN (PT-01, SE-04).
+        (
+            "g31_assign_do_begin",
+            r#"use strict; $undecl = do { BEGIN { print "RAN\n"; exit 0; } 1 };"#,
+        ),
+        (
+            "g31_add_do_begin",
+            r#"use strict; my $a = $undecl + do { BEGIN { print "RAN\n"; exit 0; } 1 };"#,
+        ),
+        (
+            "g31_list_do_begin",
+            r#"use strict; my @x = ($undecl, do { BEGIN { print "RAN\n"; exit 0; } 1 });"#,
+        ),
+        (
+            "g31_arrayref_do_begin",
+            r#"use strict; my $r = [$undecl, do { BEGIN { print "RAN\n"; exit 0; } 1 }];"#,
+        ),
+        (
+            "g31_hashref_do_begin",
+            r#"use strict; my $r = { a => $undecl, b => do { BEGIN { print "RAN\n"; exit 0; } 1 } };"#,
+        ),
+        (
+            "g31_call_args_do_begin",
+            r#"use strict; sub f {} f($undecl, do { BEGIN { print "RAN\n"; exit 0; } 1 });"#,
+        ),
+        (
+            "g31_eval_block_begin",
+            r#"use strict; my $x = $undecl + eval { BEGIN { print "RAN\n"; exit 0; } 1 };"#,
+        ),
+        (
+            "g31_anon_sub_begin",
+            r#"use strict; my $x = $undecl + (sub { BEGIN { print "RAN\n"; exit 0; } 1 })->();"#,
+        ),
+        (
+            "g31_grep_expr_do_begin",
+            r#"use strict; my @r = grep $undecl, do { BEGIN { print "RAN\n"; exit 0; } 1 };"#,
+        ),
+        (
+            "g31_ternary_then_before_else_begin",
+            r#"use strict; my $a = 1; my $x = ($a ? $undecl : do { BEGIN { print "RAN\n"; exit 0; } 2 });"#,
+        ),
+        (
+            "g31_subscript_do_begin",
+            r#"use strict; my $x = $undecl[do { BEGIN { print "RAN\n"; exit 0; } 0 }];"#,
+        ),
+        // G32: lexical_subs my sub / state sub prototypes across splice-relexing & scope exit (PT-01).
+        (
+            "g32_my_sub_proto0_div",
+            r#"use feature "lexical_subs"; my sub f () { 10 } print f / 2, "\n";"#,
+        ),
+        (
+            "g32_my_sub_scope_exit",
+            r#"use feature "lexical_subs"; { my sub f () { 10 } print f / 2, "|"; } sub f { join(",", @_) } print f("a", "b"), "\n";"#,
+        ),
+        (
+            "g32_state_sub_proto0_div",
+            r#"use feature "lexical_subs", "state"; state sub f () { 10 } print f / 2, "\n";"#,
+        ),
+        (
+            "g32_my_sub_nested_shadow_pop",
+            r#"use feature "lexical_subs"; { my sub f () { 10 } { my sub f { "INNER:@_" } print f("a", "b"), "|"; } print f / 2, "\n"; }"#,
+        ),
+    ];
+
+    for (name, code) in cases {
+        assert_diff_matches_perl(name, code);
+    }
+
+    // G28: per-file source_is_raw_latin1 isolation across require and do FILE (PT-01, SE-03).
+    let td = std::env::temp_dir().join(format!(
+        "perlrs_g28_iso_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&td).expect("create G28 temp dir");
+    let u_pm = td.join("U.pm");
+    let u_pl = td.join("u.pl");
+    let l_pm = td.join("L.pm");
+    let l_pl = td.join("l.pl");
+    let m1 = td.join("m1.pl");
+    let m2 = td.join("m2.pl");
+    let m3 = td.join("m3.pl");
+    let m4 = td.join("m4.pl");
+    std::fs::write(
+        &u_pm,
+        "package U;\nBEGIN { $^H |= 0x00800000; }\nsub val { my $s = \"é\"; my $u = uc($s); (utf8::is_utf8($s)?\"U\":\"B\").\"|\".ord($u) }\n1;\n"
+            .as_bytes(),
+    )
+    .expect("write U.pm");
+    std::fs::write(
+        &u_pl,
+        "BEGIN { $^H |= 0x00800000; }\nmy $s = \"é\";\nmy $u = uc($s);\n(utf8::is_utf8($s)?\"U\":\"B\").\"|\".ord($u);\n"
+            .as_bytes(),
+    )
+    .expect("write u.pl");
+    std::fs::write(
+        &l_pm,
+        b"package L;\nBEGIN { $^H |= 0x00800000; }\nmy $s = \"\xff\";\n1;\n",
+    )
+    .expect("write L.pm");
+    std::fs::write(
+        &l_pl,
+        b"BEGIN { $^H |= 0x00800000; }\nmy $s = \"\xff\";\n1;\n",
+    )
+    .expect("write l.pl");
+    std::fs::write(&m1, b"# \xff\nBEGIN { require U; }\nprint U::val(), \"\\n\";\n")
+        .expect("write m1.pl");
+    let mut m2_bytes = b"# \xff\nmy $r = do \"".to_vec();
+    m2_bytes.extend_from_slice(u_pl.to_string_lossy().as_bytes());
+    m2_bytes.extend_from_slice(b"\";\ndie $@ if $@;\nprint \"$r\\n\";\n");
+    std::fs::write(&m2, &m2_bytes).expect("write raw m2.pl");
+    std::fs::write(
+        &m3,
+        "# é\nBEGIN { require L; }\nprint \"OK\\n\";\n".as_bytes(),
+    )
+    .expect("write m3.pl");
+    std::fs::write(
+        &m4,
+        format!(
+            "# é\nmy $r = do \"{}\";\nprint($@ ? \"ERR\\n\" : \"OK\\n\");\n",
+            l_pl.display()
+        )
+        .as_bytes(),
+    )
+    .expect("write m4.pl");
+
+    let inc_arg = td.to_string_lossy().into_owned();
+    for (label, script) in [
+        ("g28_l1_req_u8", &m1),
+        ("g28_l1_do_u8", &m2),
+        ("g28_u8_req_l1", &m3),
+        ("g28_u8_do_l1", &m4),
+    ] {
+        let sp = script.to_string_lossy().into_owned();
+        let (p_out, p_err, p_rc) = run_bin("perl", &["-I", &inc_arg, &sp]);
+        let (r_out, r_err, r_rc) = run_bin(PERLRS_BIN, &["-I", &inc_arg, &sp]);
+        assert_eq!(
+            r_rc, p_rc,
+            "[{label}] rc mismatch: perlrs={r_rc} perl={p_rc}\nperlrs stderr: {r_err}\nperl stderr: {p_err}"
+        );
+        if p_rc == 0 {
+            assert_eq!(r_out, p_out, "[{label}] stdout mismatch");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&td);
+
+    // Additional G27-G32 sibling regressions: lexical_subs builtin overrides,
+    // readonly + ref-to-constant + clean %main:: stash, subscript strict checks before BEGIN,
+    // and qualified phase/constant forms.
+    for (label, code) in [
+        (
+            "g32_my_sub_override_length",
+            r#"use feature "lexical_subs"; my sub length () { 10 } print length / 2, "\n";"#,
+        ),
+        (
+            "g32_my_sub_override_fc",
+            r#"use feature "lexical_subs", "fc"; my sub fc () { 10 } print fc / 2, "\n";"#,
+        ),
+        (
+            "g32_my_sub_override_say",
+            r#"use feature "lexical_subs", "say"; my sub say () { 10 } print say / 2, "\n";"#,
+        ),
+        (
+            "g32_my_sub_override_evalbytes",
+            r#"use feature "lexical_subs", "evalbytes"; my sub evalbytes () { 10 } print evalbytes / 2, "\n";"#,
+        ),
+        (
+            "g32_state_sub_proto_scope",
+            r#"use feature "state", "lexical_subs"; sub f { "P:@_" } { state sub f () { 10 } print f / 2, "|"; } print f("a"), "\n";"#,
+        ),
+        (
+            "g29_readonly_ref_and_clean_stash",
+            r#"use strict; use Scalar::Util qw(readonly); BEGIN { require constant; constant->import(K => "immutable_str"); } my $rk = \K; eval { $$rk = "X" }; my $ro_die = ($@ =~ /read-only/) ? 1 : 0; my $leak = scalar(grep { /cfold/ } keys %main::); print (readonly(K) ? 1 : 0), ":$ro_die:$leak:", K, "\n";"#,
+        ),
+        (
+            "g29_qual_const_redef",
+            r#"package P; use constant K => 10; package main; print P::K / 2, "|"; BEGIN { no warnings "redefine"; *P::K = sub () { 20 }; } print P::K / 2, "\n";"#,
+        ),
+        (
+            "g29_list_const_redef",
+            r#"use constant L => (1, 2, 3); my @a = L; BEGIN { no warnings "redefine"; *L = sub () { (4, 5) }; } my @b = L; print join(",", @a), "|", join(",", @b), "\n";"#,
+        ),
+        (
+            "g31_hash_arr_strict_before_begin",
+            r#"use strict; my %h = (k => 1); my @a = (2); my $v = $h{k} + $a[0]; BEGIN { 1 } print "$v\n";"#,
+        ),
+        (
+            "g31_undef_hash_arr_before_begin",
+            r#"use strict; my $v = $uh{do { BEGIN { print "RAN\n"; exit 0; } "k" }};"#,
+        ),
+        (
+            "g27_leading_colon_begin_end",
+            r#"sub ::BEGIN { print "B1\n"; } sub ::END { print "E1\n"; } print "R\n";"#,
+        ),
+    ] {
+        assert_diff_matches_perl(label, code);
+    }
+}

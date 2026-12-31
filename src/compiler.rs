@@ -4381,8 +4381,11 @@ impl<'a> Compiler<'a> {
         if !self.pending_parent_lexsub_binds.is_empty() {
             self.emit_pending_parent_lexsub_binds_cold(fid, line);
         }
-        if !name.contains("::") && self.stack.len() == 1 && self.cur().scope_depth == 0 {
-            match name {
+        let bare_phase = name.rsplit("::").next().unwrap_or(name);
+        if !is_lexsub_def
+            && matches!(bare_phase, "BEGIN" | "UNITCHECK" | "CHECK" | "INIT" | "END")
+        {
+            match bare_phase {
                 "BEGIN" => self.push_begin_with_hints(fid),
                 "UNITCHECK" => self.unitcheck_ids.push(fid),
                 "CHECK" => self.check_ids.push(fid),
@@ -28344,15 +28347,20 @@ impl<'a> Compiler<'a> {
             {
                 let cur_pkg = self.cur().package;
                 let cg_pkg = self.interner.intern("CORE::GLOBAL");
-                let cur_pkg_overrides = if name == "fc" && self.cur().saw_use_feature_fc {
-                    self.explicit_builtin_overrides
-                        .get(&cur_pkg)
-                        .is_some_and(|s| s.contains(name))
-                } else {
-                    self.known_bareword_subs
-                        .get(&cur_pkg)
-                        .is_some_and(|s| s.contains(name))
-                };
+                let cg_has_override = self
+                    .explicit_builtin_overrides
+                    .get(&cg_pkg)
+                    .is_some_and(|s| s.contains(name));
+                let cur_pkg_overrides =
+                    if (name == "fc" && self.cur().saw_use_feature_fc) || cg_has_override {
+                        self.explicit_builtin_overrides
+                            .get(&cur_pkg)
+                            .is_some_and(|s| s.contains(name))
+                    } else {
+                        self.known_bareword_subs
+                            .get(&cur_pkg)
+                            .is_some_and(|s| s.contains(name))
+                    };
                 let override_pkg = if cur_pkg_overrides {
                     Some(cur_pkg)
                 } else if self.known_bareword_subs.get(&cg_pkg).is_some_and(|s| s.contains(name)) {
@@ -28361,7 +28369,7 @@ impl<'a> Compiler<'a> {
                     None
                 };
                 if let Some(opkg) = override_pkg {
-                    if BuiltinId::from_name(name).is_some() {
+                    if BuiltinId::from_name(name).is_some() || name == "evalbytes" {
                         let sym = self.interner.intern(name);
                         if let Some(proto) = self.sub_protos.get(&(opkg, sym)).cloned() {
                             let fq = format!("{}::{}", self.interner.resolve(opkg), name);

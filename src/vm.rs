@@ -7731,7 +7731,7 @@ impl Vm {
                         let sp = self.interner.resolve(spkg);
                         if pkg == SymId::MAIN {
                             if let Some(top) = sp.split("::").next() {
-                                if !top.is_empty() && top != "main" {
+                                if !top.is_empty() && top != "main" && top != "__perlrs_cfold" {
                                     child_pkgs.insert(top.to_owned());
                                 }
                             }
@@ -10759,6 +10759,7 @@ impl Vm {
         let s = self.interner.resolve(name);
         if crate::bytecode::BuiltinId::from_name(s).is_some()
             || matches!(s, "readline" | "readpipe" | "glob" | "print" | "printf")
+            || crate::builtins::core_keyword_proto(s).is_some_and(|p| p.is_some())
         {
             self.builtin_override_subs.insert((pkg, name));
         }
@@ -12717,7 +12718,9 @@ impl Vm {
     pub fn all_known_packages(&self) -> Vec<SymId> {
         let mut pkgs: HashSet<SymId> = HashSet::new();
         for &(pkg, _) in self.stashes.keys() {
-            pkgs.insert(pkg);
+            if self.interner.resolve(pkg) != "__perlrs_cfold" {
+                pkgs.insert(pkg);
+            }
         }
         pkgs.into_iter().collect()
     }
@@ -39795,7 +39798,17 @@ impl<'a> VmCompileTimeHost<'a> {
                             _ => None,
                         })
                 });
+            let cv_is_const_sub = cv.as_heap().is_some_and(|cid| {
+                matches!(
+                    self.vm.heap.get(cid),
+                    Some(HeapObj::Closure { func_id, .. })
+                        if *func_id != u32::MAX
+                            && (*func_id & 0x8000_0000) == 0
+                            && self.vm.subs.get(*func_id as usize).is_some_and(|s| s.is_const_sub)
+                )
+            });
             let is_const = self.vm.const_subs.contains(&(spkg, sname))
+                || cv_is_const_sub
                 || (proto.as_deref() == Some("")
                     && self.vm.builtin_override_subs.contains(&(spkg, sname)));
             if !is_const && proto.as_deref() == Some("") {
@@ -41711,6 +41724,89 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 ..Default::default()
             }))
         }
+    }
+
+    fn resolve_const_sub_alias(&mut self, pkg: &str, name: &str) -> Option<String> {
+        let (pkg_str, short_str) = if let Some(rest) = name.strip_prefix("::") {
+            if let Some((p, s)) = rest.rsplit_once("::") {
+                (p, s)
+            } else {
+                ("main", rest)
+            }
+        } else if let Some((p, s)) = name.rsplit_once("::") {
+            (if p.is_empty() { "main" } else { p }, s)
+        } else {
+            (pkg, name)
+        };
+        let spkg = self.vm.interner.get(pkg_str)?;
+        let sname = self.vm.interner.get(short_str)?;
+        let &gid = self.vm.stashes.get(&(spkg, sname))?;
+        let HeapObj::Glob(g) = self.vm.heap.get(gid)? else {
+            return None;
+        };
+        let cv = g.code?;
+        let cid = cv.as_heap()?;
+        let HeapObj::Closure { func_id, upvalues, .. } = self.vm.heap.get(cid)? else {
+            return None;
+        };
+        if !upvalues.is_empty() {
+            return None;
+        }
+        let fid = *func_id;
+        if fid == u32::MAX {
+            return None;
+        }
+        let (is_const, is_undef_const) = if (fid & 0x8000_0000) != 0 {
+            if !self.vm.const_subs.contains(&(spkg, sname)) {
+                return None;
+            }
+            if self.vm.sub_proto_cache.get(&(spkg, sname)).map(String::as_str) != Some("") {
+                return None;
+            }
+            let nidx = (fid & 0x7FFF_FFFF) as usize;
+            match self.vm.native_entries.get(nidx) {
+                Some(SubEntry::Constant(v)) => (true, v.is_undef()),
+                Some(SubEntry::ConstantList(vs)) => (true, vs.is_empty()),
+                _ => (false, false),
+            }
+        } else {
+            let sub = self.vm.subs.get(fid as usize)?;
+            if !sub.is_const_sub {
+                return None;
+            }
+            let proto = self
+                .vm
+                .sub_proto_cache
+                .get(&(spkg, sname))
+                .map(String::as_str)
+                .or(sub.proto.as_deref());
+            let is_undef = self.undef_const_subs.contains(&(spkg, sname));
+            (proto == Some(""), is_undef)
+        };
+        if !is_const {
+            return None;
+        }
+        let cfold_pkg = self.vm.interner.intern("__perlrs_cfold");
+        let alias_name = format!("__c{}", fid);
+        let alias_sym = self.vm.interner.intern(&alias_name);
+        let agid = self.vm.get_or_create_glob(cfold_pkg, alias_sym);
+        let needs_set = !matches!(self.vm.heap.get(agid), Some(HeapObj::Glob(g)) if g.code.is_some());
+        if needs_set {
+            self.vm.heap.retain(cv);
+            if let Some(HeapObj::Glob(g)) = self.vm.heap.get_mut(agid) {
+                g.code = Some(cv);
+            }
+        }
+        self.vm.const_subs.insert((cfold_pkg, alias_sym));
+        self.vm.sub_proto_cache.insert((cfold_pkg, alias_sym), String::new());
+        if is_undef_const {
+            if !self.undef_const_subs.contains(&(cfold_pkg, alias_sym)) {
+                self.undef_const_subs.push((cfold_pkg, alias_sym));
+            }
+        } else if !self.defined_const_subs.contains(&(cfold_pkg, alias_sym)) {
+            self.defined_const_subs.push((cfold_pkg, alias_sym));
+        }
+        Some(format!("__perlrs_cfold::{}", alias_name))
     }
 
     fn check_strict_stmts(
@@ -45050,7 +45146,7 @@ impl Vm {
         search_dirs: bool,
         set_in_hook: bool,
         taint_op: &str,
-    ) -> VmResult<Result<(String, String, Option<Value>), i32>> {
+    ) -> VmResult<Result<(String, String, Option<Value>, bool), i32>> {
         let Some(inc_id) = self.get_global_array_opt(SymId::MAIN, SymId::INC) else {
             return Ok(Err(2));
         };
@@ -45193,7 +45289,7 @@ impl Vm {
                         }
                     };
                     cleanup(self, tied_state, plain_raw);
-                    return Ok(Ok((src, p.to_owned(), Some(entry))));
+                    return Ok(Ok((src, p.to_owned(), Some(entry), false)));
                 }
                 for it in ret_items {
                     self.heap.release(it);
@@ -45225,6 +45321,7 @@ impl Vm {
                         "1;\n".to_owned(),
                         "<native:Config_heavy.pl>".to_owned(),
                         None,
+                        false,
                     )));
                 }
                 continue;
@@ -45260,7 +45357,8 @@ impl Vm {
                     } else {
                         full
                     };
-                    return Ok(Ok((self.decode_require_source_bytes(&bytes), reported_name, None)));
+                    let (decoded, raw_l1) = self.decode_require_source_bytes_ex(&bytes);
+                    return Ok(Ok((decoded, reported_name, None, raw_l1)));
                 }
                 Err(e) => {
                     let raw = e.errno();
@@ -45328,13 +45426,16 @@ impl Vm {
             return Ok(());
         }
         let is_explicit = !is_ref && (p.starts_with('/') || p.starts_with("./") || p.starts_with("../"));
-        let found: Result<(String, String, Option<Value>), i32> = if is_explicit {
+        let found: Result<(String, String, Option<Value>, bool), i32> = if is_explicit {
             let path = std::path::Path::new(&p);
             if self.sysops.is_dir(path) {
                 Err(21) // EISDIR
             } else {
                 match self.sysops.read_file(path) {
-                    Ok(bytes) => Ok((decode_perl_source_bytes(&bytes), p.clone(), None)),
+                    Ok(bytes) => {
+                        let (decoded, raw_l1) = decode_perl_source_bytes_ex(&bytes);
+                        Ok((decoded, p.clone(), None, raw_l1))
+                    }
                     Err(e) => {
                         let direct_eno = e.errno();
                         match self.search_inc_for_file(path_val, &p, false, false, "dependency in do")? {
@@ -45348,7 +45449,7 @@ impl Vm {
             self.search_inc_for_file(path_val, &p, !is_ref, false, "dependency in do")?
         };
         match found {
-            Ok((src, file_name, hook_entry)) => {
+            Ok((src, file_name, hook_entry, file_raw_l1)) => {
                 if let Some(entry) = hook_entry {
                     if !self.has_inc_checked(&p)? {
                         let set_res = self.set_inc_checked(&p, entry);
@@ -45364,7 +45465,10 @@ impl Vm {
                     None
                 };
                 let saved_hints = self.save_and_clear_live_hints();
+                let saved_raw_l1 = self.source_is_raw_latin1;
+                self.source_is_raw_latin1 = file_raw_l1;
                 let run_res = self.run_source_in_file_ctx(&src, &file_name, self.frame_at(fidx).package, eff_ctx);
+                self.source_is_raw_latin1 = saved_raw_l1;
                 self.restore_and_release_live_hints(saved_hints);
                 match run_res {
                     Ok(v) => {
@@ -45549,13 +45653,16 @@ impl Vm {
                         ));
                     }
                 };
-                let src = self.decode_require_source_bytes(&bytes);
+                let (src, file_raw_l1) = self.decode_require_source_bytes_ex(&bytes);
                 let pv = self.heap.alloc_str(spec.clone());
                 let set_res = self.set_inc_checked(&spec, pv);
                 self.heap.release(pv);
                 set_res?;
                 let saved_hints = self.save_and_clear_live_hints();
+                let saved_raw_l1 = self.source_is_raw_latin1;
+                self.source_is_raw_latin1 = file_raw_l1;
                 let res = self.run_source_in_file(&src, &spec, self.frame_at(fidx).package);
+                self.source_is_raw_latin1 = saved_raw_l1;
                 self.restore_and_release_live_hints(saved_hints);
                 let v = res?;
                 if !v.is_truthy(&self.heap) {
@@ -45572,7 +45679,7 @@ impl Vm {
                 return Ok(());
             }
             match self.search_inc_for_file(raw_val, &spec, false, true, "dependency in require")? {
-                Ok((src, file_name, hook_entry)) => {
+                Ok((src, file_name, hook_entry, file_raw_l1)) => {
                     if let Some(entry) = hook_entry {
                         if !self.has_inc_checked(&spec)? {
                             let set_res = self.set_inc_checked(&spec, entry);
@@ -45588,7 +45695,10 @@ impl Vm {
                         set_res?;
                     }
                     let saved_hints = self.save_and_clear_live_hints();
+                    let saved_raw_l1 = self.source_is_raw_latin1;
+                    self.source_is_raw_latin1 = file_raw_l1;
                     let res = self.run_source_in_file(&src, &file_name, self.frame_at(fidx).package);
+                    self.source_is_raw_latin1 = saved_raw_l1;
                     self.restore_and_release_live_hints(saved_hints);
                     let v = res?;
                     if !v.is_truthy(&self.heap) {
@@ -45627,7 +45737,7 @@ impl Vm {
                 self.set_reg_owned(base, dst, Value::ONE);
             } else {
                 match self.search_inc_for_file(raw_val, &spec, true, true, "dependency in require")? {
-                    Ok((src, file_name, hook_entry)) => {
+                    Ok((src, file_name, hook_entry, file_raw_l1)) => {
                         if let Some(entry) = hook_entry {
                             if !self.has_inc_checked(&spec)? {
                                 let set_res = self.set_inc_checked(&spec, entry);
@@ -45643,7 +45753,10 @@ impl Vm {
                             set_res?;
                         }
                         let saved_hints = self.save_and_clear_live_hints();
+                        let saved_raw_l1 = self.source_is_raw_latin1;
+                        self.source_is_raw_latin1 = file_raw_l1;
                         let res = self.run_source_in_file(&src, &file_name, self.frame_at(fidx).package);
+                        self.source_is_raw_latin1 = saved_raw_l1;
                         self.restore_and_release_live_hints(saved_hints);
                         let v = res?;
                         if !v.is_truthy(&self.heap) {
@@ -46600,6 +46713,12 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub fn decode_require_source_bytes(&mut self, bytes: &[u8]) -> String {
+        self.decode_require_source_bytes_ex(bytes).0
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn decode_require_source_bytes_ex(&mut self, bytes: &[u8]) -> (String, bool) {
         if !bytes.is_ascii()
             && !bytes.starts_with(&[0xEF, 0xBB, 0xBF])
             && !source_bytes_has_use_utf8(bytes)
@@ -46608,10 +46727,10 @@ impl Vm {
             let open_val = self.get_global_scalar(SymId::MAIN, open_sym);
             let open_str = open_val.to_perl_string(&self.heap, &self.interner);
             if open_str.contains(":utf8") {
-                return bytes.iter().map(|&b| b as char).collect();
+                return (bytes.iter().map(|&b| b as char).collect(), true);
             }
         }
-        decode_perl_source_bytes(bytes)
+        decode_perl_source_bytes_ex(bytes)
     }
 
     #[inline(never)]

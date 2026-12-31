@@ -801,8 +801,8 @@ fn load_module_slow(
                     .filter(|p| vm.sysops.is_file(Path::new(p)))
                     .or_else(|| vm.sysops.is_file(Path::new(&pm_path)).then_some(pm_path));
                 if let Some(path) = chosen {
-                    let code = match vm.sysops.read_file(Path::new(&path)) {
-                        Ok(b) => vm.decode_require_source_bytes(&b),
+                    let (code, mod_raw_l1) = match vm.sysops.read_file(Path::new(&path)) {
+                        Ok(b) => vm.decode_require_source_bytes_ex(&b),
                         Err(e) => {
                             cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                             let display_path = path.strip_prefix("./").unwrap_or(&path);
@@ -824,7 +824,10 @@ fn load_module_slow(
                     }
                     // Perl 5 clears compile-time `$^H` / `%^H` across `require` file boundaries
                     let saved_hints = vm.save_and_clear_live_hints();
+                    let saved_raw_l1 = vm.source_is_raw_latin1;
+                    vm.source_is_raw_latin1 = mod_raw_l1;
                     let run_res = vm.run_source_in_file(&code, &path, SymId::MAIN);
+                    vm.source_is_raw_latin1 = saved_raw_l1;
                     vm.restore_and_release_live_hints(saved_hints);
                     cleanup_inc(vm, &mut tied_state, &mut plain_raw);
                     let rv = run_res?;

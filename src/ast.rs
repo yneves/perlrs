@@ -573,6 +573,7 @@ pub trait CompileTimeHost {
         line: u32,
         in_scope_lexicals: &[(u32, u32, u32, VarSigil, String)],
     ) -> Result<Option<CompiledHintState>, String>;
+    fn resolve_const_sub_alias(&mut self, pkg: &str, name: &str) -> Option<String>;
     fn check_strict_stmts(
         &mut self,
         pkg: &str,

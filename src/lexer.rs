@@ -5907,6 +5907,19 @@ impl Lexer {
         let mut rx_heredocs: Vec<(u32, PendingHeredoc)> = Vec::new();
         let mut out = String::new();
         while let Some(ch) = self.bump() {
+            if !self.raw_utf8_source
+                && (self.utf8_mode || self.utf8_from_hint_h)
+                && (0x80..=0xFF).contains(&(ch as u32))
+            {
+                if let Some(decoded) = self.decode_raw_utf8_char_cold(ch)? {
+                    out.push(decoded);
+                    if in_char_class {
+                        char_class_start = false;
+                        char_class_negated = false;
+                    }
+                    continue;
+                }
+            }
             if ch == '\\' && close != '\\' {
                 if let Some(next) = self.bump() {
                     if next == close && !paired {
