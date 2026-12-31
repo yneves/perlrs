@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T23:32:04.756Z",
-  "seq": 2500,
-  "clearances": [],
+  "updatedAt": "2026-12-31T23:34:35.857Z",
+  "seq": 2501,
+  "clearances": [
+    {
+      "id": "clr-9c0a3d57b0ba",
+      "flightId": "w18-reeval",
+      "flightName": "w18-reeval",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T23:34:35.857Z",
+      "initialAcquiredAtMs": 1798760075857,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T23:39:35.857Z",
+      "expiresAtMs": 1798760375857,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-526e914506",
