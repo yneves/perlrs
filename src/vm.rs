@@ -53794,10 +53794,17 @@ impl Vm {
                 }
                 Op::CallBuiltin { id, .. } if id == BuiltinId::Split as u16 => return true,
                 Op::PushList { src } if src == cur_dst => return true,
-                Op::PushList { .. } | Op::ClearList => {}
+                Op::PushList { .. }
+                | Op::PushListFlatten { .. }
+                | Op::PushLvalueElem { .. }
+                | Op::ArrayToList { .. }
+                | Op::HashToList { .. }
+                | Op::ClearList
+                | Op::SetNextCallLvalue => {}
                 Op::Move { dst: d, src }
                 | Op::Deref { dst: d, src, .. }
-                | Op::MakeScalarRef { dst: d, src } => {
+                | Op::MakeScalarRef { dst: d, src }
+                | Op::MakeRef { dst: d, src } => {
                     if src == cur_dst {
                         cur_dst = d;
                     } else if d == cur_dst {
@@ -53810,11 +53817,17 @@ impl Vm {
                 | Op::LoadStr { dst: d, .. }
                 | Op::LoadConst { dst: d, .. }
                 | Op::LoadUndef { dst: d }
+                | Op::LoadArgElem { dst: d, .. }
+                | Op::LoadArgsArray { dst: d }
                 | Op::CallNamed { dst: d, .. }
                 | Op::CallBuiltin { dst: d, .. }
                 | Op::CallMethod { dst: d, .. }
                 | Op::GetGlobalContainer { dst: d, .. }
-                | Op::IndexGet { dst: d, .. } => {
+                | Op::IndexGet { dst: d, .. }
+                | Op::MakeConstRef { dst: d, .. }
+                | Op::MakeElemRef { dst: d, .. }
+                | Op::NewArrayFromList { dst: d }
+                | Op::JoinArrayWithListSep { dst: d, .. } => {
                     if d == cur_dst {
                         return false;
                     }
