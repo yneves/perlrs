@@ -3097,6 +3097,71 @@ fn diff_v2_r6_gaps_g28_to_g33() {
             "v3_r4_g4_if_my_write_then_format_in_untaken_else",
             "if (my $x = \"YES\") { write; } else { format STDOUT =\n@<<<\n$x\n.\n}\n",
         ),
+        // V3 R5 closures G5-G7 (PT-01).
+        (
+            "v3_r5_g5_db_eval_later_block_our_does_not_shadow_my",
+            "package DB; sub run { eval $_[0] } package main; sub f { my $x = \"MY\"; DB::run(q{ print \"$x\\n\" }); { our $x = \"OUR\"; } } f();",
+        ),
+        (
+            "v3_r5_g5_db_eval_exited_block_our_does_not_shadow_my",
+            "package DB; sub run { eval $_[0] } package main; sub f { my $x = \"MY\"; { our $x = \"OUR\"; } DB::run(q{ print \"$x\\n\" }); } f();",
+        ),
+        (
+            "v3_r5_g5_db_eval_exited_pkg_our_restores_outer_pkg_our",
+            "package DB; sub run { eval $_[0] } package main; sub f { package A; our $x = \"A\"; { package B; our $x = \"B\"; } DB::run(q{ print \"$x\\n\" }); } f();",
+        ),
+        (
+            "v3_r5_g5_db_eval_later_block_our_strict_error",
+            "package DB; sub run { eval $_[0] } package main; sub f { DB::run(q{ use strict; print \"$x\\n\" }); print($@ ? \"ERR\\n\" : \"OK\\n\"); { our $x = \"OUR\"; } } f();",
+        ),
+        (
+            "v3_r5_g5_db_eval_top_exited_block_our_does_not_shadow_my",
+            "package DB; sub run { eval $_[0] } package main; my $x = \"MY\"; { our $x = \"OUR\"; } DB::run(q{ print \"$x\\n\" });",
+        ),
+        (
+            "v3_r5_g6_if_my_no_strict_vars_format",
+            "use strict; if (my $x = 0) { no strict \"vars\"; format STDOUT =\n@<<<\n$undef_var\n.\n} else { write; }\n",
+        ),
+        (
+            "v3_r5_g6_if_my_our_before_format",
+            "use strict; if (my $x = 0) { our $z = \"Z\"; format STDOUT =\n@<<< @<<<\n$x, $z\n.\n} else { $main::z = \"Z2\"; write; }\n",
+        ),
+        (
+            "v3_r5_g6_if_my_package_bar_format",
+            "open my $fh, \">\", \\my $out; select $fh; $~ = \"Bar::FOO\"; if (my $x = 0) { package Bar; format FOO =\nBAR_FOO:@<<<\n$x\n.\n} else { write; } select STDOUT; print $out;\n",
+        ),
+        (
+            "v3_r5_g6_if_my_write_then_elsif_my_format",
+            "if (my $x = \"X\") { write; } elsif (my $y = \"Y\") { format STDOUT =\n@<<<\n$x\n.\n}\n",
+        ),
+        (
+            "v3_r5_g6_if_my_write_then_elsif_my_else_format",
+            "if (my $x = \"X\") { write; } elsif (my $y = \"Y\") { 1; } else { format STDOUT =\n@<<<\n$x\n.\n}\n",
+        ),
+        (
+            "v3_r5_g6_if_my_nested_block_format",
+            "if (my $x = 0) { { format STDOUT =\n@<<<\n$x\n.\n } } else { write; }\n",
+        ),
+        (
+            "v3_r5_g6_if_my_unrelated_branch_my_before_format",
+            "if (my $x = 0) { my $y = 1; format STDOUT =\n@<<<\n$x\n.\n} else { write; }\n",
+        ),
+        (
+            "v3_r5_g7_list_my_then_our_order_in_begin",
+            "use strict; BEGIN { $main::x = \"O\"; } (my $x, our $x); BEGIN { $x = \"SET\"; print \"$x,$main::x\\n\"; }",
+        ),
+        (
+            "v3_r5_g7_if_our_shadows_outer_my_in_begin",
+            "use strict; $main::x = \"G\"; my $x; BEGIN { $x = \"M\"; } if (our $x = \"OUR\") { BEGIN { print \"$x\\n\"; } }",
+        ),
+        (
+            "v3_r5_g7_for_our_in_begin",
+            "use strict; $main::x = \"G\"; for our $x (\"A\") { BEGIN { print \"B:$x\\n\"; } print \"R:$x\\n\"; }",
+        ),
+        (
+            "v3_r5_g7_while_our_in_begin",
+            "use strict; $main::x = \"G\"; my $i = 0; while (our $x = ($i++ == 0 ? \"A\" : 0)) { BEGIN { print \"B:$x\\n\"; } print \"R:$x\\n\"; }",
+        ),
     ];
 
     for (name, code) in cases {

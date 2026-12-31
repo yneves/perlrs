@@ -37870,17 +37870,30 @@ impl Vm {
             if let Some(caller_fi) = self.frames[..fidx].iter().rposition(|fr| fr.package != db_sym) {
                 let c_fid = self.frames[caller_fi].func_id as usize;
                 let c_base = self.frames[caller_fi].base_reg;
+                let caller_pc = self.frames[caller_fi].ip.saturating_sub(1);
                 let mut seen: HashSet<(u8, String)> = HashSet::new();
+                let mut out_of_scope_ours: HashSet<(SymId, u8, String)> = HashSet::new();
                 if let Some(ref names) = self.subs[c_fid].local_var_names {
                     let mut our_names_to_intern: Vec<(String, u8, String)> = Vec::new();
+                    let mut rejected_our_names: Vec<(String, u8, String)> = Vec::new();
                     for &(reg, ref vname) in names.iter().rev() {
                         if reg == u16::MAX {
                             if let Some(rest) = vname.strip_prefix("\x01our\x00") {
-                                let mut sp = rest.splitn(3, '\x00');
-                                if let (Some(p), Some(s_str), Some(n)) = (sp.next(), sp.next(), sp.next()) {
-                                    if let Ok(sig_u8) = s_str.parse::<u8>() {
-                                        if seen.insert((sig_u8, n.to_owned())) {
-                                            our_names_to_intern.push((p.to_owned(), sig_u8, n.to_owned()));
+                                let mut sp = rest.splitn(5, '\x00');
+                                if let (Some(s_pc), Some(e_pc), Some(p), Some(s_str), Some(n)) =
+                                    (sp.next(), sp.next(), sp.next(), sp.next(), sp.next())
+                                {
+                                    if let (Ok(start_pc), Ok(end_pc), Ok(sig_u8)) = (
+                                        s_pc.parse::<usize>(),
+                                        e_pc.parse::<usize>(),
+                                        s_str.parse::<u8>(),
+                                    ) {
+                                        if caller_pc >= start_pc && caller_pc < end_pc {
+                                            if seen.insert((sig_u8, n.to_owned())) {
+                                                our_names_to_intern.push((p.to_owned(), sig_u8, n.to_owned()));
+                                            }
+                                        } else {
+                                            rejected_our_names.push((p.to_owned(), sig_u8, n.to_owned()));
                                         }
                                     }
                                 }
@@ -37917,13 +37930,22 @@ impl Vm {
                         let psym = self.interner.intern(&p);
                         env_our_vars.push((psym, sigil, n));
                     }
+                    for (p, sig_u8, n) in rejected_our_names {
+                        if !seen.contains(&(sig_u8, n.clone())) {
+                            let psym = self.interner.intern(&p);
+                            out_of_scope_ours.insert((psym, sig_u8, n));
+                        }
+                    }
                 }
                 for descs in self.subs[c_fid].eval_envs.clone() {
                     for d in descs {
                         if (d.sigil & 0x10) != 0 {
                             let base_sig = d.sigil & 0x0f;
-                            if seen.insert((base_sig, d.name.clone())) {
-                                if let Some((gpkg, _)) = d.global_alias {
+                            if let Some((gpkg, _)) = d.global_alias {
+                                if out_of_scope_ours.contains(&(gpkg, base_sig, d.name.clone())) {
+                                    continue;
+                                }
+                                if seen.insert((base_sig, d.name.clone())) {
                                     let sigil = match base_sig {
                                         0 => crate::ast::VarSigil::Scalar,
                                         1 => crate::ast::VarSigil::Array,

@@ -1320,50 +1320,48 @@ impl<'a> Parser<'a> {
             }
             return Ok(());
         }
-        let mut new_my: Vec<(VarSigil, String)> = Vec::new();
-        let mut new_our: Vec<(VarSigil, String)> = Vec::new();
-        collect_stmt_my_decls_parser(&stmt, &mut new_my);
-        collect_stmt_our_decls_parser(&stmt, &mut new_our);
-        if !new_our.is_empty() {
+        let mut ordered_decls: Vec<(bool, VarSigil, String)> = Vec::new();
+        collect_stmt_lex_decls_in_order(&stmt, &mut ordered_decls);
+        if !ordered_decls.is_empty() {
             let cur_pkg_our = self.current_package.clone();
-            let mut numbered_our = Vec::with_capacity(new_our.len());
-            for (sigil, name) in new_our {
+            let mut numbered_our: Vec<(u32, VarSigil, String)> = Vec::new();
+            let mut new_my: Vec<(VarSigil, String)> = Vec::new();
+            let is_top = self.block_depth == 0 && self.sub_parse_depth == 0;
+            let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
+            for (is_our, sigil, name) in ordered_decls {
                 let did = self.next_ct_decl_id;
                 self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
-                numbered_our.push((did, sigil, name));
-            }
-            if let Some(host) = self.ct_host.as_deref_mut() {
-                host.on_our_decls(&cur_pkg_our, &numbered_our);
-            }
-        }
-        if !new_my.is_empty() {
-            if self.block_depth == 0 && self.sub_parse_depth == 0 {
-                for (sigil, name) in &new_my {
-                    let occ = self
-                        .top_my_decls
-                        .iter()
-                        .filter(|(_, _, s, n)| *s == *sigil && n == name)
-                        .count() as u32;
-                    let did = self.next_ct_decl_id;
-                    self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
-                    self.top_my_decls.push((did, occ, *sigil, name.clone()));
+                if is_our {
+                    numbered_our.push((did, sigil, name));
+                } else {
+                    if is_top {
+                        let occ = self
+                            .top_my_decls
+                            .iter()
+                            .filter(|(_, _, s, n)| *s == sigil && n == &name)
+                            .count() as u32;
+                        self.top_my_decls.push((did, occ, sigil, name.clone()));
+                    } else if let Some(top_cnt) = self.block_local_my_counts.last_mut() {
+                        *top_cnt = top_cnt.saturating_add(1);
+                        let occ = self
+                            .block_my_decls
+                            .iter()
+                            .filter(|(sid, _, _, s, n)| *sid == cur_sid && *s == sigil && n == &name)
+                            .count() as u32;
+                        self.block_my_decls
+                            .push((cur_sid, did, occ, sigil, name.clone()));
+                    }
+                    new_my.push((sigil, name));
                 }
+            }
+            if !numbered_our.is_empty() {
+                if let Some(host) = self.ct_host.as_deref_mut() {
+                    host.on_our_decls(&cur_pkg_our, &numbered_our);
+                }
+            }
+            if is_top && !new_my.is_empty() {
                 if let Some(host) = self.ct_host.as_deref_mut() {
                     host.on_top_my_decls(&new_my);
-                }
-            } else if let Some(top_cnt) = self.block_local_my_counts.last_mut() {
-                let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
-                *top_cnt = top_cnt.saturating_add(new_my.len());
-                for (sigil, name) in &new_my {
-                    let occ = self
-                        .block_my_decls
-                        .iter()
-                        .filter(|(sid, _, _, s, n)| *sid == cur_sid && *s == *sigil && n == name)
-                        .count() as u32;
-                    let did = self.next_ct_decl_id;
-                    self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
-                    self.block_my_decls
-                        .push((cur_sid, did, occ, *sigil, name.clone()));
                 }
             }
         }
@@ -2435,6 +2433,18 @@ impl<'a> Parser<'a> {
         extra_lexicals: &[(VarSigil, String)],
         expect_term_after_close: bool,
     ) -> Result<Vec<Stmt>, String> {
+        let extra_decls: Vec<(bool, VarSigil, String)> = extra_lexicals
+            .iter()
+            .map(|(s, n)| (false, *s, n.clone()))
+            .collect();
+        self.parse_block_with_decls(&extra_decls, expect_term_after_close)
+    }
+
+    fn parse_block_with_decls(
+        &mut self,
+        extra_decls: &[(bool, VarSigil, String)],
+        expect_term_after_close: bool,
+    ) -> Result<Vec<Stmt>, String> {
         let line = self.line();
         self.block_depth += 1;
         if self.block_depth > 200 {
@@ -2482,12 +2492,22 @@ impl<'a> Parser<'a> {
             }
             if let Some(host) = self.ct_host.as_deref_mut() {
                 host.on_scope_push();
-                self.block_local_my_counts.push(extra_lexicals.len());
-                for (sigil, name) in extra_lexicals {
+                let mut my_cnt = 0usize;
+                let mut numbered_our: Vec<(u32, VarSigil, String)> = Vec::new();
+                for (is_our, sigil, name) in extra_decls {
                     let did = self.next_ct_decl_id;
                     self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
-                    self.block_my_decls
-                        .push((u32::MAX, did, 0, *sigil, name.clone()));
+                    if *is_our {
+                        numbered_our.push((did, *sigil, name.clone()));
+                    } else {
+                        self.block_my_decls
+                            .push((u32::MAX, did, 0, *sigil, name.clone()));
+                        my_cnt += 1;
+                    }
+                }
+                self.block_local_my_counts.push(my_cnt);
+                if !numbered_our.is_empty() {
+                    host.on_our_decls(&self.current_package, &numbered_our);
                 }
                 let sid = self.next_ct_scope_id;
                 self.next_ct_scope_id = self.next_ct_scope_id.saturating_add(1);
@@ -3557,39 +3577,57 @@ impl<'a> Parser<'a> {
         let cond = self.parse_expr(0)?;
         self.expect_token(&TokenKind::RParen, "')'")?;
         self.check_expr_strict_if_needed(&cond, line);
-        let mut cond_lex = Vec::new();
-        collect_expr_my_decls_parser(&cond, &mut cond_lex);
-        let then_block = self.parse_block_with_lexicals(&cond_lex, true)?;
+        let mut cond_decls = Vec::new();
+        collect_expr_lex_decls_in_order(&cond, &mut cond_decls);
+        let then_block = self.parse_block_with_decls(&cond_decls, true)?;
         let mut elsifs = Vec::new();
         while self.eat_word("elsif") {
             let eline = self.line();
             self.expect_token(&TokenKind::LParen, "'('")?;
             let saved_my_len = self.block_my_decls.len();
-            if !cond_lex.is_empty() {
+            let mut pushed_elsif_our = false;
+            if !cond_decls.is_empty() {
                 let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
-                for (sigil, name) in &cond_lex {
+                let mut numbered_our = Vec::new();
+                for (is_our, sigil, name) in &cond_decls {
                     let did = self.next_ct_decl_id;
                     self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
-                    self.block_my_decls
-                        .push((cur_sid, did, 0, *sigil, name.clone()));
+                    if *is_our {
+                        numbered_our.push((did, *sigil, name.clone()));
+                    } else {
+                        self.block_my_decls
+                            .push((cur_sid, did, 0, *sigil, name.clone()));
+                    }
+                }
+                if !numbered_our.is_empty() {
+                    if let Some(host) = self.ct_host.as_deref_mut() {
+                        host.on_scope_push();
+                        host.on_our_decls(&self.current_package, &numbered_our);
+                        pushed_elsif_our = true;
+                    }
                 }
             }
             let ec_res = self.parse_expr(0);
             if let Ok(ref ec) = ec_res {
                 self.check_expr_strict_if_needed(ec, eline);
             }
+            if pushed_elsif_our {
+                if let Some(host) = self.ct_host.as_deref_mut() {
+                    let _ = host.on_scope_pop(&self.current_package);
+                }
+            }
             self.block_my_decls.truncate(saved_my_len);
             let ec = ec_res?;
             self.expect_token(&TokenKind::RParen, "')'")?;
-            collect_expr_my_decls_parser(&ec, &mut cond_lex);
-            let eb = self.parse_block_with_lexicals(&cond_lex, true)?;
+            collect_expr_lex_decls_in_order(&ec, &mut cond_decls);
+            let eb = self.parse_block_with_decls(&cond_decls, true)?;
             elsifs.push((ec, eb));
         }
         if self.is_word("elseif") {
             return Err(format!("elseif should be elsif at line {}", self.line()));
         }
         let else_block = if self.eat_word("else") {
-            Some(self.parse_block_with_lexicals(&cond_lex, true)?)
+            Some(self.parse_block_with_decls(&cond_decls, true)?)
         } else {
             None
         };
@@ -3628,11 +3666,11 @@ impl<'a> Parser<'a> {
         };
         self.expect_token(&TokenKind::RParen, "')'")?;
         self.check_expr_strict_if_needed(&cond, line);
-        let mut cond_lex = Vec::new();
-        collect_expr_my_decls_parser(&cond, &mut cond_lex);
-        let body = self.parse_block_with_lexicals(&cond_lex, true)?;
+        let mut cond_decls = Vec::new();
+        collect_expr_lex_decls_in_order(&cond, &mut cond_decls);
+        let body = self.parse_block_with_decls(&cond_decls, true)?;
         let continue_block = if self.eat_word("continue") {
-            Some(self.parse_block_with_lexicals(&cond_lex, true)?)
+            Some(self.parse_block_with_decls(&cond_decls, true)?)
         } else {
             None
         };
@@ -3656,20 +3694,35 @@ impl<'a> Parser<'a> {
             self.bump(); // (
             let saved_my_len = self.block_my_decls.len();
             let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
-            let mut for_lex = Vec::new();
+            let mut for_decls: Vec<(bool, VarSigil, String)> = Vec::new();
+            let mut pushed_for_our_scope = false;
             let header_res: Result<(Option<Box<Expr>>, Option<Box<Expr>>, Option<Box<Expr>>), String> = (|| {
                 let init = if self.at(&TokenKind::Semi) {
                     None
                 } else {
                     let e = self.parse_expr(0)?;
                     self.check_expr_strict_if_needed(&e, line);
-                    let prev_len = for_lex.len();
-                    collect_expr_my_decls_parser(&e, &mut for_lex);
-                    for (sigil, name) in &for_lex[prev_len..] {
+                    let prev_len = for_decls.len();
+                    collect_expr_lex_decls_in_order(&e, &mut for_decls);
+                    let mut numbered_our = Vec::new();
+                    for (is_our, sigil, name) in &for_decls[prev_len..] {
                         let did = self.next_ct_decl_id;
                         self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
-                        self.block_my_decls
-                            .push((cur_sid, did, 0, *sigil, name.clone()));
+                        if *is_our {
+                            numbered_our.push((did, *sigil, name.clone()));
+                        } else {
+                            self.block_my_decls
+                                .push((cur_sid, did, 0, *sigil, name.clone()));
+                        }
+                    }
+                    if !numbered_our.is_empty() {
+                        if let Some(host) = self.ct_host.as_deref_mut() {
+                            if !pushed_for_our_scope {
+                                host.on_scope_push();
+                                pushed_for_our_scope = true;
+                            }
+                            host.on_our_decls(&self.current_package, &numbered_our);
+                        }
                     }
                     Some(Box::new(e))
                 };
@@ -3679,13 +3732,27 @@ impl<'a> Parser<'a> {
                 } else {
                     let e = self.parse_expr(0)?;
                     self.check_expr_strict_if_needed(&e, line);
-                    let prev_len = for_lex.len();
-                    collect_expr_my_decls_parser(&e, &mut for_lex);
-                    for (sigil, name) in &for_lex[prev_len..] {
+                    let prev_len = for_decls.len();
+                    collect_expr_lex_decls_in_order(&e, &mut for_decls);
+                    let mut numbered_our = Vec::new();
+                    for (is_our, sigil, name) in &for_decls[prev_len..] {
                         let did = self.next_ct_decl_id;
                         self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
-                        self.block_my_decls
-                            .push((cur_sid, did, 0, *sigil, name.clone()));
+                        if *is_our {
+                            numbered_our.push((did, *sigil, name.clone()));
+                        } else {
+                            self.block_my_decls
+                                .push((cur_sid, did, 0, *sigil, name.clone()));
+                        }
+                    }
+                    if !numbered_our.is_empty() {
+                        if let Some(host) = self.ct_host.as_deref_mut() {
+                            if !pushed_for_our_scope {
+                                host.on_scope_push();
+                                pushed_for_our_scope = true;
+                            }
+                            host.on_our_decls(&self.current_package, &numbered_our);
+                        }
                     }
                     Some(Box::new(e))
                 };
@@ -3695,17 +3762,22 @@ impl<'a> Parser<'a> {
                 } else {
                     let e = self.parse_expr(0)?;
                     self.check_expr_strict_if_needed(&e, line);
-                    collect_expr_my_decls_parser(&e, &mut for_lex);
+                    collect_expr_lex_decls_in_order(&e, &mut for_decls);
                     Some(Box::new(e))
                 };
                 self.expect_token(&TokenKind::RParen, "')'")?;
                 Ok((init, cond, step))
             })();
+            if pushed_for_our_scope {
+                if let Some(host) = self.ct_host.as_deref_mut() {
+                    let _ = host.on_scope_pop(&self.current_package);
+                }
+            }
             self.block_my_decls.truncate(saved_my_len);
             let (init, cond, step) = header_res?;
-            let body = self.parse_block_with_lexicals(&for_lex, true)?;
+            let body = self.parse_block_with_decls(&for_decls, true)?;
             let continue_block = if self.eat_word("continue") {
-                Some(self.parse_block_with_lexicals(&for_lex, true)?)
+                Some(self.parse_block_with_decls(&for_decls, true)?)
             } else {
                 None
             };
@@ -3837,24 +3909,25 @@ impl<'a> Parser<'a> {
             } else {
                 decl
             };
-            let mut fe_lex = Vec::new();
-            if effective_decl == Some(DeclKind::My) {
+            let mut fe_decls: Vec<(bool, VarSigil, String)> = Vec::new();
+            if matches!(effective_decl, Some(DeclKind::My | DeclKind::Our)) {
+                let is_our = effective_decl == Some(DeclKind::Our);
                 if let Some(ref ve) = var {
                     match &ve.kind {
-                        ExprKind::Var { sigil, name } => fe_lex.push((*sigil, name.clone())),
+                        ExprKind::Var { sigil, name } => fe_decls.push((is_our, *sigil, name.clone())),
                         ExprKind::Unary { op: UnOp::Ref, operand } => {
                             if let ExprKind::Var { sigil, name } = &operand.kind {
-                                fe_lex.push((*sigil, name.clone()));
+                                fe_decls.push((is_our, *sigil, name.clone()));
                             }
                         }
                         _ => {}
                     }
                 }
             }
-            collect_expr_my_decls_parser(&list, &mut fe_lex);
-            let body = self.parse_block_with_lexicals(&fe_lex, true)?;
+            collect_expr_lex_decls_in_order(&list, &mut fe_decls);
+            let body = self.parse_block_with_decls(&fe_decls, true)?;
             let continue_block = if self.eat_word("continue") {
-                Some(self.parse_block_with_lexicals(&fe_lex, true)?)
+                Some(self.parse_block_with_decls(&fe_decls, true)?)
             } else {
                 None
             };
@@ -20338,156 +20411,6 @@ fn record_lexical_hashes(e: &Expr, out: &mut HashSet<String>) {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn collect_stmt_our_decls_parser(stmt: &Stmt, out: &mut Vec<(VarSigil, String)>) {
-    fn visit_interp(parts: &[InterpPart], out: &mut Vec<(VarSigil, String)>) {
-        for p in parts {
-            if let InterpPart::Expr(e) = p {
-                visit_expr(e, out);
-            }
-        }
-    }
-    fn visit_expr(e: &Expr, out: &mut Vec<(VarSigil, String)>) {
-        match &e.kind {
-            ExprKind::Decl {
-                kind: DeclKind::Our,
-                target,
-                ..
-            } => collect_target(target, out),
-            ExprKind::Binary { lhs, rhs, .. } => {
-                visit_expr(lhs, out);
-                visit_expr(rhs, out);
-            }
-            ExprKind::Unary { operand, .. }
-            | ExprKind::Deref { operand, .. }
-            | ExprKind::RefLastIdx(operand)
-            | ExprKind::UndefTarget(operand)
-            | ExprKind::Qx(operand)
-            | ExprKind::DoFile(operand)
-            | ExprKind::EvalStr(operand)
-            | ExprKind::EvalBytes(operand)
-            | ExprKind::GotoSub(operand)
-            | ExprKind::Require(operand)
-            | ExprKind::Return(Some(operand))
-            | ExprKind::Readline(Some(operand)) => visit_expr(operand, out),
-            ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
-                for it in items {
-                    visit_expr(it, out);
-                }
-            }
-            ExprKind::InterpStr(parts) => visit_interp(parts, out),
-            ExprKind::Call { callee, filehandle, args } => {
-                visit_expr(callee, out);
-                if let Some(fh) = filehandle {
-                    visit_expr(fh, out);
-                }
-                for a in args {
-                    visit_expr(a, out);
-                }
-            }
-            ExprKind::MethodCall { invocant, method, args, .. } => {
-                visit_expr(invocant, out);
-                if let MethodName::Dynamic(m) = method {
-                    visit_expr(m, out);
-                }
-                for a in args {
-                    visit_expr(a, out);
-                }
-            }
-            ExprKind::Ternary { cond, then_expr, else_expr } => {
-                visit_expr(cond, out);
-                visit_expr(then_expr, out);
-                visit_expr(else_expr, out);
-            }
-            ExprKind::TernaryChain { branches, else_expr } => {
-                for (c, t, _) in branches {
-                    visit_expr(c, out);
-                    visit_expr(t, out);
-                }
-                visit_expr(else_expr, out);
-            }
-            ExprKind::Index { target, index, .. } => {
-                visit_expr(target, out);
-                visit_expr(index, out);
-            }
-            ExprKind::Slice { target, indices, .. } => {
-                visit_expr(target, out);
-                visit_expr(indices, out);
-            }
-            ExprKind::Match { target, regex, .. } => {
-                if let Some(t) = target {
-                    visit_expr(t, out);
-                }
-                if let Some(parts) = &regex.interp_parts {
-                    visit_interp(parts, out);
-                }
-            }
-            ExprKind::Subst { target, subst, .. } => {
-                if let Some(t) = target {
-                    visit_expr(t, out);
-                }
-                if let Some(parts) = &subst.pattern_interp {
-                    visit_interp(parts, out);
-                }
-                if let Some(parts) = &subst.replace_interp {
-                    visit_interp(parts, out);
-                }
-                if let Some(ev) = &subst.replace_eval {
-                    visit_expr(ev, out);
-                }
-            }
-            ExprKind::Translit { target, .. } => {
-                if let Some(t) = target {
-                    visit_expr(t, out);
-                }
-            }
-            ExprKind::Qr(rx) => {
-                if let Some(parts) = &rx.interp_parts {
-                    visit_interp(parts, out);
-                }
-            }
-            ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
-                if let BlockOrExpr::Expr(be) = block_or_expr {
-                    visit_expr(be, out);
-                }
-                for it in list {
-                    visit_expr(it, out);
-                }
-            }
-            ExprKind::Sort { list, .. } => {
-                for it in list {
-                    visit_expr(it, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    fn collect_target(t: &Expr, out: &mut Vec<(VarSigil, String)>) {
-        match &t.kind {
-            ExprKind::Var { sigil, name } => out.push((*sigil, name.clone())),
-            ExprKind::List(items) => {
-                for it in items {
-                    collect_target(it, out);
-                }
-            }
-            ExprKind::Decl { target, .. } => collect_target(target, out),
-            _ => {}
-        }
-    }
-    match &stmt.kind {
-        StmtKind::Expr(e) => visit_expr(e, out),
-        StmtKind::Labeled { stmt, .. } => {
-            collect_stmt_our_decls_parser(stmt, out);
-        }
-        StmtKind::Modifier { stmt, expr, .. } => {
-            collect_stmt_our_decls_parser(stmt, out);
-            visit_expr(expr, out);
-        }
-        _ => {}
-    }
-}
-
 fn collect_sig_param_lexicals(params: &[SigParam], out: &mut Vec<(VarSigil, String)>) {
     for p in params {
         match &p.kind {
@@ -20499,23 +20422,23 @@ fn collect_sig_param_lexicals(params: &[SigParam], out: &mut Vec<(VarSigil, Stri
     }
 }
 
-fn collect_expr_my_decls_parser(e: &Expr, out: &mut Vec<(VarSigil, String)>) {
-    fn visit_interp(parts: &[InterpPart], out: &mut Vec<(VarSigil, String)>) {
+fn collect_expr_lex_decls_in_order(e: &Expr, out: &mut Vec<(bool, VarSigil, String)>) {
+    fn visit_interp(parts: &[InterpPart], out: &mut Vec<(bool, VarSigil, String)>) {
         for p in parts {
             if let InterpPart::Expr(e) = p {
-                collect_expr_my_decls_parser(e, out);
+                collect_expr_lex_decls_in_order(e, out);
             }
         }
     }
-    fn collect_target(t: &Expr, out: &mut Vec<(VarSigil, String)>) {
+    fn collect_target(t: &Expr, is_our: bool, out: &mut Vec<(bool, VarSigil, String)>) {
         match &t.kind {
-            ExprKind::Var { sigil, name } => out.push((*sigil, name.clone())),
+            ExprKind::Var { sigil, name } => out.push((is_our, *sigil, name.clone())),
             ExprKind::List(items) => {
                 for it in items {
-                    collect_target(it, out);
+                    collect_target(it, is_our, out);
                 }
             }
-            ExprKind::Decl { target, .. } => collect_target(target, out),
+            ExprKind::Decl { target, .. } => collect_target(target, is_our, out),
             _ => {}
         }
     }
@@ -20524,10 +20447,20 @@ fn collect_expr_my_decls_parser(e: &Expr, out: &mut Vec<(VarSigil, String)>) {
             kind: DeclKind::My | DeclKind::State,
             target,
             ..
-        } => collect_target(target, out),
+        } => collect_target(target, false, out),
+        ExprKind::Decl {
+            kind: DeclKind::Our,
+            target,
+            ..
+        } => collect_target(target, true, out),
+        ExprKind::Decl {
+            kind: DeclKind::Local,
+            target,
+            ..
+        } => collect_expr_lex_decls_in_order(target, out),
         ExprKind::Binary { lhs, rhs, .. } => {
-            collect_expr_my_decls_parser(lhs, out);
-            collect_expr_my_decls_parser(rhs, out);
+            collect_expr_lex_decls_in_order(lhs, out);
+            collect_expr_lex_decls_in_order(rhs, out);
         }
         ExprKind::Unary { operand, .. }
         | ExprKind::Deref { operand, .. }
@@ -20540,54 +20473,54 @@ fn collect_expr_my_decls_parser(e: &Expr, out: &mut Vec<(VarSigil, String)>) {
         | ExprKind::GotoSub(operand)
         | ExprKind::Require(operand)
         | ExprKind::Return(Some(operand))
-        | ExprKind::Readline(Some(operand)) => collect_expr_my_decls_parser(operand, out),
+        | ExprKind::Readline(Some(operand)) => collect_expr_lex_decls_in_order(operand, out),
         ExprKind::List(items) | ExprKind::ArrayRef(items) | ExprKind::HashRef(items) => {
             for it in items {
-                collect_expr_my_decls_parser(it, out);
+                collect_expr_lex_decls_in_order(it, out);
             }
         }
         ExprKind::InterpStr(parts) => visit_interp(parts, out),
         ExprKind::Call { callee, filehandle, args } => {
-            collect_expr_my_decls_parser(callee, out);
+            collect_expr_lex_decls_in_order(callee, out);
             if let Some(fh) = filehandle {
-                collect_expr_my_decls_parser(fh, out);
+                collect_expr_lex_decls_in_order(fh, out);
             }
             for a in args {
-                collect_expr_my_decls_parser(a, out);
+                collect_expr_lex_decls_in_order(a, out);
             }
         }
         ExprKind::MethodCall { invocant, method, args, .. } => {
-            collect_expr_my_decls_parser(invocant, out);
+            collect_expr_lex_decls_in_order(invocant, out);
             if let MethodName::Dynamic(m) = method {
-                collect_expr_my_decls_parser(m, out);
+                collect_expr_lex_decls_in_order(m, out);
             }
             for a in args {
-                collect_expr_my_decls_parser(a, out);
+                collect_expr_lex_decls_in_order(a, out);
             }
         }
         ExprKind::Ternary { cond, then_expr, else_expr } => {
-            collect_expr_my_decls_parser(cond, out);
-            collect_expr_my_decls_parser(then_expr, out);
-            collect_expr_my_decls_parser(else_expr, out);
+            collect_expr_lex_decls_in_order(cond, out);
+            collect_expr_lex_decls_in_order(then_expr, out);
+            collect_expr_lex_decls_in_order(else_expr, out);
         }
         ExprKind::TernaryChain { branches, else_expr } => {
             for (c, t, _) in branches {
-                collect_expr_my_decls_parser(c, out);
-                collect_expr_my_decls_parser(t, out);
+                collect_expr_lex_decls_in_order(c, out);
+                collect_expr_lex_decls_in_order(t, out);
             }
-            collect_expr_my_decls_parser(else_expr, out);
+            collect_expr_lex_decls_in_order(else_expr, out);
         }
         ExprKind::Index { target, index, .. } => {
-            collect_expr_my_decls_parser(target, out);
-            collect_expr_my_decls_parser(index, out);
+            collect_expr_lex_decls_in_order(target, out);
+            collect_expr_lex_decls_in_order(index, out);
         }
         ExprKind::Slice { target, indices, .. } => {
-            collect_expr_my_decls_parser(target, out);
-            collect_expr_my_decls_parser(indices, out);
+            collect_expr_lex_decls_in_order(target, out);
+            collect_expr_lex_decls_in_order(indices, out);
         }
         ExprKind::Match { target, regex, .. } => {
             if let Some(t) = target {
-                collect_expr_my_decls_parser(t, out);
+                collect_expr_lex_decls_in_order(t, out);
             }
             if let Some(parts) = &regex.interp_parts {
                 visit_interp(parts, out);
@@ -20595,7 +20528,7 @@ fn collect_expr_my_decls_parser(e: &Expr, out: &mut Vec<(VarSigil, String)>) {
         }
         ExprKind::Subst { target, subst, .. } => {
             if let Some(t) = target {
-                collect_expr_my_decls_parser(t, out);
+                collect_expr_lex_decls_in_order(t, out);
             }
             if let Some(parts) = &subst.pattern_interp {
                 visit_interp(parts, out);
@@ -20604,12 +20537,12 @@ fn collect_expr_my_decls_parser(e: &Expr, out: &mut Vec<(VarSigil, String)>) {
                 visit_interp(parts, out);
             }
             if let Some(ev) = &subst.replace_eval {
-                collect_expr_my_decls_parser(ev, out);
+                collect_expr_lex_decls_in_order(ev, out);
             }
         }
         ExprKind::Translit { target, .. } => {
             if let Some(t) = target {
-                collect_expr_my_decls_parser(t, out);
+                collect_expr_lex_decls_in_order(t, out);
             }
         }
         ExprKind::Qr(rx) => {
@@ -20619,31 +20552,30 @@ fn collect_expr_my_decls_parser(e: &Expr, out: &mut Vec<(VarSigil, String)>) {
         }
         ExprKind::Map { block_or_expr, list } | ExprKind::Grep { block_or_expr, list } => {
             if let BlockOrExpr::Expr(be) = block_or_expr {
-                collect_expr_my_decls_parser(be, out);
+                collect_expr_lex_decls_in_order(be, out);
             }
             for it in list {
-                collect_expr_my_decls_parser(it, out);
+                collect_expr_lex_decls_in_order(it, out);
             }
         }
         ExprKind::Sort { list, .. } => {
             for it in list {
-                collect_expr_my_decls_parser(it, out);
+                collect_expr_lex_decls_in_order(it, out);
             }
         }
         _ => {}
     }
 }
 
-fn collect_stmt_my_decls_parser(stmt: &Stmt, out: &mut Vec<(VarSigil, String)>) {
-    let visit_expr = collect_expr_my_decls_parser;
+fn collect_stmt_lex_decls_in_order(stmt: &Stmt, out: &mut Vec<(bool, VarSigil, String)>) {
     match &stmt.kind {
-        StmtKind::Expr(e) => visit_expr(e, out),
+        StmtKind::Expr(e) => collect_expr_lex_decls_in_order(e, out),
         StmtKind::Labeled { stmt, .. } => {
-            collect_stmt_my_decls_parser(stmt, out);
+            collect_stmt_lex_decls_in_order(stmt, out);
         }
         StmtKind::Modifier { stmt, expr, .. } => {
-            collect_stmt_my_decls_parser(stmt, out);
-            visit_expr(expr, out);
+            collect_stmt_lex_decls_in_order(stmt, out);
+            collect_expr_lex_decls_in_order(expr, out);
         }
         _ => {}
     }

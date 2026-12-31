@@ -76,6 +76,8 @@ struct FuncCompiler {
     sub: CompiledSub,
     locals: Vec<LocalVar>,
     our_vars: Vec<(VarSigil, String, SymId, u32, u32)>, // (sigil, name, pkg, depth, seq)
+    our_name_entries: Vec<(u32, usize)>,
+    cond_format_hoists: Vec<(HashSet<Reg>, Vec<(String, u16, u64, u32)>)>,
     state_vars: Vec<(VarSigil, String, SymId, SymId, u32, u32)>, // (sigil, name, val_sym, init_sym, depth, seq)
     scoped_phase_lexicals: Vec<(VarSigil, String, SymId, SymId, u32, u32, bool)>, // (sigil, name, pkg, sym, depth, occ, captured_by_sub)
     active_scoped_phase_lexicals: Vec<(VarSigil, String, SymId, SymId, u32, u32)>, // (sigil, name, pkg, sym, depth, seq)
@@ -142,6 +144,8 @@ impl FuncCompiler {
             sub: CompiledSub::new(id, name, package, _file),
             locals: Vec::new(),
             our_vars: Vec::new(),
+            our_name_entries: Vec::new(),
+            cond_format_hoists: Vec::new(),
             state_vars: Vec::new(),
             scoped_phase_lexicals: Vec::new(),
             active_scoped_phase_lexicals: Vec::new(),
@@ -787,7 +791,6 @@ pub struct Compiler<'a> {
     pending_is_re_code: bool,
     pending_warn_undef_return: bool,
     nested_format_impl_vars: HashMap<usize, String>,
-    hoisted_cond_format_ptrs: HashSet<usize>,
     hoisted_lexsub_defs: HashSet<usize>,
     lexsub_decl_site: HashMap<(SymId, SymId), (usize, bool)>,
     pending_parent_lexsub_binds: Vec<(u32, SymId, SymId, u32)>,
@@ -885,7 +888,6 @@ impl<'a> Compiler<'a> {
             pending_is_re_code: false,
             pending_warn_undef_return: false,
             nested_format_impl_vars: HashMap::new(),
-            hoisted_cond_format_ptrs: HashSet::new(),
             hoisted_lexsub_defs: HashSet::new(),
             lexsub_decl_site: HashMap::new(),
             pending_parent_lexsub_binds: Vec::new(),
@@ -3089,6 +3091,26 @@ impl<'a> Compiler<'a> {
         while let Some(last) = self.cur().our_vars.last() {
             if last.3 == depth {
                 self.cur().our_vars.pop();
+            } else {
+                break;
+            }
+        }
+        let close_pc = self.cur().sub.ops.len();
+        while let Some(&(entry_depth, idx)) = self.cur().our_name_entries.last() {
+            if entry_depth == depth {
+                self.cur().our_name_entries.pop();
+                if let Some(names) = self.cur().sub.local_var_names.as_deref_mut() {
+                    if let Some((_, s)) = names.get_mut(idx) {
+                        if let Some(rest) = s.strip_prefix("\x01our\x00") {
+                            let mut parts = rest.splitn(3, '\x00');
+                            if let (Some(start_s), Some(_end_s), Some(tail)) =
+                                (parts.next(), parts.next(), parts.next())
+                            {
+                                *s = format!("\x01our\x00{}\x00{}\x00{}", start_s, close_pc, tail);
+                            }
+                        }
+                    }
+                }
             } else {
                 break;
             }
@@ -6402,13 +6424,14 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), String> {
         let has_cond_decl = expr_has_my_decl(cond) || elsifs.iter().any(|(ec, _)| expr_has_my_decl(ec));
         let has_branch_formats = has_cond_decl
-            && (then_block.iter().any(|s| matches!(s.kind, StmtKind::FormatDef { .. }))
-                || elsifs.iter().any(|(_, b)| b.iter().any(|s| matches!(s.kind, StmtKind::FormatDef { .. })))
-                || else_block.is_some_and(|b| b.iter().any(|s| matches!(s.kind, StmtKind::FormatDef { .. }))));
+            && (stmts_contain_format(then_block)
+                || elsifs.iter().any(|(_, b)| stmts_contain_format(b))
+                || else_block.is_some_and(stmts_contain_format));
         if has_cond_decl {
             self.push_scope();
         }
         let mut end_jumps = Vec::new();
+        let mut hoist_sites: Vec<(usize, u32, Reg)> = Vec::new();
         let skip = if !negated && !has_branch_formats && (ctx == Context::Void || else_block.is_some()) {
             self.try_emit_fused_num_branch(cond, line)?
         } else {
@@ -6420,40 +6443,11 @@ impl<'a> Compiler<'a> {
             let c = self.cur().alloc_reg();
             self.compile_expr(cond, Context::Scalar, c)?;
             if has_branch_formats {
-                let any_elsif_decl = elsifs.iter().any(|(ec, _)| expr_has_my_decl(ec));
-                let mut branch_slices: Vec<&[Stmt]> = Vec::new();
-                branch_slices.push(then_block);
-                if !any_elsif_decl {
-                    for (_, eb) in elsifs {
-                        branch_slices.push(eb.as_slice());
-                    }
-                    if let Some(eb) = else_block {
-                        branch_slices.push(eb);
-                    }
-                }
-                for bs in branch_slices {
-                    for st in bs {
-                        if matches!(
-                            &st.kind,
-                            StmtKind::Expr(Expr { kind: ExprKind::Decl { kind: DeclKind::My | DeclKind::State, .. }, .. })
-                        ) || matches!(
-                            &st.kind,
-                            StmtKind::Expr(Expr {
-                                kind: ExprKind::Binary { op: BinOp::Assign, lhs, .. },
-                                ..
-                            }) if matches!(lhs.kind, ExprKind::Decl { kind: DeclKind::My | DeclKind::State, .. })
-                        ) {
-                            break;
-                        }
-                        if matches!(st.kind, StmtKind::FormatDef { .. }) {
-                            let sptr = st as *const Stmt as usize;
-                            if !self.hoisted_cond_format_ptrs.contains(&sptr) {
-                                self.compile_stmt(st, Context::Void, dst)?;
-                                self.hoisted_cond_format_ptrs.insert(sptr);
-                            }
-                        }
-                    }
-                }
+                let cond_regs: HashSet<Reg> = self.cur().locals.iter().map(|l| l.reg).collect();
+                self.cur().cond_format_hoists.push((cond_regs, Vec::new()));
+                let hjmp = self.cur().sub.emit(Op::Jump { target: 0 }, line);
+                let hafter = self.cur().sub.ops.len() as u32;
+                hoist_sites.push((hjmp, hafter, c));
             }
             if elsifs.is_empty() && else_block.is_none() && ctx != Context::Void {
                 self.cur().sub.emit(Op::Move { dst, src: c }, line);
@@ -6479,45 +6473,15 @@ impl<'a> Compiler<'a> {
         let mut next_branch = self.cur().sub.ops.len() as u32;
         self.cur().sub.patch_jump(skip, next_branch);
 
-        let any_elsif_decl = has_branch_formats && elsifs.iter().any(|(ec, _)| expr_has_my_decl(ec));
-        for (idx, (ec, eb)) in elsifs.iter().enumerate() {
+        for (ec, eb) in elsifs.iter() {
             let er = self.cur().alloc_reg();
             self.compile_expr(ec, Context::Scalar, er)?;
-            if any_elsif_decl {
-                let mut rem_slices: Vec<&[Stmt]> = Vec::new();
-                rem_slices.push(eb.as_slice());
-                let later_elsif_decl = elsifs[idx + 1..].iter().any(|(lec, _)| expr_has_my_decl(lec));
-                if !later_elsif_decl {
-                    for (_, leb) in &elsifs[idx + 1..] {
-                        rem_slices.push(leb.as_slice());
-                    }
-                    if let Some(elb) = else_block {
-                        rem_slices.push(elb);
-                    }
-                }
-                for bs in rem_slices {
-                    for st in bs {
-                        if matches!(
-                            &st.kind,
-                            StmtKind::Expr(Expr { kind: ExprKind::Decl { kind: DeclKind::My | DeclKind::State, .. }, .. })
-                        ) || matches!(
-                            &st.kind,
-                            StmtKind::Expr(Expr {
-                                kind: ExprKind::Binary { op: BinOp::Assign, lhs, .. },
-                                ..
-                            }) if matches!(lhs.kind, ExprKind::Decl { kind: DeclKind::My | DeclKind::State, .. })
-                        ) {
-                            break;
-                        }
-                        if matches!(st.kind, StmtKind::FormatDef { .. }) {
-                            let sptr = st as *const Stmt as usize;
-                            if !self.hoisted_cond_format_ptrs.contains(&sptr) {
-                                self.compile_stmt(st, Context::Void, dst)?;
-                                self.hoisted_cond_format_ptrs.insert(sptr);
-                            }
-                        }
-                    }
-                }
+            if has_branch_formats && expr_has_my_decl(ec) {
+                let econd_regs: HashSet<Reg> = self.cur().locals.iter().map(|l| l.reg).collect();
+                self.cur().cond_format_hoists.push((econd_regs, Vec::new()));
+                let hjmp = self.cur().sub.emit(Op::Jump { target: 0 }, ec.line);
+                let hafter = self.cur().sub.ops.len() as u32;
+                hoist_sites.push((hjmp, hafter, er));
             }
             if else_block.is_none() && ctx != Context::Void {
                 self.cur().sub.emit(Op::Move { dst, src: er }, ec.line);
@@ -6547,6 +6511,65 @@ impl<'a> Compiler<'a> {
         } else if ctx == Context::List {
             self.cur().sub.emit(Op::ClearList, line);
             self.cur().sub.emit(Op::PushList { src: dst }, line);
+        }
+        if !hoist_sites.is_empty() {
+            let mut popped: Vec<(usize, u32, Reg, Vec<(String, u16, u64, u32)>)> =
+                Vec::with_capacity(hoist_sites.len());
+            for (hjmp, hafter, cond_reg) in hoist_sites.into_iter().rev() {
+                let (_, fmts) = self.cur().cond_format_hoists.pop().unwrap_or_default();
+                popped.push((hjmp, hafter, cond_reg, fmts));
+            }
+            popped.reverse();
+            let any_hoisted = popped.iter().any(|(_, _, _, fmts)| !fmts.is_empty());
+            if any_hoisted {
+                end_jumps.push(self.cur().sub.emit(Op::Jump { target: 0 }, line));
+            }
+            for (hjmp, hafter, cond_reg, fmts) in popped {
+                if fmts.is_empty() {
+                    self.cur().sub.patch_jump(hjmp, hafter);
+                    continue;
+                }
+                let tramp_pc = self.cur().sub.ops.len() as u32;
+                self.cur().sub.patch_jump(hjmp, tramp_pc);
+                let saved_next_reg = self.cur().next_reg;
+                self.cur().next_reg = saved_next_reg.max(cond_reg + 1);
+                let tmp_dst = self.cur().alloc_reg();
+                for (qual_name, pidx, did, fline) in fmts {
+                    let cr = self.cur().alloc_reg();
+                    let nr = self.cur().alloc_reg();
+                    let nidx = self.cur().sub.add_const_str(qual_name);
+                    self.cur().sub.emit(Op::LoadStr { dst: nr, idx: nidx }, fline);
+                    self.cur().sub.emit(Op::MakeClosure { dst: cr, proto_idx: pidx }, fline);
+                    self.cur().sub.emit(Op::ClearList, fline);
+                    self.cur().sub.emit(Op::PushList { src: nr }, fline);
+                    self.cur().sub.emit(Op::PushList { src: cr }, fline);
+                    if did != 0 {
+                        let dr = self.cur().alloc_reg();
+                        self.compile_expr(
+                            &Expr {
+                                kind: ExprKind::Int(did as i64),
+                                line: fline,
+                            },
+                            Context::Scalar,
+                            dr,
+                        )?;
+                        self.cur().sub.emit(Op::PushList { src: dr }, fline);
+                    }
+                    self.cur().sub.emit(
+                        Op::CallBuiltin {
+                            dst: tmp_dst,
+                            id: BuiltinId::Format as u16,
+                            fh_reg: u16::MAX,
+                            ctx: Context::Void,
+                        },
+                        fline,
+                    );
+                    self.cur().free_to(cr);
+                }
+                self.cur().free_to(tmp_dst);
+                self.cur().next_reg = saved_next_reg;
+                self.cur().sub.emit(Op::Jump { target: hafter }, line);
+            }
         }
         let end = self.cur().sub.ops.len() as u32;
         for j in end_jumps {
@@ -8350,10 +8373,6 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             StmtKind::FormatDef { name, lines, decl_id } => {
-                let sptr = stmt as *const Stmt as usize;
-                if self.hoisted_cond_format_ptrs.remove(&sptr) {
-                    return Ok(());
-                }
                 let mut fstmts: Vec<Stmt> = Vec::with_capacity(lines.len() + 2);
                 fstmts.push(Stmt {
                     kind: StmtKind::Expr(Expr {
@@ -8625,6 +8644,30 @@ impl<'a> Compiler<'a> {
                     );
                     self.cur().free_to(cr);
                 } else {
+                    if !self.cur().cond_format_hoists.is_empty() {
+                        let upval_local_regs: Vec<Reg> = self.subs[fid as usize]
+                            .upvalues
+                            .iter()
+                            .filter(|u| u.is_local)
+                            .map(|u| u.index)
+                            .collect();
+                        if let Some(hi) = self
+                            .cur()
+                            .cond_format_hoists
+                            .iter()
+                            .position(|(cregs, _)| upval_local_regs.iter().all(|r| cregs.contains(r)))
+                        {
+                            let qual_name = if name.contains("::") || pkg == SymId::MAIN {
+                                name.clone()
+                            } else {
+                                format!("{}::{}", self.interner.resolve(pkg), name)
+                            };
+                            self.cur().cond_format_hoists[hi]
+                                .1
+                                .push((qual_name, pidx, *decl_id, line));
+                            return Ok(());
+                        }
+                    }
                     let cr = self.cur().alloc_reg();
                     let nr = self.cur().alloc_reg();
                     let nidx = self.cur().sub.add_const_str(name.clone());
@@ -26845,11 +26888,22 @@ impl<'a> Compiler<'a> {
             _ => return,
         };
         let pkg_name = self.interner.resolve(pkg).to_owned();
-        self.cur()
-            .sub
-            .local_var_names
-            .get_or_insert_with(|| Box::new(Vec::new()))
-            .push((u16::MAX, format!("\x01our\x00{}\x00{}\x00{}", pkg_name, sig_u8, name)));
+        let start_pc = self.cur().sub.ops.len();
+        let depth = self.cur().scope_depth;
+        let idx = {
+            let v = self
+                .cur()
+                .sub
+                .local_var_names
+                .get_or_insert_with(|| Box::new(Vec::new()));
+            let idx = v.len();
+            v.push((
+                u16::MAX,
+                format!("\x01our\x00{}\x00{}\x00{}\x00{}\x00{}", start_pc, usize::MAX, pkg_name, sig_u8, name),
+            ));
+            idx
+        };
+        self.cur().our_name_entries.push((depth, idx));
     }
 
     fn collect_outer_eval_env_descs(
@@ -35716,9 +35770,37 @@ fn stmts_is_list_capable(stmts: &[Stmt]) -> bool {
         .unwrap_or(false)
 }
 
+fn stmts_contain_format(stmts: &[Stmt]) -> bool {
+    fn stmt_has_fmt(s: &Stmt) -> bool {
+        match &s.kind {
+            StmtKind::FormatDef { .. } => true,
+            StmtKind::Block(bs) => bs.iter().any(stmt_has_fmt),
+            StmtKind::If { then_block, elsifs, else_block, .. }
+            | StmtKind::Unless { then_block, elsifs, else_block, .. } => {
+                then_block.iter().any(stmt_has_fmt)
+                    || elsifs.iter().any(|(_, b)| b.iter().any(stmt_has_fmt))
+                    || else_block.as_ref().is_some_and(|b| b.iter().any(stmt_has_fmt))
+            }
+            StmtKind::While { body, continue_block, .. }
+            | StmtKind::CFor { body, continue_block, .. }
+            | StmtKind::Foreach { body, continue_block, .. } => {
+                body.iter().any(stmt_has_fmt)
+                    || continue_block.as_ref().is_some_and(|b| b.iter().any(stmt_has_fmt))
+            }
+            StmtKind::Given { body, .. } | StmtKind::When { body, .. } => body.iter().any(stmt_has_fmt),
+            StmtKind::TryCatch { try_body, catch_body, .. } => {
+                try_body.iter().any(stmt_has_fmt) || catch_body.iter().any(stmt_has_fmt)
+            }
+            StmtKind::Labeled { stmt, .. } | StmtKind::Modifier { stmt, .. } => stmt_has_fmt(stmt),
+            _ => false,
+        }
+    }
+    stmts.iter().any(stmt_has_fmt)
+}
+
 fn expr_has_my_decl(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Decl { kind: DeclKind::My | DeclKind::State, .. } => true,
+        ExprKind::Decl { kind: DeclKind::My | DeclKind::State | DeclKind::Our, .. } => true,
         ExprKind::Binary { lhs, rhs, .. } => expr_has_my_decl(lhs) || expr_has_my_decl(rhs),
         ExprKind::Unary { operand, .. } => expr_has_my_decl(operand),
         ExprKind::Ternary { cond, then_expr, else_expr } => {
