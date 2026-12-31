@@ -2399,13 +2399,22 @@ fn format_check_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &
     if !vm.global_phase.is_empty() {
         let phase = vm.global_phase.as_str();
         if phase == "START" {
-            if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
-                return format!(
-                    "{}BEGIN failed--compilation aborted at {} line {}.\n",
-                    out, file_name, line
-                );
+            if vm.failed_in_begin {
+                if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
+                    return format!(
+                        "{}BEGIN failed--compilation aborted at {} line {}.\n",
+                        out, file_name, line
+                    );
+                }
+                return format!("{}BEGIN failed--compilation aborted.\n", out);
             }
             if out.contains("Can't locate ") {
+                if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
+                    return format!(
+                        "{}BEGIN failed--compilation aborted at {} line {}.\n",
+                        out, file_name, line
+                    );
+                }
                 return format!("{}BEGIN failed--compilation aborted.\n", out);
             }
         } else if phase == "UNITCHECK" {
@@ -2929,6 +2938,19 @@ fn find_phase_abort_line(source: &str, err: &str, file_name: &str, phase_kw: &[u
         if let Some(&(_, end_l)) = blocks.iter().find(|&&(s, e)| s <= el && el <= e) {
             return Some(end_l);
         }
+        if phase_kw == b"BEGIN" {
+            if let Some(src_line) = source.lines().nth(el.saturating_sub(1) as usize) {
+                let trimmed = src_line.trim_start();
+                if trimmed.starts_with("use ")
+                    || trimmed.starts_with("use\t")
+                    || trimmed.starts_with("no ")
+                    || trimmed.starts_with("no\t")
+                {
+                    return Some(el);
+                }
+            }
+            return None;
+        }
         return Some(el);
     }
     blocks.first().map(|&(_, end_l)| end_l)
@@ -2956,13 +2978,24 @@ fn format_run_error_with_vm(vm: &mut Vm, source: &str, err: &str, file_name: &st
     if !vm.global_phase.is_empty() {
         match vm.global_phase.as_str() {
             "START" => {
-                if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
-                    out.push_str(&format!(
-                        "BEGIN failed--compilation aborted at {} line {}.\n",
-                        file_name, line
-                    ));
-                } else {
-                    out.push_str("BEGIN failed--compilation aborted.\n");
+                if vm.failed_in_begin {
+                    if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
+                        out.push_str(&format!(
+                            "BEGIN failed--compilation aborted at {} line {}.\n",
+                            file_name, line
+                        ));
+                    } else {
+                        out.push_str("BEGIN failed--compilation aborted.\n");
+                    }
+                } else if out.contains("Can't locate ") {
+                    if let Some(line) = find_phase_abort_line(source, &out, file_name, b"BEGIN") {
+                        out.push_str(&format!(
+                            "BEGIN failed--compilation aborted at {} line {}.\n",
+                            file_name, line
+                        ));
+                    } else {
+                        out.push_str("BEGIN failed--compilation aborted.\n");
+                    }
                 }
             }
             "UNITCHECK" => {

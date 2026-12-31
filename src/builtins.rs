@@ -5336,7 +5336,18 @@ fn call_builtin_rest(
                 return builtin_each_tied_array(vm, id, tie_obj, ctx);
             }
             if matches!(vm.heap.get(id), Some(HeapObj::Array(_))) {
-                let idx = vm.each_iters.get(&id.0).copied().unwrap_or(0);
+                let cur_gen = vm.heap.gen_of(id);
+                let gen_ok = vm
+                    .rare_state
+                    .as_deref()
+                    .and_then(|r| r.each_iter_gens.get(&id.0).copied())
+                    == Some(cur_gen);
+                let idx = if gen_ok {
+                    vm.each_iters.get(&id.0).copied().unwrap_or(0)
+                } else {
+                    vm.each_iters.remove(&id.0);
+                    0
+                };
                 let item = match vm.heap.get(id) {
                     Some(HeapObj::Array(arr)) => arr.get(idx).copied(),
                     _ => None,
@@ -5348,6 +5359,7 @@ fn call_builtin_rest(
                 };
                 let v = read_lvalue_slot(vm, raw_v);
                 vm.each_iters.insert(id.0, idx + 1);
+                vm.rare_mut().each_iter_gens.insert(id.0, cur_gen);
                 let iv = Value::from_i48_unchecked(idx as i64);
                 if ctx == Context::List {
                     vm.list_buf.clear();
@@ -5362,7 +5374,18 @@ fn call_builtin_rest(
                 Some(HeapObj::Hash(map)) => map.entries_vec(),
                 _ => Vec::new(),
             };
-            let idx = vm.each_iters.get(&id.0).copied().unwrap_or(0);
+            let cur_gen = vm.heap.gen_of(id);
+            let gen_ok = vm
+                .rare_state
+                .as_deref()
+                .and_then(|r| r.each_iter_gens.get(&id.0).copied())
+                == Some(cur_gen);
+            let idx = if gen_ok {
+                vm.each_iters.get(&id.0).copied().unwrap_or(0)
+            } else {
+                vm.each_iters.remove(&id.0);
+                0
+            };
             if idx == 0 {
                 let init_keys: HashSet<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
                 vm.ext_state_mut::<HashMap<u32, HashSet<String>>>(EXT_EACH_HASH_KEYS)
@@ -5397,6 +5420,7 @@ fn call_builtin_rest(
             let (k, raw_v) = pairs[idx].clone();
             let v = read_lvalue_slot(vm, raw_v);
             vm.each_iters.insert(id.0, idx + 1);
+            vm.rare_mut().each_iter_gens.insert(id.0, cur_gen);
             let kv = vm.alloc_hash_key_str(id, k);
             if ctx == Context::List {
                 vm.list_buf.clear();
@@ -5509,11 +5533,22 @@ fn call_builtin_rest(
             out
         }
         BuiltinId::Rand => {
-            let max = if let Some(&v) = args.first() {
+            let max = if args.len() > 1 {
+                args.len() as f64
+            } else if let Some(&v) = args.first() {
                 if !vm.overloads.is_empty() && vm.is_overloaded(v) {
                     vm.overload_to_f64(v)?
                 } else {
-                    v.to_f64(&vm.heap)
+                    let dv = v.deref_cell(&vm.heap);
+                    if let Some(id) = dv.as_heap() {
+                        match vm.heap.get(id) {
+                            Some(HeapObj::Array(a)) => a.len() as f64,
+                            Some(HeapObj::Hash(h)) => h.len() as f64,
+                            _ => v.to_f64(&vm.heap),
+                        }
+                    } else {
+                        v.to_f64(&vm.heap)
+                    }
                 }
             } else {
                 1.0
@@ -22735,8 +22770,6 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
                     .deref_cell(&vm.heap)
                     .as_ref_target(&vm.heap)
                 {
-                    vm.heap.retain_id(tid);
-                    vm.heap.release(*second);
                     *second = Value::from_heap(tid);
                 }
             }
@@ -23136,7 +23169,14 @@ fn tied_hash_scalar_or_firstkey(vm: &mut Vm, hash_id: GcId, tie_obj: Value) -> V
     if let Some(res) = call_tied_method_opt(vm, tie_obj, scalar_sym, &[], Context::Scalar) {
         return res;
     }
-    if vm.each_iters.contains_key(&hash_id.0) {
+    let cur_gen = vm.heap.gen_of(hash_id);
+    if vm.each_iters.contains_key(&hash_id.0)
+        && vm
+            .rare_state
+            .as_deref()
+            .and_then(|r| r.each_iter_gens.get(&hash_id.0).copied())
+            == Some(cur_gen)
+    {
         return Ok(Value::ONE);
     }
     if let Some(first_res) = call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
@@ -23151,7 +23191,13 @@ fn tied_hash_scalar_or_firstkey(vm: &mut Vm, hash_id: GcId, tie_obj: Value) -> V
 #[cold]
 #[inline(never)]
 fn builtin_each_tied_hash(vm: &mut Vm, id: GcId, tie_obj: Value, ctx: Context) -> VmResult<Value> {
-    let started = vm.each_iters.contains_key(&id.0);
+    let cur_gen = vm.heap.gen_of(id);
+    let started = vm.each_iters.contains_key(&id.0)
+        && vm
+            .rare_state
+            .as_deref()
+            .and_then(|r| r.each_iter_gens.get(&id.0).copied())
+            == Some(cur_gen);
     let key = if !started {
         match call_tied_method_opt(vm, tie_obj, SymId::FIRSTKEY, &[], Context::Scalar) {
             Some(r) => r?,
@@ -23183,6 +23229,7 @@ fn builtin_each_tied_hash(vm: &mut Vm, id: GcId, tie_obj: Value, ctx: Context) -
     vm.ext_state_mut::<HashMap<u32, String>>(EXT_TIED_EACH_LAST_KEY)
         .insert(id.0, key_str);
     vm.each_iters.insert(id.0, 1);
+    vm.rare_mut().each_iter_gens.insert(id.0, cur_gen);
     if ctx == Context::List {
         let val = match call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[key], Context::Scalar) {
             Some(r) => r?,
@@ -23199,7 +23246,18 @@ fn builtin_each_tied_hash(vm: &mut Vm, id: GcId, tie_obj: Value, ctx: Context) -
 #[cold]
 #[inline(never)]
 fn builtin_each_tied_array(vm: &mut Vm, id: GcId, tie_obj: Value, ctx: Context) -> VmResult<Value> {
-    let idx = vm.each_iters.get(&id.0).copied().unwrap_or(0);
+    let cur_gen = vm.heap.gen_of(id);
+    let gen_ok = vm
+        .rare_state
+        .as_deref()
+        .and_then(|r| r.each_iter_gens.get(&id.0).copied())
+        == Some(cur_gen);
+    let idx = if gen_ok {
+        vm.each_iters.get(&id.0).copied().unwrap_or(0)
+    } else {
+        vm.each_iters.remove(&id.0);
+        0
+    };
     let sz = match call_tied_method_opt(vm, tie_obj, SymId::FETCHSIZE, &[], Context::Scalar) {
         Some(r) => {
             let rv = r?;
@@ -23215,6 +23273,7 @@ fn builtin_each_tied_array(vm: &mut Vm, id: GcId, tie_obj: Value, ctx: Context) 
         return Ok(Value::UNDEF);
     }
     vm.each_iters.insert(id.0, idx + 1);
+    vm.rare_mut().each_iter_gens.insert(id.0, cur_gen);
     let iv = Value::from_i48_unchecked(idx as i64);
     if ctx == Context::List {
         let val = match call_tied_method_opt(vm, tie_obj, SymId::FETCH, &[iv], Context::Scalar) {

@@ -1351,6 +1351,10 @@ pub struct VmRareState {
     pub pending_require_frame: Option<(String, Option<String>)>,
     pub active_tied_store_cids: Vec<GcId>,
     pub active_tied_fetch_cids: Vec<GcId>,
+    pub ct_mentioned_globals: HashSet<(SymId, SymId)>,
+    pub each_iter_gens: HashMap<u32, u32>,
+    pub ct_begin_line: u32,
+    pub ct_deleted_sub_globs: Vec<(SymId, SymId, u32, GcId)>,
 }
 
 pub struct Vm {
@@ -1609,6 +1613,7 @@ pub struct Vm {
     pub fast_dot_closed_capture: Option<usize>,
     pub active_re_eval_ptrs: Vec<usize>,
     pub global_phase: String,
+    pub failed_in_begin: bool,
 }
 
 impl Drop for Vm {
@@ -1890,6 +1895,7 @@ impl Vm {
             fast_dot_closed_capture: None,
             active_re_eval_ptrs: Vec::new(),
             global_phase: String::new(),
+            failed_in_begin: false,
         };
         vm.heap.set_sysops(Arc::clone(&vm.sysops));
         vm.init_globals();
@@ -4076,6 +4082,9 @@ impl Vm {
             )
         };
         if exited_in_begin {
+            if self.failed_in_begin {
+                return Err("\x00PRINTED".to_owned());
+            }
             return Ok(());
         }
         let mut deferred_once_warnings: Vec<String> = Vec::new();
@@ -4425,6 +4434,10 @@ impl Vm {
             || self.vars_imported.contains(&(pkg, b'@', sym))
             || self.vars_imported.contains(&(pkg, b'%', sym))
             || self.vars_imported.contains(&(pkg, b'&', sym))
+            || self
+                .rare_state
+                .as_deref()
+                .is_some_and(|r| r.ct_mentioned_globals.contains(&(pkg, sym)))
     }
 
     #[inline(never)]
@@ -6114,6 +6127,7 @@ impl Vm {
     ) -> VmResult<()> {
         let utf8_source_decoded = self.pending_utf8_source_decoded;
         self.pending_utf8_source_decoded = false;
+        self.apply_ct_deleted_sub_globs_cold(offset);
         self.record_lvalue_subs(&compiled.lvalue_subs_out, &compiled.lvalue_kv_slice_subs_out);
         let utf8_const_strs = compiled.utf8_const_strs;
         let mut file_only_sub_counts: HashMap<SymId, usize> = HashMap::new();
@@ -6280,7 +6294,10 @@ impl Vm {
                     let bres = self.exec_func(begin_fid, Vec::new(), begin_upvals, Context::Void);
                     self.current_begin_pc = prev_bpc;
                     if let Err(e) = bres {
-                        if e.starts_with("\x00EXIT:") || Self::is_fatal_budget_err(&e) {
+                        if Self::is_fatal_budget_err(&e)
+                            || (e.starts_with("\x00EXIT:")
+                                && !(is_main && run_check_init && self.frames.is_empty()))
+                        {
                             return Err(e);
                         }
                         if is_main && run_check_init && self.frames.is_empty() {
@@ -9800,7 +9817,6 @@ impl Vm {
                 | "^SAFE_LOCALES"
                 | "^LAST_FH"
                 | "^V"
-                | "^ENCODING"
         ) || (!s.is_empty() && s != "0" && s.bytes().all(|b| b.is_ascii_digit()))
     }
 
@@ -17269,6 +17285,10 @@ impl Vm {
                         return;
                     }
                     if let Some(HeapObj::Array(arr)) = self.heap.get(target_id) {
+                        if self.interner.resolve(stash_pkg) == "CORE::GLOBAL" {
+                            self.builtin_override_subs.remove(&(stash_pkg, sym));
+                            return;
+                        }
                         let vals = arr.clone();
                         for &v in &vals {
                             self.heap.retain(v);
@@ -20974,8 +20994,14 @@ impl Vm {
                         } else {
                             v.to_perl_string(&self.heap, &self.interner).into_owned()
                         };
-                        for b in perl_raw_bytes(&sv) {
-                            subst_try_push_char(&mut out, b as char, self.budget.max_str_bytes)?;
+                        if crate::stdlib::is_utf8_flagged(self, v) {
+                            for &b in sv.as_bytes() {
+                                subst_try_push_char(&mut out, b as char, self.budget.max_str_bytes)?;
+                            }
+                        } else {
+                            for b in perl_raw_bytes(&sv) {
+                                subst_try_push_char(&mut out, b as char, self.budget.max_str_bytes)?;
+                            }
                         }
                     } else if !self.overloads.is_empty() && self.is_overloaded(v) {
                         let (sv, t_ov) = self.overload_to_perl_string_tainted_cold(v)?;
@@ -29246,7 +29272,13 @@ impl Vm {
                 }
             }
         } else {
-            let pat = Self::qr_raw_perl_string(pv, &self.heap, &self.interner);
+            let mut pat = Self::qr_raw_perl_string(pv, &self.heap, &self.interner);
+            if self.is_bytes_mode_at(fid, ip)
+                && (crate::stdlib::is_utf8_flagged(self, pv)
+                    || pat.chars().any(|c| (c as u32) > 0xFF))
+            {
+                pat = pat.as_bytes().iter().map(|&b| b as char).collect();
+            }
             let mut fl = RegexFlags::from_str(&fs);
             if !self.hint_snapshots.is_empty() {
                 self.apply_frame_re_flags_hint(&mut fl);
@@ -29491,15 +29523,21 @@ impl Vm {
             if cur_err.as_blessable_or_target(&self.heap).is_some() {
                 let mut obj = cur_err;
                 // Call `$@->PROPAGATE($file, $line)` if blessed object has PROPAGATE method
-                let prop_sym = self.interner.intern("PROPAGATE");
-                let fv = self.heap.alloc_str(file.clone());
-                let lv = Value::from_i48_unchecked(line as i64);
-                let pres_opt = self.call_tied_container_method(obj, prop_sym, &[fv, lv], Context::Scalar);
-                self.heap.release(fv);
-                if let Some(pres) = pres_opt {
-                    let new_obj = pres?;
-                    self.heap.release(obj);
-                    obj = new_obj;
+                if obj
+                    .as_blessable_or_target(&self.heap)
+                    .and_then(|id| self.heap.blessed(id))
+                    .is_some()
+                {
+                    let prop_sym = self.interner.intern("PROPAGATE");
+                    let fv = self.heap.alloc_str(file.clone());
+                    let lv = Value::from_i48_unchecked(line as i64);
+                    let pres_opt = self.call_tied_container_method(obj, prop_sym, &[fv, lv], Context::Scalar);
+                    self.heap.release(fv);
+                    if let Some(pres) = pres_opt {
+                        let new_obj = pres?;
+                        self.heap.release(obj);
+                        obj = new_obj;
+                    }
                 }
                 let msg = if !self.overloads.is_empty() && self.is_overloaded(obj) {
                     let (s, ov_t) = self.overload_to_perl_string_tainted_cold(obj)?;
@@ -30615,6 +30653,16 @@ impl Vm {
         if !has_code {
             return;
         }
+        let ct_bl = self
+            .rare_state
+            .as_deref()
+            .map_or(0, |r| r.ct_begin_line);
+        if ct_bl != 0 {
+            self.heap.retain_id(old_gid);
+            self.rare_mut()
+                .ct_deleted_sub_globs
+                .push((del_pkg, del_sym, ct_bl, old_gid));
+        }
         let mut to_bind: Vec<(u32, usize)> = Vec::new();
         for sub in &self.subs {
             let max_ip = match self.current_begin_pc {
@@ -30640,6 +30688,47 @@ impl Vm {
                 self.heap.retain_id(old_gid);
                 self.rare_mut().deleted_call_bindings.insert(key, old_gid);
             }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_ct_deleted_sub_globs_cold(&mut self, offset: u32) {
+        let pending = match self.rare_state.as_deref_mut() {
+            Some(r) if !r.ct_deleted_sub_globs.is_empty() => {
+                std::mem::take(&mut r.ct_deleted_sub_globs)
+            }
+            _ => return,
+        };
+        let mut to_bind: Vec<((u32, usize), GcId)> = Vec::new();
+        for &(del_pkg, del_sym, begin_line, old_gid) in &pending {
+            for sub in self.subs.iter().skip(offset as usize) {
+                for (op_idx, op) in sub.ops.iter().enumerate() {
+                    let op_line = sub.lines.get(op_idx).copied().unwrap_or(0);
+                    if op_line == 0 || op_line >= begin_line {
+                        continue;
+                    }
+                    let matched = match *op {
+                        Op::CallNamed { name: cn, pkg: cp, .. } => cp == del_pkg && cn == del_sym,
+                        Op::LoadGlobal { sigil: GlobalSigil::Code, pkg: cp, name: cn, .. } => {
+                            cp == del_pkg && cn == del_sym
+                        }
+                        _ => false,
+                    };
+                    if matched {
+                        to_bind.push(((sub.id, op_idx), old_gid));
+                    }
+                }
+            }
+        }
+        for (key, old_gid) in to_bind {
+            if !self.rare_state.as_deref().is_some_and(|r| r.deleted_call_bindings.contains_key(&key)) {
+                self.heap.retain_id(old_gid);
+                self.rare_mut().deleted_call_bindings.insert(key, old_gid);
+            }
+        }
+        for (_, _, _, old_gid) in pending {
+            self.heap.release_id(old_gid);
         }
     }
 
@@ -33924,6 +34013,22 @@ impl Vm {
         Ok(())
     }
 
+    #[inline]
+    fn is_bytes_mode_at(&self, fid: usize, ip: usize) -> bool {
+        let Some(sub) = self.subs.get(fid) else {
+            return false;
+        };
+        if !sub.hint_ranges.is_empty() {
+            let ip_u32 = ip.saturating_sub(1) as u32;
+            if let Some(&(_, slot)) = sub.hint_ranges.iter().rev().find(|&&(pc, _)| pc <= ip_u32) {
+                if let Some(&(h_bits, _)) = self.hint_snapshots.get(slot as usize) {
+                    return (h_bits & 0x0008) != 0;
+                }
+            }
+        }
+        sub.uses_bytes
+    }
+
     #[cold]
     #[inline(never)]
     fn exec_subst_dyn_op(
@@ -33977,16 +34082,24 @@ impl Vm {
             self.emit_uninit_op_warning(fidx, "substitution (s///)")?;
         }
         let pv_for_utf8 = self.reg_at(base + pat_reg as usize);
-        let (text, target_ov_tainted) = if !self.overloads.is_empty() && self.is_overloaded(tv_in) {
+        let (mut text, target_ov_tainted) = if !self.overloads.is_empty() && self.is_overloaded(tv_in) {
             self.overload_to_perl_string_tainted_cold(tv_in)?
         } else {
             (tv_in.to_perl_string(&self.heap, &self.interner).into_owned(), false)
         };
-        let (repl, repl_ov_tainted) = if !self.overloads.is_empty() && self.is_overloaded(rv_in) {
+        let (mut repl, repl_ov_tainted) = if !self.overloads.is_empty() && self.is_overloaded(rv_in) {
             self.overload_to_perl_string_tainted_cold(rv_in)?
         } else {
             (rv_in.to_perl_string(&self.heap, &self.interner).into_owned(), false)
         };
+        if self.is_bytes_mode_at(fid, ip) {
+            if crate::stdlib::is_utf8_flagged(self, tv_in) || text.chars().any(|c| (c as u32) > 0xFF) {
+                text = text.as_bytes().iter().map(|&b| b as char).collect();
+            }
+            if crate::stdlib::is_utf8_flagged(self, rv_in) || repl.chars().any(|c| (c as u32) > 0xFF) {
+                repl = repl.as_bytes().iter().map(|&b| b as char).collect();
+            }
+        }
         let (target_tainted, pat_tainted, cap_tainted, repl_tainted) = if self.taint_mode != 0 {
             let (tt, pt, ct) = self.regex_taint_flags_cold(
                 fidx,
@@ -40416,7 +40529,7 @@ impl Vm {
                 &init_pkg_name,
                 warn_on,
                 emit_dbg,
-                true,
+                !eff_file.starts_with("(eval"),
                 false,
                 Vec::new(),
                 source_may_mention_svreadonly(source),
@@ -40479,7 +40592,7 @@ impl Vm {
         match compiler.compile_program_with_warnings(&prog, pkg, warn_on) {
             Ok(c) => {
                 if exited_in_begin {
-                    self.install_end_blocks_only(c)?;
+                    self.run_exited_in_begin_phases_cold(c, eff_file, Some(source))?;
                     return Err(format!("\x00EXIT:{}", self.requested_exit.unwrap_or(0)));
                 }
                 Ok(Some(c))
@@ -40555,6 +40668,63 @@ impl Vm {
         for eid in end_ids {
             self.push_end_id_with_eval_upvals(Self::resolve_compiled_fid(eid, offset));
         }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_exited_in_begin_phases_cold(
+        &mut self,
+        compiled: crate::compiler::CompiledProgram,
+        file_name: &str,
+        source_for_data: Option<&str>,
+    ) -> VmResult<()> {
+        let end_ids = compiled.end_ids;
+        let check_ids = compiled.check_ids;
+        let init_ids = compiled.init_ids;
+        let begin_ids = compiled.begin_ids;
+        let offset = self.append_compiled_subs_raw(compiled.subs)?;
+        for eid in end_ids {
+            self.push_end_id_with_eval_upvals(Self::resolve_compiled_fid(eid, offset));
+        }
+        let mut pending_phase_abort: Option<String> = Some("\x00PRINTED".to_owned());
+        let mut skip_init_phase = self.requested_exit != Some(0);
+        let mut dummy_abort_begins = true;
+        let unitcheck_ids: Vec<u32> = begin_ids
+            .into_iter()
+            .filter_map(|bid| {
+                let fid = Self::resolve_compiled_fid(bid, offset);
+                (self.interner.resolve(self.sub_at(fid as usize).name) == "UNITCHECK")
+                    .then_some(fid)
+            })
+            .collect();
+        if !unitcheck_ids.is_empty() {
+            self.set_global_phase("UNITCHECK");
+            for ufid in unitcheck_ids {
+                let uline = self.sub_at(ufid as usize).lines.first().copied().unwrap_or(0);
+                if let Err(e) = self.exec_func(ufid, Vec::new(), Vec::new(), Context::Void) {
+                    self.handle_main_phase_err_cold(
+                        "UNITCHECK",
+                        file_name,
+                        source_for_data,
+                        uline,
+                        e,
+                        &mut pending_phase_abort,
+                        &mut skip_init_phase,
+                        &mut dummy_abort_begins,
+                    );
+                }
+            }
+        }
+        let _ = self.run_check_init_phases_cold(
+            check_ids,
+            init_ids,
+            offset,
+            file_name,
+            true,
+            &mut pending_phase_abort,
+            &mut skip_init_phase,
+        );
         Ok(())
     }
 
@@ -40828,6 +40998,80 @@ impl<'a> Drop for VmCompileTimeHost<'a> {
 }
 
 impl<'a> VmCompileTimeHost<'a> {
+    fn stmt_contains_format_rec(stmt: &crate::ast::Stmt) -> bool {
+        use crate::ast::{ExprKind, StmtKind};
+        fn expr_has_fmt(e: &crate::ast::Expr) -> bool {
+            match &e.kind {
+                ExprKind::AnonSub { body, .. }
+                | ExprKind::DoBlock(body)
+                | ExprKind::EvalBlock(body) => body.iter().any(VmCompileTimeHost::stmt_contains_format_rec),
+                ExprKind::Binary { lhs, rhs, .. } => expr_has_fmt(lhs) || expr_has_fmt(rhs),
+                ExprKind::Unary { operand, .. }
+                | ExprKind::Return(Some(operand))
+                | ExprKind::Decl { target: operand, .. } => expr_has_fmt(operand),
+                ExprKind::Ternary { cond, then_expr, else_expr } => {
+                    expr_has_fmt(cond) || expr_has_fmt(then_expr) || expr_has_fmt(else_expr)
+                }
+                ExprKind::Call { callee, args, .. } => {
+                    expr_has_fmt(callee) || args.iter().any(expr_has_fmt)
+                }
+                ExprKind::List(items) => items.iter().any(expr_has_fmt),
+                _ => false,
+            }
+        }
+        match &stmt.kind {
+            StmtKind::FormatDef { .. } => true,
+            StmtKind::SubDef { body, .. }
+            | StmtKind::PhaseBlock { body, .. }
+            | StmtKind::Block(body)
+            | StmtKind::Default { body } => body.iter().any(Self::stmt_contains_format_rec),
+            StmtKind::Package { block: Some(body), .. } => {
+                body.iter().any(Self::stmt_contains_format_rec)
+            }
+            StmtKind::BlockContinue { body, continue_block } => {
+                body.iter().any(Self::stmt_contains_format_rec)
+                    || continue_block.iter().any(Self::stmt_contains_format_rec)
+            }
+            StmtKind::If { cond, then_block, elsifs, else_block }
+            | StmtKind::Unless { cond, then_block, elsifs, else_block } => {
+                expr_has_fmt(cond)
+                    || then_block.iter().any(Self::stmt_contains_format_rec)
+                    || elsifs
+                        .iter()
+                        .any(|(c, b)| expr_has_fmt(c) || b.iter().any(Self::stmt_contains_format_rec))
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|b| b.iter().any(Self::stmt_contains_format_rec))
+            }
+            StmtKind::While { cond, body, continue_block, .. } => {
+                expr_has_fmt(cond)
+                    || body.iter().any(Self::stmt_contains_format_rec)
+                    || continue_block
+                        .as_ref()
+                        .is_some_and(|b| b.iter().any(Self::stmt_contains_format_rec))
+            }
+            StmtKind::Foreach { body, continue_block, .. }
+            | StmtKind::CFor { body, continue_block, .. } => {
+                body.iter().any(Self::stmt_contains_format_rec)
+                    || continue_block
+                        .as_ref()
+                        .is_some_and(|b| b.iter().any(Self::stmt_contains_format_rec))
+            }
+            StmtKind::Labeled { stmt: inner, .. } | StmtKind::Modifier { stmt: inner, .. } => {
+                Self::stmt_contains_format_rec(inner)
+            }
+            StmtKind::Given { body, .. } | StmtKind::When { body, .. } => {
+                body.iter().any(Self::stmt_contains_format_rec)
+            }
+            StmtKind::TryCatch { try_body, catch_body, .. } => {
+                try_body.iter().any(Self::stmt_contains_format_rec)
+                    || catch_body.iter().any(Self::stmt_contains_format_rec)
+            }
+            StmtKind::Expr(e) => expr_has_fmt(e),
+            _ => false,
+        }
+    }
+
     fn build_ct_upvals_for_fid(&mut self, fid: u32) -> Vec<GcId> {
         let upvals_ref = &self.vm.subs[fid as usize].upvalues;
         if upvals_ref.is_empty() {
@@ -42461,6 +42705,12 @@ impl<'a> VmCompileTimeHost<'a> {
                 return Err(e);
             }
         };
+        if !compiled.mentioned_globals.is_empty() {
+            let mg = &mut self.vm.rare_mut().ct_mentioned_globals;
+            for &(gpkg, gname) in &compiled.mentioned_globals {
+                mg.insert((gpkg, gname));
+            }
+        }
         for w in &compiled.compile_warnings {
             if w.contains(" used only once: possible typo ")
                 || self.vm.is_once_warning_imported_cold(w)
@@ -42676,6 +42926,18 @@ impl<'a> VmCompileTimeHost<'a> {
                             self.file_name, bline
                         ));
                     }
+                    self.vm.failed_in_begin = true;
+                    if self.is_main
+                        && self.vm.frames.is_empty()
+                        && !Vm::is_fatal_budget_err(&msg)
+                        && !self.file_name.starts_with("(eval")
+                    {
+                        let _ = self.vm.write_stderr(msg.as_bytes());
+                        let dcode = self.vm.die_exit_code();
+                        self.vm.requested_exit = Some(dcode);
+                        self.exited = true;
+                        return Ok((None, pre_end_ids, pre_unitcheck_ids, pre_check_ids, pre_init_ids));
+                    }
                     return Err(msg);
                 }
             }
@@ -42856,7 +43118,14 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         if !self.unit_installed_subs.contains(&(spkg, sname)) {
             self.unit_installed_subs.push((spkg, sname));
         }
+        let is_lvalue = proto.is_some_and(|p| p == "\x01lvalue" || p.starts_with("\x01lvalue:"));
         if !already_defined {
+            if is_lvalue {
+                if !self.lvalue_subs.contains(&(spkg, sname)) {
+                    self.lvalue_subs.push((spkg, sname));
+                }
+                self.vm.record_lvalue_subs(&[(spkg, sname)], &[]);
+            }
             if let Some(p) = proto {
                 let clean = p.strip_prefix("\x01lvalue:").unwrap_or(p);
                 if clean != "\x01lvalue" {
@@ -42864,6 +43133,20 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 }
             }
         } else if let Some(old_cv) = existing {
+            if is_lvalue {
+                let misc_on = self.cur_state.uses_warnings
+                    || self
+                        .vm
+                        .get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG)
+                        .is_truthy(&self.vm.heap);
+                if misc_on {
+                    let msg = format!(
+                        "lvalue attribute ignored after the subroutine has been defined at {} line {}.\n",
+                        self.file_name, _line
+                    );
+                    let _ = self.vm.emit_runtime_warning(msg);
+                }
+            }
             let new_proto_clean: Option<&str> = proto.and_then(|p| {
                 let clean = p.strip_prefix("\x01lvalue:").unwrap_or(p);
                 if clean == "\x01lvalue" { None } else { Some(clean) }
@@ -42953,16 +43236,17 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             }
         }
         let pkg_sym = self.vm.interner.intern(pkg);
+        let stmt_has_fmt = Self::stmt_contains_format_rec(stmt);
         let prog = crate::ast::Program {
             stmts: vec![stmt.clone()],
             data_section: None,
             typed_my_classes: Vec::new(),
             typed_field_checks: Vec::new(),
             lex_warnings: Vec::new(),
-            has_format: false,
+            has_format: stmt_has_fmt,
             has_tie_or_overload: false,
             needs_phase_lexical_scan: false,
-            pre_snapshotted_hints: true,
+            pre_snapshotted_hints: !stmt_has_fmt,
             exited_in_begin: false,
         };
         let ct_protos = self.all_vm_sub_protos();
@@ -43018,6 +43302,12 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 comp.compile_program_with_warnings(&prog, pkg_sym, self.cur_state.uses_warnings)?
             }
         };
+        if !compiled.mentioned_globals.is_empty() {
+            let mg = &mut self.vm.rare_mut().ct_mentioned_globals;
+            for &(gpkg, gname) in &compiled.mentioned_globals {
+                mg.insert((gpkg, gname));
+            }
+        }
         for w in &compiled.compile_warnings {
             if w.contains(" used only once: possible typo ")
                 || self.vm.is_once_warning_imported_cold(w)
@@ -43106,6 +43396,25 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             self.cur_state.hint_bits,
             self.utf8_source_decoded,
         );
+        if compiled.main_id != u32::MAX {
+            let main_fid = compiled.main_id + offset;
+            if self.vm.sub_at(main_fid as usize).ops.iter().any(|op| {
+                matches!(op, Op::CallBuiltin { id, .. } if *id == BuiltinId::Format as u16)
+            }) {
+                let main_upvals = self.build_ct_upvals_for_fid(main_fid);
+                let prev_in_ct_fmt = self
+                    .vm
+                    .rare_state
+                    .as_deref()
+                    .is_some_and(|r| r.in_ct_format_def);
+                self.vm.rare_mut().in_ct_format_def = true;
+                let exec_res = self
+                    .vm
+                    .exec_func(main_fid, Vec::new(), main_upvals, Context::Void);
+                self.vm.rare_mut().in_ct_format_def = prev_in_ct_fmt;
+                exec_res?;
+            }
+        }
         for &eid in &compiled.end_ids {
             self.vm
                 .push_end_id_with_eval_upvals(Vm::resolve_compiled_fid(eid, offset));
@@ -43457,6 +43766,12 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 comp.compile_program_with_warnings(&prog, pkg_sym, self.cur_state.uses_warnings)?
             }
         };
+        if !compiled.mentioned_globals.is_empty() {
+            let mg = &mut self.vm.rare_mut().ct_mentioned_globals;
+            for &(gpkg, gname) in &compiled.mentioned_globals {
+                mg.insert((gpkg, gname));
+            }
+        }
         for w in &compiled.compile_warnings {
             if w.contains(" used only once: possible typo ")
                 || self.vm.is_once_warning_imported_cold(w)
@@ -43545,6 +43860,25 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             self.cur_state.hint_bits,
             self.utf8_source_decoded,
         );
+        if compiled.main_id != u32::MAX {
+            let main_fid = compiled.main_id + offset;
+            if self.vm.sub_at(main_fid as usize).ops.iter().any(|op| {
+                matches!(op, Op::CallBuiltin { id, .. } if *id == BuiltinId::Format as u16)
+            }) {
+                let main_upvals = self.build_ct_upvals_for_fid(main_fid);
+                let prev_in_ct_fmt = self
+                    .vm
+                    .rare_state
+                    .as_deref()
+                    .is_some_and(|r| r.in_ct_format_def);
+                self.vm.rare_mut().in_ct_format_def = true;
+                let exec_res = self
+                    .vm
+                    .exec_func(main_fid, Vec::new(), main_upvals, Context::Void);
+                self.vm.rare_mut().in_ct_format_def = prev_in_ct_fmt;
+                exec_res?;
+            }
+        }
         for &(spkg, sname, fid, _, sline) in &compiled.named_subs {
             let sks = self.vm.interner.resolve(sname).to_owned();
             self.vm.check_stash_write_allowed(spkg, &sks)?;
@@ -43737,13 +44071,17 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             },
             line,
         };
-        let (filtered, pre_end, pre_uc, pre_chk, pre_init) = self.exec_compile_time_stmts(
+        let prev_ct_bl = self.vm.rare_state.as_deref().map_or(0, |r| r.ct_begin_line);
+        self.vm.rare_mut().ct_begin_line = line;
+        let ct_res = self.exec_compile_time_stmts(
             pkg,
             vec![stmt],
             in_scope_lexicals,
             remaining_source,
             line,
-        )?;
+        );
+        self.vm.rare_mut().ct_begin_line = prev_ct_bl;
+        let (filtered, pre_end, pre_uc, pre_chk, pre_init) = ct_res?;
         let mut snap = self.capture_snapshot(pkg, filtered, self.exited);
         snap.state.preinstalled_end_ids = pre_end;
         snap.state.preinstalled_unitcheck_ids = pre_uc;
@@ -43778,13 +44116,17 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             line,
         };
         self.ensure_phase_lexicals_for_stmts(std::slice::from_ref(&stmt), in_scope_lexicals, false);
-        let (filtered, pre_end, pre_uc, pre_chk, pre_init) = self.exec_compile_time_stmts(
+        let prev_ct_bl = self.vm.rare_state.as_deref().map_or(0, |r| r.ct_begin_line);
+        self.vm.rare_mut().ct_begin_line = line;
+        let ct_res = self.exec_compile_time_stmts(
             pkg,
             vec![stmt],
             in_scope_lexicals,
             remaining_source,
             line,
-        )?;
+        );
+        self.vm.rare_mut().ct_begin_line = prev_ct_bl;
+        let (filtered, pre_end, pre_uc, pre_chk, pre_init) = ct_res?;
         let mut snap = self.capture_snapshot(pkg, filtered, self.exited);
         snap.state.preinstalled_end_ids = pre_end;
         snap.state.preinstalled_unitcheck_ids = pre_uc;
@@ -46808,7 +47150,7 @@ impl Vm {
             )
         };
         if exited_in_begin {
-            self.install_end_blocks_only(compiled)?;
+            self.run_exited_in_begin_phases_cold(compiled, eff_file, Some(source))?;
             return Ok(Value::UNDEF);
         }
         let mut deferred_once_warnings: Vec<String> = Vec::new();
