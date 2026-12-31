@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T15:59:23.342Z",
-  "seq": 2285,
-  "clearances": [],
+  "updatedAt": "2026-12-31T16:08:58.671Z",
+  "seq": 2286,
+  "clearances": [
+    {
+      "id": "clr-0aff28daa166",
+      "flightId": "web-precision-r1",
+      "flightName": "web-precision-r1",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "README.md",
+        "web/app.js",
+        "web/index.html"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T16:08:58.671Z",
+      "initialAcquiredAtMs": 1798733338671,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T16:13:58.671Z",
+      "expiresAtMs": 1798733638671,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-cbdf832116",
