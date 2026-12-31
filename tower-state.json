@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T23:41:37.596Z",
-  "seq": 2508,
-  "clearances": [],
+  "updatedAt": "2026-12-31T23:47:24.951Z",
+  "seq": 2509,
+  "clearances": [
+    {
+      "id": "clr-92de023090a6",
+      "flightId": "w20-stress",
+      "flightName": "w20-stress",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/stdlib.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T23:47:24.951Z",
+      "initialAcquiredAtMs": 1798760844951,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T23:52:24.951Z",
+      "expiresAtMs": 1798761144951,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-de9ed1e8bc",
