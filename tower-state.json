@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T15:01:27.308Z",
-  "seq": 2250,
-  "clearances": [
-    {
-      "id": "clr-159c24b93366",
-      "flightId": "ci-perl540-try-fix",
-      "flightName": "ci-perl540-try-fix",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T15:01:27.308Z",
-      "initialAcquiredAtMs": 1798729287308,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T15:06:27.308Z",
-      "expiresAtMs": 1798729587308,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T15:02:52.098Z",
+  "seq": 2251,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-46b2d1a5b6",
