@@ -1,43 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T10:28:28.311Z",
-  "seq": 2179,
-  "clearances": [
-    {
-      "id": "clr-e841f7d12329",
-      "flightId": "land-r6-lexconst-fh",
-      "flightName": "land-r6-lexconst-fh",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/parser.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T10:28:28.311Z",
-      "initialAcquiredAtMs": 1798712908311,
-      "renewCount": 0,
-      "ownerPid": 69818,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T10:33:28.311Z",
-      "expiresAtMs": 1798713208311,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T10:28:31.363Z",
+  "seq": 2180,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-ddf8d21e00",
-      "ts": "2026-12-27T15:36:38.094Z",
-      "kind": "LANDED",
-      "flightId": "sec-09",
-      "headSha": "ed9776227d1c3588d9a3cefe6a467036945be23b",
-      "zones": [
-        "src/builtins.rs"
-      ],
-      "summary": "Flight sec-09 landed ed977622 touching zones [src/builtins.rs]"
-    },
     {
       "id": "ntm-6fab6106f3",
       "ts": "2026-12-27T15:38:53.316Z",
@@ -2924,6 +2891,18 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-v2-r5-gaps landed 19efd337 touching zones [src/ast.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-d4a6f52b2b",
+      "ts": "2026-12-31T10:28:31.363Z",
+      "kind": "LANDED",
+      "flightId": "land-r6-lexconst-fh",
+      "headSha": "ba93ba5f880f109ef14b8bfdf72bae3d88b5ec38",
+      "zones": [
+        "src/parser.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r6-lexconst-fh landed ba93ba5f touching zones [src/parser.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
