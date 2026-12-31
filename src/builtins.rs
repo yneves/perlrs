@@ -7022,6 +7022,26 @@ fn call_builtin_ext(
                 vm.heap.retain(closure);
                 if let Some(old) = vm.formats.insert((pkg, sym), closure) {
                     vm.heap.release(old);
+                    let wmask = vm.caller_warnings_mask(0);
+                    let warn_flag = vm
+                        .get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG)
+                        .is_truthy(&vm.heap);
+                    if (warn_flag || (wmask & crate::bytecode::warn_flags::REDEFINE) != 0)
+                        && (wmask & crate::bytecode::warn_flags::REDEFINE_OFF) == 0
+                    {
+                        let disp_name = if pkg == SymId::MAIN {
+                            sks.clone()
+                        } else {
+                            format!("{}::{}", vm.interner.resolve(pkg), sks)
+                        };
+                        let wmsg = format!(
+                            "Format {} redefined at {} line {}.\n",
+                            disp_name,
+                            vm.current_file(),
+                            vm.current_line()
+                        );
+                        let _ = vm.emit_runtime_warning(wmsg);
+                    }
                 }
                 let gid = vm.get_or_create_glob(pkg, sym);
                 if let Some(cid) = closure.as_heap() {
@@ -12878,6 +12898,18 @@ where
         }
         let n = vm.overload_to_f64(v)?;
         return compute(vm, n);
+    }
+    if !v.is_defined(&vm.heap) {
+        let wmask = vm.caller_warnings_mask(0);
+        if (wmask & crate::bytecode::warn_flags::UNINITIALIZED) != 0 {
+            let msg = format!(
+                "Use of uninitialized value in {} at {} line {}.\n",
+                op,
+                vm.current_file(),
+                vm.current_line()
+            );
+            vm.emit_runtime_warning(msg)?;
+        }
     }
     let n = v.to_f64(&vm.heap);
     compute(vm, n)
@@ -21510,7 +21542,7 @@ fn check_core_sub_proto(vm: &Vm, kw: &str, proto: &str, args: &[Value]) -> VmRes
     }
     for (s_idx, allowed) in ref_checks {
         if let Some(&av) = args.get(s_idx) {
-            let eff = read_lvalue_slot(vm, av).deref_cell(&vm.heap);
+            let eff = vm.deref_lvalue_elem(av).deref_cell(&vm.heap);
             let ok = if let Some(tid) = eff.as_blessable_or_target(&vm.heap) {
                 match vm.heap.get(tid) {
                     Some(HeapObj::Array(_)) => allowed.contains(&b'@'),
@@ -22504,7 +22536,7 @@ pub fn dispatch_core_sub(vm: &mut Vm, kw: &str, mut args: Vec<Value>, ctx: Conte
         "undef" => break 'core_dispatch core_sub_undef(vm, &args),
         "lock" => {
             let v = args.first().copied().unwrap_or(Value::UNDEF);
-            let eff = read_lvalue_slot(vm, v).deref_cell(&vm.heap);
+            let eff = vm.deref_lvalue_elem(v).deref_cell(&vm.heap);
             if let Some(tid) = eff.as_ref_target(&vm.heap) {
                 if matches!(vm.heap.get(tid), Some(HeapObj::ScalarCell(_) | HeapObj::Glob(_))) {
                     vm.heap.retain_id(tid);

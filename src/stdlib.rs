@@ -10525,6 +10525,8 @@ pub fn ensure_perlio_layer_nowarnings(vm: &mut Vm) {
     if vm.find_sub_in_pkg(p, s).is_none() {
         register_native(vm, p, "NoWarnings", perlio_layer_nowarnings, false);
     }
+    let perlio_pkg = vm.interner.intern("PerlIO");
+    register_native_if_absent(vm, perlio_pkg, "get_layers", perlio_get_layers, false);
 }
 
 #[cold]
@@ -23101,7 +23103,16 @@ fn attributes_import(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Va
                     unhandled.clone()
                 };
                 if had_handler && bad.is_empty() {
+                    let reserved_wb_off = vm
+                        .current_frame_hint_str("__perlrs_warn_bits")
+                        .or_else(|| vm.get_live_hint_str("__perlrs_warn_bits"))
+                        .is_some_and(|wb| {
+                            // In Perl 5.34.1 warnings.pm, 'reserved' is bit offset 74 (byte 9, bit 2 = 0x04).
+                            let b9 = wb.chars().nth(9).map(|c| c as u8).unwrap_or(0);
+                            !wb.is_empty() && (b9 & 0x04) == 0
+                        });
                     let reserved_warn_on = (wmask & warn_flags::SYNTAX) != 0
+                        && !reserved_wb_off
                         && vm.current_frame_hint_str("__perlrs_no_warn_reserved").is_none()
                         && vm.get_live_hint_str("__perlrs_no_warn_reserved").is_none();
                     if reserved_warn_on {

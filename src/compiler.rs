@@ -1512,7 +1512,13 @@ impl<'a> Compiler<'a> {
                     let prev_suppress = self.suppress_phase_blocks;
                     self.suppress_phase_blocks = true;
                     let res = if !in_nested_sub {
-                        self.compile_stmt(st, Context::Void, dst)
+                        if !enclosing_lexicals.is_empty() {
+                            // Top-level format after a lexical `my` declaration: let
+                            // `compile_block_stmts` compile it once enclosing lexicals exist.
+                            Ok(())
+                        } else {
+                            self.compile_stmt(st, Context::Void, dst)
+                        }
                     } else {
                         let stmt_ptr = st as *const Stmt as usize;
                         self.compile_hoisted_nested_format(name, lines, st.line, stmt_ptr, enclosing_lexicals, dst)
@@ -1630,9 +1636,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 StmtKind::Expr(e) => {
-                    if in_nested_sub {
-                        collect_stmt_my_vars(e, enclosing_lexicals);
-                    }
+                    collect_stmt_my_vars(e, enclosing_lexicals);
                     self.hoist_formats_in_expr(e, dst, enclosing_lexicals)?;
                 }
             }
@@ -7649,13 +7653,17 @@ impl<'a> Compiler<'a> {
                         ExprKind::Bareword(w) => {
                             let pkg = self.cur().package;
                             let sym = self.interner.intern(w);
-                            self.pragma_const_subs.contains(&(pkg, sym))
+                            !self.scalar_const_subs.contains(&(pkg, sym))
+            && (self.pragma_const_subs.contains(&(pkg, sym))
+                || self.known_defined_const_subs.contains(&(pkg, sym)))
                         }
                         ExprKind::Call { callee, args, filehandle: None } if args.is_empty() => {
                             if let ExprKind::Bareword(w) = &callee.kind {
                                 let pkg = self.cur().package;
                                 let sym = self.interner.intern(w);
-                                self.pragma_const_subs.contains(&(pkg, sym))
+                                !self.scalar_const_subs.contains(&(pkg, sym))
+            && (self.pragma_const_subs.contains(&(pkg, sym))
+                || self.known_defined_const_subs.contains(&(pkg, sym)))
                             } else {
                                 false
                             }
@@ -30088,6 +30096,19 @@ impl<'a> Compiler<'a> {
                                 self.cur().sub.emit(Op::PushList { src: cr }, line);
                                 self.cur().free_to(cr);
                             }
+                            ExprKind::Str(_)
+                            | ExprKind::Int(_)
+                            | ExprKind::Float(_)
+                            | ExprKind::VStr(_)
+                            | ExprKind::Undef
+                                if self.current_file.starts_with("(eval") =>
+                            {
+                                let bname = if bid == BuiltinId::Chop { "chop" } else { "chomp" };
+                                return Err(self.err_at(
+                                    &format!("Can't modify constant item in scalar {}", bname),
+                                    line,
+                                ));
+                            }
                             ExprKind::Binary {
                                 op: BinOp::Assign
                                     | BinOp::AddAssign
@@ -30112,14 +30133,22 @@ impl<'a> Compiler<'a> {
                                 lhs,
                                 ..
                             } => {
-                                let dummy = self.cur().alloc_reg();
-                                let eval_ctx = if matches!(&a.kind, ExprKind::Binary { op: BinOp::Assign, .. }) {
-                                    Context::List
+                                let saved_list = if args.len() > 1 {
+                                    let s = self.cur().alloc_reg();
+                                    self.cur().sub.emit(Op::NewArrayFromList { dst: s }, line);
+                                    Some(s)
                                 } else {
-                                    Context::Scalar
+                                    None
                                 };
-                                self.compile_expr(a, eval_ctx, dummy)?;
+                                let dummy = self.cur().alloc_reg();
+                                self.compile_expr(a, Context::Void, dummy)?;
                                 self.cur().free_to(dummy);
+                                self.cur().sub.emit(Op::ClearList, line);
+                                if let Some(s) = saved_list {
+                                    self.cur().sub.emit(Op::ArrayToList { arr: s }, line);
+                                    self.cur().sub.emit(Op::ClearReg { reg: s }, line);
+                                    self.cur().free_to(s);
+                                }
                                 let mut inner = lhs.as_ref();
                                 loop {
                                     inner = match &inner.kind {
@@ -30143,9 +30172,22 @@ impl<'a> Compiler<'a> {
                                 let inner_a = &items[0];
                                 match &inner_a.kind {
                                     ExprKind::Binary { op: BinOp::Assign, lhs, .. } => {
+                                        let saved_list = if args.len() > 1 {
+                                            let s = self.cur().alloc_reg();
+                                            self.cur().sub.emit(Op::NewArrayFromList { dst: s }, line);
+                                            Some(s)
+                                        } else {
+                                            None
+                                        };
                                         let dummy = self.cur().alloc_reg();
-                                        self.compile_expr(inner_a, Context::List, dummy)?;
+                                        self.compile_expr(inner_a, Context::Void, dummy)?;
                                         self.cur().free_to(dummy);
+                                        self.cur().sub.emit(Op::ClearList, line);
+                                        if let Some(s) = saved_list {
+                                            self.cur().sub.emit(Op::ArrayToList { arr: s }, line);
+                                            self.cur().sub.emit(Op::ClearReg { reg: s }, line);
+                                            self.cur().free_to(s);
+                                        }
                                         let inner = match &lhs.kind {
                                             ExprKind::Decl { target, .. } => target.as_ref(),
                                             _ => lhs.as_ref(),
@@ -32315,9 +32357,9 @@ impl<'a> Compiler<'a> {
         } else {
             (self.cur().package, self.interner.intern(w))
         };
-        self.scalar_const_subs.contains(&(pkg, sym))
-            || self.pragma_const_subs.contains(&(pkg, sym))
-            || self.known_defined_const_subs.contains(&(pkg, sym))
+        !self.scalar_const_subs.contains(&(pkg, sym))
+            && (self.pragma_const_subs.contains(&(pkg, sym))
+                || self.known_defined_const_subs.contains(&(pkg, sym)))
     }
 
     fn expr_is_lvalue_list_item(&mut self, it: &Expr) -> bool {

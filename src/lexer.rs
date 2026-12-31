@@ -2436,8 +2436,10 @@ impl Lexer {
             }
             '<' => {
                 if self.peek_at(1) == Some('<') {
-                    if let Some(tok) = self.try_lex_double_lt_heredoc_cold(expect, was_indirect_var, line)? {
-                        return Ok(tok);
+                    if self.peek_at(2) != Some('<') {
+                        if let Some(tok) = self.try_lex_double_lt_heredoc_cold(expect, was_indirect_var, line)? {
+                            return Ok(tok);
+                        }
                     }
                     self.bump();
                     self.bump();

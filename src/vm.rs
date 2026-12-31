@@ -4526,7 +4526,7 @@ impl Vm {
         eval_env: &[(crate::ast::VarSigil, String)],
         utf8_mode: bool,
     ) -> VmResult<u32> {
-        self.compile_eval_str_with_env_utf8_ctx(code, pkg, eval_env, utf8_mode, Context::List)
+        self.compile_eval_str_with_env_utf8_ctx(code, pkg, eval_env, utf8_mode, false, Context::List)
     }
 
     #[inline(never)]
@@ -4536,6 +4536,7 @@ impl Vm {
         pkg: SymId,
         eval_env: &[(crate::ast::VarSigil, String)],
         utf8_mode: bool,
+        src_is_utf8: bool,
         eval_ctx: Context,
     ) -> VmResult<u32> {
         if self.budget.max_steps != u64::MAX {
@@ -4737,12 +4738,42 @@ impl Vm {
                             idx += 1;
                         } else if c == b':' && idx + 1 < bytes.len() && bytes[idx + 1] == b':' {
                             idx += 2;
+                        } else if c == b'\''
+                            && idx + 1 < bytes.len()
+                            && (bytes[idx + 1].is_ascii_alphabetic() || bytes[idx + 1] == b'_' || bytes[idx + 1] >= 0x80)
+                        {
+                            idx += 1;
                         } else {
                             break;
                         }
                     }
                     let tok = &code[start..idx];
-                    if tok == "package" {
+                    if tok.contains('\'') {
+                        let norm = tok.replace('\'', "::");
+                        let mut k = idx;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        let has_paren = k < bytes.len() && bytes[k] == b'(';
+                        if let Some((p_part, s_part)) = norm.rsplit_once("::") {
+                            if !s_part.is_empty() {
+                                let spkg = if p_part.is_empty() {
+                                    Some(SymId::MAIN)
+                                } else {
+                                    self.interner.get(p_part)
+                                };
+                                if let (Some(spkg), Some(sname)) = (spkg, self.interner.get(s_part)) {
+                                    check_pair(
+                                        spkg,
+                                        sname,
+                                        s_part,
+                                        if p_part.is_empty() { None } else { Some(p_part) },
+                                        has_paren,
+                                    );
+                                }
+                            }
+                        }
+                    } else if tok == "package" {
                         let mut j = idx;
                         while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                             j += 1;
@@ -4867,7 +4898,11 @@ impl Vm {
         }
         let (compiled, eval_exited_in_begin) = {
             let eval_warn_on = warn_flag || (caller_wmask & !warn_flags::SPECIAL_BITS) != 0;
-            let eval_raw_utf8 = self.pending_utf8_source_decoded;
+            let caller_unieval = matches!(caller_feat_bundle, 3..=5)
+                || self.get_live_hint_str("feature_unieval").is_some()
+                || self.get_live_hint_str("feature_unicode_eval").is_some();
+            let eval_raw_utf8 = self.pending_utf8_source_decoded
+                || (utf8_mode && (caller_unieval || src_is_utf8));
             let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, init_eval_ours) = {
                 let init_imp: Vec<(SymId, SymId)> =
                     self.builtin_override_subs.iter().copied().collect();
@@ -13330,6 +13365,12 @@ impl Vm {
             self.ensure_internals_loaded(pkg);
         } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "DynaLoader" {
             self.ensure_dynaloader_loaded(pkg);
+        } else if pkg.0 >= 101 && self.interner.resolve(pkg) == "PerlIO" {
+            let gl = self.interner.intern("get_layers");
+            if self.find_sub_in_pkg(pkg, gl).is_none() {
+                let _ = crate::stdlib::load_module(self, "PerlIO", false, None, SymId::MAIN);
+                crate::stdlib::ensure_perlio_layer_nowarnings(self);
+            }
         } else if self.interner.resolve(pkg) == "mro" {
             let mci = self.interner.intern("method_changed_in");
             if self.find_sub_in_pkg(pkg, mci).is_none() {
@@ -22274,8 +22315,20 @@ impl Vm {
                 };
                 let default_utf8 = self.match_default_is_utf8_in_sub(fid, &rx, tv, None);
                 self.sync_pos_match_flags(default_utf8);
+                let has_ext_utf8_sentinel = known_ascii != Some(true)
+                    && text_owned.is_none()
+                    && tv.as_heap().is_some_and(|id| match self.heap.get(id) {
+                        Some(HeapObj::Str(s)) => crate::regex_vm::contains_ext_utf8_sentinel(s),
+                        _ => false,
+                    });
                 let res = if let Some(ref text) = text_owned {
                     self.exec_match(&rx, text, negated, ctx, pos_info)?
+                } else if has_ext_utf8_sentinel {
+                    let s_owned = match tv.as_heap().and_then(|id| self.heap.get(id)) {
+                        Some(HeapObj::Str(s)) => s.clone(),
+                        _ => String::new(),
+                    };
+                    self.exec_match(&rx, &s_owned, negated, ctx, pos_info)?
                 } else {
                     let mut sstr_buf = [0u8; 8];
                     let text_ref: &str = if let Some((b, l)) = tv.as_small_str() {
@@ -23905,6 +23958,21 @@ impl Vm {
             }
             if let Some(lc) = mctx.last_closed_capture.take() {
                 self.pos_map.last_closed_capture = Some(lc);
+            }
+            for w in std::mem::take(&mut mctx.warnings) {
+                let wmask = self.caller_warnings_mask(0);
+                let warn_flag = self
+                    .get_global_scalar(SymId::MAIN, SymId::WARNING_FLAG)
+                    .is_truthy(&self.heap);
+                if (warn_flag || wmask != 0) && (wmask & warn_flags::UTF8_OFF) == 0 {
+                    let msg = format!(
+                        "{} at {} line {}.\n",
+                        w,
+                        self.current_file(),
+                        self.current_line()
+                    );
+                    self.emit_runtime_warning(msg)?;
+                }
             }
             res
         };
@@ -32752,6 +32820,10 @@ impl Vm {
                 for &a in &args {
                     self.heap.retain(a);
                 }
+                // `goto &CORE::...` replaces the current frame before executing the target
+                // so caller-context inspections (like lexical warnings in `caller_warnings_mask(0)`)
+                // observe the caller of the replaced subroutine, matching classic Perl.
+                let popped = self.pop_frame();
                 self.list_written = false;
                 let val = self.invoke_core_sub(sym, args, call_ctx)?;
                 if call_ctx == Context::List && !self.list_written {
@@ -32762,7 +32834,6 @@ impl Vm {
                     self.list_buf.push(val);
                     self.list_written = true;
                 }
-                let popped = self.pop_frame();
                 if popped.return_to_host {
                     return Ok(Some(val));
                 }
@@ -38727,17 +38798,19 @@ impl Vm {
             }
         }
         let eff_ctx = self.effective_call_ctx(fidx, ip, dst, ctx);
-        let eval_utf8 = if caller_unicode_eval {
-            !is_bytes && code.chars().any(|c| (c as u32) > 0xFF)
-        } else {
-            caller_utf8 || (!is_bytes && (src_is_utf8 || code.chars().any(|c| (c as u32) > 0xFF)))
-        };
+        let eval_utf8 = caller_utf8 || (!is_bytes && (src_is_utf8 || code.chars().any(|c| (c as u32) > 0xFF)));
         let prev_eval_upvals = if env_upvals.is_empty() && self.rare_state.is_none() { Vec::new() } else { std::mem::replace(&mut self.rare_mut().eval_begin_upvals, env_upvals.clone()) };
         let prev_eval_ours = if env_our_vars.is_empty() && self.rare_state.is_none() { Vec::new() } else { std::mem::replace(&mut self.rare_mut().eval_our_vars, env_our_vars) };
         let saved_utf8_dec = self.pending_utf8_source_decoded;
         self.pending_utf8_source_decoded = eval_decoded_utf8;
-        let compile_res =
-            self.compile_eval_str_with_env_utf8_ctx(&code, pkg, &env_names, eval_utf8, eff_ctx);
+        let compile_res = self.compile_eval_str_with_env_utf8_ctx(
+            &code,
+            pkg,
+            &env_names,
+            eval_utf8,
+            src_is_utf8,
+            eff_ctx,
+        );
         self.pending_utf8_source_decoded = saved_utf8_dec;
         if !prev_eval_ours.is_empty() || self.rare_state.is_some() { self.rare_mut().eval_our_vars = prev_eval_ours; }
         if !prev_eval_upvals.is_empty() || self.rare_state.is_some() { self.rare_mut().eval_begin_upvals = prev_eval_upvals; }
@@ -42284,6 +42357,40 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 let clean = p.strip_prefix("\x01lvalue:").unwrap_or(p);
                 if clean != "\x01lvalue" {
                     self.vm.set_sub_proto_cache(spkg, sname, clean.to_owned());
+                }
+            }
+        } else if let Some(old_cv) = existing {
+            let new_proto_clean: Option<&str> = proto.and_then(|p| {
+                let clean = p.strip_prefix("\x01lvalue:").unwrap_or(p);
+                if clean == "\x01lvalue" { None } else { Some(clean) }
+            });
+            let old_proto = self.vm.get_sub_proto(old_cv);
+            if new_proto_clean.is_none() && old_proto.is_some() {
+                let proto_off = (self.cur_state.warnings_mask & warn_flags::PROTOTYPE_OFF) != 0
+                    || self
+                        .vm
+                        .frames
+                        .last()
+                        .is_some_and(|f| (f.warnings_mask & warn_flags::PROTOTYPE_OFF) != 0);
+                if !proto_off {
+                    let old_s = match old_proto.as_deref() {
+                        Some(p) => format!("({})", p),
+                        None => "none".to_owned(),
+                    };
+                    let new_s = match new_proto_clean {
+                        Some(p) => format!("({})", p),
+                        None => "none".to_owned(),
+                    };
+                    let msg = format!(
+                        "Prototype mismatch: sub {}::{} {} vs {} at {} line {}.\n",
+                        self.vm.interner.resolve(spkg),
+                        self.vm.interner.resolve(sname),
+                        old_s,
+                        new_s,
+                        self.file_name,
+                        _line
+                    );
+                    let _ = self.vm.emit_runtime_warning(msg);
                 }
             }
         }
