@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T02:51:26.045Z",
-  "seq": 2093,
-  "clearances": [],
+  "updatedAt": "2026-12-31T03:36:06.094Z",
+  "seq": 2094,
+  "clearances": [
+    {
+      "id": "clr-7239416bd2a3",
+      "flightId": "r6-cross-edges",
+      "flightName": "r6-cross-edges",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/parser.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T03:36:06.094Z",
+      "initialAcquiredAtMs": 1798688166094,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T03:41:06.094Z",
+      "expiresAtMs": 1798688466094,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-cd8f962789",
