@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T07:48:28.505Z",
-  "seq": 2139,
-  "clearances": [
-    {
-      "id": "clr-558e815e4e31",
-      "flightId": "land-v2-r2-g7-g13",
-      "flightName": "land-v2-r2-g7-g13",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/cli.rs",
-        "src/compiler.rs",
-        "src/lexer.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T07:48:28.505Z",
-      "initialAcquiredAtMs": 1798703308505,
-      "renewCount": 0,
-      "ownerPid": 32776,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T07:53:28.505Z",
-      "expiresAtMs": 1798703608505,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T07:48:32.883Z",
+  "seq": 2140,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-11dbb859e9",
-      "ts": "2026-12-27T15:26:06.474Z",
-      "kind": "LANDED",
-      "flightId": "land-wasm-miri-prov",
-      "headSha": "93a38a177dc3ce42b17d818796116e4717c31d8f",
-      "zones": [
-        "src/wasm.rs"
-      ],
-      "summary": "Flight land-wasm-miri-prov landed 93a38a17 touching zones [src/wasm.rs]"
-    },
     {
       "id": "ntm-54302cb7cc",
       "ts": "2026-12-27T15:30:29.534Z",
@@ -2912,6 +2874,23 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-v2-g1-g6 landed 2cacefe3 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-370b7ab12d",
+      "ts": "2026-12-31T07:48:32.883Z",
+      "kind": "LANDED",
+      "flightId": "land-v2-r2-g7-g13",
+      "headSha": "eda035d57b94c2c8d095aa3ea1c029e656659d96",
+      "zones": [
+        "src/cli.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-v2-r2-g7-g13 landed eda035d5 touching zones [src/cli.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
