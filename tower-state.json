@@ -1,44 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T08:06:28.719Z",
-  "seq": 2143,
-  "clearances": [
-    {
-      "id": "clr-54631e73a8c2",
-      "flightId": "land-g13-no-feature",
-      "flightName": "land-g13-no-feature",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/stdlib.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T08:06:28.719Z",
-      "initialAcquiredAtMs": 1798704388719,
-      "renewCount": 0,
-      "ownerPid": 98234,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T08:11:28.719Z",
-      "expiresAtMs": 1798704688719,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T08:06:32.645Z",
+  "seq": 2144,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-54302cb7cc",
-      "ts": "2026-12-27T15:30:29.534Z",
-      "kind": "LANDED",
-      "flightId": "sec-17",
-      "headSha": "2ffe35e47251e644c12e8a96ce51c9f16d0ce781",
-      "zones": [
-        "crates/perlrs-vm-hot/Cargo.toml",
-        "src/vm_hot.rs"
-      ],
-      "summary": "Flight sec-17 landed 2ffe35e4 touching zones [crates/perlrs-vm-hot/Cargo.toml, src/vm_hot.rs]"
-    },
     {
       "id": "ntm-86a22b57d9",
       "ts": "2026-12-27T15:31:59.765Z",
@@ -2913,6 +2879,18 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-v2-r2-g7-g13 landed eda035d5 touching zones [src/cli.rs, src/compiler.rs, src/lexer.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-b8f6147e95",
+      "ts": "2026-12-31T08:06:32.645Z",
+      "kind": "LANDED",
+      "flightId": "land-g13-no-feature",
+      "headSha": "0cdc2646753a0482ad34449a49dbf52c4e16dc27",
+      "zones": [
+        "src/stdlib.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-g13-no-feature landed 0cdc2646 touching zones [src/stdlib.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
