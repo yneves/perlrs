@@ -667,6 +667,7 @@ impl<'a> Parser<'a> {
                 &const_subs,
                 &init_snap.state.overridden_builtins,
                 &HashSet::new(),
+                &[],
                 0,
                 &[],
                 true,
@@ -1943,6 +1944,7 @@ impl<'a> Parser<'a> {
         let lex_protos_ref = eff_protos_owned.as_ref().unwrap_or(&self.sub_protos);
         let lex_consts_ref = eff_consts_owned.as_ref().unwrap_or(&self.const_subs);
         let lex_ovr_ref = eff_ovr_owned.as_deref().unwrap_or(&self.overridden_builtins);
+        let lex_sub_names: Vec<String> = self.lex_subs.keys().cloned().collect();
         let (
             new_tokens,
             new_data,
@@ -1969,6 +1971,7 @@ impl<'a> Parser<'a> {
             lex_consts_ref,
             lex_ovr_ref,
             &self.declared_packages,
+            &lex_sub_names,
             self.next_heredoc_id,
             &self.consumed_heredoc_ranges,
             expect_term,
@@ -2690,7 +2693,9 @@ impl<'a> Parser<'a> {
             let topic = self.parse_expr(0)?;
             self.expect_token(&TokenKind::RParen, "')'")?;
             self.check_expr_strict_if_needed(&topic, line);
-            let body = self.parse_block()?;
+            let mut cond_decls = Vec::new();
+            collect_expr_lex_decls_in_order(&topic, &mut cond_decls);
+            let body = self.parse_block_with_decls(&cond_decls, true)?;
             return Ok(Some(Stmt {
                 kind: StmtKind::Given { topic: Box::new(topic), body },
                 line,
@@ -2704,7 +2709,9 @@ impl<'a> Parser<'a> {
             let cond = self.parse_expr(0)?;
             self.expect_token(&TokenKind::RParen, "')'")?;
             self.check_expr_strict_if_needed(&cond, line);
-            let body = self.parse_block()?;
+            let mut cond_decls = Vec::new();
+            collect_expr_lex_decls_in_order(&cond, &mut cond_decls);
+            let body = self.parse_block_with_decls(&cond_decls, true)?;
             return Ok(Some(Stmt {
                 kind: StmtKind::When { cond: Box::new(cond), body },
                 line,
@@ -8322,13 +8329,77 @@ impl<'a> Parser<'a> {
             "last" | "next" | "redo" => {
                 let label = if let TokenKind::Ident(ref s) = self.peek().kind {
                     if !matches!(s.as_str(), "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor") {
-                        Some(match self.bump().kind {
-                            TokenKind::Ident(l) => l,
-                            _ => unreachable!(),
-                        })
+                        if matches!(
+                            self.peek_at(1).kind,
+                            TokenKind::Semi
+                                | TokenKind::RBrace
+                                | TokenKind::RParen
+                                | TokenKind::RBracket
+                                | TokenKind::Comma
+                                | TokenKind::FatArrow
+                                | TokenKind::Eof
+                                | TokenKind::OrOr
+                                | TokenKind::AndAnd
+                                | TokenKind::SlashSlash
+                                | TokenKind::Colon
+                        ) || matches!(
+                            &self.peek_at(1).kind,
+                            TokenKind::Ident(w) if matches!(w.as_str(), "if" | "unless" | "while" | "until" | "for" | "foreach" | "when" | "and" | "or" | "xor")
+                        ) {
+                            Some(match self.bump().kind {
+                                TokenKind::Ident(l) => l,
+                                _ => unreachable!(),
+                            })
+                        } else {
+                            let dyn_expr = self.parse_expr(16)?;
+                            return Ok(Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Bareword(format!(
+                                            "__perlrs_loopctl_dyn_{}",
+                                            word
+                                        )),
+                                        line,
+                                    }),
+                                    args: vec![dyn_expr],
+                                    filehandle: None,
+                                },
+                                line,
+                            });
+                        }
                     } else {
                         None
                     }
+                } else if !matches!(
+                    self.peek().kind,
+                    TokenKind::Semi
+                        | TokenKind::RBrace
+                        | TokenKind::RParen
+                        | TokenKind::RBracket
+                        | TokenKind::Comma
+                        | TokenKind::FatArrow
+                        | TokenKind::Eof
+                        | TokenKind::OrOr
+                        | TokenKind::AndAnd
+                        | TokenKind::SlashSlash
+                        | TokenKind::Colon
+                        | TokenKind::Question
+                ) && self.starts_term() {
+                    let dyn_expr = self.parse_expr(16)?;
+                    return Ok(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Bareword(format!(
+                                    "__perlrs_loopctl_dyn_{}",
+                                    word
+                                )),
+                                line,
+                            }),
+                            args: vec![dyn_expr],
+                            filehandle: None,
+                        },
+                        line,
+                    });
                 } else {
                     None
                 };
@@ -12459,6 +12530,9 @@ impl<'a> Parser<'a> {
         }
         let mut params: Vec<SigParam> = Vec::new();
         let mut seen_names: Vec<(VarSigil, String)> = Vec::new();
+        let saved_sig_lex_scalars = self.lexical_scalars.clone();
+        let saved_sig_lex_arrays = self.lexical_arrays.clone();
+        let saved_sig_lex_hashes = self.lexical_hashes.clone();
         let mut saw_optional = false;
         let mut saw_slurpy = false;
         let mut errors: Vec<String> = Vec::new();
@@ -12765,6 +12839,18 @@ impl<'a> Parser<'a> {
                 } else {
                     seen_names.push((sigil, vname.clone()));
                 }
+                match sigil {
+                    VarSigil::Scalar => {
+                        self.lexical_scalars.insert(vname.clone());
+                    }
+                    VarSigil::Array => {
+                        self.lexical_arrays.insert(vname.clone());
+                    }
+                    VarSigil::Hash => {
+                        self.lexical_hashes.insert(vname.clone());
+                    }
+                    _ => {}
+                }
             }
             let kind = match sigil {
                 VarSigil::Scalar => SigParamKind::Scalar {
@@ -12853,6 +12939,9 @@ impl<'a> Parser<'a> {
             ));
         }
 
+        self.lexical_scalars = saved_sig_lex_scalars;
+        self.lexical_arrays = saved_sig_lex_arrays;
+        self.lexical_hashes = saved_sig_lex_hashes;
         if !closed_by_fused_tok {
             self.expect_token(&TokenKind::RParen, "')'")?;
         }
@@ -13688,6 +13777,7 @@ impl<'a> Parser<'a> {
                 eff_consts_owned.as_ref().unwrap_or(&self.const_subs),
                 eff_ovr_owned.as_deref().unwrap_or(&self.overridden_builtins),
                 &self.declared_packages,
+                &self.lex_subs.keys().cloned().collect::<Vec<_>>(),
                 0,
                 &[],
                 true,
@@ -13995,6 +14085,7 @@ impl<'a> Parser<'a> {
                 eff_consts_owned.as_ref().unwrap_or(&self.const_subs),
                 eff_ovr_owned.as_deref().unwrap_or(&self.overridden_builtins),
                 &self.declared_packages,
+                &self.lex_subs.keys().cloned().collect::<Vec<_>>(),
                 0,
                 &[],
                 true,
@@ -18882,7 +18973,7 @@ fn is_builtin_list_head(w: &str) -> bool {
 fn is_zero_arg_builtin(w: &str) -> bool {
     matches!(
         w,
-        "time" | "fork" | "wait" | "wantarray" | "getppid" | "done_testing"
+        "time" | "fork" | "wait" | "wantarray" | "getppid"
             | "times" | "getlogin"
             | "getpwent" | "setpwent" | "endpwent"
             | "getgrent" | "setgrent" | "endgrent"
@@ -18902,7 +18993,7 @@ fn is_bare_zero_arg_builtin(w: &str) -> bool {
             | "localtime" | "gmtime" | "close" | "select" | "exit" | "sleep" | "die"
             | "warn" | "reverse" | "glob" | "stat" | "lstat" | "defined" | "ref"
             | "ord" | "chr" | "hex" | "oct" | "abs" | "int" | "sqrt" | "sin" | "cos"
-            | "exp" | "log" | "quotemeta" | "getppid" | "done_testing"
+            | "exp" | "log" | "quotemeta" | "getppid"
             | "times" | "getlogin" | "getpgrp" | "setpgrp" | "chroot" | "write"
             | "reset" | "study" | "dump" | "readpipe" | "umask" | "readlink"
             | "mkdir" | "rmdir" | "chdir" | "unlink"

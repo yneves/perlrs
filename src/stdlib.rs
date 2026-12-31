@@ -4224,6 +4224,9 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "canonpath", fs_canonpath, false);
             register_native(vm, pkg, "rel2abs", fs_rel2abs, false);
             register_native(vm, pkg, "abs2rel", fs_abs2rel, false);
+            register_native(vm, pkg, "tmpdir", fs_tmpdir, false);
+            register_native(vm, pkg, "no_upwards", fs_no_upwards, false);
+            register_native(vm, pkg, "case_tolerant", fs_case_tolerant, false);
             if vm.module_reg_err.is_none() {
                 let ver_sym = vm.interner.intern("VERSION");
                 let ver_val = vm.heap.alloc_str_slice("3.80");
@@ -4248,6 +4251,9 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "canonpath", fs_canonpath, true);
             register_native(vm, pkg, "rel2abs", fs_rel2abs, true);
             register_native(vm, pkg, "abs2rel", fs_abs2rel, true);
+            register_native(vm, pkg, "tmpdir", fs_tmpdir, true);
+            register_native(vm, pkg, "no_upwards", fs_no_upwards, true);
+            register_native(vm, pkg, "case_tolerant", fs_case_tolerant, true);
             if vm.module_reg_err.is_none() {
                 let ver_sym = vm.interner.intern("VERSION");
                 let ver_val = vm.heap.alloc_str_slice("3.80");
@@ -6270,6 +6276,75 @@ fn fs_devnull(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
     #[cfg(not(windows))]
     let dn = "/dev/null";
     Ok(vm.heap.alloc_str_slice(dn))
+}
+
+fn fs_tmpdir(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let mut cand = String::new();
+    if let Some(env_id) = vm.get_global_hash_opt(SymId::MAIN, SymId::ENV) {
+        if let Some(HeapObj::Hash(m)) = vm.heap.get(env_id) {
+            if let Some(v) = m.get_str("TMPDIR") {
+                if v.is_defined(&vm.heap) {
+                    let s = v.to_perl_string(&vm.heap, &vm.interner).into_owned();
+                    if !s.is_empty() && vm.sysops.is_dir(Path::new(&s)) {
+                        cand = s;
+                    }
+                }
+            }
+        }
+    }
+    if cand.is_empty() {
+        #[cfg(windows)]
+        {
+            cand = "C:\\Temp".to_owned();
+        }
+        #[cfg(not(windows))]
+        {
+            cand = "/tmp".to_owned();
+        }
+    }
+    Ok(vm.heap.alloc_str(cand))
+}
+
+fn fs_no_upwards(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let start = if args
+        .first()
+        .is_some_and(|v| v.to_perl_string(&vm.heap, &vm.interner) == "File::Spec")
+    {
+        1
+    } else {
+        0
+    };
+    let mut kept = Vec::new();
+    for &a in &args[start..] {
+        let s = a.to_perl_string(&vm.heap, &vm.interner);
+        if s != "." && s != ".." {
+            vm.heap.retain(a);
+            kept.push(a);
+        }
+    }
+    if ctx == Context::List {
+        vm.list_buf.clear();
+        vm.list_buf.extend(kept);
+        vm.list_written = true;
+        Ok(Value::UNDEF)
+    } else {
+        let n = kept.len() as i64;
+        for v in kept {
+            vm.heap.release(v);
+        }
+        Ok(Value::from_i48_unchecked(n))
+    }
+}
+
+fn fs_case_tolerant(_vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        Ok(Value::ONE)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Ok(Value::ZERO)
+    }
 }
 
 fn fs_is_abs(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {

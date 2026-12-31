@@ -18197,6 +18197,61 @@ impl<'a> Compiler<'a> {
     }
 
     #[inline(never)]
+    fn emit_loop_ctl_dyn_cold(&mut self, kind: u8, label_expr: &Expr, dst: Reg, line: u32) -> Result<(), String> {
+        let mark = self.cur().next_reg;
+        let lr = self.cur().alloc_reg();
+        self.compile_expr(label_expr, Context::Scalar, lr)?;
+        if kind == 0 {
+            self.cur().sub.emit(Op::LoadUndef { dst }, line);
+        }
+        let mut seen_labels: Vec<String> = Vec::new();
+        for lctx in self.cur().loops.iter().rev() {
+            if let Some(ref lbl) = lctx.label {
+                if !seen_labels.contains(lbl) {
+                    seen_labels.push(lbl.clone());
+                }
+            }
+        }
+        for lbl in &seen_labels {
+            let s_r = self.cur().alloc_reg();
+            let sidx = self.cur().sub.add_const_str(lbl.clone());
+            self.cur().sub.emit(Op::LoadStr { dst: s_r, idx: sidx }, line);
+            let eq_r = self.cur().alloc_reg();
+            self.cur().sub.emit(Op::StrEq { dst: eq_r, a: lr, b: s_r }, line);
+            let j_skip = self.cur().sub.emit(Op::JumpIfFalse { cond: eq_r, target: 0 }, line);
+            self.cur().free_to(s_r);
+            self.emit_loop_ctl_cold(kind, Some(lbl), line);
+            let next_pc = self.cur().sub.ops.len() as u32;
+            self.cur().sub.patch_jump(j_skip, next_pc);
+        }
+        let kw = match kind {
+            0 => "last",
+            1 => "next",
+            _ => "redo",
+        };
+        let pre_r = self.cur().alloc_reg();
+        let pidx = self.cur().sub.add_const_str(format!("Label not found for \"{} ", kw));
+        self.cur().sub.emit(Op::LoadStr { dst: pre_r, idx: pidx }, line);
+        let suf_r = self.cur().alloc_reg();
+        let sidx = self.cur().sub.add_const_str("\"".to_owned());
+        self.cur().sub.emit(Op::LoadStr { dst: suf_r, idx: sidx }, line);
+        self.cur().sub.emit(Op::Concat { dst: pre_r, a: pre_r, b: lr }, line);
+        self.cur().sub.emit(Op::Concat { dst: pre_r, a: pre_r, b: suf_r }, line);
+        self.cur().sub.emit(Op::ClearList, line);
+        self.cur().sub.emit(Op::PushList { src: pre_r }, line);
+        self.cur().sub.emit(
+            Op::CallBuiltin {
+                dst,
+                id: BuiltinId::Die as u16,
+                fh_reg: u16::MAX,
+                ctx: Context::Void,
+            },
+            line,
+        );
+        self.cur().free_to(mark);
+        Ok(())
+    }
+
     fn emit_loop_ctl_cold(&mut self, kind: u8, label: Option<&str>, line: u32) {
         if let Ok(target_idx) = self.find_loop(label) {
             let scope_depth = self.cur().loops[target_idx].scope_depth;
@@ -19440,6 +19495,16 @@ impl<'a> Compiler<'a> {
             ExprKind::Var { sigil: sig @ (VarSigil::Array | VarSigil::Hash), .. } => {
                 let noun = if *sig == VarSigil::Array { "private array" } else { "private hash" };
                 Err(format!("Can\x27t modify {} in scalar assignment at {} line {}.\n", noun, self.current_file, line))
+            }
+            ExprKind::List(items)
+                if items.len() == 1
+                    && matches!(items[0].kind, ExprKind::Var { sigil: VarSigil::Scalar, .. }) =>
+            {
+                let tmp_r = self.cur().alloc_reg();
+                self.compile_decl(DeclKind::State, &items[0], tmp_r, line)?;
+                self.cur().free_to(tmp_r);
+                self.compile_binary(op, &items[0], rhs, ctx, dst, line)?;
+                Ok(true)
             }
             ExprKind::List(_) => {
                 Err(format!("Can\x27t modify state in list assignment at {} line {}.\n", self.current_file, line))
@@ -28299,6 +28364,15 @@ impl<'a> Compiler<'a> {
                     || self.known_bareword_subs.get(&cg_pkg).is_some_and(|s| s.contains(name));
                 if !overridden {
                     match name.as_str() {
+                        "__perlrs_loopctl_dyn_last" if args.len() == 1 => {
+                            return self.emit_loop_ctl_dyn_cold(0, &args[0], dst, line);
+                        }
+                        "__perlrs_loopctl_dyn_next" if args.len() == 1 => {
+                            return self.emit_loop_ctl_dyn_cold(1, &args[0], dst, line);
+                        }
+                        "__perlrs_loopctl_dyn_redo" if args.len() == 1 => {
+                            return self.emit_loop_ctl_dyn_cold(2, &args[0], dst, line);
+                        }
                         "CORE::glob" => {
                             self.next_call_is_lvalue = false;
                             self.compile_list_args(args, line)?;

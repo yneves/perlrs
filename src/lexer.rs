@@ -660,6 +660,7 @@ impl Lexer {
         consts: &std::collections::HashSet<String>,
         overridden_builtins: &[String],
         declared_packages: &std::collections::HashSet<String>,
+        lex_sub_names: &[String],
         next_heredoc_id: usize,
         skip_heredoc_ranges: &[(usize, usize, usize)],
         expect_term: bool,
@@ -678,6 +679,9 @@ impl Lexer {
         let mut lex = Self::new_with_utf8(suffix_src, utf8_mode);
         lex.exact_feature_mode = true;
         lex.utf8_from_hint_h = utf8_from_hint_h;
+        if !lex_sub_names.is_empty() {
+            lex.lex_sub_scopes[0].extend(lex_sub_names.iter().cloned());
+        }
         lex.raw_utf8_source = raw_utf8_source;
         lex.feature_fc = feature_fc;
         lex.feature_say = feature_say;
@@ -1791,7 +1795,7 @@ impl Lexer {
             }
             '}' => {
                 self.bump();
-                let is_stmt = self.brace_is_stmt.pop().unwrap_or(false);
+                let is_stmt = self.brace_is_stmt.pop().unwrap_or(true);
                 if let Some((depth, start_tok)) = self.begin_brace_start {
                     if self.brace_is_stmt.len() == depth {
                         self.begin_brace_start = None;
