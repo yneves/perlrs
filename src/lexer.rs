@@ -212,6 +212,7 @@ pub struct Lexer {
     skip_heredoc_ranges: Vec<(usize, usize)>,
     collected_heredoc_ranges: Vec<(usize, usize, usize)>,
     pending_bareword_diags: Vec<String>,
+    pending_tok_line: Option<u32>,
     in_attr_list: bool,
     expect_attr_param_body: bool,
     signatures_mode: bool,
@@ -297,6 +298,7 @@ impl Lexer {
             skip_heredoc_ranges: Vec::new(),
             collected_heredoc_ranges: Vec::new(),
             pending_bareword_diags: Vec::new(),
+            pending_tok_line: None,
             in_attr_list: false,
             expect_attr_param_body: false,
             signatures_mode: false,
@@ -2586,6 +2588,7 @@ impl Lexer {
             }
         }
 
+        let line = self.pending_tok_line.take().unwrap_or(line);
         Ok(Token { kind, line })
     }
 
@@ -4694,12 +4697,16 @@ impl Lexer {
 
     #[inline(never)]
     fn read_quotelike(&mut self, op: &str) -> Result<TokenKind, String> {
+        self.pending_tok_line = None;
         if self.peek().map(|c| c.is_ascii_whitespace()).unwrap_or(false) {
             self.skip_ws_and_comments_no_heredoc();
         }
         let Some(open) = self.peek() else {
             return Err(format!("Unexpected EOF after quote-like operator '{}'", op));
         };
+        if matches!(op, "qq" | "qx" | "m" | "qr" | "s") {
+            self.pending_tok_line = Some(self.line);
+        }
         if open == '\u{10FFFE}' {
             if let Some(seq_len) = self.try_ext_utf8_sentinel_len_cold() {
                 return self.read_quotelike_ext_delim_cold(op, seq_len);

@@ -2695,3 +2695,123 @@ fn diff_v2_r5_gaps_g23_to_g27() {
         assert_diff_matches_perl_strict_stderr(name, code);
     }
 }
+
+#[test]
+fn diff_v2_r6_gaps_g28_to_g33() {
+    let cases: &[(&str, &str)] = &[
+        // G28: format redefinition order across top-level, sub, BEGIN, if(0), eval{}, anon sub, my sub (PT-01).
+        (
+            "v2_r6_g28_top_then_sub_format",
+            "format STDOUT =\n@<<<\n\"top\"\n.\nsub f { format STDOUT =\n@<<<\n\"sub\"\n.\n}\nwrite;\n",
+        ),
+        (
+            "v2_r6_g28_top_begin_sub_begin_write",
+            "format STDOUT =\n@<<<\n\"top\"\n.\nBEGIN { write; }\nsub f { format STDOUT =\n@<<<\n\"sub\"\n.\n}\nBEGIN { write; }\nwrite;\n",
+        ),
+        (
+            "v2_r6_g28_top_then_begin_format",
+            "format STDOUT =\n@<<<\n\"top\"\n.\nBEGIN { format STDOUT =\n@<<<\n\"bg\"\n.\n}\nwrite;\n",
+        ),
+        (
+            "v2_r6_g28_top_then_if0_format",
+            "format STDOUT =\n@<<<\n\"top\"\n.\nif (0) { format STDOUT =\n@<<<\n\"if0\"\n.\n}\nwrite;\n",
+        ),
+        (
+            "v2_r6_g28_top_then_eval_block_format",
+            "format STDOUT =\n@<<<\n\"top\"\n.\neval { format STDOUT =\n@<<<\n\"ev\"\n.\n};\nwrite;\n",
+        ),
+        (
+            "v2_r6_g28_top_then_anon_sub_format",
+            "format STDOUT =\n@<<<\n\"top\"\n.\nmy $s = sub { format STDOUT =\n@<<<\n\"an\"\n.\n};\nwrite;\n",
+        ),
+        (
+            "v2_r6_g28_top_then_my_sub_format",
+            "use feature \"lexical_subs\";\nformat STDOUT =\n@<<<\n\"top\"\n.\nmy sub f { format STDOUT =\n@<<<\n\"ms\"\n.\n}\nwrite;\n",
+        ),
+        // G29: format compiled inside eval STRING retains outer eval_begin_upvals (PT-01).
+        (
+            "v2_r6_g29_eval_format_begin_write",
+            "my $x = \"WORLD\"; eval \"format STDOUT =\\n@<<<<<\\n\\$x\\n.\\nBEGIN { write; }\\n\"; die $@ if $@;\n",
+        ),
+        (
+            "v2_r6_g29_eval_format_begin_mutate_and_write",
+            "my $x = \"FIRST\"; eval \"format STDOUT =\\n@<<<<<\\n\\$x\\n.\\nBEGIN { write; \\$x = \\\"SECOND\\\"; }\\nwrite;\\n\"; die $@ if $@;\n",
+        ),
+        (
+            "v2_r6_g29_eval_sub_format_begin_write",
+            "my $x = \"HELLO\"; eval \"sub f { format STDOUT =\\n@<<<<<\\n\\$x\\n.\\n } BEGIN { write; }\"; die $@ if $@;\n",
+        ),
+        // G30: multiline quote-like operator-to-delimiter newlines and postderef_qq __LINE__ (PT-01).
+        (
+            "v2_r6_g30_subst_slash_newlines_before_delim",
+            "my $s = \"a\";\n$s =~ s\n\n/a\n/\nBEGIN { print __LINE__, \"\\n\" } \"b\"/ex;\n",
+        ),
+        (
+            "v2_r6_g30_subst_brace_newlines_before_delim",
+            "my $s = \"a\";\n$s =~ s\n\n{a}\n{BEGIN { print __LINE__, \"\\n\" } \"b\"}e;\n",
+        ),
+        (
+            "v2_r6_g30_match_newlines_before_delim",
+            "use re \"eval\";\n\"a\" =~ m\n\n/(?{ BEGIN { print __LINE__, \"\\n\" } })a/;\n",
+        ),
+        (
+            "v2_r6_g30_qq_newlines_before_delim",
+            "my $s = qq\n\n/@{[ do { BEGIN { print __LINE__, \"\\n\" } \"a\" } ]}/;\n",
+        ),
+        (
+            "v2_r6_g30_postderef_qq_subst_repl_line",
+            "use v5.24;\nmy $s = \"a\";\n$s =~ s/a/\n\n\n@{[ do { BEGIN { print __LINE__, \"\\n\" } q(b) } ]}/;\n",
+        ),
+        (
+            "v2_r6_g30_postderef_qq_double_quoted_line",
+            "use feature \"postderef_qq\";\nmy $s = \"a\n\n\n@{[ do { BEGIN { print __LINE__, q(\\n) } q(b) } ]}\";\n",
+        ),
+        (
+            "v2_r6_g30_postderef_qq_heredoc_line",
+            "use feature \"postderef_qq\";\nmy $s = <<\"EOF\";\na\n\n@{[ do { BEGIN { print __LINE__, q(\\n) } q(b) } ]}\nEOF\n",
+        ),
+        // G31: enclosing lexical sub prototypes & constant-sub metadata visible inside eval STRING (PT-01).
+        (
+            "v2_r6_g31_eval_my_const_div",
+            "use feature \"lexical_subs\"; my sub K () { 10 } eval q{ print K / 2, \"\\n\"; }; die $@ if $@;",
+        ),
+        (
+            "v2_r6_g31_eval_my_const_indirect_fh",
+            "use feature \"lexical_subs\"; my sub K () { \"STDOUT\" } eval q{ print K uc(\"hi\"), \"\\n\"; }; die $@ if $@;",
+        ),
+        (
+            "v2_r6_g31_eval_my_sub_scalar_proto",
+            "use feature \"lexical_subs\"; my sub f ($) { $_[0] * 2 } eval q{ print f 3, 4, \"\\n\"; }; die $@ if $@;",
+        ),
+        (
+            "v2_r6_g31_eval_my_nonconst_empty_proto_div",
+            "use feature \"lexical_subs\"; my $n = 10; my sub f () { $n } eval q{ print f / 2, \"\\n\"; }; die $@ if $@;",
+        ),
+        (
+            "v2_r6_g31_eval_my_const_in_begin",
+            "use feature \"lexical_subs\"; my sub K () { 10 } eval q{ BEGIN { print K / 2, \"\\n\"; } }; die $@ if $@;",
+        ),
+        // G32: END blocks compiled inside eval STRING retain outer eval_begin_upvals (PT-01).
+        (
+            "v2_r6_g32_eval_top_end_upval",
+            "my $x = \"EVAL_END\"; eval \"END { print \\$x, \\\"\\\\n\\\" }\"; die $@ if $@;",
+        ),
+        (
+            "v2_r6_g32_eval_sub_end_upval",
+            "my $x = \"EVAL_SUB_END\"; eval \"sub f { END { print \\$x, \\\"\\\\n\\\" } }\"; die $@ if $@;",
+        ),
+        // G33: is_const_sub_body accepts statement-form package and format defs (PT-01).
+        (
+            "v2_r6_g33_const_sub_with_package_stmt",
+            "use feature \"lexical_subs\"; my sub K () { package Foo; 42 } BEGIN { print K / 2, \"\\n\"; }",
+        ),
+        (
+            "v2_r6_g33_const_sub_with_format_def",
+            "use feature \"lexical_subs\"; my sub K () { format STDOUT =\n@<<<\n\"hi\"\n.\n42 } BEGIN { print K(), \"\\n\"; }",
+        ),
+    ];
+
+    for (name, code) in cases {
+        assert_diff_matches_perl_strict_stderr(name, code);
+    }
+}

@@ -1323,6 +1323,7 @@ pub struct VmRareState {
     pub deleted_call_bindings: HashMap<(u32, usize), GcId>,
     pub foreach_ro_restore: HashMap<GcId, (u32, u32)>,
     pub eval_begin_upvals: Vec<GcId>,
+    pub end_block_upvals: HashMap<u32, Vec<GcId>>,
     pub pending_inplace: Vec<PendingInplaceEntry>,
     pub fh_var_labels: HashMap<(GcId, u32), String>,
     pub pending_local_err: Option<String>,
@@ -3817,7 +3818,12 @@ impl Vm {
             }
             let pre_end_ce = self.get_global_scalar(SymId::MAIN, SymId::CHILD_ERR).to_i64(&self.heap);
             for eid in ends.into_iter().rev() {
-                let _ = self.exec_func(eid, Vec::new(), Vec::new(), Context::Void);
+                let upvals = self
+                    .rare_state
+                    .as_deref_mut()
+                    .and_then(|r| r.end_block_upvals.remove(&eid))
+                    .unwrap_or_default();
+                let _ = self.exec_func(eid, Vec::new(), upvals, Context::Void);
             }
             let post_end_ce = self.get_global_scalar(SymId::MAIN, SymId::CHILD_ERR).to_i64(&self.heap);
             if post_end_ce != pre_end_ce {
@@ -3894,7 +3900,12 @@ impl Vm {
             }
             let pre_end_ce = self.get_global_scalar(SymId::MAIN, SymId::CHILD_ERR).to_i64(&self.heap);
             for eid in ends.into_iter().rev() {
-                let _ = self.exec_func(eid, Vec::new(), Vec::new(), Context::Void);
+                let upvals = self
+                    .rare_state
+                    .as_deref_mut()
+                    .and_then(|r| r.end_block_upvals.remove(&eid))
+                    .unwrap_or_default();
+                let _ = self.exec_func(eid, Vec::new(), upvals, Context::Void);
             }
             let post_end_ce = self.get_global_scalar(SymId::MAIN, SymId::CHILD_ERR).to_i64(&self.heap);
             if post_end_ce != pre_end_ce {
@@ -3919,6 +3930,16 @@ impl Vm {
         }
         if let Some(obj) = self.pending_die_obj.take() {
             self.heap.release(obj);
+        }
+        if let Some(r) = self.rare_state.as_deref_mut() {
+            if !r.end_block_upvals.is_empty() {
+                let leftover = std::mem::take(&mut r.end_block_upvals);
+                for (_, upvals) in leftover {
+                    for uid in upvals {
+                        self.heap.release_id(uid);
+                    }
+                }
+            }
         }
         self.run_global_destruct();
     }
@@ -3968,7 +3989,17 @@ impl Vm {
                     host.committed = true;
                 }
                 drop(host);
-                self.end_ids.truncate(saved_end_len);
+                for eid in self.end_ids.drain(saved_end_len..) {
+                    if let Some(upvals) = self
+                        .rare_state
+                        .as_deref_mut()
+                        .and_then(|r| r.end_block_upvals.remove(&eid))
+                    {
+                        for uid in upvals {
+                            self.heap.release_id(uid);
+                        }
+                    }
+                }
                 let prog = prog_res.map_err(|(e, _)| e)?;
                 (prog, dconsts, uconsts, init_protos, init_imp, lvals, kv_lvals, ours)
             };
@@ -5419,7 +5450,7 @@ impl Vm {
             }
             if run_check_init || !is_main {
                 for &eid in &compiled.end_ids {
-                    self.end_ids.push(Self::resolve_compiled_fid(eid, offset));
+                    self.push_end_id_with_eval_upvals(Self::resolve_compiled_fid(eid, offset));
                 }
             }
             for &(spkg, sname, fid, _, sline) in &compiled.named_subs {
@@ -39186,6 +39217,38 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
+    fn push_end_id_with_eval_upvals(&mut self, real_eid: u32) {
+        self.end_ids.push(real_eid);
+        if !self.sub_at(real_eid as usize).upvalues.is_empty()
+            && self
+                .rare_state
+                .as_deref()
+                .is_some_and(|r| !r.eval_begin_upvals.is_empty())
+        {
+            let upvals: Vec<GcId> = self.subs[real_eid as usize]
+                .upvalues
+                .iter()
+                .map(|d| {
+                    if let Some(uid) = self
+                        .rare_state
+                        .as_deref()
+                        .and_then(|r| r.eval_begin_upvals.get(d.index as usize).copied())
+                    {
+                        self.heap.retain_id(uid);
+                        uid
+                    } else {
+                        self.heap.alloc(HeapObj::ScalarCell(Value::UNDEF))
+                    }
+                })
+                .collect();
+            if !upvals.is_empty() {
+                self.rare_mut().end_block_upvals.insert(real_eid, upvals);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     fn install_end_blocks_only(&mut self, compiled: crate::compiler::CompiledProgram) -> VmResult<()> {
         if compiled.end_ids.is_empty() {
             return Ok(());
@@ -39193,7 +39256,7 @@ impl Vm {
         let end_ids = compiled.end_ids;
         let offset = self.append_compiled_subs_raw(compiled.subs)?;
         for eid in end_ids {
-            self.end_ids.push(Self::resolve_compiled_fid(eid, offset));
+            self.push_end_id_with_eval_upvals(Self::resolve_compiled_fid(eid, offset));
         }
         Ok(())
     }
@@ -39339,237 +39402,6 @@ struct VmCompileTimeHost<'a> {
     committed: bool,
 }
 
-fn stmts_have_format_in_sub(bs: &[crate::ast::Stmt]) -> bool {
-    fn interp_has_fmt(parts: &[crate::ast::InterpPart]) -> bool {
-        parts.iter().any(|p| match p {
-            crate::ast::InterpPart::Expr(e) => expr_has_fmt(e),
-            crate::ast::InterpPart::Lit(_) | crate::ast::InterpPart::CaseMode(_) => false,
-        })
-    }
-    fn regex_has_fmt(re: &crate::ast::RegexLit) -> bool {
-        re.interp_parts.as_deref().is_some_and(interp_has_fmt)
-            || re
-                .code_blocks
-                .iter()
-                .any(|cb| stmts_have_format_in_sub(&cb.stmts))
-    }
-    fn expr_has_fmt(e: &crate::ast::Expr) -> bool {
-        use crate::ast::{BlockOrExpr, ExprKind, MethodName, SortCmp};
-        match &e.kind {
-            ExprKind::Undef
-            | ExprKind::Int(_)
-            | ExprKind::Float(_)
-            | ExprKind::Str(_)
-            | ExprKind::VStr(_)
-            | ExprKind::Qw(_)
-            | ExprKind::Var { .. }
-            | ExprKind::ArrayLastIdx(_)
-            | ExprKind::Bareword(_)
-            | ExprKind::GlobLit(_)
-            | ExprKind::Return(None)
-            | ExprKind::Last(_)
-            | ExprKind::Next(_)
-            | ExprKind::Redo(_)
-            | ExprKind::SpecialConst(_) => false,
-            ExprKind::DoBlock(body)
-            | ExprKind::EvalBlock(body)
-            | ExprKind::AnonSub { body, .. } => stmts_have_format_in_sub(body),
-            ExprKind::InterpStr(parts) => interp_has_fmt(parts),
-            ExprKind::UndefTarget(inner)
-            | ExprKind::Qx(inner)
-            | ExprKind::RefLastIdx(inner)
-            | ExprKind::Decl { target: inner, .. }
-            | ExprKind::Unary { operand: inner, .. }
-            | ExprKind::Deref { operand: inner, .. }
-            | ExprKind::DoFile(inner)
-            | ExprKind::EvalStr(inner)
-            | ExprKind::EvalBytes(inner)
-            | ExprKind::Return(Some(inner))
-            | ExprKind::GotoSub(inner)
-            | ExprKind::Require(inner) => expr_has_fmt(inner),
-            ExprKind::Readline(opt) => opt.as_deref().is_some_and(expr_has_fmt),
-            ExprKind::Binary { lhs, rhs, .. } => expr_has_fmt(lhs) || expr_has_fmt(rhs),
-            ExprKind::Index { target, index, .. } => expr_has_fmt(target) || expr_has_fmt(index),
-            ExprKind::Slice { target, indices, .. } => {
-                expr_has_fmt(target) || expr_has_fmt(indices)
-            }
-            ExprKind::Ternary {
-                cond,
-                then_expr,
-                else_expr,
-            } => expr_has_fmt(cond) || expr_has_fmt(then_expr) || expr_has_fmt(else_expr),
-            ExprKind::TernaryChain {
-                branches,
-                else_expr,
-            } => {
-                branches
-                    .iter()
-                    .any(|(c, t, _)| expr_has_fmt(c) || expr_has_fmt(t))
-                    || expr_has_fmt(else_expr)
-            }
-            ExprKind::List(xs) | ExprKind::ArrayRef(xs) | ExprKind::HashRef(xs) => {
-                xs.iter().any(expr_has_fmt)
-            }
-            ExprKind::Call {
-                callee,
-                args,
-                filehandle,
-            } => {
-                expr_has_fmt(callee)
-                    || filehandle.as_deref().is_some_and(expr_has_fmt)
-                    || args.iter().any(expr_has_fmt)
-            }
-            ExprKind::MethodCall {
-                invocant,
-                method,
-                args,
-                ..
-            } => {
-                expr_has_fmt(invocant)
-                    || matches!(method, MethodName::Dynamic(m) if expr_has_fmt(m))
-                    || args.iter().any(expr_has_fmt)
-            }
-            ExprKind::Match { target, regex, .. } => {
-                target.as_deref().is_some_and(expr_has_fmt) || regex_has_fmt(regex)
-            }
-            ExprKind::Subst { target, subst, .. } => {
-                target.as_deref().is_some_and(expr_has_fmt)
-                    || subst.pattern_interp.as_deref().is_some_and(interp_has_fmt)
-                    || subst.replace_interp.as_deref().is_some_and(interp_has_fmt)
-                    || subst.replace_eval.as_ref().is_some_and(expr_has_fmt)
-                    || subst
-                        .code_blocks
-                        .iter()
-                        .any(|cb| stmts_have_format_in_sub(&cb.stmts))
-            }
-            ExprKind::Translit { target, .. } => target.as_deref().is_some_and(expr_has_fmt),
-            ExprKind::Qr(re) => regex_has_fmt(re),
-            ExprKind::Map {
-                block_or_expr,
-                list,
-            }
-            | ExprKind::Grep {
-                block_or_expr,
-                list,
-            } => {
-                (match block_or_expr {
-                    BlockOrExpr::Block(body) => stmts_have_format_in_sub(body),
-                    BlockOrExpr::Expr(e) => expr_has_fmt(e),
-                }) || list.iter().any(expr_has_fmt)
-            }
-            ExprKind::Sort { cmp, list } => {
-                matches!(cmp, Some(SortCmp::Block(body)) if stmts_have_format_in_sub(body))
-                    || list.iter().any(expr_has_fmt)
-            }
-        }
-    }
-    use crate::ast::StmtKind;
-    for s in bs {
-        let found = match &s.kind {
-            StmtKind::FormatDef { .. } => true,
-            StmtKind::Empty
-            | StmtKind::CompiledHintSync(_)
-            | StmtKind::SetFile(_)
-            | StmtKind::SubDecl { .. }
-            | StmtKind::Break
-            | StmtKind::ContinueWhen => false,
-            StmtKind::Expr(e) => expr_has_fmt(e),
-            StmtKind::Block(inner)
-            | StmtKind::SubDef { body: inner, .. }
-            | StmtKind::PhaseBlock { body: inner, .. }
-            | StmtKind::Default { body: inner } => stmts_have_format_in_sub(inner),
-            StmtKind::Package { block, .. } => block.as_deref().is_some_and(stmts_have_format_in_sub),
-            StmtKind::BlockContinue {
-                body,
-                continue_block,
-            } => stmts_have_format_in_sub(body) || stmts_have_format_in_sub(continue_block),
-            StmtKind::Labeled { stmt, .. } => {
-                stmts_have_format_in_sub(std::slice::from_ref(stmt.as_ref()))
-            }
-            StmtKind::If {
-                cond,
-                then_block,
-                elsifs,
-                else_block,
-            }
-            | StmtKind::Unless {
-                cond,
-                then_block,
-                elsifs,
-                else_block,
-            } => {
-                expr_has_fmt(cond)
-                    || stmts_have_format_in_sub(then_block)
-                    || elsifs
-                        .iter()
-                        .any(|(c, b)| expr_has_fmt(c) || stmts_have_format_in_sub(b))
-                    || else_block
-                        .as_deref()
-                        .is_some_and(stmts_have_format_in_sub)
-            }
-            StmtKind::While {
-                cond,
-                body,
-                continue_block,
-                ..
-            } => {
-                expr_has_fmt(cond)
-                    || stmts_have_format_in_sub(body)
-                    || continue_block
-                        .as_deref()
-                        .is_some_and(stmts_have_format_in_sub)
-            }
-            StmtKind::CFor {
-                init,
-                cond,
-                step,
-                body,
-                continue_block,
-                ..
-            } => {
-                init.as_deref().is_some_and(expr_has_fmt)
-                    || cond.as_deref().is_some_and(expr_has_fmt)
-                    || step.as_deref().is_some_and(expr_has_fmt)
-                    || stmts_have_format_in_sub(body)
-                    || continue_block
-                        .as_deref()
-                        .is_some_and(stmts_have_format_in_sub)
-            }
-            StmtKind::Foreach {
-                var,
-                list,
-                body,
-                continue_block,
-                ..
-            } => {
-                var.as_deref().is_some_and(expr_has_fmt)
-                    || expr_has_fmt(list)
-                    || stmts_have_format_in_sub(body)
-                    || continue_block
-                        .as_deref()
-                        .is_some_and(stmts_have_format_in_sub)
-            }
-            StmtKind::Use { args, .. } => args.as_deref().is_some_and(expr_has_fmt),
-            StmtKind::Modifier { stmt, expr, .. } => {
-                expr_has_fmt(expr) || stmts_have_format_in_sub(std::slice::from_ref(stmt.as_ref()))
-            }
-            StmtKind::Given { topic, body } => {
-                expr_has_fmt(topic) || stmts_have_format_in_sub(body)
-            }
-            StmtKind::When { cond, body } => expr_has_fmt(cond) || stmts_have_format_in_sub(body),
-            StmtKind::TryCatch {
-                try_body,
-                catch_body,
-                ..
-            } => stmts_have_format_in_sub(try_body) || stmts_have_format_in_sub(catch_body),
-        };
-        if found {
-            return true;
-        }
-    }
-    false
-}
-
 /// Conservative check for whether `source` might invoke `Internals::SvREADONLY`
 /// dynamically via string `eval`/`evalbytes` or direct `Internals`/`SvREADONLY`
 /// references, without false-positiving on comments or substrings like `"evaluations"`.
@@ -39709,6 +39541,42 @@ impl<'a> Drop for VmCompileTimeHost<'a> {
 }
 
 impl<'a> VmCompileTimeHost<'a> {
+    fn build_ct_upvals_for_fid(&mut self, fid: u32) -> Vec<GcId> {
+        let upvals_ref = &self.vm.subs[fid as usize].upvalues;
+        if upvals_ref.is_empty() {
+            return Vec::new();
+        }
+        let has_eval_upvals = self.in_eval
+            && self
+                .vm
+                .rare_state
+                .as_deref()
+                .is_some_and(|r| !r.eval_begin_upvals.is_empty());
+        if has_eval_upvals {
+            upvals_ref
+                .iter()
+                .map(|d| {
+                    if let Some(uid) = self
+                        .vm
+                        .rare_state
+                        .as_deref()
+                        .and_then(|r| r.eval_begin_upvals.get(d.index as usize).copied())
+                    {
+                        self.vm.heap.retain_id(uid);
+                        uid
+                    } else {
+                        self.vm.heap.alloc(HeapObj::ScalarCell(Value::UNDEF))
+                    }
+                })
+                .collect()
+        } else {
+            let count = upvals_ref.len();
+            (0..count)
+                .map(|_| self.vm.heap.alloc(HeapObj::ScalarCell(Value::UNDEF)))
+                .collect()
+        }
+    }
+
     #[inline(never)]
     fn new(
         vm: &'a mut Vm,
@@ -40509,7 +40377,19 @@ impl<'a> VmCompileTimeHost<'a> {
         let mut removed_subs: Vec<String> = Vec::new();
         for old_name in self.last_known_subs.keys() {
             if !cur_map.contains_key(old_name) {
-                removed_subs.push(old_name.clone());
+                let still_exists_in_other_pkg =
+                    old_name.rsplit_once("::").is_some_and(|(p, n)| {
+                        p != current_pkg
+                            && self
+                                .vm
+                                .interner
+                                .get(p)
+                                .zip(self.vm.interner.get(n))
+                                .is_some_and(|(ps, ns)| self.vm.find_sub_in_pkg(ps, ns).is_some())
+                    });
+                if !still_exists_in_other_pkg {
+                    removed_subs.push(old_name.clone());
+                }
             }
         }
         state.removed_sub_protos = removed_subs.clone();
@@ -41269,7 +41149,8 @@ impl<'a> VmCompileTimeHost<'a> {
             }
         }
         for &eid in &compiled.end_ids {
-            self.vm.end_ids.push(Vm::resolve_compiled_fid(eid, offset));
+            self.vm
+                .push_end_id_with_eval_upvals(Vm::resolve_compiled_fid(eid, offset));
         }
         let pre_end_ids: Vec<u32> = Vec::new();
         let pre_check_ids: Vec<u32> = compiled
@@ -41619,7 +41500,6 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 }
             }
         }
-        let has_fmt = stmts_have_format_in_sub(std::slice::from_ref(stmt));
         let pkg_sym = self.vm.interner.intern(pkg);
         let prog = crate::ast::Program {
             stmts: vec![stmt.clone()],
@@ -41627,7 +41507,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             typed_my_classes: Vec::new(),
             typed_field_checks: Vec::new(),
             lex_warnings: Vec::new(),
-            has_format: has_fmt,
+            has_format: false,
             has_tie_or_overload: false,
             needs_phase_lexical_scan: false,
             pre_snapshotted_hints: true,
@@ -41749,7 +41629,8 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             self.utf8_source_decoded,
         );
         for &eid in &compiled.end_ids {
-            self.vm.end_ids.push(Vm::resolve_compiled_fid(eid, offset));
+            self.vm
+                .push_end_id_with_eval_upvals(Vm::resolve_compiled_fid(eid, offset));
         }
         let pre_end_ids: Vec<u32> = Vec::new();
         let pre_check_ids: Vec<u32> = compiled
@@ -41774,15 +41655,7 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
         }
         pre_unitcheck_ids.reverse();
         for begin_fid in exec_begin_ids {
-            let begin_upvals: Vec<GcId> = if !self.vm.sub_at(begin_fid as usize).upvalues.is_empty()
-            {
-                let count = self.vm.sub_at(begin_fid as usize).upvalues.len();
-                (0..count)
-                    .map(|_| self.vm.heap.alloc(HeapObj::ScalarCell(Value::UNDEF)))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let begin_upvals = self.build_ct_upvals_for_fid(begin_fid);
             let saved_cg_done = self.vm.cg_require_done_mod.take();
             let res = self
                 .vm
@@ -41832,20 +41705,6 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
                 }
                 installed_fid = Some(real_fid);
             }
-        }
-        if has_fmt {
-            let main_fid = compiled.main_id + offset;
-            let main_upvals: Vec<GcId> = if !self.vm.sub_at(main_fid as usize).upvalues.is_empty()
-            {
-                let count = self.vm.sub_at(main_fid as usize).upvalues.len();
-                (0..count)
-                    .map(|_| self.vm.heap.alloc(HeapObj::ScalarCell(Value::UNDEF)))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            self.vm
-                .exec_func(main_fid, Vec::new(), main_upvals, Context::Void)?;
         }
         Ok(installed_fid.map(|_| crate::ast::CompiledHintState {
             hints_present: false,
@@ -41936,13 +41795,23 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             self.utf8_source_decoded,
         );
         let main_fid = compiled.main_id + offset;
-        let main_upvals: Vec<GcId> = if !self.vm.sub_at(main_fid as usize).upvalues.is_empty() {
-            let count = self.vm.sub_at(main_fid as usize).upvalues.len();
-            (0..count)
-                .map(|_| self.vm.heap.alloc(HeapObj::ScalarCell(Value::UNDEF)))
-                .collect()
+        let main_upvals: Vec<GcId> = if self.in_eval {
+            if let Some(eval_upvals) = self
+                .vm
+                .rare_state
+                .as_deref()
+                .filter(|r| !r.eval_begin_upvals.is_empty())
+                .map(|r| r.eval_begin_upvals.clone())
+            {
+                for &uid in &eval_upvals {
+                    self.vm.heap.retain_id(uid);
+                }
+                eval_upvals
+            } else {
+                Vec::new()
+            }
         } else {
-            Vec::new()
+            self.build_ct_upvals_for_fid(main_fid)
         };
         self.vm
             .exec_func(main_fid, Vec::new(), main_upvals, Context::Void)?;
@@ -42102,7 +41971,8 @@ impl<'a> crate::ast::CompileTimeHost for VmCompileTimeHost<'a> {
             }
         }
         for &eid in &compiled.end_ids {
-            self.vm.end_ids.push(Vm::resolve_compiled_fid(eid, offset));
+            self.vm
+                .push_end_id_with_eval_upvals(Vm::resolve_compiled_fid(eid, offset));
         }
         let pre_check_ids: Vec<u32> = compiled
             .check_ids

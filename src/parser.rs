@@ -89,6 +89,7 @@ pub struct Parser<'a> {
     utf8_from_hint_h: bool,
     raw_utf8_source: bool,
     anon_sub_depth: u32,
+    named_sub_depth: u32,
     has_line_file_directive: bool,
     defined_formats: HashSet<String>,
     declared_packages: Rc<HashSet<String>>,
@@ -362,6 +363,7 @@ impl<'a> Parser<'a> {
             utf8_from_hint_h: false,
             raw_utf8_source,
             anon_sub_depth: 0,
+            named_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
             declared_packages: Rc::new(HashSet::new()),
@@ -714,6 +716,7 @@ impl<'a> Parser<'a> {
             utf8_from_hint_h: eff_utf8_from_hint_h,
             raw_utf8_source,
             anon_sub_depth: 0,
+            named_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
             declared_packages: Rc::new(HashSet::new()),
@@ -2019,6 +2022,7 @@ impl<'a> Parser<'a> {
             utf8_from_hint_h: false,
             raw_utf8_source: false,
             anon_sub_depth: 0,
+            named_sub_depth: 0,
             has_line_file_directive: false,
             defined_formats: HashSet::new(),
             declared_packages: Rc::new(HashSet::new()),
@@ -2734,6 +2738,12 @@ impl<'a> Parser<'a> {
                 let lexicals = self.build_ct_lexicals();
                 if let Some(host) = self.ct_host.as_deref_mut() {
                     host.on_format_def(&cur_pkg, &stmt, &lexicals)?;
+                }
+                if self.named_sub_depth == 0 && self.anon_sub_depth == 0 {
+                    return Ok(Stmt {
+                        kind: StmtKind::Empty,
+                        line,
+                    });
                 }
             }
             return Ok(stmt);
@@ -4172,7 +4182,10 @@ impl<'a> Parser<'a> {
         if let Some(ref sig) = sig_opt {
             collect_sig_param_lexicals(sig, &mut sig_lex);
         }
-        let user_body = self.parse_block_with_lexicals(&sig_lex, true)?;
+        self.named_sub_depth = self.named_sub_depth.saturating_add(1);
+        let user_body_res = self.parse_block_with_lexicals(&sig_lex, true);
+        self.named_sub_depth = self.named_sub_depth.saturating_sub(1);
+        let user_body = user_body_res?;
         self.register_declared_sub(&emit_name, proto.as_deref());
         if let Some((short, entry)) = lex_binding {
             Rc::make_mut(&mut self.lex_subs).insert(short, entry);
@@ -6562,6 +6575,7 @@ impl<'a> Parser<'a> {
         line: u32,
     ) -> Result<Expr, String> {
         let negated = op == BinOp::NotMatch;
+        let rhs_line = self.line();
         match self.peek().kind.clone() {
             TokenKind::Regex(rt) => {
                 let is_empty_rx = rt.pattern.is_empty() && rt.display_pattern.is_none();
@@ -6606,7 +6620,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let followed_by_rparen = self.at(&TokenKind::RParen);
-                let mut lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, line, followed_by_rparen, rt.display_pattern.as_deref())?;
+                let mut lit = self.make_regex_lit(rt.pattern, rt.interpolate, rt.flags, rhs_line, followed_by_rparen, rt.display_pattern.as_deref())?;
                 if self.exact_compile_time && self.ct_host.is_some() && !self.const_subs.is_empty() {
                     self.fold_const_calls_in_regex(&mut lit);
                 }
@@ -6648,7 +6662,7 @@ impl<'a> Parser<'a> {
                     st.replace_interp,
                     st.replace_line_offset,
                     st.flags,
-                    line,
+                    rhs_line,
                 )?;
                 if self.exact_compile_time && self.ct_host.is_some() && !self.const_subs.is_empty() {
                     self.fold_const_calls_in_subst(&mut lit);
@@ -11902,6 +11916,23 @@ impl<'a> Parser<'a> {
                         prefix.push_str(pkg);
                         prefix.push_str("; our sub ");
                         prefix.push_str(short);
+                        if let Some(raw_proto) = self.sub_protos.get(&entry.fq_name) {
+                            let clean = raw_proto.strip_prefix("\x01lvalue:").unwrap_or(raw_proto);
+                            if !is_parser_signature_not_proto(clean)
+                                && !clean.contains('\x01')
+                                && !clean.contains(')')
+                            {
+                                if self.feature_signatures {
+                                    prefix.push_str(" :prototype(");
+                                    prefix.push_str(clean);
+                                    prefix.push(')');
+                                } else {
+                                    prefix.push_str(" (");
+                                    prefix.push_str(clean);
+                                    prefix.push(')');
+                                }
+                            }
+                        }
                         prefix.push_str("; ");
                         if self.warn_closure_on
                             && entry.is_my
@@ -13503,6 +13534,7 @@ impl<'a> Parser<'a> {
             utf8_from_hint_h: self.utf8_from_hint_h,
             raw_utf8_source: self.raw_utf8_source,
             anon_sub_depth: self.anon_sub_depth,
+            named_sub_depth: self.named_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: HashSet::new(),
             declared_packages: Rc::clone(&self.declared_packages),
@@ -13807,6 +13839,7 @@ impl<'a> Parser<'a> {
             utf8_from_hint_h: self.utf8_from_hint_h,
             raw_utf8_source: self.raw_utf8_source,
             anon_sub_depth: self.anon_sub_depth,
+            named_sub_depth: self.named_sub_depth,
             has_line_file_directive: self.has_line_file_directive,
             defined_formats: HashSet::new(),
             declared_packages: Rc::clone(&self.declared_packages),
@@ -15535,10 +15568,13 @@ impl<'a> Parser<'a> {
         base_line: u32,
     ) -> Result<Vec<InterpPart>, String> {
         let mut out = Vec::with_capacity(raw_parts.len());
+        let mut cur_line = base_line;
         let mut i = 0usize;
         while i < raw_parts.len() && !self.exited_in_begin {
             match &raw_parts[i] {
                 RawInterpPart::Lit(s) => {
+                    cur_line =
+                        cur_line.saturating_add(s.bytes().filter(|&b| b == b'\n').count() as u32);
                     out.push(InterpPart::Lit(s.clone()));
                     i += 1;
                 }
@@ -15548,7 +15584,7 @@ impl<'a> Parser<'a> {
                             sigil: VarSigil::Array,
                             name: name.clone(),
                         },
-                        line: base_line,
+                        line: cur_line,
                     }));
                     i += 1;
                 }
@@ -15570,10 +15606,14 @@ impl<'a> Parser<'a> {
                                 sigil: VarSigil::Scalar,
                                 name: name.clone(),
                             },
-                            line: base_line,
+                            line: cur_line,
                         },
                         RawInterpPart::ExprCode(code) => {
-                            self.parse_sub_expr_with_context(code, base_line)?
+                            let e = self.parse_sub_expr_with_context(code, cur_line)?;
+                            cur_line = cur_line.saturating_add(
+                                code.bytes().filter(|&b| b == b'\n').count() as u32,
+                            );
+                            e
                         }
                         _ => unreachable!(),
                     };
@@ -15586,7 +15626,7 @@ impl<'a> Parser<'a> {
                             if let Some(rest) = next_lit.strip_prefix("->$#*") {
                                 expr = Expr {
                                     kind: ExprKind::RefLastIdx(Box::new(expr)),
-                                    line: base_line,
+                                    line: cur_line,
                                 };
                                 i += 1;
                                 if !rest.is_empty() {
@@ -15599,7 +15639,7 @@ impl<'a> Parser<'a> {
                                         sigil: VarSigil::Scalar,
                                         operand: Box::new(expr),
                                     },
-                                    line: base_line,
+                                    line: cur_line,
                                 };
                                 i += 1;
                                 if !rest.is_empty() {
@@ -15611,7 +15651,7 @@ impl<'a> Parser<'a> {
                                     kind: ExprKind::Call {
                                         callee: Box::new(Expr {
                                             kind: ExprKind::Bareword("join".to_owned()),
-                                            line: base_line,
+                                            line: cur_line,
                                         }),
                                         args: vec![
                                             Expr {
@@ -15619,19 +15659,19 @@ impl<'a> Parser<'a> {
                                                     sigil: VarSigil::Scalar,
                                                     name: "\"".to_owned(),
                                                 },
-                                                line: base_line,
+                                                line: cur_line,
                                             },
                                             Expr {
                                                 kind: ExprKind::Deref {
                                                     sigil: VarSigil::Array,
                                                     operand: Box::new(expr),
                                                 },
-                                                line: base_line,
+                                                line: cur_line,
                                             },
                                         ],
                                         filehandle: None,
                                     },
-                                    line: base_line,
+                                    line: cur_line,
                                 };
                                 i += 1;
                                 if !rest.is_empty() {
@@ -15642,7 +15682,10 @@ impl<'a> Parser<'a> {
                                 if let Some(close_idx) = find_balanced_delim(after_open, b'[', b']') {
                                     let idx_src = &after_open[..close_idx];
                                     let idx_expr =
-                                        self.parse_sub_expr_with_context(idx_src, base_line)?;
+                                        self.parse_sub_expr_with_context(idx_src, cur_line)?;
+                                    cur_line = cur_line.saturating_add(
+                                        idx_src.bytes().filter(|&b| b == b'\n').count() as u32,
+                                    );
                                     expr = Expr {
                                         kind: ExprKind::Slice {
                                             target: Box::new(Expr {
@@ -15650,13 +15693,13 @@ impl<'a> Parser<'a> {
                                                     sigil: VarSigil::Array,
                                                     operand: Box::new(expr),
                                                 },
-                                                line: base_line,
+                                                line: cur_line,
                                             }),
                                             indices: Box::new(idx_expr),
                                             is_hash: false,
                                             is_kv: false,
                                         },
-                                        line: base_line,
+                                        line: cur_line,
                                     };
                                     let rest = &after_open[close_idx + 1..];
                                     i += 1;
@@ -15667,15 +15710,27 @@ impl<'a> Parser<'a> {
                                 }
                             } else if let Some(after_open) = next_lit.strip_prefix("->@{") {
                                 if let Some(close_idx) = find_balanced_delim(after_open, b'{', b'}') {
-                                    let key_src = after_open[..close_idx].trim();
+                                    let raw_key_slice = &after_open[..close_idx];
+                                    let leading_nls = raw_key_slice
+                                        .bytes()
+                                        .take_while(|b| b.is_ascii_whitespace())
+                                        .filter(|&b| b == b'\n')
+                                        .count()
+                                        as u32;
+                                    let key_line = cur_line.saturating_add(leading_nls);
+                                    let key_src = raw_key_slice.trim();
                                     let key_expr = if is_bare_ident_key(key_src) {
                                         Expr {
                                             kind: ExprKind::Str(key_src.to_owned()),
-                                            line: base_line,
+                                            line: key_line,
                                         }
                                     } else {
-                                        self.parse_sub_expr_with_context(key_src, base_line)?
+                                        self.parse_sub_expr_with_context(key_src, key_line)?
                                     };
+                                    cur_line = cur_line.saturating_add(
+                                        raw_key_slice.bytes().filter(|&b| b == b'\n').count()
+                                            as u32,
+                                    );
                                     expr = Expr {
                                         kind: ExprKind::Slice {
                                             target: Box::new(Expr {
@@ -15683,13 +15738,13 @@ impl<'a> Parser<'a> {
                                                     sigil: VarSigil::Hash,
                                                     operand: Box::new(expr),
                                                 },
-                                                line: base_line,
+                                                line: cur_line,
                                             }),
                                             indices: Box::new(key_expr),
                                             is_hash: true,
                                             is_kv: false,
                                         },
-                                        line: base_line,
+                                        line: cur_line,
                                     };
                                     let rest = &after_open[close_idx + 1..];
                                     i += 1;
@@ -15706,7 +15761,7 @@ impl<'a> Parser<'a> {
                                                 sigil: VarSigil::Scalar,
                                                 operand: Box::new(expr),
                                             },
-                                            line: base_line,
+                                            line: cur_line,
                                         };
                                         i += 2;
                                         continue;
@@ -15716,7 +15771,7 @@ impl<'a> Parser<'a> {
                                             kind: ExprKind::Call {
                                                 callee: Box::new(Expr {
                                                     kind: ExprKind::Bareword("join".to_owned()),
-                                                    line: base_line,
+                                                    line: cur_line,
                                                 }),
                                                 args: vec![
                                                     Expr {
@@ -15724,19 +15779,19 @@ impl<'a> Parser<'a> {
                                                             sigil: VarSigil::Scalar,
                                                             name: "\"".to_owned(),
                                                         },
-                                                        line: base_line,
+                                                        line: cur_line,
                                                     },
                                                     Expr {
                                                         kind: ExprKind::Deref {
                                                             sigil: VarSigil::Array,
                                                             operand: Box::new(expr),
                                                         },
-                                                        line: base_line,
+                                                        line: cur_line,
                                                     },
                                                 ],
                                                 filehandle: None,
                                             },
-                                            line: base_line,
+                                            line: cur_line,
                                         };
                                         i += 2;
                                         continue;
@@ -15749,16 +15804,16 @@ impl<'a> Parser<'a> {
                                                         sigil: VarSigil::Hash,
                                                         operand: Box::new(expr),
                                                     },
-                                                    line: base_line,
+                                                    line: cur_line,
                                                 }),
                                                 indices: Box::new(Expr {
                                                     kind: ExprKind::Str(kname.clone()),
-                                                    line: base_line,
+                                                    line: cur_line,
                                                 }),
                                                 is_hash: true,
                                                 is_kv: false,
                                             },
-                                            line: base_line,
+                                            line: cur_line,
                                         };
                                         i += 2;
                                         continue;
@@ -15766,15 +15821,26 @@ impl<'a> Parser<'a> {
                                     Some(RawInterpPart::ExprCode(code))
                                         if code.starts_with("@{") && code.ends_with('}') =>
                                     {
-                                        let key_src = code[2..code.len() - 1].trim();
+                                        let raw_key_slice = &code[2..code.len() - 1];
+                                        let leading_nls = raw_key_slice
+                                            .bytes()
+                                            .take_while(|b| b.is_ascii_whitespace())
+                                            .filter(|&b| b == b'\n')
+                                            .count()
+                                            as u32;
+                                        let key_line = cur_line.saturating_add(leading_nls);
+                                        let key_src = raw_key_slice.trim();
                                         let key_expr = if is_bare_ident_key(key_src) {
                                             Expr {
                                                 kind: ExprKind::Str(key_src.to_owned()),
-                                                line: base_line,
+                                                line: key_line,
                                             }
                                         } else {
-                                            self.parse_sub_expr_with_context(key_src, base_line)?
+                                            self.parse_sub_expr_with_context(key_src, key_line)?
                                         };
+                                        cur_line = cur_line.saturating_add(
+                                            code.bytes().filter(|&b| b == b'\n').count() as u32,
+                                        );
                                         expr = Expr {
                                             kind: ExprKind::Slice {
                                                 target: Box::new(Expr {
@@ -15782,13 +15848,13 @@ impl<'a> Parser<'a> {
                                                         sigil: VarSigil::Hash,
                                                         operand: Box::new(expr),
                                                     },
-                                                    line: base_line,
+                                                    line: cur_line,
                                                 }),
                                                 indices: Box::new(key_expr),
                                                 is_hash: true,
                                                 is_kv: false,
                                             },
-                                            line: base_line,
+                                            line: cur_line,
                                         };
                                         i += 2;
                                         continue;
@@ -15796,7 +15862,7 @@ impl<'a> Parser<'a> {
                                     Some(RawInterpPart::ExprCode(code)) if code == "$#*" => {
                                         expr = Expr {
                                             kind: ExprKind::RefLastIdx(Box::new(expr)),
-                                            line: base_line,
+                                            line: cur_line,
                                         };
                                         i += 2;
                                         continue;
@@ -15809,6 +15875,8 @@ impl<'a> Parser<'a> {
                     }
                     out.push(InterpPart::Expr(expr));
                     if let Some(rem) = trailing_lit {
+                        cur_line = cur_line
+                            .saturating_add(rem.bytes().filter(|&b| b == b'\n').count() as u32);
                         out.push(InterpPart::Lit(rem));
                     }
                 }
@@ -20643,7 +20711,11 @@ fn is_const_sub_body(body: &[Stmt]) -> bool {
             StmtKind::Empty
             | StmtKind::SetFile(_)
             | StmtKind::CompiledHintSync(_)
-            | StmtKind::PhaseBlock { .. } => {}
+            | StmtKind::PhaseBlock { .. }
+            | StmtKind::Package { block: None, .. }
+            | StmtKind::FormatDef { .. }
+            | StmtKind::SubDecl { .. } => {}
+            StmtKind::SubDef { name, .. } if !name.starts_with("__perlrs_lexsub_m") => {}
             StmtKind::Expr(e) if is_const_sub_expr(e) => {
                 saw_expr = true;
             }

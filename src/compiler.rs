@@ -2163,7 +2163,7 @@ impl<'a> Compiler<'a> {
 
         let dst = self.cur().alloc_reg();
         // Hoist `format NAME =` declarations (top-level and nested inside subs/blocks)
-        if prog.has_format {
+        if prog.has_format && !prog.pre_snapshotted_hints {
             self.hoist_formats_in_stmts(&prog.stmts, dst, false)?;
         }
         if let Err(err) = self.compile_block_stmts(&prog.stmts, Context::Scalar, dst, false) {
