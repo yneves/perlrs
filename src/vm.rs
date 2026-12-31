@@ -1323,6 +1323,7 @@ pub struct VmRareState {
     pub deleted_call_bindings: HashMap<(u32, usize), GcId>,
     pub foreach_ro_restore: HashMap<GcId, (u32, u32)>,
     pub eval_begin_upvals: Vec<GcId>,
+    pub eval_our_vars: Vec<(SymId, crate::ast::VarSigil, String)>,
     pub end_block_upvals: HashMap<u32, Vec<GcId>>,
     pub lvalue_subs: Vec<(SymId, SymId)>,
     pub lvalue_kv_slice_subs: Vec<(SymId, SymId, bool)>,
@@ -4852,6 +4853,11 @@ impl Vm {
             let (prog, defined_consts, undef_consts, ct_protos, init_imported, ct_lvals, ct_kv_lvals, ct_ours) = {
                 let init_imp: Vec<(SymId, SymId)> =
                     self.builtin_override_subs.iter().copied().collect();
+                let init_eval_ours: Vec<(SymId, crate::ast::VarSigil, String)> = self
+                    .rare_state
+                    .as_deref()
+                    .map(|r| r.eval_our_vars.clone())
+                    .unwrap_or_default();
                 let mut host = VmCompileTimeHost::new(
                     self,
                     &eval_name,
@@ -4864,6 +4870,9 @@ impl Vm {
                     eval_env.to_vec(),
                     source_may_mention_svreadonly(code),
                 );
+                if !init_eval_ours.is_empty() {
+                    host.our_vars.extend(init_eval_ours);
+                }
                 let init_protos = host.all_vm_sub_protos();
                 let prog_res = Parser::parse_source_with_host(
                     code,
@@ -37855,6 +37864,7 @@ impl Vm {
         }
         let mut env_names: Vec<(crate::ast::VarSigil, String)> = Vec::new();
         let mut env_upvals: Vec<GcId> = Vec::new();
+        let mut env_our_vars: Vec<(SymId, crate::ast::VarSigil, String)> = Vec::new();
         let is_db_eval = self.interner.resolve(pkg) == "DB";
         if is_db_eval {
             let db_sym = self.interner.intern("DB");
@@ -37888,6 +37898,17 @@ impl Vm {
                 }
                 for descs in self.subs[c_fid].eval_envs.clone() {
                     for d in descs {
+                        if (d.sigil & 0x10) != 0 {
+                            if let Some((gpkg, _)) = d.global_alias {
+                                let sigil = match d.sigil & 0x0f {
+                                    0 => crate::ast::VarSigil::Scalar,
+                                    1 => crate::ast::VarSigil::Array,
+                                    _ => crate::ast::VarSigil::Hash,
+                                };
+                                env_our_vars.push((gpkg, sigil, d.name));
+                            }
+                            continue;
+                        }
                         if !seen.insert((d.sigil, d.name.clone())) {
                             continue;
                         }
@@ -37924,6 +37945,17 @@ impl Vm {
         } else if env_idx != u16::MAX {
             if let Some(descs) = self.subs[fid].eval_envs.get(env_idx as usize).cloned() {
                 for d in descs {
+                    if (d.sigil & 0x10) != 0 {
+                        if let Some((gpkg, _)) = d.global_alias {
+                            let sigil = match d.sigil & 0x0f {
+                                0 => crate::ast::VarSigil::Scalar,
+                                1 => crate::ast::VarSigil::Array,
+                                _ => crate::ast::VarSigil::Hash,
+                            };
+                            env_our_vars.push((gpkg, sigil, d.name));
+                        }
+                        continue;
+                    }
                     let sigil = match d.sigil {
                         0 => crate::ast::VarSigil::Scalar,
                         1 => crate::ast::VarSigil::Array,
@@ -38039,11 +38071,13 @@ impl Vm {
         let eff_ctx = self.effective_call_ctx(fidx, ip, dst, ctx);
         let eval_utf8 = caller_utf8 || (!is_bytes && (src_is_utf8 || code.chars().any(|c| (c as u32) > 0xFF)));
         let prev_eval_upvals = if env_upvals.is_empty() && self.rare_state.is_none() { Vec::new() } else { std::mem::replace(&mut self.rare_mut().eval_begin_upvals, env_upvals.clone()) };
+        let prev_eval_ours = if env_our_vars.is_empty() && self.rare_state.is_none() { Vec::new() } else { std::mem::replace(&mut self.rare_mut().eval_our_vars, env_our_vars) };
         let saved_utf8_dec = self.pending_utf8_source_decoded;
         self.pending_utf8_source_decoded = eval_decoded_utf8;
         let compile_res =
             self.compile_eval_str_with_env_utf8_ctx(&code, pkg, &env_names, eval_utf8, eff_ctx);
         self.pending_utf8_source_decoded = saved_utf8_dec;
+        if !prev_eval_ours.is_empty() || self.rare_state.is_some() { self.rare_mut().eval_our_vars = prev_eval_ours; }
         if !prev_eval_upvals.is_empty() || self.rare_state.is_some() { self.rare_mut().eval_begin_upvals = prev_eval_upvals; }
         if let Some(saved) = saved_live_hints {
             self.restore_and_release_live_hints(saved);

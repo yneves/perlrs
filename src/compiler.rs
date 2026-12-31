@@ -26918,6 +26918,33 @@ impl<'a> Compiler<'a> {
                 });
             }
         }
+        for fi in (0..self.stack.len()).rev() {
+            let ours: Vec<(VarSigil, String, SymId)> = self.stack[fi]
+                .our_vars
+                .iter()
+                .rev()
+                .map(|(s, n, p, _, _)| (*s, n.clone(), *p))
+                .collect();
+            for (sigil, name, opkg) in ours {
+                if name.is_empty() || name == "_" || !seen.insert((sigil, name.clone())) {
+                    continue;
+                }
+                let sig_u8 = match sigil {
+                    VarSigil::Scalar => 0x10u8,
+                    VarSigil::Array => 0x11u8,
+                    VarSigil::Hash => 0x12u8,
+                    _ => continue,
+                };
+                let osym = self.interner.intern(&name);
+                env_descs.push(EvalLocalDesc {
+                    sigil: sig_u8,
+                    name,
+                    reg_or_upval: 0,
+                    is_upval: false,
+                    global_alias: Some((opkg, osym)),
+                });
+            }
+        }
     }
 
     #[inline(never)]

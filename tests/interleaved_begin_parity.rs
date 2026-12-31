@@ -2965,6 +2965,14 @@ fn diff_v2_r6_gaps_g28_to_g33() {
             "eval q{ for my $x (\"E1\", \"E2\") { format STDOUT =\n@<<<\n$x\n.\nwrite; } }; die $@ if $@;\n",
         ),
         (
+            "v3_r3_g8_eval_format_outer_our_var_under_strict",
+            "use strict; our $x = \"HI\"; sub f { eval \"format STDOUT =\\n\\@<<<\\n\\$x\\n.\\n\"; die $@ if $@; write; } f();\n",
+        ),
+        (
+            "v3_r3_g8_eval_local_outer_our_var_under_strict",
+            "use strict; our $x = \"A\"; sub f { eval 'local $x = \"B\"; print \"$x\\n\"'; die $@ if $@; print \"$x\\n\"; } f();\n",
+        ),
+        (
             "v3_r3_g8_top_format_for_my_redefined_later_no_clobber",
             "for my $x (\"A\", \"B\") { format STDOUT =\n@<<<\n$x\n.\nwrite; }\nformat STDOUT =\n@<<<\n\"LATER\"\n.\nwrite;\n",
         ),
