@@ -1,50 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T12:57:15.036Z",
-  "seq": 2218,
-  "clearances": [
-    {
-      "id": "clr-bba644333b9b",
-      "flightId": "land-r10-eval-our-vars",
-      "flightName": "land-r10-eval-our-vars",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/vm.rs",
-        "tests/interleaved_begin_parity.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T12:57:15.036Z",
-      "initialAcquiredAtMs": 1798721835036,
-      "renewCount": 0,
-      "ownerPid": 37799,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T13:02:15.036Z",
-      "expiresAtMs": 1798722135036,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T12:57:17.898Z",
+  "seq": 2219,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-7670312cc6",
-      "ts": "2026-12-27T16:05:05.096Z",
-      "kind": "LANDED",
-      "flightId": "land-r2-vm-wasm-tests",
-      "headSha": "5e18348efb39023f7802183748233db1a0745505",
-      "zones": [
-        "src/cli.rs",
-        "src/lib.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "src/wasm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-r2-vm-wasm-tests landed 5e18348e touching zones [src/cli.rs, src/lib.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, src/wasm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-3a2279af13",
       "ts": "2026-12-27T16:11:33.420Z",
@@ -2928,6 +2888,19 @@
         "tests/interleaved_begin_parity.rs"
       ],
       "summary": "Flight land-r10-g8-g10 landed f09ea712 touching zones [src/compiler.rs, src/lexer.rs, src/parser.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
+    },
+    {
+      "id": "ntm-85bcbf0ce3",
+      "ts": "2026-12-31T12:57:17.898Z",
+      "kind": "LANDED",
+      "flightId": "land-r10-eval-our-vars",
+      "headSha": "78f71dde52ed4ab5608072f3dcb4a956724c72c1",
+      "zones": [
+        "src/compiler.rs",
+        "src/vm.rs",
+        "tests/interleaved_begin_parity.rs"
+      ],
+      "summary": "Flight land-r10-eval-our-vars landed 78f71dde touching zones [src/compiler.rs, src/vm.rs, tests/interleaved_begin_parity.rs]"
     }
   ],
   "waiters": []
