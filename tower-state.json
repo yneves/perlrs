@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T19:03:03.108Z",
-  "seq": 2382,
-  "clearances": [],
+  "updatedAt": "2026-12-31T19:03:18.010Z",
+  "seq": 2383,
+  "clearances": [
+    {
+      "id": "clr-988583448d56",
+      "flightId": "wave9c-bridge",
+      "flightName": "wave9c-bridge",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "crates/perlrs-vm/src/stdlib.rs",
+        "src/stdlib.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-31T19:03:18.010Z",
+      "initialAcquiredAtMs": 1798743798010,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-31T19:08:18.010Z",
+      "expiresAtMs": 1798744098010,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-96cb6d3266",
