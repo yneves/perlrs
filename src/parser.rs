@@ -3252,9 +3252,23 @@ impl<'a> Parser<'a> {
         while self.eat_word("elsif") {
             let eline = self.line();
             self.expect_token(&TokenKind::LParen, "'('")?;
-            let ec = self.parse_expr(0)?;
+            let saved_my_len = self.block_my_decls.len();
+            if !cond_lex.is_empty() {
+                let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
+                for (sigil, name) in &cond_lex {
+                    let did = self.next_ct_decl_id;
+                    self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
+                    self.block_my_decls
+                        .push((cur_sid, did, 0, *sigil, name.clone()));
+                }
+            }
+            let ec_res = self.parse_expr(0);
+            if let Ok(ref ec) = ec_res {
+                self.check_expr_strict_if_needed(ec, eline);
+            }
+            self.block_my_decls.truncate(saved_my_len);
+            let ec = ec_res?;
             self.expect_token(&TokenKind::RParen, "')'")?;
-            self.check_expr_strict_if_needed(&ec, eline);
             collect_expr_my_decls_parser(&ec, &mut cond_lex);
             let eb = self.parse_block_with_lexicals(&cond_lex, true)?;
             elsifs.push((ec, eb));
@@ -3328,67 +3342,55 @@ impl<'a> Parser<'a> {
 
         if self.at(&TokenKind::LParen) && self.is_c_for_header() {
             self.bump(); // (
-            let init = if self.at(&TokenKind::Semi) {
-                None
-            } else {
-                Some(Box::new(self.parse_expr(0)?))
-            };
-            self.expect_token(&TokenKind::Semi, "';'")?;
-            let cond = if self.at(&TokenKind::Semi) {
-                None
-            } else {
-                Some(Box::new(self.parse_expr(0)?))
-            };
-            self.expect_token(&TokenKind::Semi, "';'")?;
-            let step = if self.at(&TokenKind::RParen) {
-                None
-            } else {
-                Some(Box::new(self.parse_expr(0)?))
-            };
-            self.expect_token(&TokenKind::RParen, "')'")?;
+            let saved_my_len = self.block_my_decls.len();
+            let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
             let mut for_lex = Vec::new();
-            if let Some(ref e) = init {
-                self.check_expr_strict_if_needed(e, line);
-                collect_expr_my_decls_parser(e, &mut for_lex);
-            }
-            if let Some(ref e) = cond {
-                if for_lex.is_empty() {
-                    self.check_expr_strict_if_needed(e, line);
+            let header_res: Result<(Option<Box<Expr>>, Option<Box<Expr>>, Option<Box<Expr>>), String> = (|| {
+                let init = if self.at(&TokenKind::Semi) {
+                    None
                 } else {
-                    let mut saved = 0usize;
-                    let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
-                    for (sigil, name) in &for_lex {
+                    let e = self.parse_expr(0)?;
+                    self.check_expr_strict_if_needed(&e, line);
+                    let prev_len = for_lex.len();
+                    collect_expr_my_decls_parser(&e, &mut for_lex);
+                    for (sigil, name) in &for_lex[prev_len..] {
                         let did = self.next_ct_decl_id;
                         self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
                         self.block_my_decls
                             .push((cur_sid, did, 0, *sigil, name.clone()));
-                        saved += 1;
                     }
-                    self.check_expr_strict_if_needed(e, line);
-                    let new_len = self.block_my_decls.len().saturating_sub(saved);
-                    self.block_my_decls.truncate(new_len);
-                }
-                collect_expr_my_decls_parser(e, &mut for_lex);
-            }
-            if let Some(ref e) = step {
-                if for_lex.is_empty() {
-                    self.check_expr_strict_if_needed(e, line);
+                    Some(Box::new(e))
+                };
+                self.expect_token(&TokenKind::Semi, "';'")?;
+                let cond = if self.at(&TokenKind::Semi) {
+                    None
                 } else {
-                    let mut saved = 0usize;
-                    let cur_sid = *self.ct_scope_stack.last().unwrap_or(&0);
-                    for (sigil, name) in &for_lex {
+                    let e = self.parse_expr(0)?;
+                    self.check_expr_strict_if_needed(&e, line);
+                    let prev_len = for_lex.len();
+                    collect_expr_my_decls_parser(&e, &mut for_lex);
+                    for (sigil, name) in &for_lex[prev_len..] {
                         let did = self.next_ct_decl_id;
                         self.next_ct_decl_id = self.next_ct_decl_id.saturating_add(1);
                         self.block_my_decls
                             .push((cur_sid, did, 0, *sigil, name.clone()));
-                        saved += 1;
                     }
-                    self.check_expr_strict_if_needed(e, line);
-                    let new_len = self.block_my_decls.len().saturating_sub(saved);
-                    self.block_my_decls.truncate(new_len);
-                }
-                collect_expr_my_decls_parser(e, &mut for_lex);
-            }
+                    Some(Box::new(e))
+                };
+                self.expect_token(&TokenKind::Semi, "';'")?;
+                let step = if self.at(&TokenKind::RParen) {
+                    None
+                } else {
+                    let e = self.parse_expr(0)?;
+                    self.check_expr_strict_if_needed(&e, line);
+                    collect_expr_my_decls_parser(&e, &mut for_lex);
+                    Some(Box::new(e))
+                };
+                self.expect_token(&TokenKind::RParen, "')'")?;
+                Ok((init, cond, step))
+            })();
+            self.block_my_decls.truncate(saved_my_len);
+            let (init, cond, step) = header_res?;
             let body = self.parse_block_with_lexicals(&for_lex, true)?;
             let continue_block = if self.eat_word("continue") {
                 Some(self.parse_block_with_lexicals(&for_lex, true)?)
