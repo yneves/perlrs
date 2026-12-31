@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-31T23:41:28.607Z",
-  "seq": 2507,
-  "clearances": [
-    {
-      "id": "clr-a8f8436ee61f",
-      "flightId": "land-w19",
-      "flightName": "land-w19",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/builtins.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-31T23:41:28.607Z",
-      "initialAcquiredAtMs": 1798760488607,
-      "renewCount": 0,
-      "ownerPid": 77245,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-31T23:46:28.607Z",
-      "expiresAtMs": 1798760788607,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-31T23:41:37.596Z",
+  "seq": 2508,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-76975b6d43",
-      "ts": "2026-12-28T03:09:37.885Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v3-r5-g63-g66",
-      "headSha": "31421194b329e9b2ddf5dafd138cf40b88344013",
-      "zones": [
-        "src/builtins.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v3-r5-g63-g66 landed 31421194 touching zones [src/builtins.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-de9ed1e8bc",
       "ts": "2026-12-28T03:39:48.929Z",
@@ -2851,6 +2813,18 @@
         "src/vm.rs"
       ],
       "summary": "Flight land-w18 landed 8730201f touching zones [src/vm.rs]"
+    },
+    {
+      "id": "ntm-b88aa3d73c",
+      "ts": "2026-12-31T23:41:37.596Z",
+      "kind": "LANDED",
+      "flightId": "land-w19",
+      "headSha": "8d5660fd095fb9e153e2dbae4f661267202f58fe",
+      "zones": [
+        "src/builtins.rs",
+        "src/vm.rs"
+      ],
+      "summary": "Flight land-w19 landed 8d5660fd touching zones [src/builtins.rs, src/vm.rs]"
     }
   ],
   "waiters": []
