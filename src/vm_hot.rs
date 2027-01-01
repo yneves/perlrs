@@ -1087,15 +1087,6 @@ impl VmHotExt for Vm {
                                         if old.is_heap() { heap.release(old); }
                                         continue;
                                     } else {
-                                        let old = regs[dst as usize];
-                                        if let Some(did) = old.as_heap() {
-                                            if heap.rc_of(did) == 1 {
-                                                if let Some(HeapObj::BigInt(ref mut bi)) = heap.get_mut(did) {
-                                                    *bi = crate::gc::PackedI128::new(p as i128);
-                                                    continue;
-                                                }
-                                            }
-                                        }
                                         exec_mul_bigint_inplace(regs, dst, p, heap);
                                         continue;
                                     }
@@ -1183,25 +1174,8 @@ impl VmHotExt for Vm {
                                 *slot = fast_num_to_val(fa + imm as f64);
                                 if old.is_heap() { heap.release(old); }
                                 continue;
-                            } else if let Some(aid) = va.as_heap() {
-                                if let Some(HeapObj::BigInt(bi)) = heap.get(aid) {
-                                    if let Some(s) = bi.get().checked_add(imm as i128) {
-                                        if s >= i64::MIN as i128 && s <= u64::MAX as i128 && !(INT48_MIN as i128..=INT48_MAX as i128).contains(&s) {
-                                            let old = regs[dst as usize];
-                                            if let Some(did) = old.as_heap() {
-                                                if heap.rc_of(did) == 1 {
-                                                    if let Some(HeapObj::BigInt(ref mut dbi)) = heap.get_mut(did) {
-                                                        *dbi = crate::gc::PackedI128::new(s);
-                                                        continue;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if exec_add_imm_bigint_inplace(regs, dst, va, imm, heap) {
-                                    continue;
-                                }
+                            } else if va.is_heap() && exec_add_imm_bigint_inplace(regs, dst, va, imm, heap) {
+                                continue;
                             }
                             break Some(cur_op);
                         }
@@ -1277,20 +1251,6 @@ impl VmHotExt for Vm {
                                         if old.is_heap() { heap.release(old); }
                                         continue;
                                     }
-                                }
-                            } else if let (Some(aid), Some(ib)) = (va.as_heap(), vb.as_inline_int()) {
-                                if let Some(HeapObj::BigInt(bi)) = heap.get(aid) {
-                                    let r = (bi.get() as u64) & (ib as u64);
-                                    if r <= INT48_MAX as u64 {
-                                        let slot = &mut regs[dst as usize];
-                                        let old = *slot;
-                                        *slot = Value::from_i48_unchecked(r as i64);
-                                        if old.is_heap() { heap.release(old); }
-                                        continue;
-                                    }
-                                }
-                                if exec_bitand_bigint(regs, dst, va, vb, heap) {
-                                    continue;
                                 }
                             } else if (va.is_heap() || vb.is_heap()) && exec_bitand_bigint(regs, dst, va, vb, heap) {
                                 continue;
