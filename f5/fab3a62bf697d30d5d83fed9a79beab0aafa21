@@ -1,0 +1,17 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-jit-g1",
+  "clearanceId": "clr-87b7328a64d2",
+  "commitSha": "f5fab3a62bf697d30d5d83fed9a79beab0aafa21",
+  "treeSha": "cf207cac61cba915adb4a84c856e2b1cc6befded",
+  "zones": [
+    "src/jit.rs",
+    "src/compiler.rs"
+  ],
+  "mapHash": "42b88b3add8a9225950dc12d5e004cf9fa49877b1975ad33fe9b37eaeaebac27",
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2027-01-01T01:16:53.884Z"
+}
