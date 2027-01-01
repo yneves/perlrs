@@ -1,46 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T01:29:52.129Z",
-  "seq": 2556,
-  "clearances": [
-    {
-      "id": "clr-6f5732c61764",
-      "flightId": "land-cyclic-rss",
-      "flightName": "land-cyclic-rss",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "web/index.html"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-01T01:29:52.129Z",
-      "initialAcquiredAtMs": 1798766992129,
-      "renewCount": 0,
-      "ownerPid": 36689,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-01T01:34:52.129Z",
-      "expiresAtMs": 1798767292129,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-01T01:30:00.647Z",
+  "seq": 2557,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-01bed4b013",
-      "ts": "2026-12-28T06:34:26.656Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v5-r2-g84-g91",
-      "headSha": "63fc32b1113e4ce56f71dd8d97826e249a3d7057",
-      "zones": [
-        "src/builtins.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v5-r2-g84-g91 landed 63fc32b1 touching zones [src/builtins.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-79691e5f26",
       "ts": "2026-12-28T07:00:50.901Z",
@@ -2832,6 +2796,17 @@
         "web/pkg/perlrs.wasm"
       ],
       "summary": "Flight land-web-f5fab3a landed 4a9be563 touching zones [README.md, web/data/benchmarks.json, web/index.html, web/pkg/perlrs.wasm]"
+    },
+    {
+      "id": "ntm-8fbc6faa08",
+      "ts": "2027-01-01T01:30:00.647Z",
+      "kind": "LANDED",
+      "flightId": "land-cyclic-rss",
+      "headSha": "488fd47e9dcfe4b3473497b759217f269a64fcbf",
+      "zones": [
+        "web/index.html"
+      ],
+      "summary": "Flight land-cyclic-rss landed 488fd47e touching zones [web/index.html]"
     }
   ],
   "waiters": []
