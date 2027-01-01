@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T00:46:33.210Z",
-  "seq": 2541,
-  "clearances": [
-    {
-      "id": "clr-de30949f4d32",
-      "flightId": "land-w23-web",
-      "flightName": "land-w23-web",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "README.md",
-        "web/data/benchmarks.json",
-        "web/index.html",
-        "web/pkg/perlrs.wasm"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-01T00:46:33.210Z",
-      "initialAcquiredAtMs": 1798764393210,
-      "renewCount": 0,
-      "ownerPid": 58333,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-01T00:51:33.210Z",
-      "expiresAtMs": 1798764693210,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-01T00:46:44.436Z",
+  "seq": 2542,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-caa94cab27",
-      "ts": "2026-12-28T05:14:04.046Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v4-r4-g79-g80",
-      "headSha": "932029ff6970e86ff1ef3b41e6f954fc8dffdd70",
-      "zones": [
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v4-r4-g79-g80 landed 932029ff touching zones [src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-902da49116",
       "ts": "2026-12-28T05:53:56.428Z",
@@ -2837,6 +2800,20 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight land-w22 landed 20c9c55c touching zones [src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-ed0daf3644",
+      "ts": "2027-01-01T00:46:44.436Z",
+      "kind": "LANDED",
+      "flightId": "land-w23-web",
+      "headSha": "8fb00c4866fe2bc681748127259d88fb3949b714",
+      "zones": [
+        "README.md",
+        "web/data/benchmarks.json",
+        "web/index.html",
+        "web/pkg/perlrs.wasm"
+      ],
+      "summary": "Flight land-w23-web landed 8fb00c48 touching zones [README.md, web/data/benchmarks.json, web/index.html, web/pkg/perlrs.wasm]"
     }
   ],
   "waiters": []
