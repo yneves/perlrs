@@ -1,9 +1,33 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T01:27:58.007Z",
-  "seq": 2552,
-  "clearances": [],
+  "updatedAt": "2027-01-01T01:29:09.585Z",
+  "seq": 2553,
+  "clearances": [
+    {
+      "id": "clr-7183222445d9",
+      "flightId": "land-web-f5fab3a",
+      "flightName": "land-web-f5fab3a",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "README.md",
+        "web/data/benchmarks.json",
+        "web/index.html",
+        "web/pkg/perlrs.wasm"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-01T01:29:09.585Z",
+      "initialAcquiredAtMs": 1798766949585,
+      "renewCount": 0,
+      "ownerPid": 35973,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-01T01:34:09.585Z",
+      "expiresAtMs": 1798767249585,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-9128b7c707",
