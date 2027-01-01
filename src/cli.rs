@@ -4854,4 +4854,43 @@ mod tests {
             custom_res.stderr
         );
     }
+
+    #[test]
+    fn interleaved_use_re_debug_parse_trace_and_disable() {
+        let on = execute_captured(
+            &[
+                "-e".to_owned(),
+                r#"use re Debug=>"ALL";qr{(?{a})(?<b>\g{c}})}"#.to_owned(),
+            ],
+            b"",
+            None,
+        );
+        assert_ne!(on.exit_code, 0);
+        assert!(
+            on.stderr.contains("Assembling pattern from 2 elements\n")
+                && on.stderr.contains("Compiling REx \"(?{a})(?<b>\\g{c}\"\n")
+                && on.stderr.contains("Unmatched ( in regex;")
+                && on.stderr.contains("Freeing REx: \"(?{a})(?<b>\\g{c}\""),
+            "expected full re Debug parse trace under interleaved BEGIN, got:\n{}",
+            on.stderr
+        );
+
+        for disabled_code in [
+            r#"use re Debug=>"ALL"; no re 'debug'; qr{(?{a})(?<b>\g{c}})}"#,
+            r#"use re Debug=>"ALL"; use re Debug=>"OFF"; qr{(?{a})(?<b>\g{c}})}"#,
+        ] {
+            let off = execute_captured(
+                &["-e".to_owned(), disabled_code.to_owned()],
+                b"",
+                None,
+            );
+            assert_ne!(off.exit_code, 0);
+            assert!(
+                !off.stderr.contains("Assembling pattern from"),
+                "disabled re Debug must not emit parse trace for {:?}, got:\n{}",
+                disabled_code,
+                off.stderr
+            );
+        }
+    }
 }

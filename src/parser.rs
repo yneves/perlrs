@@ -5246,22 +5246,38 @@ impl<'a> Parser<'a> {
         if !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
             self.eat(&TokenKind::Semi);
         }
-        if !negated && module == "re" && self.ct_host.is_none() {
-            if let Some(ref e) = args {
-                fn expr_has_debug(ex: &Expr) -> bool {
-                    match &ex.kind {
-                        ExprKind::Str(s) | ExprKind::Bareword(s) => {
-                            s.eq_ignore_ascii_case("debug") || s.eq_ignore_ascii_case("debugcolor")
-                        }
-                        ExprKind::List(xs) => xs.iter().any(expr_has_debug),
-                        ExprKind::Binary { lhs, rhs, .. } => {
-                            expr_has_debug(lhs) || expr_has_debug(rhs)
-                        }
-                        _ => false,
+        if module == "re" {
+            fn expr_has_debug(ex: &Expr) -> bool {
+                match &ex.kind {
+                    ExprKind::Str(s) | ExprKind::Bareword(s) => {
+                        s.eq_ignore_ascii_case("debug") || s.eq_ignore_ascii_case("debugcolor")
                     }
+                    ExprKind::Qw(ws) => ws
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case("debug") || s.eq_ignore_ascii_case("debugcolor")),
+                    ExprKind::List(xs) => xs.iter().any(expr_has_debug),
+                    ExprKind::Binary { lhs, rhs, .. } => {
+                        expr_has_debug(lhs) || expr_has_debug(rhs)
+                    }
+                    _ => false,
                 }
+            }
+            fn expr_has_off(ex: &Expr) -> bool {
+                match &ex.kind {
+                    ExprKind::Str(s) | ExprKind::Bareword(s) => s.eq_ignore_ascii_case("off"),
+                    ExprKind::Qw(ws) => ws.iter().any(|s| s.eq_ignore_ascii_case("off")),
+                    ExprKind::List(xs) => xs.iter().any(expr_has_off),
+                    ExprKind::Binary { lhs, rhs, .. } => expr_has_off(lhs) || expr_has_off(rhs),
+                    _ => false,
+                }
+            }
+            if negated {
+                if args.as_ref().is_none_or(expr_has_debug) {
+                    self.re_debug_parse = false;
+                }
+            } else if let Some(ref e) = args {
                 if expr_has_debug(e) {
-                    self.re_debug_parse = true;
+                    self.re_debug_parse = !expr_has_off(e);
                 }
             }
         }
