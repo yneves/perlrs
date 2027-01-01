@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T01:29:09.585Z",
-  "seq": 2553,
-  "clearances": [
-    {
-      "id": "clr-7183222445d9",
-      "flightId": "land-web-f5fab3a",
-      "flightName": "land-web-f5fab3a",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "README.md",
-        "web/data/benchmarks.json",
-        "web/index.html",
-        "web/pkg/perlrs.wasm"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-01T01:29:09.585Z",
-      "initialAcquiredAtMs": 1798766949585,
-      "renewCount": 0,
-      "ownerPid": 35973,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-01T01:34:09.585Z",
-      "expiresAtMs": 1798767249585,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-01T01:29:18.988Z",
+  "seq": 2554,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-9128b7c707",
-      "ts": "2026-12-28T06:11:39.222Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v5-r1-g81-g83",
-      "headSha": "5ee7f21fd7f7854250796a11c3f3bf311382047f",
-      "zones": [
-        "src/builtins.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v5-r1-g81-g83 landed 5ee7f21f touching zones [src/builtins.rs, src/stdlib.rs, src/vm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-01bed4b013",
       "ts": "2026-12-28T06:34:26.656Z",
@@ -2835,6 +2797,20 @@
         "src/jit.rs"
       ],
       "summary": "Flight land-jit-g1 landed f5fab3a6 touching zones [src/compiler.rs, src/jit.rs]"
+    },
+    {
+      "id": "ntm-5ad11fe0c5",
+      "ts": "2027-01-01T01:29:18.988Z",
+      "kind": "LANDED",
+      "flightId": "land-web-f5fab3a",
+      "headSha": "4a9be563cbb32ba9c3900444f8e6507abf44d270",
+      "zones": [
+        "README.md",
+        "web/data/benchmarks.json",
+        "web/index.html",
+        "web/pkg/perlrs.wasm"
+      ],
+      "summary": "Flight land-web-f5fab3a landed 4a9be563 touching zones [README.md, web/data/benchmarks.json, web/index.html, web/pkg/perlrs.wasm]"
     }
   ],
   "waiters": []
