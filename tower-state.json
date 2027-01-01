@@ -1,49 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T00:20:55.979Z",
-  "seq": 2521,
-  "clearances": [
-    {
-      "id": "clr-e972f0079d1d",
-      "flightId": "land-w21",
-      "flightName": "land-w21",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "scripts/export-web-benchmarks.py",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-01T00:20:55.979Z",
-      "initialAcquiredAtMs": 1798762855979,
-      "renewCount": 0,
-      "ownerPid": 70834,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-01T00:25:55.979Z",
-      "expiresAtMs": 1798763155979,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-01T00:21:06.983Z",
+  "seq": 2522,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-10d95ca8ee",
-      "ts": "2026-12-28T04:09:54.274Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v4-r2-g70-g73",
-      "headSha": "307999a05fd08c80f629b697e031ba02bf6960ea",
-      "zones": [
-        "src/builtins.rs",
-        "src/regex_engine.rs",
-        "src/regex_vm.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v4-r2-g70-g73 landed 307999a0 touching zones [src/builtins.rs, src/regex_engine.rs, src/regex_vm.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-4ad37b860c",
       "ts": "2026-12-28T04:42:23.460Z",
@@ -2844,6 +2805,18 @@
         "src/stdlib.rs"
       ],
       "summary": "Flight land-w20 landed d26d47b0 touching zones [src/compiler.rs, src/stdlib.rs]"
+    },
+    {
+      "id": "ntm-3397be4ac2",
+      "ts": "2027-01-01T00:21:06.983Z",
+      "kind": "LANDED",
+      "flightId": "land-w21",
+      "headSha": "7c720c5ebd09bcf2a941b3bdb273801bdef5a460",
+      "zones": [
+        "scripts/export-web-benchmarks.py",
+        "src/vm_hot.rs"
+      ],
+      "summary": "Flight land-w21 landed 7c720c5e touching zones [scripts/export-web-benchmarks.py, src/vm_hot.rs]"
     }
   ],
   "waiters": []
