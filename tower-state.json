@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T09:31:08.703Z",
-  "seq": 2563,
-  "clearances": [],
+  "updatedAt": "2027-01-01T09:33:16.246Z",
+  "seq": 2564,
+  "clearances": [
+    {
+      "id": "clr-f8890b4e50eb",
+      "flightId": "land-re-debug-501",
+      "flightName": "land-re-debug-501",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/cli.rs",
+        "src/parser.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-01T09:33:16.246Z",
+      "initialAcquiredAtMs": 1798795996246,
+      "renewCount": 0,
+      "ownerPid": 29418,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-01T09:38:16.246Z",
+      "expiresAtMs": 1798796296246,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-79691e5f26",
