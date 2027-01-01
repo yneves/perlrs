@@ -196,6 +196,15 @@ mod imp {
 
     impl CompiledLoop {
         #[inline]
+        fn is_releasable_leaf_heap(v: Value, heap: &Heap) -> bool {
+            let Some(id) = v.as_heap() else {
+                return true;
+            };
+            heap.blessed(id).is_none()
+                && matches!(heap.get(id), Some(HeapObj::BigInt(_) | HeapObj::Str(_)))
+        }
+
+        #[inline]
         pub fn run(
             &self,
             regs: &mut [Value],
@@ -205,7 +214,7 @@ mod imp {
         ) -> bool {
             match self {
                 CompiledLoop::IntFor(il) => il.run(regs, consts, heap),
-                CompiledLoop::FloatWhile(fl) => fl.run(regs),
+                CompiledLoop::FloatWhile(fl) => fl.run(regs, heap),
                 CompiledLoop::FloatFor(ff) => {
                     if !allow_arrays {
                         return false;
@@ -228,7 +237,7 @@ mod imp {
                     if !v.is_inline_int() {
                         return false;
                     }
-                } else if v.is_heap() {
+                } else if !CompiledLoop::is_releasable_leaf_heap(v, heap) {
                     return false;
                 }
             }
@@ -247,6 +256,10 @@ mod imp {
                     if (written_mask & (1u32 << i)) == 0 {
                         continue;
                     }
+                    let old = regs[r as usize];
+                    if old.is_heap() {
+                        heap.release(old);
+                    }
                     if (undef_mask & (1u32 << i)) != 0 {
                         regs[r as usize] = Value::UNDEF;
                     } else {
@@ -262,7 +275,7 @@ mod imp {
 
     impl FloatWhileLoop {
         #[inline]
-        fn run(&self, regs: &mut [Value]) -> bool {
+        fn run(&self, regs: &mut [Value], heap: &mut Heap) -> bool {
             if regs.len() < self.min_regs_len {
                 return false;
             }
@@ -278,7 +291,7 @@ mod imp {
                         any_float = true;
                     }
                     in_f[i] = f;
-                } else if v.is_heap() {
+                } else if !CompiledLoop::is_releasable_leaf_heap(v, heap) {
                     return false;
                 }
             }
@@ -302,6 +315,10 @@ mod imp {
                 for (i, &r) in self.regs_used.iter().enumerate() {
                     if (written_mask & (1u32 << i)) == 0 {
                         continue;
+                    }
+                    let old = regs[r as usize];
+                    if old.is_heap() {
+                        heap.release(old);
                     }
                     if (undef_mask & (1u32 << i)) != 0 {
                         regs[r as usize] = Value::UNDEF;
@@ -332,7 +349,7 @@ mod imp {
                         return false;
                     };
                     in_f[i] = f;
-                } else if v.is_heap() {
+                } else if !CompiledLoop::is_releasable_leaf_heap(v, heap) {
                     return false;
                 }
             }
@@ -387,6 +404,10 @@ mod imp {
                 for (i, &r) in self.regs_used.iter().enumerate() {
                     if (written_mask & (1u32 << i)) == 0 {
                         continue;
+                    }
+                    let old = regs[r as usize];
+                    if old.is_heap() {
+                        heap.release(old);
                     }
                     if (undef_mask & (1u32 << i)) != 0 {
                         regs[r as usize] = Value::UNDEF;
@@ -688,7 +709,7 @@ mod imp {
             return None;
         }
         if JIT_PAGES_ALLOCATED
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 (cur < MAX_JIT_PAGES).then_some(cur + 1)
             })
             .is_err()
@@ -2729,6 +2750,64 @@ mod imp {
             } else {
                 panic!("expected Array");
             }
+        }
+
+        #[test]
+        fn jit_int_loop_releases_non_live_in_bigint_temp_without_leak() {
+            // Regression test: an LCG loop whose iteration-0 interpreter pass leaves an
+            // intermediate BigInt (> INT48_MAX) in a non-live-in temp register must still
+            // enter the ARM64 IntLoop JIT and release the dead temp without leaking.
+            let mut heap = Heap::new();
+            let consts = vec![
+                Value::from_i48_unchecked(1103515245),
+                Value::from_i48_unchecked(12345),
+                Value::from_i48_unchecked(0x7fff_ffff),
+            ];
+            let ops = vec![
+                Op::LoadConst { dst: 4, idx: 0 },
+                Op::Mul { dst: 3, a: 2, b: 4 },
+                Op::LoadConst { dst: 4, idx: 1 },
+                Op::Add { dst: 3, a: 3, b: 4 },
+                Op::LoadConst { dst: 4, idx: 2 },
+                Op::BitAnd { dst: 2, a: 3, b: 4 },
+                Op::ForIntStep {
+                    idx: 0,
+                    limit: 1,
+                    step: 1,
+                    inclusive: false,
+                    loop_target: 0,
+                },
+            ];
+            let compiled = try_compile_for_loop_with_consts(&ops, 0, 6, Some(&consts))
+                .expect("LCG loop should compile");
+
+            // Simulate iteration-0 leaving a HeapObj::BigInt (> INT48_MAX) in non-live-in temp reg 3.
+            let iter0_prod: i64 = 123_456_789_i64 * 1_103_515_245_i64;
+            let iter0_state: i64 = (iter0_prod + 12_345) & 0x7fff_ffff;
+            let stale_bigint = Value::from_i64(iter0_prod, &mut heap);
+            assert!(stale_bigint.is_heap(), "product must allocate BigInt");
+            let mut regs = vec![
+                Value::from_i48_unchecked(1),
+                Value::from_i48_unchecked(100),
+                Value::from_i48_unchecked(iter0_state),
+                stale_bigint,
+                Value::from_i48_unchecked(0x7fff_ffff),
+            ];
+
+            assert!(
+                compiled.run(&mut regs, &consts, &mut heap, true),
+                "IntLoop must accept unblessed BigInt in non-live-in temp register"
+            );
+            // Expected final state after 100 iterations from 123456789
+            let mut expected = 123_456_789_i64;
+            for _ in 0..100 {
+                expected = (expected * 1_103_515_245 + 12_345) & 0x7fff_ffff;
+            }
+            assert_eq!(regs[2].as_inline_int(), Some(expected));
+            assert_eq!(regs[0].as_inline_int(), Some(100));
+            // Release any final BigInt left in temp reg 3 and verify zero heap leaks.
+            heap.release(regs[3]);
+            assert_eq!(heap.stats.live_objects, 0, "stale non-live-in BigInt must be freed");
         }
     }
 }

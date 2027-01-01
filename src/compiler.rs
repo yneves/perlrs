@@ -1077,6 +1077,7 @@ impl<'a> Compiler<'a> {
                 self.cur().sub.warnings_mask = state.warnings_mask;
             }
             let cur_line = self.cur().current_line;
+            let prev_rt_wmask = prev_eff_wmask & !WARN_CLOSURE;
             let eff_wmask = if state.uses_warnings
                 || (self.cur().sub.is_eval && (state.warnings_mask & !warn_flags::SPECIAL_BITS) != 0)
             {
@@ -1084,15 +1085,16 @@ impl<'a> Compiler<'a> {
             } else {
                 state.warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
             };
+            let rt_wmask = eff_wmask & !WARN_CLOSURE;
             let needs_start_set_warnings = at_sub_start
                 && !state.uses_warnings
-                && ((eff_wmask & WARN_IMPRECISION_OFF) != 0
+                && ((rt_wmask & WARN_IMPRECISION_OFF) != 0
                     || (self.cur().sub.is_eval
-                        && (eff_wmask & !warn_flags::SPECIAL_BITS) != 0));
-            if eff_wmask != prev_eff_wmask || needs_start_set_warnings {
+                        && (rt_wmask & !warn_flags::SPECIAL_BITS) != 0));
+            if rt_wmask != prev_rt_wmask || needs_start_set_warnings {
                 self.cur()
                     .sub
-                    .emit(Op::SetWarnings { mask: eff_wmask }, cur_line);
+                    .emit(Op::SetWarnings { mask: rt_wmask }, cur_line);
             }
             if state.hint_slot != u32::MAX {
                 self.active_hint_slot = state.hint_slot;
@@ -3247,6 +3249,14 @@ impl<'a> Compiler<'a> {
                     self.active_hint_slot = post_slot;
                     let pc = self.cur().sub.ops.len() as u32;
                     self.cur().sub.hint_ranges.push((pc, post_slot));
+                    let cur_rt = if self.cur().uses_warnings
+                        || (self.cur().sub.is_eval
+                            && (self.cur().warnings_mask & !warn_flags::SPECIAL_BITS) != 0)
+                    {
+                        self.cur().warnings_mask
+                    } else {
+                        self.cur().warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
+                    } & !WARN_CLOSURE;
                     let eff = if st.saved_uses_warnings
                         || (self.cur().sub.is_eval
                             && (st.saved_warnings_mask & !warn_flags::SPECIAL_BITS) != 0)
@@ -3254,8 +3264,10 @@ impl<'a> Compiler<'a> {
                         st.saved_warnings_mask
                     } else {
                         st.saved_warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
-                    };
-                    self.cur().sub.emit(Op::SetWarnings { mask: eff }, line);
+                    } & !WARN_CLOSURE;
+                    if eff != cur_rt {
+                        self.cur().sub.emit(Op::SetWarnings { mask: eff }, line);
+                    }
                 } else {
                     self.active_hint_slot = prev_slot;
                     let pc = self.cur().sub.ops.len() as u32;
@@ -3276,14 +3288,21 @@ impl<'a> Compiler<'a> {
             if self.cur().uses_warnings != st.saved_uses_warnings
                 || self.cur().warnings_mask != st.saved_warnings_mask
             {
+                let prev_rt = if self.cur().uses_warnings {
+                    self.cur().warnings_mask
+                } else {
+                    self.cur().warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
+                } & !WARN_CLOSURE;
                 self.cur().uses_warnings = st.saved_uses_warnings;
                 self.cur().warnings_mask = st.saved_warnings_mask;
                 let mask = if st.saved_uses_warnings {
                     st.saved_warnings_mask
                 } else {
                     st.saved_warnings_mask & (warn_flags::SPECIAL_BITS | WARN_IMPRECISION_OFF)
-                };
-                self.cur().sub.emit(Op::SetWarnings { mask }, line);
+                } & !WARN_CLOSURE;
+                if mask != prev_rt {
+                    self.cur().sub.emit(Op::SetWarnings { mask }, line);
+                }
             }
             self.cur().bytes_mode = st.saved_bytes;
             self.cur().integer_mode = st.saved_integer;
