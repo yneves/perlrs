@@ -1,46 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T00:34:17.408Z",
-  "seq": 2529,
-  "clearances": [
-    {
-      "id": "clr-1f8267f0c75e",
-      "flightId": "land-w22",
-      "flightName": "land-w22",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-01T00:34:17.408Z",
-      "initialAcquiredAtMs": 1798763657408,
-      "renewCount": 0,
-      "ownerPid": 7445,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-01T00:39:17.408Z",
-      "expiresAtMs": 1798763957408,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-01T00:34:28.272Z",
+  "seq": 2530,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-4ad37b860c",
-      "ts": "2026-12-28T04:42:23.460Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v4-r3-g74-g78",
-      "headSha": "b193a0bdb433a84186341eb80db6af6c04f16ed3",
-      "zones": [
-        "src/builtins.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v4-r3-g74-g78 landed b193a0bd touching zones [src/builtins.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-caa94cab27",
       "ts": "2026-12-28T05:14:04.046Z",
@@ -2838,6 +2802,17 @@
         "src/vm_hot.rs"
       ],
       "summary": "Flight land-w21 landed 7c720c5e touching zones [scripts/export-web-benchmarks.py, src/vm_hot.rs]"
+    },
+    {
+      "id": "ntm-9cfc298b44",
+      "ts": "2027-01-01T00:34:28.272Z",
+      "kind": "LANDED",
+      "flightId": "land-w22",
+      "headSha": "20c9c55ce7bf815923946925e7cfb4faf01714dd",
+      "zones": [
+        "src/vm_hot.rs"
+      ],
+      "summary": "Flight land-w22 landed 20c9c55c touching zones [src/vm_hot.rs]"
     }
   ],
   "waiters": []
