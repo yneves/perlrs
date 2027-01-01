@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T00:02:50.995Z",
-  "seq": 2516,
-  "clearances": [],
+  "updatedAt": "2027-01-01T00:06:31.287Z",
+  "seq": 2517,
+  "clearances": [
+    {
+      "id": "clr-c800faf9a7ee",
+      "flightId": "w21b-jit-deopt",
+      "flightName": "w21b-jit-deopt",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-01T00:06:31.287Z",
+      "initialAcquiredAtMs": 1798761991287,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-01T00:11:31.287Z",
+      "expiresAtMs": 1798762291287,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-10d95ca8ee",
