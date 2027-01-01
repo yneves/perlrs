@@ -1,9 +1,33 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T00:46:26.088Z",
-  "seq": 2540,
-  "clearances": [],
+  "updatedAt": "2027-01-01T00:46:33.210Z",
+  "seq": 2541,
+  "clearances": [
+    {
+      "id": "clr-de30949f4d32",
+      "flightId": "land-w23-web",
+      "flightName": "land-w23-web",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "README.md",
+        "web/data/benchmarks.json",
+        "web/index.html",
+        "web/pkg/perlrs.wasm"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-01T00:46:33.210Z",
+      "initialAcquiredAtMs": 1798764393210,
+      "renewCount": 0,
+      "ownerPid": 58333,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-01T00:51:33.210Z",
+      "expiresAtMs": 1798764693210,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-caa94cab27",
