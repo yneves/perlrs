@@ -1,47 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T01:16:48.961Z",
-  "seq": 2547,
-  "clearances": [
-    {
-      "id": "clr-87b7328a64d2",
-      "flightId": "land-jit-g1",
-      "flightName": "land-jit-g1",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/jit.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-01T01:16:48.961Z",
-      "initialAcquiredAtMs": 1798766208961,
-      "renewCount": 0,
-      "ownerPid": 5202,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-01T01:21:48.961Z",
-      "expiresAtMs": 1798766508961,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-01T01:16:58.843Z",
+  "seq": 2548,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-902da49116",
-      "ts": "2026-12-28T05:53:56.428Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v4-r5-g80",
-      "headSha": "f8d6d544fdfd96a8033899d50237c43330872862",
-      "zones": [
-        "src/builtins.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v4-r5-g80 landed f8d6d544 touching zones [src/builtins.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-9128b7c707",
       "ts": "2026-12-28T06:11:39.222Z",
@@ -2836,6 +2799,18 @@
         "web/pkg/perlrs.wasm"
       ],
       "summary": "Flight land-w23-web landed 8fb00c48 touching zones [README.md, web/data/benchmarks.json, web/index.html, web/pkg/perlrs.wasm]"
+    },
+    {
+      "id": "ntm-dec642727a",
+      "ts": "2027-01-01T01:16:58.843Z",
+      "kind": "LANDED",
+      "flightId": "land-jit-g1",
+      "headSha": "f5fab3a62bf697d30d5d83fed9a79beab0aafa21",
+      "zones": [
+        "src/compiler.rs",
+        "src/jit.rs"
+      ],
+      "summary": "Flight land-jit-g1 landed f5fab3a6 touching zones [src/compiler.rs, src/jit.rs]"
     }
   ],
   "waiters": []
