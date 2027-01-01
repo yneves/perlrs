@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T00:43:51.039Z",
-  "seq": 2536,
-  "clearances": [],
+  "updatedAt": "2027-01-01T00:44:40.783Z",
+  "seq": 2537,
+  "clearances": [
+    {
+      "id": "clr-a9dc09fe145a",
+      "flightId": "w23-web-docs",
+      "flightName": "w23-web-docs",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "README.md",
+        "web/index.html"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-01T00:44:40.783Z",
+      "initialAcquiredAtMs": 1798764280783,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-01T00:49:40.783Z",
+      "expiresAtMs": 1798764580783,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-caa94cab27",
