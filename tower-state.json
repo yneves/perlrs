@@ -1,13 +1,13 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T01:29:32.439Z",
-  "seq": 2555,
+  "updatedAt": "2027-01-01T01:29:52.129Z",
+  "seq": 2556,
   "clearances": [
     {
-      "id": "clr-5a5ce2adb6d7",
-      "flightId": "fix-cyclic-rss-line",
-      "flightName": "fix-cyclic-rss-line",
+      "id": "clr-6f5732c61764",
+      "flightId": "land-cyclic-rss",
+      "flightName": "land-cyclic-rss",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
@@ -15,12 +15,13 @@
         "web/index.html"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2027-01-01T01:29:32.439Z",
-      "initialAcquiredAtMs": 1798766972439,
+      "acquiredAt": "2027-01-01T01:29:52.129Z",
+      "initialAcquiredAtMs": 1798766992129,
       "renewCount": 0,
+      "ownerPid": 36689,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-01T01:34:32.439Z",
-      "expiresAtMs": 1798767272439,
+      "expiresAt": "2027-01-01T01:34:52.129Z",
+      "expiresAtMs": 1798767292129,
       "missionId": null
     }
   ],
