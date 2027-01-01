@@ -227,7 +227,7 @@ def main():
                 "file": fn,
                 "ok": info.get("ok", 0),
                 "not_ok": info.get("not_ok", 0),
-                "classification": "Strict subset of /usr/bin/perl v5.34.1 baseline failures (4 vs 5; #!./perl sub-script)"
+                "classification": "Strict subset of /usr/bin/perl v5.34.1 baseline failures (4 vs 5; pre-5.14 unknown regex modifiers)"
                 if fn == "japh/abigail.t"
                 else (
                     "Linear-time ReDoS immunity on test #955 (Perl 73464; /usr/bin/perl fails 14 tests)"
