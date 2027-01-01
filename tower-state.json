@@ -1,48 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T09:33:16.246Z",
-  "seq": 2564,
-  "clearances": [
-    {
-      "id": "clr-f8890b4e50eb",
-      "flightId": "land-re-debug-501",
-      "flightName": "land-re-debug-501",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/cli.rs",
-        "src/parser.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-01T09:33:16.246Z",
-      "initialAcquiredAtMs": 1798795996246,
-      "renewCount": 0,
-      "ownerPid": 29418,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-01T09:38:16.246Z",
-      "expiresAtMs": 1798796296246,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-01T09:33:26.216Z",
+  "seq": 2565,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-79691e5f26",
-      "ts": "2026-12-28T07:00:50.901Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v5-r3-g92-g98",
-      "headSha": "d726c9837d21937d86c97e6e6e8f2a56bfa207c2",
-      "zones": [
-        "crates/perlrs-vm/src/stdlib.rs",
-        "src/builtins.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v5-r3-g92-g98 landed d726c983 touching zones [crates/perlrs-vm/src/stdlib.rs, src/builtins.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-f6dd41e0ad",
       "ts": "2026-12-28T07:23:07.170Z",
@@ -2829,6 +2791,18 @@
         "web/index.html"
       ],
       "summary": "Flight land-cyclic-rss landed 488fd47e touching zones [web/index.html]"
+    },
+    {
+      "id": "ntm-effe4bc7b8",
+      "ts": "2027-01-01T09:33:26.216Z",
+      "kind": "LANDED",
+      "flightId": "land-re-debug-501",
+      "headSha": "6336f1ea2063db36ba35354e7934dc2ba52a59ee",
+      "zones": [
+        "src/cli.rs",
+        "src/parser.rs"
+      ],
+      "summary": "Flight land-re-debug-501 landed 6336f1ea touching zones [src/cli.rs, src/parser.rs]"
     }
   ],
   "waiters": []
