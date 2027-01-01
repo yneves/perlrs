@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T01:01:02.698Z",
-  "seq": 2543,
-  "clearances": [
-    {
-      "id": "clr-e9d1224f67f0",
-      "flightId": "fix-jit-g1",
-      "flightName": "fix-jit-g1",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/jit.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-01T01:01:02.698Z",
-      "initialAcquiredAtMs": 1798765262698,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-01T01:06:02.698Z",
-      "expiresAtMs": 1798765562698,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-01T01:02:18.104Z",
+  "seq": 2544,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-902da49116",
