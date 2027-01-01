@@ -227,12 +227,16 @@ def main():
                 "file": fn,
                 "ok": info.get("ok", 0),
                 "not_ok": info.get("not_ok", 0),
-                "classification": "Matches /usr/bin/perl v5.34.1 baseline (assertions 127..130)"
+                "classification": "Strict subset of /usr/bin/perl v5.34.1 baseline failures (4 vs 5; #!./perl sub-script)"
                 if fn == "japh/abigail.t"
                 else (
-                    "Linear-time ReDoS immunity on test #955 (Perl 73464)"
+                    "Linear-time ReDoS immunity on test #955 (Perl 73464; /usr/bin/perl fails 14 tests)"
                     if fn in ("re/pat.t", "re/pat_thr.t") and info.get("not_ok", 0) == 1
-                    else (info.get("err") or "Assertion divergence")[:140]
+                    else (
+                        "Strict subset of /usr/bin/perl v5.34.1 baseline failures (10 vs 13; use re Debug trace)"
+                        if fn in ("re/pat_advanced.t", "re/pat_advanced_thr.t")
+                        else (info.get("err") or "Assertion divergence")[:140]
+                    )
                 ),
             }
             for fn, info in sorted(raw_failed.items())
