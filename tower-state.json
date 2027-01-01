@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-01T01:13:40.232Z",
-  "seq": 2546,
-  "clearances": [],
+  "updatedAt": "2027-01-01T01:16:48.961Z",
+  "seq": 2547,
+  "clearances": [
+    {
+      "id": "clr-87b7328a64d2",
+      "flightId": "land-jit-g1",
+      "flightName": "land-jit-g1",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/jit.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-01T01:16:48.961Z",
+      "initialAcquiredAtMs": 1798766208961,
+      "renewCount": 0,
+      "ownerPid": 5202,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-01T01:21:48.961Z",
+      "expiresAtMs": 1798766508961,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-902da49116",
