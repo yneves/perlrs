@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T19:57:44.635Z",
-  "seq": 2821,
-  "clearances": [],
+  "updatedAt": "2027-01-02T19:58:16.680Z",
+  "seq": 2822,
+  "clearances": [
+    {
+      "id": "clr-68382fd62aa7",
+      "flightId": "w36-gc-fix",
+      "flightName": "w36-gc-fix",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/gc.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T19:58:16.680Z",
+      "initialAcquiredAtMs": 1798919896680,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T20:03:16.680Z",
+      "expiresAtMs": 1798920196680,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
