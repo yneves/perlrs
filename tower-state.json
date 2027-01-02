@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T17:20:30.638Z",
-  "seq": 2746,
-  "clearances": [],
+  "updatedAt": "2027-01-02T17:21:08.250Z",
+  "seq": 2747,
+  "clearances": [
+    {
+      "id": "clr-427aa57cb915",
+      "flightId": "w23-fix",
+      "flightName": "w23-fix",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T17:21:08.250Z",
+      "initialAcquiredAtMs": 1798910468250,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T17:26:08.250Z",
+      "expiresAtMs": 1798910768250,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
