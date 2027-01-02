@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T19:56:19.290Z",
-  "seq": 2820,
-  "clearances": [
-    {
-      "id": "clr-1d9407baa0cd",
-      "flightId": "w36-rt",
-      "flightName": "w36-rt",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/bytecode.rs",
-        "src/gc.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-02T19:56:19.290Z",
-      "initialAcquiredAtMs": 1798919779290,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-02T20:01:19.290Z",
-      "expiresAtMs": 1798920079290,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-02T19:57:44.635Z",
+  "seq": 2821,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
