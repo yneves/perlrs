@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T09:57:52.753Z",
-  "seq": 2606,
-  "clearances": [],
+  "updatedAt": "2027-01-02T10:01:04.130Z",
+  "seq": 2607,
+  "clearances": [
+    {
+      "id": "clr-809b604f1534",
+      "flightId": "build-wasm",
+      "flightName": "build-wasm",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "web/pkg/perlrs.wasm"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T10:01:04.130Z",
+      "initialAcquiredAtMs": 1798884064130,
+      "renewCount": 0,
+      "ownerPid": 47165,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T10:06:04.130Z",
+      "expiresAtMs": 1798884364130,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-ec25c4740d",
