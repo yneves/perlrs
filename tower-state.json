@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T17:49:42.393Z",
-  "seq": 2756,
-  "clearances": [],
+  "updatedAt": "2027-01-02T17:53:44.785Z",
+  "seq": 2757,
+  "clearances": [
+    {
+      "id": "clr-92cedd39dd01",
+      "flightId": "w27-per-sub-lval-and-protos",
+      "flightName": "w27-per-sub-lval-and-protos",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/bytecode.rs",
+        "src/compiler.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T17:53:44.785Z",
+      "initialAcquiredAtMs": 1798912424785,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T17:58:44.785Z",
+      "expiresAtMs": 1798912724785,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
