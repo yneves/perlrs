@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T16:08:36.478Z",
-  "seq": 2720,
-  "clearances": [
-    {
-      "id": "clr-6526d648da9f",
-      "flightId": "wave17-hot-fix",
-      "flightName": "wave17-hot-fix",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-02T16:08:36.478Z",
-      "initialAcquiredAtMs": 1798906116478,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-02T16:13:36.478Z",
-      "expiresAtMs": 1798906416478,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-02T16:08:53.025Z",
+  "seq": 2721,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
