@@ -1,7 +1,7 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T09:17:17.930Z",
+  "updatedAt": "2027-01-02T09:17:29.475Z",
   "seq": 2584,
   "clearances": [
     {
@@ -2847,5 +2847,18 @@
       "summary": "Flight land-web-6336f1e landed b9ef8c68 touching zones [README.md, scripts/export-web-benchmarks.py, web/data/benchmarks.json, web/index.html, web/pkg/perlrs.wasm]"
     }
   ],
-  "waiters": []
+  "waiters": [
+    {
+      "id": "wtr-341695f721",
+      "flightId": "compiler-fix",
+      "zones": [
+        "src/compiler.rs"
+      ],
+      "pid": 71578,
+      "host": "host-664a173f0b81",
+      "since": "2027-01-02T09:17:28.823Z",
+      "sinceMs": 1798881448823,
+      "expiresAtMs": 1798881494475
+    }
+  ]
 }
