@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T17:32:38.141Z",
-  "seq": 2750,
-  "clearances": [],
+  "updatedAt": "2027-01-02T17:40:12.928Z",
+  "seq": 2751,
+  "clearances": [
+    {
+      "id": "clr-0c5a131ad9fb",
+      "flightId": "w25-hot-fixes",
+      "flightName": "w25-hot-fixes",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T17:40:12.928Z",
+      "initialAcquiredAtMs": 1798911612928,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T17:45:12.928Z",
+      "expiresAtMs": 1798911912928,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
