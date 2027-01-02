@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T17:11:57.916Z",
-  "seq": 2744,
-  "clearances": [],
+  "updatedAt": "2027-01-02T17:19:22.189Z",
+  "seq": 2745,
+  "clearances": [
+    {
+      "id": "clr-3f492ea6ab80",
+      "flightId": "w23-ctfast",
+      "flightName": "w23-ctfast",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/parser.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T17:19:22.189Z",
+      "initialAcquiredAtMs": 1798910362189,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T17:24:22.189Z",
+      "expiresAtMs": 1798910662189,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
