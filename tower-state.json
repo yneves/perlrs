@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T16:24:14.493Z",
-  "seq": 2726,
-  "clearances": [],
+  "updatedAt": "2027-01-02T16:27:47.715Z",
+  "seq": 2727,
+  "clearances": [
+    {
+      "id": "clr-26ae19c25fde",
+      "flightId": "wave19-ic-split-lazy",
+      "flightName": "wave19-ic-split-lazy",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T16:27:47.715Z",
+      "initialAcquiredAtMs": 1798907267715,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T16:32:47.715Z",
+      "expiresAtMs": 1798907567715,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
