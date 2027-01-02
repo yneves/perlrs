@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T18:24:36.779Z",
-  "seq": 2778,
-  "clearances": [],
+  "updatedAt": "2027-01-02T18:26:34.594Z",
+  "seq": 2779,
+  "clearances": [
+    {
+      "id": "clr-24ced2d26c10",
+      "flightId": "w30e-final-11",
+      "flightName": "w30e-final-11",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/parser.rs",
+        "src/regex_engine.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T18:26:34.594Z",
+      "initialAcquiredAtMs": 1798914394594,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T18:31:34.594Z",
+      "expiresAtMs": 1798914694594,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
