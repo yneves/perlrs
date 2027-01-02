@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T10:01:26.282Z",
-  "seq": 2608,
-  "clearances": [],
+  "updatedAt": "2027-01-02T10:07:08.147Z",
+  "seq": 2609,
+  "clearances": [
+    {
+      "id": "clr-08157f0c7913",
+      "flightId": "lv-deref-flag",
+      "flightName": "lv-deref-flag",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T10:07:08.147Z",
+      "initialAcquiredAtMs": 1798884428147,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T10:12:08.147Z",
+      "expiresAtMs": 1798884728147,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-ec25c4740d",
