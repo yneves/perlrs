@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T15:12:43.411Z",
-  "seq": 2688,
-  "clearances": [
-    {
-      "id": "clr-cbe6fb4e4fa9",
-      "flightId": "wave11-vm-vis",
-      "flightName": "wave11-vm-vis",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-02T15:12:43.411Z",
-      "initialAcquiredAtMs": 1798902763411,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-02T15:17:43.411Z",
-      "expiresAtMs": 1798903063411,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-02T15:12:59.866Z",
+  "seq": 2689,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
