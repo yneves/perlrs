@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T18:00:10.968Z",
-  "seq": 2763,
-  "clearances": [
-    {
-      "id": "clr-a50bf47ae91a",
-      "flightId": "w28-overload-mask-and-lexer",
-      "flightName": "w28-overload-mask-and-lexer",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/gc.rs",
-        "src/lexer.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-02T18:00:10.968Z",
-      "initialAcquiredAtMs": 1798912810968,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-02T18:05:10.968Z",
-      "expiresAtMs": 1798913110968,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-02T18:02:02.925Z",
+  "seq": 2764,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
