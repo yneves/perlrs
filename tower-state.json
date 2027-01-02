@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T14:50:44.558Z",
-  "seq": 2678,
-  "clearances": [],
+  "updatedAt": "2027-01-02T14:56:41.359Z",
+  "seq": 2679,
+  "clearances": [
+    {
+      "id": "clr-3fc34773b634",
+      "flightId": "w10-realworld",
+      "flightName": "w10-realworld",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/regex_engine.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T14:56:41.359Z",
+      "initialAcquiredAtMs": 1798901801359,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T15:01:41.359Z",
+      "expiresAtMs": 1798902101359,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
