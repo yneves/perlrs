@@ -1,50 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T10:26:31.914Z",
-  "seq": 2621,
-  "clearances": [
-    {
-      "id": "clr-4e7c3af774fa",
-      "flightId": "land-web-f07a7e5",
-      "flightName": "land-web-f07a7e5",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "README.md",
-        "scripts/export-web-benchmarks.py",
-        "web/app.js",
-        "web/data/benchmarks.json",
-        "web/index.html",
-        "web/pkg/perlrs.wasm"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-02T10:26:31.914Z",
-      "initialAcquiredAtMs": 1798885591914,
-      "renewCount": 0,
-      "ownerPid": 8139,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-02T10:31:31.914Z",
-      "expiresAtMs": 1798885891914,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-02T10:26:41.935Z",
+  "seq": 2622,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-fcdb7b031a",
-      "ts": "2026-12-28T08:13:40.884Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v6-r1-g107-g108",
-      "headSha": "76b9fd59f6bda98d370121dd204b9087463fbdf7",
-      "zones": [
-        "src/builtins.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v6-r1-g107-g108 landed 76b9fd59 touching zones [src/builtins.rs, src/vm.rs, src/vm_hot.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-5caa1c3704",
       "ts": "2026-12-28T08:37:13.067Z",
@@ -2836,6 +2796,22 @@
         "tests/differential.rs"
       ],
       "summary": "Flight land-real-world-tools landed f07a7e50 touching zones [benchmarks/tools/run.sh, src/builtins.rs, src/compiler.rs, src/gc.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/differential.rs]"
+    },
+    {
+      "id": "ntm-8dd320282b",
+      "ts": "2027-01-02T10:26:41.935Z",
+      "kind": "LANDED",
+      "flightId": "land-web-f07a7e5",
+      "headSha": "ad43a303b03f6d580b562cf9f3b39be37015fad9",
+      "zones": [
+        "README.md",
+        "scripts/export-web-benchmarks.py",
+        "web/app.js",
+        "web/data/benchmarks.json",
+        "web/index.html",
+        "web/pkg/perlrs.wasm"
+      ],
+      "summary": "Flight land-web-f07a7e5 landed ad43a303 touching zones [README.md, scripts/export-web-benchmarks.py, web/app.js, web/data/benchmarks.json, web/index.html, web/pkg/perlrs.wasm]"
     }
   ],
   "waiters": []
