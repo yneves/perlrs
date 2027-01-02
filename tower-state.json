@@ -1,9 +1,35 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T16:51:34.760Z",
-  "seq": 2738,
-  "clearances": [],
+  "updatedAt": "2027-01-02T17:00:20.878Z",
+  "seq": 2739,
+  "clearances": [
+    {
+      "id": "clr-1a57e48122fa",
+      "flightId": "w21-multi",
+      "flightName": "w21-multi",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/ast.rs",
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/parser.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T17:00:20.878Z",
+      "initialAcquiredAtMs": 1798909220878,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T17:05:20.878Z",
+      "expiresAtMs": 1798909520878,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
