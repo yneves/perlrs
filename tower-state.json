@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T15:22:51.293Z",
-  "seq": 2693,
-  "clearances": [],
+  "updatedAt": "2027-01-02T15:28:04.602Z",
+  "seq": 2694,
+  "clearances": [
+    {
+      "id": "clr-3c3c470426b1",
+      "flightId": "wave13-hot-ov-lazy-upvals",
+      "flightName": "wave13-hot-ov-lazy-upvals",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/lexer.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T15:28:04.602Z",
+      "initialAcquiredAtMs": 1798903684602,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T15:33:04.602Z",
+      "expiresAtMs": 1798903984602,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
