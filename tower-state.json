@@ -1,52 +1,10 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T10:25:11.130Z",
-  "seq": 2617,
-  "clearances": [
-    {
-      "id": "clr-c9ce4c9dc6b3",
-      "flightId": "land-real-world-tools",
-      "flightName": "land-real-world-tools",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "benchmarks/tools/run.sh",
-        "src/builtins.rs",
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/parser.rs",
-        "src/stdlib.rs",
-        "src/vm.rs",
-        "src/vm_hot.rs",
-        "tests/differential.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-02T10:25:11.130Z",
-      "initialAcquiredAtMs": 1798885511130,
-      "renewCount": 0,
-      "ownerPid": 7259,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-02T10:30:11.130Z",
-      "expiresAtMs": 1798885811130,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-02T10:25:15.027Z",
+  "seq": 2618,
+  "clearances": [],
   "notams": [
-    {
-      "id": "ntm-ec25c4740d",
-      "ts": "2026-12-28T07:46:39.592Z",
-      "kind": "LANDED",
-      "flightId": "land-final-v5-r5-g104-g106",
-      "headSha": "a7377249bda467d5649775da09d7294c52be72bf",
-      "zones": [
-        "src/cli.rs",
-        "src/vm.rs",
-        "tests/security_parity.rs"
-      ],
-      "summary": "Flight land-final-v5-r5-g104-g106 landed a7377249 touching zones [src/cli.rs, src/vm.rs, tests/security_parity.rs]"
-    },
     {
       "id": "ntm-fcdb7b031a",
       "ts": "2026-12-28T08:13:40.884Z",
@@ -2833,6 +2791,25 @@
         "web/pkg/perlrs.wasm"
       ],
       "summary": "Flight land-web-6336f1e landed b9ef8c68 touching zones [README.md, scripts/export-web-benchmarks.py, web/data/benchmarks.json, web/index.html, web/pkg/perlrs.wasm]"
+    },
+    {
+      "id": "ntm-3f86552898",
+      "ts": "2027-01-02T10:25:15.027Z",
+      "kind": "LANDED",
+      "flightId": "land-real-world-tools",
+      "headSha": "f07a7e5082af7999587313e9cd53cc1fd578114f",
+      "zones": [
+        "benchmarks/tools/run.sh",
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/gc.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs",
+        "tests/differential.rs"
+      ],
+      "summary": "Flight land-real-world-tools landed f07a7e50 touching zones [benchmarks/tools/run.sh, src/builtins.rs, src/compiler.rs, src/gc.rs, src/parser.rs, src/stdlib.rs, src/vm.rs, src/vm_hot.rs, tests/differential.rs]"
     }
   ],
   "waiters": []
