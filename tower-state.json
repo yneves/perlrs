@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T18:47:56.162Z",
-  "seq": 2789,
-  "clearances": [
-    {
-      "id": "clr-96258ae0c02b",
-      "flightId": "w31b-restore-proto-defer",
-      "flightName": "w31b-restore-proto-defer",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/parser.rs",
-        "src/vm_hot.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-02T18:47:56.162Z",
-      "initialAcquiredAtMs": 1798915676162,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-02T18:52:56.162Z",
-      "expiresAtMs": 1798915976162,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-02T18:49:03.178Z",
+  "seq": 2790,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
