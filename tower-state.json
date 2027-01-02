@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T18:41:41.039Z",
-  "seq": 2783,
-  "clearances": [
-    {
-      "id": "clr-3bb31da6c773",
-      "flightId": "w30g-final-green",
-      "flightName": "w30g-final-green",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/parser.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-02T18:41:41.039Z",
-      "initialAcquiredAtMs": 1798915301039,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-02T18:46:41.039Z",
-      "expiresAtMs": 1798915601039,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-02T18:42:05.663Z",
+  "seq": 2784,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
