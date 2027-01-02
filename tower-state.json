@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T13:43:12.165Z",
-  "seq": 2644,
-  "clearances": [],
+  "updatedAt": "2027-01-02T13:55:50.164Z",
+  "seq": 2645,
+  "clearances": [
+    {
+      "id": "clr-adcb443f48b0",
+      "flightId": "wave5-opt",
+      "flightName": "wave5-opt",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "Cargo.toml",
+        "src/compiler.rs",
+        "src/parser.rs",
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T13:55:50.164Z",
+      "initialAcquiredAtMs": 1798898150164,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T14:00:50.164Z",
+      "expiresAtMs": 1798898450164,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
