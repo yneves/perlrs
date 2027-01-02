@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T14:28:22.875Z",
-  "seq": 2662,
-  "clearances": [],
+  "updatedAt": "2027-01-02T14:28:33.001Z",
+  "seq": 2663,
+  "clearances": [
+    {
+      "id": "clr-e049a61329d7",
+      "flightId": "w7-fix2",
+      "flightName": "w7-fix2",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/lexer.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T14:28:33.001Z",
+      "initialAcquiredAtMs": 1798900113001,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T14:33:33.001Z",
+      "expiresAtMs": 1798900413001,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
