@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T19:13:04.061Z",
-  "seq": 2800,
-  "clearances": [],
+  "updatedAt": "2027-01-02T19:18:13.031Z",
+  "seq": 2801,
+  "clearances": [
+    {
+      "id": "clr-b35aa2a0d7ec",
+      "flightId": "wave33a",
+      "flightName": "wave33a",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/gc.rs",
+        "src/regex_engine.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T19:18:13.031Z",
+      "initialAcquiredAtMs": 1798917493031,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T19:23:13.031Z",
+      "expiresAtMs": 1798917793031,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
