@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T15:30:30.444Z",
-  "seq": 2695,
-  "clearances": [],
+  "updatedAt": "2027-01-02T15:30:41.380Z",
+  "seq": 2696,
+  "clearances": [
+    {
+      "id": "clr-a8043b3b20aa",
+      "flightId": "wave13-lexer-fix",
+      "flightName": "wave13-lexer-fix",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/lexer.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T15:30:41.380Z",
+      "initialAcquiredAtMs": 1798903841380,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T15:35:41.380Z",
+      "expiresAtMs": 1798904141380,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
