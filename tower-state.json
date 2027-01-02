@@ -1,9 +1,38 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T10:24:39.112Z",
-  "seq": 2616,
-  "clearances": [],
+  "updatedAt": "2027-01-02T10:25:11.130Z",
+  "seq": 2617,
+  "clearances": [
+    {
+      "id": "clr-c9ce4c9dc6b3",
+      "flightId": "land-real-world-tools",
+      "flightName": "land-real-world-tools",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "benchmarks/tools/run.sh",
+        "src/builtins.rs",
+        "src/compiler.rs",
+        "src/gc.rs",
+        "src/parser.rs",
+        "src/stdlib.rs",
+        "src/vm.rs",
+        "src/vm_hot.rs",
+        "tests/differential.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T10:25:11.130Z",
+      "initialAcquiredAtMs": 1798885511130,
+      "renewCount": 0,
+      "ownerPid": 7259,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T10:30:11.130Z",
+      "expiresAtMs": 1798885811130,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-ec25c4740d",
