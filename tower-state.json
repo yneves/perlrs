@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T18:23:45.308Z",
-  "seq": 2775,
-  "clearances": [
-    {
-      "id": "clr-b654bf7e607f",
-      "flightId": "w30c-intern-k",
-      "flightName": "w30c-intern-k",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/intern.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-02T18:23:45.308Z",
-      "initialAcquiredAtMs": 1798914225308,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-02T18:28:45.308Z",
-      "expiresAtMs": 1798914525308,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-02T18:24:03.036Z",
+  "seq": 2776,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
