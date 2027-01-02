@@ -89,6 +89,8 @@ def main():
     adv_raw = read_json("adversarial-results.json")
     parity_raw = read_json("parity-report.json")
     artifacts_raw = read_json("artifacts.json")
+    tools_path = os.path.join(in_dir, "tools-results.json")
+    tools_raw = read_json("tools-results.json") if os.path.exists(tools_path) else None
     with open(os.path.join(in_dir, "macho-budget.log"), "r", encoding="utf-8") as f:
         macho_text = f.read()
 
@@ -366,6 +368,20 @@ def main():
             },
             "subdirs": subdirs,
         },
+        "tools": (
+            {
+                "distinct_tools": tools_raw["distinct_tools"],
+                "workloads_total": tools_raw["workloads_total"],
+                "workloads_exact": tools_raw["workloads_exact"],
+                "total_loc_verified": tools_raw["total_loc_verified"],
+                "trials": tools_raw["trials"],
+                "geomean_speedup": tools_raw["geomean_speedup"],
+                "geomean_rss_ratio": tools_raw["geomean_rss_ratio"],
+                "rows": tools_raw["rows"],
+            }
+            if tools_raw is not None
+            else None
+        ),
     }
 
     os.makedirs(os.path.dirname(out_path), exist_ok=True)

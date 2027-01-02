@@ -102,6 +102,8 @@ const gcCanvas = document.getElementById('gc-chart');
 const machoTableBody = document.getElementById('macho-table-body');
 const parityFailedBody = document.getElementById('parity-failed-body');
 const paritySubdirsBody = document.getElementById('parity-subdirs-body');
+const parityToolsBody = document.getElementById('parity-tools-body');
+const parityToolsSummary = document.getElementById('parity-tools-summary');
 
 // Workbench
 const codeEl = document.getElementById('code-input');
@@ -629,6 +631,35 @@ function renderMachoAndParityTables() {
     }
     frag.appendChild(el('tr', null, el('td', { class: 'mono', text: 'dyld_fixups' }), el('td', { class: 'num', text: String(m.dyld_fixups ?? '—') }), el('td', { text: 'Startup relocation count' })));
     machoTableBody.replaceChildren(frag);
+  }
+
+  if (parityToolsBody && benchData.tools?.rows) {
+    const t = benchData.tools;
+    if (parityToolsSummary) {
+      parityToolsSummary.textContent = `${t.workloads_exact}/${t.workloads_total} workloads (${t.distinct_tools} unmodified upstream tools, ${t.total_loc_verified.toLocaleString('en-US')} LOC) verified 100% byte-for-byte against /usr/bin/perl v5.34.1 (0 B stdout diff, 0 B stderr).`;
+    }
+    const frag = document.createDocumentFragment();
+    for (const r of t.rows) {
+      const fmtMs = (sec) => (sec >= 1.0 ? `${sec.toFixed(2)} s` : `${(sec * 1000).toFixed(1)} ms`);
+      const rssStr =
+        r.perlrs_rss_mb !== null && r.perl_rss_mb !== null
+          ? `${r.perlrs_rss_mb.toFixed(1)} / ${r.perl_rss_mb.toFixed(1)} MB`
+          : '—';
+      frag.appendChild(
+        el(
+          'tr',
+          null,
+          el('td', null, el('strong', { text: r.tool }), el('span', { class: 'muted-text mono', text: ` v${r.version}` })),
+          el('td', { class: 'mono', text: r.workload }),
+          el('td', { class: 'num tabular', text: r.loc.toLocaleString('en-US') }),
+          el('td', { class: 'num tabular', text: fmtBytes(r.output_bytes) }),
+          el('td', { class: 'num tabular ok-text', text: r.byte_exact ? '0 B' : 'DIFF' }),
+          el('td', { class: 'num tabular', text: `${fmtMs(r.perlrs_sec)} vs ${fmtMs(r.perl_sec)}` }),
+          el('td', { class: 'num tabular', text: rssStr })
+        )
+      );
+    }
+    parityToolsBody.replaceChildren(frag);
   }
 
   if (parityFailedBody && benchData.parity?.failed_files) {

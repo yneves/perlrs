@@ -91,7 +91,7 @@
 
       <!-- 01. OVERVIEW -->
       <section class="chapter is-active measure" id="ch-overview" data-chapter-id="overview">
-        <p class="kicker">Research Monograph · v0.4.0 · Commit 6336f1e · December 2026</p>
+        <p class="kicker">Research Monograph · v0.4.0 · Commit f07a7e5 · December 2026</p>
         <h1>A Clean-Room Classic Perl 5 Runtime in Pure Rust</h1>
         <p class="subtitle">Empirical performance, cycle-collected memory bounds, differential parity against <code>perl v5.34.1</code>, and a sandboxed WebAssembly runtime.</p>
 
@@ -119,13 +119,14 @@
           </div>
         </div>
 
-        <p>Every measurement on this site is exported directly from commit <code>6336f1e</code> artifacts via <code>scripts/export-web-benchmarks.py</code> into <a href="./data/benchmarks.json"><code>web/data/benchmarks.json</code></a> (benchmarks measured with opt-in <code>--release --features jit</code>; default <code>cargo build --release</code> ships zero-JIT). Where <code>perlrs</code> diverges from C <code>perl v5.34.1</code>, the discrepancy is documented alongside its baseline verification instead of suppressed.</p>
+        <p>Every measurement on this site is exported directly from verified artifacts (<code>f07a7e5</code> parity, adversarial, WASM, and real-world tools showcase; <code>6336f1e</code> Core/Classics/Hardcore/Boundaries/Mach-O baseline) via <code>scripts/export-web-benchmarks.py</code> into <a href="./data/benchmarks.json"><code>web/data/benchmarks.json</code></a> (benchmarks measured with opt-in <code>--release --features jit</code>; default <code>cargo build --release</code> ships zero-JIT). Where <code>perlrs</code> diverges from C <code>perl v5.34.1</code>, the discrepancy is documented alongside its baseline verification instead of suppressed.</p>
 
         <p>Key technical findings:</p>
         <ul>
           <li><strong>Throughput without losing LIFO <code>DESTROY</code>:</strong> Fused integer loops, 4-entry inline hashes, and a 7-band PGO Mach-O orderfile deliver <code>50/50</code> exact Core benchmarks at <code>2.835&times;</code> geomean speedup (up to <code>34.532&times;</code>), plus <code>25/25</code> exact Classic Perl 5 programs (<code>1.02&times;</code> geomean), <code>15/15</code> exact Hardcore systems programs (<code>0.926&times;</code> geomean), and <code>50/50</code> exact One-Liners (<code>1.145&times;</code> geomean).</li>
           <li><strong>Bounded memory under cyclic graphs:</strong> Combining immediate reference counting with a Bacon-Rajan collector and an uncapped <code>O(n)</code> closed-component pass lowers peak RSS on 250k-ring and 400k-cycle workloads from <code>195.7–219.4 MB</code> in C Perl to <code>6.72–6.75 MB</code> (<code>29.0&times;–32.7&times;</code> lighter).</li>
           <li><strong>Safety against adversarial inputs:</strong> Across the <code>517</code>-test adversarial suite, <code>perlrs</code> passes <code>517/517</code> with <code>0</code> crashes and <code>0</code> timeouts (<code>395/395</code> parity exact, <code>15/15</code> WASM pass), while reference <code>perl v5.34.1</code> records <code>43</code> timeouts, <code>1</code> OOM kill, and <code>7</code> RSS leaks.</li>
+          <li><strong>7 Flagship Unmodified Perl Tools (<code>0 B</code> diff):</strong> OpenSSL <code>perlasm</code> (<code>sha512-armv8.pl</code> &amp; <code>aesv8-armx.pl</code> with zero <code>-I</code>), <code>ack v3.7.0</code>, <code>GNU Stow 2.4.1</code>, <code>prove / TAP::Harness</code>, <code>cloc v2.13</code>, <code>latexmk v4.90</code>, and <code>ExifTool v13.72</code> (<code>367k</code> LOC; <code>347/347</code> binary JPEG/EXIF/XMP/IPTC/ICC tags) all pass <code>8/8</code> workloads byte-for-byte with <code>0 B</code> stderr via <code>benchmarks/tools/run.sh</code> (<button type="button" class="link-btn" data-jump="parity">view showcase</button>).</li>
           <li><strong>Governance &amp; traceability:</strong> The repository maintains verified artifacts for all <strong>11 ISO standards</strong> (<code>ISO 24495-1/2</code> through <code>ISO 31000/27005</code>), gated by <code>scripts/verify-iso.sh</code>.</li>
           <li><strong>Formal security hardening &amp; interleaved <code>BEGIN</code>:</strong> <code>SEC-01..SEC-17</code> enforce <code>#![forbid(unsafe_code)]</code> across <code>9</code> source crates/modules (plus <code>2</code> integration test suites), cut <code>vm_hot.rs</code> <code>unsafe</code> blocks from <code>151</code> to <code>4</code> (<code>unwrap()</code> <code>56</code> to <code>0</code>), route all OS/FFI effects through capability <code>SysOps</code>, verify <code>23/23</code> UNSAT Z3 SMT obligations, <code>18</code> Kani harnesses, and <code>5</code> Verus lemmas, and run interleaved compile-time <code>BEGIN</code>/<code>use</code> splice-relexing.</li>
           <li><strong>Reproducible empirical corpus (snapshot <code>3a404f29fa</code>):</strong> All <code>399</code> build sessions (<code>10.48B</code> tokens, <code>97.60%</code> prompt cache hit rate, <code>358</code> commits, <code>238,534</code> Rust LOC at snapshot) are redacted (<code>0</code> leaks), archived, and analyzed in an open IMRaD technical paper.</li>
@@ -401,7 +402,7 @@ Quiet-NaN tag space (high 16 bits):
         <div class="stat-strip">
           <div class="stat-cell">
             <div class="stat-lbl">Cargo Workspace Tests</div>
-            <div class="stat-val ok-text">383 / 383</div>
+            <div class="stat-val ok-text">386 / 386</div>
             <div class="stat-desc"><code>RUSTFLAGS="-D warnings"</code> · unit, leak, security, parity, diff</div>
           </div>
           <div class="stat-cell">
@@ -415,6 +416,26 @@ Quiet-NaN tag space (high 16 bits):
             <div class="stat-desc">395/395 parity exact · 15/15 WASM · 0 crash / 0 timeout</div>
           </div>
         </div>
+
+        <h3>Flagship Real-World Perl Tools Showcase (7 Unmodified Upstream Tools)</h3>
+        <p id="parity-tools-summary" class="measure">8/8 workloads across 7 unmodified upstream Perl tools (417,125 LOC total) verified 100% byte-for-byte against <code>/usr/bin/perl v5.34.1</code> (<code>0 B</code> stdout diff, <code>0 B</code> stderr) via <code>bash benchmarks/tools/run.sh</code>.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Upstream Tool</th>
+                <th>Verified Workload</th>
+                <th class="num">LOC</th>
+                <th class="num">Output</th>
+                <th class="num">Diff</th>
+                <th class="num">Wall Time (perlrs vs perl)</th>
+                <th class="num">Peak RSS (perlrs / perl)</th>
+              </tr>
+            </thead>
+            <tbody id="parity-tools-body"></tbody>
+          </table>
+        </div>
+        <p class="measure muted-text" style="font-size: 12.5px; margin-top: 8px;"><strong>Methodology &amp; cold-start note:</strong> OpenSSL <code>perlasm</code> runs completely self-contained with zero <code>-I</code> flags; the other six tools load only pure-Perl core <code>.pm</code> files from system <code>$Config{privlib}</code> while <code>perlrs</code> provides native safe-Rust implementations of <code>Digest::MD5</code>, <code>Storable</code>, <code>Encode</code>, <code>POSIX</code>, <code>Cwd</code>, <code>File::Glob</code>, <code>Time::HiRes</code>, <code>Fcntl</code>, <code>Scalar::Util</code>, and <code>List::Util</code> (zero C XS binaries loaded). Timings reflect full cold-start parse+compile+run of 3.6k–367k LOC codebases; cold-start compilation on very large Perl programs is currently slower than C Perl&rsquo;s yacc parser and is a primary optimization target.</p>
 
         <h3>Documented Failures in the 517-File Official <code>t/</code> Sweep</h3>
         <div class="table-wrap">
@@ -450,7 +471,7 @@ Quiet-NaN tag space (high 16 bits):
 
         <h3>Scope Limits</h3>
         <ul class="measure">
-          <li><strong>No XS / C-API binary compatibility:</strong> Pure-Rust runtime does not link <code>libperl</code> or load native XS CPAN extensions.</li>
+          <li><strong>No C XS binary ABI:</strong> Pure-Rust runtime does not link <code>libperl</code> or load native C XS <code>.so</code>/<code>.bundle</code> extensions; common core XS modules (<code>Digest::MD5</code>, <code>Storable</code>, <code>Encode</code>, <code>POSIX</code>, <code>Cwd</code>, <code>File::Glob</code>, <code>Time::HiRes</code>, <code>Fcntl</code>, <code>Scalar::Util</code>, <code>List::Util</code>) are re-implemented in safe Rust.</li>
           <li><strong>Browser sandbox:</strong> WebAssembly runs in-memory without POSIX filesystem, sockets, or child processes.</li>
           <li><strong>Platform coverage:</strong> Published timings are measured on macOS ARM64; Linux x86_64/ARM64 benchmark tables are pending.</li>
         </ul>
@@ -667,7 +688,7 @@ $ cargo test --test security --test security_parity</pre>
 
         <div class="wb-status-bar">
           <span id="wasm-status-text" class="tabular">WASM: loading...</span>
-          <span id="wasm-size-text" class="tabular muted-text">6.40 MB raw · 2.16 MB gzip</span>
+          <span id="wasm-size-text" class="tabular muted-text">6.42 MB raw · 2.17 MB gzip</span>
         </div>
 
         <div class="wb-flags" aria-label="CLI flags">
@@ -771,7 +792,7 @@ $ cargo test --test security --test security_parity</pre>
               <tr><td>macOS ARM64 (Apple Silicon)</td><td><code>.tar.gz</code></td><td>Optional native ARM64 loop JIT + 7-band PGO layout</td></tr>
               <tr><td>Linux x86_64 / ARM64</td><td><code>.tar.gz</code></td><td>Portable register bytecode VM</td></tr>
               <tr><td>Windows x86_64</td><td><code>.zip</code></td><td>Portable register bytecode VM</td></tr>
-              <tr><td>WebAssembly (<code>wasm32-unknown-unknown</code>)</td><td><code>perlrs.wasm</code></td><td><code>6.40 MB</code> raw / <code>2.16 MB</code> gzip; zero JS deps</td></tr>
+              <tr><td>WebAssembly (<code>wasm32-unknown-unknown</code>)</td><td><code>perlrs.wasm</code></td><td><code>6.42 MB</code> raw / <code>2.17 MB</code> gzip; zero JS deps</td></tr>
               <tr><td>Checksums</td><td><code>SHA256SUMS.txt</code></td><td>Verify via <code>shasum -a 256 -c SHA256SUMS.txt</code></td></tr>
             </tbody>
           </table>
@@ -829,7 +850,7 @@ $ bash scripts/verify-formal.sh</pre>
         </div>
 
         <p class="mono muted-text" style="font-size: 12px; margin-top: 18px;">
-          Edition: v0.4.0 · Commit 6336f1e · MIT License © 2026 Yuri Neves Silveira · Zero external scripts, fonts, or analytics · <a href="/">yneves.com</a>
+          Edition: v0.4.0 · Commit f07a7e5 · MIT License © 2026 Yuri Neves Silveira · Zero external scripts, fonts, or analytics · <a href="/">yneves.com</a>
         </p>
 
         <div class="chapter-nav">
