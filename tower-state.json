@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T19:23:25.773Z",
-  "seq": 2804,
-  "clearances": [],
+  "updatedAt": "2027-01-02T19:26:11.810Z",
+  "seq": 2805,
+  "clearances": [
+    {
+      "id": "clr-5b5a14169169",
+      "flightId": "wave33b",
+      "flightName": "wave33b",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/lexer.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T19:26:11.810Z",
+      "initialAcquiredAtMs": 1798917971810,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T19:31:11.810Z",
+      "expiresAtMs": 1798918271810,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
