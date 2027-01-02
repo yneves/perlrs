@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T18:02:02.925Z",
-  "seq": 2764,
-  "clearances": [],
+  "updatedAt": "2027-01-02T18:04:45.372Z",
+  "seq": 2765,
+  "clearances": [
+    {
+      "id": "clr-6cb53fbfc9b0",
+      "flightId": "w29-lazy-ct-and-ifdecl",
+      "flightName": "w29-lazy-ct-and-ifdecl",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/compiler.rs",
+        "src/parser.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T18:04:45.372Z",
+      "initialAcquiredAtMs": 1798913085372,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T18:09:45.372Z",
+      "expiresAtMs": 1798913385372,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
