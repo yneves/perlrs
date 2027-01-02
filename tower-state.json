@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T13:15:27.075Z",
-  "seq": 2624,
-  "clearances": [
-    {
-      "id": "clr-a592353bf9cb",
-      "flightId": "wave2-realworld-speed",
-      "flightName": "wave2-realworld-speed",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/compiler.rs",
-        "src/gc.rs",
-        "src/parser.rs",
-        "src/vm.rs"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-02T13:15:27.075Z",
-      "initialAcquiredAtMs": 1798895727075,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-02T13:20:27.075Z",
-      "expiresAtMs": 1798896027075,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-02T13:17:15.792Z",
+  "seq": 2625,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
