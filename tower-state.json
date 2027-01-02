@@ -1,9 +1,29 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T19:10:42.148Z",
-  "seq": 2798,
-  "clearances": [],
+  "updatedAt": "2027-01-02T19:12:39.900Z",
+  "seq": 2799,
+  "clearances": [
+    {
+      "id": "clr-c8ad3b2ad2b2",
+      "flightId": "wave32prove",
+      "flightName": "wave32prove",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/vm.rs"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T19:12:39.900Z",
+      "initialAcquiredAtMs": 1798917159900,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T19:17:39.900Z",
+      "expiresAtMs": 1798917459900,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-5caa1c3704",
