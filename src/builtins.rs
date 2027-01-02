@@ -10018,17 +10018,22 @@ fn builtin_open(vm: &mut Vm, args: &[Value]) -> VmResult<Value> {
         } else if let Some(rest) = trimmed.strip_suffix('|') {
             ("-|".to_owned(), vm.heap.alloc_str(rest.trim_end().to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix(">>") {
-            (">>".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
+            let p = rest.trim_start();
+            (">>".to_owned(), vm.heap.alloc_str(p.strip_suffix('\0').unwrap_or(p).to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix("+<") {
-            ("+<".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
+            let p = rest.trim_start();
+            ("+<".to_owned(), vm.heap.alloc_str(p.strip_suffix('\0').unwrap_or(p).to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix("+>") {
-            ("+>".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
+            let p = rest.trim_start();
+            ("+>".to_owned(), vm.heap.alloc_str(p.strip_suffix('\0').unwrap_or(p).to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix('>') {
-            (">".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
+            let p = rest.trim_start();
+            (">".to_owned(), vm.heap.alloc_str(p.strip_suffix('\0').unwrap_or(p).to_owned()), true, st)
         } else if let Some(rest) = trimmed.strip_prefix('<') {
-            ("<".to_owned(), vm.heap.alloc_str(rest.trim_start().to_owned()), true, st)
+            let p = rest.trim_start();
+            ("<".to_owned(), vm.heap.alloc_str(p.strip_suffix('\0').unwrap_or(p).to_owned()), true, st)
         } else {
-            ("<".to_owned(), vm.heap.alloc_str(s), true, st)
+            ("<".to_owned(), vm.heap.alloc_str(s.strip_suffix('\0').unwrap_or(&s).to_owned()), true, st)
         }
     };
 

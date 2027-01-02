@@ -4510,3 +4510,134 @@ fn diff_compat_stress_and_adversarial_fixes() {
     );
 }
 
+#[test]
+fn diff_real_world_tools_compat_regressions() {
+    assert_matches_perl_with_stderr(
+        "real_world_tools_compat_regressions",
+        r#"
+            use strict;
+            use warnings;
+            use Digest::MD5 qw(md5_hex md5_base64);
+            use POSIX qw(strftime getcwd ceil);
+            use File::Spec::Functions qw(:ALL);
+            use Encode qw(encode decode);
+            use Storable qw(freeze thaw);
+
+            # 1. Digest::MD5 (functional + OO)
+            my $md5_f = md5_hex("hello world");
+            my $ctx = Digest::MD5->new;
+            $ctx->add("hello ", "world");
+            my $md5_ok = ($md5_f eq "5eb63bbbe01eeed093cb22bb8f5acdc3" && $ctx->hexdigest eq $md5_f) ? 1 : 0;
+
+            # 2. POSIX::strftime (used by cloc & prove/TAP::Formatter)
+            my $dt = strftime("%Y-%m-%d %H:%M:%S %a %b", 5, 4, 3, 2, 0, 126);
+            my $stf_ok = ($dt eq "2026-01-02 03:04:05 Fri Jan") ? 1 : 0;
+
+            # 3. File::Spec canonpath / abs2rel / tmpdir :ALL (GNU Stow & latexmk)
+            my $fs_ok = (canonpath("/a/b/./c//d") eq "/a/b/c/d"
+                && canonpath("./bin") eq "bin"
+                && abs2rel("/tmp/x/src/pkg1/bin", "/tmp/x/tgt") eq "../src/pkg1/bin"
+                && length(tmpdir()) > 0) ? 1 : 0;
+
+            # 4. Encode FB_CROAK / LEAVE_SRC constants (cloc & latexmk)
+            my $enc_ok = ((Encode::FB_CROAK | Encode::LEAVE_SRC) == 9
+                && Encode::FB_WARN == 6 && Encode::FB_PERLQQ == 0x108) ? 1 : 0;
+
+            # 5. Storable freeze / thaw roundtrip (latexmk)
+            my $st_in = { a => [1, undef, "hi"], b => "val" };
+            my $st_out = thaw(freeze($st_in));
+            my $sto_ok = ($st_out->{a}[0] == 1 && !defined($st_out->{a}[1])
+                && $st_out->{a}[2] eq "hi" && $st_out->{b} eq "val") ? 1 : 0;
+
+            # 6. map & keys autovivification under use strict (prove / TAP::Base)
+            my ($arr_u, $hsh_u);
+            my %m1 = map { $_ => 1 } @$arr_u;
+            my $k1 = keys %$hsh_u;
+            my $av_ok = (ref($arr_u) eq 'ARRAY' && ref($hsh_u) eq 'HASH' && $k1 == 0 && !%m1) ? 1 : 0;
+
+            # 7. s/// \U$1 / \u$1 case modifiers (ExifTool Qualcomm)
+            my $qn = "aec_current_sensor_luma";
+            $qn =~ s/^(asf|awb|aec)/\U$1/;
+            $qn =~ s/_([a-z])/_\u$1/g;
+            my $case_ok = ($qn eq "AEC_Current_Sensor_Luma") ? 1 : 0;
+
+            # 8. $$pt call-arg aliasing & pos($$pt) with \Q...\E (ExifTool CanonVRD + XMP + JSON)
+            my $buf = "";
+            my $pt = \$buf;
+            my $writer = sub { my $s = shift; $_[0] = "PAYLOAD"; };
+            $writer->(1, $$pt);
+            my $xmp = "\x00<\x00?\x00x\x00p\xfe\xff";
+            my $xpt = \$xmp;
+            my $beg = join "\0", split //, "<?xp";
+            pos($$xpt) = 0;
+            my $m1_ok = ($$xpt =~ /\G(\0)?\Q$beg\E/sg) ? 1 : 0;
+            my $p_after = pos($$xpt);
+            my $m2_ok = ($$xpt =~ /\G\xfe\xff/g) ? 1 : 0;
+            my $pt_ok = ($buf eq "PAYLOAD" && $m1_ok && $p_after == 8 && $m2_ok) ? 1 : 0;
+
+            # 9. quotemeta(substr(...)) must not clobber list return context (cloc Regexp::Common)
+            my $qm_sub = sub {
+                my $b = ";";
+                my $te = quotemeta(substr($b, 1));
+                "ok:$te";
+            };
+            my @qm_ret = $qm_sub->();
+            my $qm_ok = (@qm_ret == 1 && $qm_ret[0] eq "ok:") ? 1 : 0;
+
+            # 10. next LABEL must not double-pop outer local $/ when readonly_ids is active (ExifTool ProcessJPEG)
+            my $ro_tmp = 1;
+            my $next_sep_ok = 1;
+            {
+                my $s = "ab";
+                $s =~ /a/;
+                local $/ = "\xff";
+                my $n = 0;
+                my $m;
+                M: for (;;) {
+                    $next_sep_ok = 0 unless $/ eq "\xff";
+                    last if ++$n >= 3;
+                    my $cur = $m;
+                    undef $m;
+                    until ($cur && $cur == 9) {
+                        $m = 1;
+                        next M unless defined $cur;
+                        last;
+                    }
+                    local $::tmp_ro_local = 1;
+                    last;
+                }
+            }
+
+            # 11. Buffered read() across >8 KiB raw_buf boundary (ExifTool File::RandomAccess)
+            my $payload = ("A" x 3000) . "\xff" . ("B" x 7000) . "\xff" . ("C" x 100);
+            open my $mfh, '<', \$payload or die $!;
+            binmode $mfh;
+            my $rd_ok = 0;
+            {
+                local $/ = "\xff";
+                my $l1 = <$mfh>;
+                my $chunk;
+                my $got = read($mfh, $chunk, 7000);
+                $rd_ok = (length($l1) == 3001 && $got == 7000 && $chunk eq ("B" x 7000)) ? 1 : 0;
+            }
+            close $mfh;
+
+            # 12. Flat >250 comma/fat-arrow hash & print list (cloc & latexmk)
+            my $big_h = eval "{" . join(",", map { "k$_ => $_" } 1..300) . "}";
+            my $flat_ok = (ref($big_h) eq 'HASH' && $big_h->{k300} == 300) ? 1 : 0;
+
+            # 13. require Bareword with same-named local sub + our @ISA tail without redeclare warn (ExifTool + ack)
+            {
+                package ReqShadowTest;
+                sub Encode($$;$$) { "shadow" }
+                my $req_r = eval { require Encode; 1 };
+                package AckTailWarnTest;
+                sub set_isa { our @ISA = ('Base') }
+                set_isa();
+            }
+
+            print "MD5=$md5_ok STF=$stf_ok FS=$fs_ok ENC=$enc_ok STO=$sto_ok AV=$av_ok CASE=$case_ok PT=$pt_ok QM=$qm_ok NEXT=$next_sep_ok RD=$rd_ok FLAT=$flat_ok\n";
+        "#,
+    );
+}
+

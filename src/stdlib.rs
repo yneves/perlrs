@@ -2946,9 +2946,63 @@ fn register_builtin_pragma_module(vm: &mut Vm, mod_name: &str, inc_key: &str) ->
             let fb_sym = vm.interner.intern("fallback");
             let _ = vm.set_global_scalar_checked(pkg, fb_sym, Value::from_i48_unchecked(0x0001));
         }
-        "PerlIO::via" | "PerlIO::mmap" | "File::Glob" => {
+        "PerlIO::via" | "PerlIO::mmap" => {
             let pkg = vm.interner.intern(mod_name);
             register_native_if_absent(vm, pkg, "import", exporter_import, false);
+        }
+        "File::Glob" => {
+            let pkg = vm.interner.intern("File::Glob");
+            register_native_if_absent(vm, pkg, "import", exporter_import, false);
+            register_native(vm, pkg, "bsd_glob", file_glob_bsd_glob, false);
+            register_native(vm, pkg, "glob", file_glob_bsd_glob, false);
+            register_native(vm, pkg, "csh_glob", file_glob_bsd_glob, false);
+            let glob_consts: [(&str, i64); 13] = [
+                ("GLOB_ERR", 0x0010),
+                ("GLOB_LIMIT", 0x2000),
+                ("GLOB_MARK", 0x0008),
+                ("GLOB_NOCASE", 0x1000),
+                ("GLOB_NOCHECK", 0x0010),
+                ("GLOB_NOSORT", 0x0020),
+                ("GLOB_BRACE", 0x0080),
+                ("GLOB_NOMAGIC", 0x0200),
+                ("GLOB_QUOTE", 0x0400),
+                ("GLOB_TILDE", 0x0800),
+                ("GLOB_CSH", 0x1a80),
+                ("GLOB_ALPHASORT", 0x0000),
+                ("GLOB_ERROR", 0),
+            ];
+            for (cname, cval) in glob_consts {
+                register_const(vm, pkg, cname, Value::from_i48_unchecked(cval), false);
+            }
+            register_export_ok(
+                vm,
+                pkg,
+                &[
+                    "bsd_glob", "glob", "csh_glob", "GLOB_ERR", "GLOB_LIMIT", "GLOB_MARK",
+                    "GLOB_NOCASE", "GLOB_NOCHECK", "GLOB_NOSORT", "GLOB_BRACE", "GLOB_NOMAGIC",
+                    "GLOB_QUOTE", "GLOB_TILDE", "GLOB_CSH", "GLOB_ALPHASORT", "GLOB_ERROR",
+                ],
+            );
+            register_export_tag(
+                vm,
+                pkg,
+                "bsd_glob",
+                &[
+                    "bsd_glob", "GLOB_ERR", "GLOB_LIMIT", "GLOB_MARK", "GLOB_NOCASE",
+                    "GLOB_NOCHECK", "GLOB_NOSORT", "GLOB_BRACE", "GLOB_NOMAGIC", "GLOB_QUOTE",
+                    "GLOB_TILDE", "GLOB_CSH", "GLOB_ALPHASORT",
+                ],
+            );
+            register_export_tag(
+                vm,
+                pkg,
+                "glob",
+                &[
+                    "glob", "csh_glob", "bsd_glob", "GLOB_ERR", "GLOB_LIMIT", "GLOB_MARK",
+                    "GLOB_NOCASE", "GLOB_NOCHECK", "GLOB_NOSORT", "GLOB_BRACE", "GLOB_NOMAGIC",
+                    "GLOB_QUOTE", "GLOB_TILDE", "GLOB_CSH", "GLOB_ALPHASORT",
+                ],
+            );
         }
         "Errno" => {
             let saved_err = vm.get_global_scalar(SymId::MAIN, SymId::OS_ERR);
@@ -3320,6 +3374,7 @@ fn is_native_module(name: &str) -> bool {
             | "Unicode::Normalize"
             | "Encode"
             | "Storable"
+            | "Digest::MD5"
     )
 }
 
@@ -3445,7 +3500,9 @@ fn register_native_module(vm: &mut Vm, name: &str) -> bool {
     let matched = match name {
         "Exporter" => {
             register_native_if_absent(vm, pkg, "import", exporter_import, false);
-            register_export_ok(vm, pkg, &["import"]);
+            register_native_if_absent(vm, pkg, "export_ok_tags", exporter_export_ok_tags, false);
+            register_native_if_absent(vm, pkg, "export_tags", exporter_export_tags, false);
+            register_export_ok(vm, pkg, &["import", "export_ok_tags", "export_tags"]);
             true
         }
         "warnings" => {
@@ -4125,6 +4182,8 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             register_native(vm, pkg, "floor", posix_floor, true);
             register_native(vm, pkg, "ceil", posix_ceil, true);
             register_native(vm, pkg, "_exit", posix_exit, true);
+            register_native(vm, pkg, "getcwd", cwd_getcwd, true);
+            register_native(vm, pkg, "strftime", posix_strftime, true);
             register_native(vm, pkg, "WIFEXITED", posix_wifexited, true);
             register_native(vm, pkg, "WEXITSTATUS", posix_wexitstatus, true);
             register_native(vm, pkg, "WIFSIGNALED", posix_wifsignaled, true);
@@ -4309,6 +4368,7 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
             true
         }
         "File::Spec::Functions" => {
+            register_native_if_absent(vm, pkg, "import", exporter_import, false);
             register_native(vm, pkg, "catfile", fs_catfile, true);
             register_native(vm, pkg, "catdir", fs_catfile, true);
             register_native(vm, pkg, "curdir", fs_curdir, true);
@@ -4340,7 +4400,8 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
                 &[
                     "catfile", "catdir", "curdir", "updir", "rootdir", "devnull",
                     "file_name_is_absolute", "splitpath", "catpath", "splitdir",
-                    "canonpath", "rel2abs", "abs2rel",
+                    "canonpath", "rel2abs", "abs2rel", "tmpdir", "no_upwards",
+                    "case_tolerant",
                 ],
             );
             true
@@ -4357,9 +4418,13 @@ fn register_native_module_extra(vm: &mut Vm, name: &str, pkg: SymId) -> bool {
         "Cwd" => {
             register_native(vm, pkg, "getcwd", cwd_getcwd, true);
             register_native(vm, pkg, "cwd", cwd_getcwd, true);
+            register_native(vm, pkg, "fastcwd", cwd_getcwd, true);
             register_native(vm, pkg, "fastgetcwd", cwd_getcwd, true);
             register_native(vm, pkg, "abs_path", cwd_abs_path, true);
+            register_native(vm, pkg, "fast_abs_path", cwd_abs_path, true);
             register_native(vm, pkg, "realpath", cwd_abs_path, true);
+            register_native(vm, pkg, "chdir", cwd_chdir, false);
+            register_export_ok(vm, pkg, &["chdir", "fastcwd", "fast_abs_path"]);
             true
         }
         "Data::Dumper" => {
@@ -4742,6 +4807,66 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
             register_native_if_absent(vm, pkg, "import", exporter_import, false);
             true
         }
+        "Digest::MD5" => {
+            register_native(vm, pkg, "_md5_raw", digest_md5_raw, false);
+            register_native(vm, pkg, "md5", digest_md5_raw, false);
+            register_native(vm, pkg, "md5_hex", digest_md5_hex, false);
+            register_native(vm, pkg, "md5_base64", digest_md5_base64, false);
+            register_export_ok(vm, pkg, &["md5", "md5_hex", "md5_base64"]);
+            run_embedded_module_source(
+                vm,
+                r#"
+                package Digest::MD5;
+                require Exporter;
+                our @ISA = ('Exporter');
+                our @EXPORT_OK = qw(md5 md5_hex md5_base64);
+                our $VERSION = '2.58';
+                sub new {
+                    my $class = shift;
+                    bless { buf => '' }, ref($class) || $class;
+                }
+                sub reset { my $self = shift; $self->{buf} = ''; $self }
+                sub clone { my $self = shift; bless { buf => $self->{buf} }, ref($self) }
+                sub add {
+                    my $self = shift;
+                    for my $chunk (@_) {
+                        $self->{buf} .= $chunk if defined $chunk;
+                    }
+                    $self;
+                }
+                sub addfile {
+                    my ($self, $fh) = @_;
+                    my $chunk;
+                    while (read($fh, $chunk, 65536)) {
+                        $self->{buf} .= $chunk;
+                    }
+                    $self;
+                }
+                sub digest {
+                    my $self = shift;
+                    my $d = _md5_raw($self->{buf});
+                    $self->{buf} = '';
+                    $d;
+                }
+                sub hexdigest {
+                    my $self = shift;
+                    my $d = md5_hex($self->{buf});
+                    $self->{buf} = '';
+                    $d;
+                }
+                sub b64digest {
+                    my $self = shift;
+                    my $d = md5_base64($self->{buf});
+                    $self->{buf} = '';
+                    $d;
+                }
+                1;
+                "#,
+                "Digest/MD5.pm",
+                pkg,
+            );
+            true
+        }
         "Storable" => {
             run_embedded_module_source(
                 vm,
@@ -4749,7 +4874,10 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
                 package Storable;
                 require Exporter;
                 our @ISA = ('Exporter');
-                our @EXPORT_OK = qw(dclone);
+                our @EXPORT_OK = qw(
+                    dclone store nstore lock_store lock_nstore
+                    retrieve lock_retrieve freeze nfreeze thaw
+                );
                 our $VERSION = '3.23';
                 sub _dc {
                     my ($v, $seen) = @_;
@@ -4781,6 +4909,148 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
                     return $out;
                 }
                 sub dclone ($) { _dc($_[0], {}) }
+                sub _enc_str {
+                    my ($s) = @_;
+                    return pack('N', length($s)) . $s;
+                }
+                sub _ser {
+                    my ($v, $seen, $buf) = @_;
+                    if (!defined $v) {
+                        $$buf .= 'U';
+                        return;
+                    }
+                    if (!ref $v) {
+                        my $s = "$v";
+                        $$buf .= 'S' . _enc_str($s);
+                        return;
+                    }
+                    my $addr = "$v";
+                    if (exists $seen->{$addr}) {
+                        $$buf .= 'B' . pack('N', $seen->{$addr});
+                        return;
+                    }
+                    require Scalar::Util;
+                    my $id = $seen->{__next__}++;
+                    $seen->{$addr} = $id;
+                    my $rt = Scalar::Util::reftype($v);
+                    my $cls = Scalar::Util::blessed($v);
+                    if (defined $cls) {
+                        $$buf .= 'O' . _enc_str($cls);
+                    }
+                    if ($rt eq 'ARRAY') {
+                        $$buf .= 'A' . pack('N', scalar(@$v));
+                        for my $el (@$v) {
+                            _ser($el, $seen, $buf);
+                        }
+                    } elsif ($rt eq 'HASH') {
+                        my @ks = keys %$v;
+                        $$buf .= 'H' . pack('N', scalar(@ks));
+                        for my $k (@ks) {
+                            $$buf .= _enc_str($k);
+                            _ser($v->{$k}, $seen, $buf);
+                        }
+                    } elsif ($rt eq 'SCALAR' || $rt eq 'REF') {
+                        $$buf .= 'R';
+                        _ser($$v, $seen, $buf);
+                    } else {
+                        $$buf .= 'U';
+                    }
+                }
+                sub _dec_u32 {
+                    my ($buf, $pos) = @_;
+                    my $n = unpack('N', substr($$buf, $$pos, 4));
+                    $$pos += 4;
+                    return $n;
+                }
+                sub _dec_str {
+                    my ($buf, $pos) = @_;
+                    my $len = _dec_u32($buf, $pos);
+                    my $s = substr($$buf, $$pos, $len);
+                    $$pos += $len;
+                    return $s;
+                }
+                sub _deser {
+                    my ($buf, $pos, $objs) = @_;
+                    my $tag = substr($$buf, $$pos, 1);
+                    $$pos += 1;
+                    return undef if $tag eq 'U';
+                    return _dec_str($buf, $pos) if $tag eq 'S';
+                    if ($tag eq 'B') {
+                        my $id = _dec_u32($buf, $pos);
+                        return $objs->[$id];
+                    }
+                    my $cls;
+                    if ($tag eq 'O') {
+                        $cls = _dec_str($buf, $pos);
+                        $tag = substr($$buf, $$pos, 1);
+                        $$pos += 1;
+                    }
+                    if ($tag eq 'A') {
+                        my $arr = [];
+                        push @$objs, $arr;
+                        my $n = _dec_u32($buf, $pos);
+                        for (my $i = 0; $i < $n; $i++) {
+                            push @$arr, _deser($buf, $pos, $objs);
+                        }
+                        bless $arr, $cls if defined $cls;
+                        return $arr;
+                    }
+                    if ($tag eq 'H') {
+                        my $h = {};
+                        push @$objs, $h;
+                        my $n = _dec_u32($buf, $pos);
+                        for (my $i = 0; $i < $n; $i++) {
+                            my $k = _dec_str($buf, $pos);
+                            $h->{$k} = _deser($buf, $pos, $objs);
+                        }
+                        bless $h, $cls if defined $cls;
+                        return $h;
+                    }
+                    if ($tag eq 'R') {
+                        my $slot;
+                        my $r = \$slot;
+                        push @$objs, $r;
+                        $slot = _deser($buf, $pos, $objs);
+                        bless $r, $cls if defined $cls;
+                        return $r;
+                    }
+                    die "Storable: corrupt data (tag '$tag')\n";
+                }
+                sub freeze ($) {
+                    my ($ref) = @_;
+                    my $buf = 'PST0';
+                    _ser($ref, { __next__ => 0 }, \$buf);
+                    return $buf;
+                }
+                sub nfreeze ($) { freeze($_[0]) }
+                sub thaw ($) {
+                    my ($data) = @_;
+                    return undef unless defined $data && substr($data, 0, 4) eq 'PST0';
+                    my $pos = 4;
+                    return _deser(\$data, \$pos, []);
+                }
+                sub store ($$) {
+                    my ($ref, $file) = @_;
+                    my $data = freeze($ref);
+                    open my $fh, '>', $file or die "Can't create $file: $!\n";
+                    binmode $fh;
+                    print $fh $data;
+                    close $fh or die "Can't close $file: $!\n";
+                    return 1;
+                }
+                sub nstore ($$) { store($_[0], $_[1]) }
+                sub lock_store ($$) { store($_[0], $_[1]) }
+                sub lock_nstore ($$) { store($_[0], $_[1]) }
+                sub retrieve ($) {
+                    my ($file) = @_;
+                    open my $fh, '<', $file or die "Can't open $file: $!\n";
+                    binmode $fh;
+                    local $/;
+                    my $data = <$fh>;
+                    close $fh;
+                    return thaw($data);
+                }
+                sub lock_retrieve ($) { retrieve($_[0]) }
                 1;
                 "#,
                 "<Storable.pm>",
@@ -4790,13 +5060,44 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
             true
         }
         "Encode" => {
+            register_native_if_absent(vm, pkg, "import", exporter_import, false);
             register_native(vm, pkg, "decode", encode_decode, true);
             register_native(vm, pkg, "encode", encode_encode, true);
             register_native(vm, pkg, "decode_utf8", encode_decode_utf8, true);
             register_native(vm, pkg, "encode_utf8", encode_encode_utf8, true);
-            register_native(vm, pkg, "is_utf8", encode_is_utf8, true);
-            register_native(vm, pkg, "_utf8_on", encode_utf8_on, true);
-            register_native(vm, pkg, "_utf8_off", encode_utf8_off, true);
+            register_native(vm, pkg, "is_utf8", encode_is_utf8, false);
+            register_native(vm, pkg, "_utf8_on", encode_utf8_on, false);
+            register_native(vm, pkg, "_utf8_off", encode_utf8_off, false);
+            let encode_consts: [(&str, i64); 15] = [
+                ("FB_DEFAULT", 0x0),
+                ("FB_CROAK", 0x1),
+                ("DIE_ON_ERR", 0x1),
+                ("WARN_ON_ERR", 0x2),
+                ("FB_QUIET", 0x4),
+                ("RETURN_ON_ERR", 0x4),
+                ("FB_WARN", 0x6),
+                ("LEAVE_SRC", 0x8),
+                ("PERLQQ", 0x100),
+                ("FB_PERLQQ", 0x108),
+                ("HTMLCREF", 0x200),
+                ("FB_HTMLCREF", 0x208),
+                ("XMLCREF", 0x400),
+                ("FB_XMLCREF", 0x408),
+                ("STOP_AT_PARTIAL", 0x800),
+            ];
+            for (cname, cval) in encode_consts {
+                register_const(vm, pkg, cname, Value::from_i48_unchecked(cval), true);
+            }
+            register_export_ok(vm, pkg, &["is_utf8", "_utf8_on", "_utf8_off"]);
+            register_export_tag(
+                vm,
+                pkg,
+                "fallbacks",
+                &[
+                    "FB_DEFAULT", "FB_CROAK", "FB_QUIET", "FB_WARN", "FB_PERLQQ",
+                    "FB_HTMLCREF", "FB_XMLCREF", "LEAVE_SRC",
+                ],
+            );
             true
         }
         _ => false,
@@ -4809,20 +5110,220 @@ sig_num=0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 6";
 
 #[cold]
 #[inline(never)]
+fn md5_compute(data: &[u8]) -> [u8; 16] {
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in chunk.chunks_exact(4).enumerate() {
+            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(tmp.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn digest_md5_collect_bytes(vm: &mut Vm, args: &[Value]) -> VmResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    for &v in args {
+        let s = stdlib_val_to_string(vm, v)?;
+        for ch in s.chars() {
+            let cp = ch as u32;
+            if cp > 0xFF {
+                return Err(vm.err_at("Wide character in subroutine entry"));
+            }
+            buf.push(cp as u8);
+        }
+    }
+    Ok(buf)
+}
+
+#[cold]
+#[inline(never)]
+fn digest_md5_raw(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let bytes = digest_md5_collect_bytes(vm, &args)?;
+    let dig = md5_compute(&bytes);
+    let s: String = dig.iter().map(|&b| b as char).collect();
+    Ok(vm.heap.alloc_str(s))
+}
+
+#[cold]
+#[inline(never)]
+fn digest_md5_hex(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let bytes = digest_md5_collect_bytes(vm, &args)?;
+    let dig = md5_compute(&bytes);
+    let mut out = String::with_capacity(32);
+    for b in dig {
+        use std::fmt::Write;
+        let _ = write!(out, "{:02x}", b);
+    }
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
+fn digest_md5_base64(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = digest_md5_collect_bytes(vm, &args)?;
+    let dig = md5_compute(&bytes);
+    let mut out = String::with_capacity(22);
+    let mut i = 0;
+    while i < dig.len() {
+        let b0 = dig[i] as u32;
+        let b1 = if i + 1 < dig.len() { dig[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < dig.len() { dig[i + 2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64[((n >> 18) & 63) as usize] as char);
+        out.push(B64[((n >> 12) & 63) as usize] as char);
+        if i + 1 < dig.len() {
+            out.push(B64[((n >> 6) & 63) as usize] as char);
+        }
+        if i + 2 < dig.len() {
+            out.push(B64[(n & 63) as usize] as char);
+        }
+        i += 3;
+    }
+    Ok(vm.heap.alloc_str(out))
+}
+
+#[cold]
+#[inline(never)]
 fn exporter_import(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
     if args.is_empty() {
         return Ok(Value::ONE);
     }
     let from_name = args[0].to_perl_string(&vm.heap, &vm.interner).into_owned();
     let from_pkg = vm.interner.intern(&from_name);
+    let exp_pkg = vm.interner.intern("Exporter");
+    let lvl_sym = vm.interner.intern("ExportLevel");
+    let export_level = vm
+        .get_global_scalar(exp_pkg, lvl_sym)
+        .to_i64(&vm.heap)
+        .max(0) as usize;
+    let to_pkg = if export_level > 0 {
+        let idx = vm.frames.len().saturating_sub(1 + export_level);
+        vm.frames.get(idx).map(|f| f.package).unwrap_or_else(|| vm.current_package())
+    } else {
+        let cur_pkg = vm.current_package();
+        if cur_pkg == from_pkg {
+            vm.caller_package()
+        } else {
+            cur_pkg
+        }
+    };
+    export_symbols(vm, from_pkg, to_pkg, &args[1..])?;
+    Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn exporter_push_tags(vm: &mut Vm, args: &[Value], target_arr_name: &str) -> VmResult<Value> {
+    let exp_pkg = vm.interner.intern("Exporter");
     let cur_pkg = vm.current_package();
-    let to_pkg = if cur_pkg == from_pkg {
+    let pkg = if cur_pkg == exp_pkg {
         vm.caller_package()
     } else {
         cur_pkg
     };
-    export_symbols(vm, from_pkg, to_pkg, &args[1..])?;
+    let tags_sym = vm.interner.intern("EXPORT_TAGS");
+    let Some(tags_hid) = vm.get_global_hash_opt(pkg, tags_sym) else {
+        return Ok(Value::ONE);
+    };
+    let tag_names: Vec<String> = if args.is_empty() {
+        match vm.heap.get(tags_hid) {
+            Some(HeapObj::Hash(h)) => h.keys_vec(),
+            _ => Vec::new(),
+        }
+    } else {
+        args.iter()
+            .map(|&v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+            .collect()
+    };
+    let mut to_push: Vec<Value> = Vec::new();
+    for tname in tag_names {
+        let aref_opt = match vm.heap.get(tags_hid) {
+            Some(HeapObj::Hash(h)) => h.get(&tname).copied(),
+            _ => None,
+        };
+        if let Some(aref) = aref_opt {
+            if let Some(aid) = aref.as_ref_target(&vm.heap).or_else(|| aref.as_heap()) {
+                if let Some(HeapObj::Array(items)) = vm.heap.get(aid) {
+                    to_push.extend(items.iter().copied());
+                }
+            }
+        }
+    }
+    let dst_sym = vm.interner.intern(target_arr_name);
+    let dst_aid = vm.get_global_array(pkg, dst_sym);
+    for v in to_push {
+        vm.heap.retain(v);
+        if let Some(HeapObj::Array(arr)) = vm.heap.get_mut(dst_aid) {
+            arr.push(v);
+        }
+    }
     Ok(Value::ONE)
+}
+
+#[cold]
+#[inline(never)]
+fn exporter_export_ok_tags(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    exporter_push_tags(vm, &args, "EXPORT_OK")
+}
+
+#[cold]
+#[inline(never)]
+fn exporter_export_tags(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    exporter_push_tags(vm, &args, "EXPORT")
 }
 
 // =========================================================================
@@ -5603,6 +6104,243 @@ fn posix_ceil(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
         0.0
     };
     Ok(vm.num_to_value(n))
+}
+
+fn file_glob_bsd_glob(vm: &mut Vm, args: Vec<Value>, ctx: Context) -> VmResult<Value> {
+    let pat_args = if let Some(&first) = args.first() {
+        vec![first]
+    } else {
+        Vec::new()
+    };
+    crate::builtins::call_builtin(vm, crate::bytecode::BuiltinId::Glob, pat_args, None, ctx)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn posix_strftime(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let fmt = args
+        .first()
+        .map(|v| v.to_perl_string(&vm.heap, &vm.interner).into_owned())
+        .unwrap_or_default();
+    let sec = args.get(1).map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let min = args.get(2).map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let hour = args.get(3).map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let mday = args.get(4).map(|v| v.to_i64(&vm.heap)).unwrap_or(1);
+    let mon0 = args.get(5).map(|v| v.to_i64(&vm.heap)).unwrap_or(0);
+    let year1900 = args.get(6).map(|v| v.to_i64(&vm.heap)).unwrap_or(70);
+    let full_year = year1900 + 1900;
+    let mon1 = mon0.clamp(0, 11) + 1;
+    let days = days_from_civil(full_year, mon1, mday.max(1));
+    let calc_wday = (days + 4).rem_euclid(7);
+    let wday = args
+        .get(7)
+        .filter(|v| !v.is_undef())
+        .map(|v| v.to_i64(&vm.heap))
+        .filter(|&w| (0..=6).contains(&w))
+        .unwrap_or(calc_wday);
+    let month_offsets: [i64; 12] = if is_leap_year(full_year) {
+        [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335]
+    } else {
+        [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    };
+    let calc_yday = month_offsets[mon0.clamp(0, 11) as usize] + (mday.max(1) - 1);
+    let yday = args
+        .get(8)
+        .filter(|v| !v.is_undef())
+        .map(|v| v.to_i64(&vm.heap))
+        .filter(|&yd| (0..=365).contains(&yd))
+        .unwrap_or(calc_yday);
+
+    const WDAY_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const WDAY_LONG: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MON_SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const MON_LONG: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let mut spec = match chars.next() {
+            Some(ch) => ch,
+            None => {
+                out.push('%');
+                break;
+            }
+        };
+        if (spec == 'E' || spec == 'O') && chars.peek().is_some() {
+            spec = chars.next().unwrap();
+        }
+        let h12 = match hour.rem_euclid(12) {
+            0 => 12,
+            h => h,
+        };
+        let ampm_upper = if hour < 12 { "AM" } else { "PM" };
+        let ampm_lower = if hour < 12 { "am" } else { "pm" };
+        let wi = wday.clamp(0, 6) as usize;
+        let mi = mon0.clamp(0, 11) as usize;
+        match spec {
+            '%' => out.push('%'),
+            'a' => out.push_str(WDAY_SHORT[wi]),
+            'A' => out.push_str(WDAY_LONG[wi]),
+            'b' | 'h' => out.push_str(MON_SHORT[mi]),
+            'B' => out.push_str(MON_LONG[mi]),
+            'c' => {
+                use std::fmt::Write;
+                let _ = write!(
+                    out,
+                    "{} {} {:2} {:02}:{:02}:{:02} {:04}",
+                    WDAY_SHORT[wi], MON_SHORT[mi], mday, hour, min, sec, full_year
+                );
+            }
+            'C' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}", full_year.div_euclid(100));
+            }
+            'd' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}", mday);
+            }
+            'D' | 'x' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}/{:02}/{:02}", mon1, mday, full_year.rem_euclid(100));
+            }
+            'e' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:2}", mday);
+            }
+            'F' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:04}-{:02}-{:02}", full_year, mon1, mday);
+            }
+            'H' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}", hour);
+            }
+            'I' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}", h12);
+            }
+            'j' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:03}", yday + 1);
+            }
+            'k' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:2}", hour);
+            }
+            'l' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:2}", h12);
+            }
+            'm' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}", mon1);
+            }
+            'M' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}", min);
+            }
+            'n' => out.push('\n'),
+            'p' => out.push_str(ampm_upper),
+            'P' => out.push_str(ampm_lower),
+            'r' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}:{:02}:{:02} {}", h12, min, sec, ampm_upper);
+            }
+            'R' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}:{:02}", hour, min);
+            }
+            's' => {
+                use std::fmt::Write;
+                let epoch = days * 86400 + hour * 3600 + min * 60 + sec;
+                let _ = write!(out, "{}", epoch);
+            }
+            'S' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}", sec);
+            }
+            't' => out.push('\t'),
+            'T' | 'X' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}:{:02}:{:02}", hour, min, sec);
+            }
+            'u' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{}", if wday == 0 { 7 } else { wday });
+            }
+            'U' => {
+                use std::fmt::Write;
+                let wk = (yday + 7 - wday) / 7;
+                let _ = write!(out, "{:02}", wk);
+            }
+            'w' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{}", wday);
+            }
+            'W' => {
+                use std::fmt::Write;
+                let mon_wday = (wday + 6) % 7;
+                let wk = (yday + 7 - mon_wday) / 7;
+                let _ = write!(out, "{:02}", wk);
+            }
+            'y' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:02}", full_year.rem_euclid(100));
+            }
+            'Y' => {
+                use std::fmt::Write;
+                let _ = write!(out, "{:04}", full_year);
+            }
+            'z' => out.push_str("+0000"),
+            'Z' => {
+                let tz = vm.sysops.env_var("TZ").ok().flatten().unwrap_or_else(|| "UTC".to_owned());
+                out.push_str(if tz.is_empty() { "UTC" } else { &tz });
+            }
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    Ok(vm.heap.alloc_str(out))
 }
 
 #[cold]
@@ -6613,22 +7351,25 @@ fn fs_canonpath(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value>
     if s.is_empty() {
         return Ok(vm.heap.alloc_str(String::new()));
     }
-    let mut out = String::with_capacity(s.len());
-    let mut prev_slash = false;
-    for ch in s.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                out.push('/');
-                prev_slash = true;
-            }
-        } else {
-            out.push(ch);
-            prev_slash = false;
+    let abs = s.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
         }
+        parts.push(seg);
     }
-    while out.len() > 1 && out.ends_with('/') {
-        out.pop();
-    }
+    let out = if abs {
+        if parts.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    };
     Ok(vm.heap.alloc_str(out))
 }
 
@@ -6713,14 +7454,60 @@ fn fs_abs2rel(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| ".".to_owned())
     };
-    let p_clean = path.trim_end_matches('/');
-    let b_clean = base.trim_end_matches('/');
-    let out = if p_clean == b_clean {
-        ".".to_owned()
-    } else if let Some(rest) = p_clean.strip_prefix(&format!("{}/", b_clean)) {
-        rest.to_owned()
+    fn split_norm(s: &str) -> Vec<&str> {
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in s.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if matches!(parts.last(), Some(&last) if last != "..") {
+                    parts.pop();
+                } else if !s.starts_with('/') {
+                    parts.push("..");
+                }
+            } else {
+                parts.push(seg);
+            }
+        }
+        parts
+    }
+    let p_abs = if path.starts_with('/') {
+        path.clone()
     } else {
-        path
+        let cwd = vm
+            .sysops
+            .current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/".to_owned());
+        format!("{}/{}", cwd.trim_end_matches('/'), path)
+    };
+    let b_abs = if base.starts_with('/') {
+        base.clone()
+    } else {
+        let cwd = vm
+            .sysops
+            .current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/".to_owned());
+        format!("{}/{}", cwd.trim_end_matches('/'), base)
+    };
+    let p_parts = split_norm(&p_abs);
+    let b_parts = split_norm(&b_abs);
+    let common = p_parts
+        .iter()
+        .zip(b_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel_parts: Vec<&str> = Vec::with_capacity(b_parts.len() - common + p_parts.len() - common);
+    for _ in common..b_parts.len() {
+        rel_parts.push("..");
+    }
+    rel_parts.extend_from_slice(&p_parts[common..]);
+    let out = if rel_parts.is_empty() {
+        ".".to_owned()
+    } else {
+        rel_parts.join("/")
     };
     if used_cwd && vm.taint_mode != 0 {
         Ok(vm.alloc_tainted_str_always(out))
@@ -6771,6 +7558,41 @@ fn cwd_getcwd(vm: &mut Vm, _args: Vec<Value>, _ctx: Context) -> VmResult<Value> 
         Ok(vm.alloc_tainted_str_always(s))
     } else {
         Ok(vm.heap.alloc_str(s))
+    }
+}
+
+fn cwd_chdir(vm: &mut Vm, args: Vec<Value>, _ctx: Context) -> VmResult<Value> {
+    let target = if let Some(&v) = args.first() {
+        if v.is_defined(&vm.heap) {
+            stdlib_val_to_string(vm, v)?
+        } else {
+            vm.sysops.env_var("HOME").ok().flatten().unwrap_or_default()
+        }
+    } else {
+        vm.sysops.env_var("HOME").ok().flatten().unwrap_or_default()
+    };
+    if target.is_empty() {
+        return Ok(Value::FALSE);
+    }
+    match vm.sysops.set_current_dir(std::path::Path::new(&target)) {
+        Ok(()) => {
+            if let Ok(cwd) = vm.sysops.current_dir() {
+                let cwd_s = cwd.to_string_lossy().into_owned();
+                let env_hid = vm.env_hash_id;
+                if env_hid != GcId(u32::MAX) {
+                    let val = vm.heap.alloc_str(cwd_s);
+                    if let Some(HeapObj::Hash(h)) = vm.heap.get_mut(env_hid) {
+                        if let Some(old) = h.insert("PWD".to_owned(), val) {
+                            vm.heap.release(old);
+                        }
+                    } else {
+                        vm.heap.release(val);
+                    }
+                }
+            }
+            Ok(Value::ONE)
+        }
+        Err(_) => Ok(Value::FALSE),
     }
 }
 

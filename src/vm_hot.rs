@@ -4675,11 +4675,6 @@ fn exec_outer_slow_dispatch_cold(
                 return None;
             }
         }
-        Op::Jump { target } if (vm.has_lvalue_substr && vm.taint_mode == 0) || !vm.readonly_ids.is_empty() => {
-            if try_jump_unwind_locals_cold(vm, fidx, fid, ip, target) {
-                return None;
-            }
-        }
         Op::LoopCtlNonLocal { kind, label } => {
             match vm.exec_loop_ctl_non_local_op(fidx, fid, ip, stop_depth, kind, label) {
                 Ok(true) => return None,
@@ -6678,51 +6673,6 @@ fn try_foreach_iter_hole_alias_cold(
         }
     }
     false
-}
-
-#[cold]
-#[inline(never)]
-fn try_jump_unwind_locals_cold(
-    vm: &mut Vm,
-    fidx: usize,
-    fid: usize,
-    ip: usize,
-    target: u32,
-) -> bool {
-    let tgt = target as usize;
-    let ops = &vm.subs[fid].ops;
-    if tgt <= ip || tgt > ops.len() {
-        return false;
-    }
-    let min_marks = vm.frames[fidx].local_marks_len;
-    if vm.local_marks.len() <= min_marks {
-        return false;
-    }
-    let mut depth: isize = 0;
-    let mut net_pops: usize = 0;
-    for op in &ops[ip..tgt] {
-        match op {
-            Op::PushLocalMark => depth += 1,
-            Op::PopLocalMark => {
-                if depth > 0 {
-                    depth -= 1;
-                } else {
-                    net_pops += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    while net_pops > 0 && vm.local_marks.len() > min_marks {
-        if let Some(mark) = vm.local_marks.pop() {
-            if vm.local_undo.len() > mark {
-                vm.restore_locals_to(mark);
-            }
-        }
-        net_pops -= 1;
-    }
-    vm.frames[fidx].ip = tgt;
-    true
 }
 
 #[cold]
@@ -14953,6 +14903,9 @@ pub fn fast_push_elem_by_val(
     list_buf: &mut Vec<Value>,
     heap: &mut Heap,
 ) -> bool {
+    if key == Reg::MAX && is_hash {
+        return false;
+    }
     let tv = regs[target as usize];
     if tv.is_undef() {
         list_buf.push(Value::UNDEF);
@@ -15138,6 +15091,9 @@ pub fn fast_push_lvalue_elem(
     list_buf: &mut Vec<Value>,
     heap: &mut Heap,
 ) -> bool {
+    if key == Reg::MAX && is_hash {
+        return false;
+    }
     let tv = regs[target as usize];
     if tv.is_undef() {
         return false;

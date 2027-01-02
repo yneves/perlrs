@@ -16056,7 +16056,7 @@ impl Vm {
             if search_end == 0 {
                 break;
             }
-            let min_j = search_end.saturating_sub(24);
+            let min_j = search_end.saturating_sub(128);
             let mut def_idx: Option<usize> = None;
             for j in (min_j..search_end).rev() {
                 if Self::op_writes_reg(&self.subs[fid].ops[j], cur_reg) {
@@ -16097,9 +16097,61 @@ impl Vm {
                     continue;
                 }
                 Op::Deref { dst, src, sigil: GlobalSigil::Scalar } if dst == cur_reg => {
-                    if let Some(pv) = self.resolve_reg_live_at(fidx, j, cur_ip, src) {
-                        if let Some(cid) = pv.as_ref_target(&self.heap) {
-                            return PosKey::Cell(cid, self.heap.slot_gen(cid));
+                    if src != dst {
+                        if let Some(pv) = self.resolve_reg_live_at(fidx, j, cur_ip, src) {
+                            if let Some(cid) = pv.as_ref_target(&self.heap) {
+                                return PosKey::Cell(cid, self.heap.slot_gen(cid));
+                            }
+                        }
+                    }
+                    let mut ref_reg = src;
+                    let mut ref_end = j;
+                    for _ in 0..8 {
+                        let rmin = ref_end.saturating_sub(32);
+                        let Some(rj) = (rmin..ref_end)
+                            .rev()
+                            .find(|&k| Self::op_writes_reg(&self.subs[fid].ops[k], ref_reg))
+                        else {
+                            break;
+                        };
+                        match self.sub_at(fid).ops[rj] {
+                            Op::Move { dst: d, src: s } if d == ref_reg => {
+                                if let Some(pv) = self.resolve_reg_live_at(fidx, rj, cur_ip, s) {
+                                    if let Some(cid) = pv.as_ref_target(&self.heap) {
+                                        return PosKey::Cell(cid, self.heap.slot_gen(cid));
+                                    }
+                                }
+                                ref_reg = s;
+                                ref_end = rj;
+                            }
+                            Op::LoadCell { dst: d, cell } if d == ref_reg => {
+                                if let Some(cv) = self.resolve_reg_live_at(fidx, rj, cur_ip, cell) {
+                                    if let Some(cell_id) = cv.as_heap() {
+                                        let pv = self.heap.cell_get(cell_id);
+                                        if let Some(cid) = pv.as_ref_target(&self.heap) {
+                                            return PosKey::Cell(cid, self.heap.slot_gen(cid));
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            Op::LoadUpval { dst: d, idx } if d == ref_reg => {
+                                if let Some(&uid) = self.frames[fidx].upvalues.get(idx as usize) {
+                                    let pv = self.heap.cell_get(uid);
+                                    if let Some(cid) = pv.as_ref_target(&self.heap) {
+                                        return PosKey::Cell(cid, self.heap.slot_gen(cid));
+                                    }
+                                }
+                                break;
+                            }
+                            Op::LoadGlobal { dst: d, sigil: GlobalSigil::Scalar, pkg, name } if d == ref_reg => {
+                                let pv = self.get_global_scalar(pkg, name);
+                                if let Some(cid) = pv.as_ref_target(&self.heap) {
+                                    return PosKey::Cell(cid, self.heap.slot_gen(cid));
+                                }
+                                break;
+                            }
+                            _ => break,
                         }
                     }
                     break;
@@ -19396,6 +19448,7 @@ impl Vm {
                 }
             }
             Op::ClearList => {
+                self.list_written = false;
                 for v in self.list_buf.drain(..) {
                     self.heap.release(v);
                 }
@@ -21550,28 +21603,47 @@ impl Vm {
                             tv = inner;
                         }
                     }
-                    let cid_opt = tv.as_heap().map(|id| match self.heap.get(id) {
-                        Some(HeapObj::Ref(inner)) => *inner,
-                        _ => id,
-                    });
-                    if let Some(cid) = cid_opt {
-                        if matches!(
-                            self.heap.get(cid),
-                            Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
-                        ) {
-                            self.heap.retain_id(cid);
-                            self.list_buf.push(Value::from_heap(cid));
-                        } else {
-                            self.heap.retain_id(cid);
-                            let eid = self.heap.alloc(HeapObj::LvalueElem {
-                                container: cid,
-                                key: Value::UNDEF,
-                                is_hash: false,
-                            });
-                            self.list_buf.push(Value::from_heap(eid));
-                        }
+                    let is_ref_or_lv = !is_hash
+                        || tv.as_heap().is_some_and(|id| {
+                            matches!(
+                                self.heap.get(id),
+                                Some(
+                                    HeapObj::Ref(_)
+                                        | HeapObj::ScalarCell(_)
+                                        | HeapObj::LvalueElem { .. }
+                                        | HeapObj::LvalueSubstr { .. }
+                                )
+                            )
+                        });
+                    if !is_ref_or_lv {
+                        self.exec_deref_op(fidx, base, target, target, GlobalSigil::Scalar)?;
+                        let dv = self.reg_at(base + target as usize);
+                        self.heap.retain(dv);
+                        self.list_buf.push(dv);
                     } else {
-                        self.list_buf.push(Value::UNDEF);
+                        let cid_opt = tv.as_heap().map(|id| match self.heap.get(id) {
+                            Some(HeapObj::Ref(inner)) => *inner,
+                            _ => id,
+                        });
+                        if let Some(cid) = cid_opt {
+                            if matches!(
+                                self.heap.get(cid),
+                                Some(HeapObj::LvalueElem { .. } | HeapObj::LvalueSubstr { .. })
+                            ) {
+                                self.heap.retain_id(cid);
+                                self.list_buf.push(Value::from_heap(cid));
+                            } else {
+                                self.heap.retain_id(cid);
+                                let eid = self.heap.alloc(HeapObj::LvalueElem {
+                                    container: cid,
+                                    key: Value::UNDEF,
+                                    is_hash: false,
+                                });
+                                self.list_buf.push(Value::from_heap(eid));
+                            }
+                        } else {
+                            self.list_buf.push(Value::UNDEF);
+                        }
                     }
                 } else {
                     let kv = self.reg_at(base + key as usize);
@@ -37125,6 +37197,8 @@ impl Vm {
                 self.list_buf.push(val);
             }
             self.list_written = true;
+        } else {
+            self.list_written = false;
         }
         if bid == BuiltinId::Tie && eff_ctx == Context::Void {
             self.heap.release(val);

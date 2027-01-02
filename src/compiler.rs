@@ -129,7 +129,7 @@ struct FuncCompiler {
     next_scope_id: u32,
     construct_stack: Vec<(u32, u8, u32)>,
     next_construct_id: u32,
-    goto_patches: Vec<(String, SymId, usize, u32, u32, Vec<u32>, Vec<(u32, u8, u32)>, bool)>,
+    goto_patches: Vec<(String, SymId, usize, u32, u32, Vec<u32>, Vec<(u32, u8, u32)>, bool, Vec<bool>)>,
     computed_gotos: Vec<(Reg, usize, u32, bool)>,
     preserve_cells_on_goto: bool,
     is_re_code: bool,
@@ -230,7 +230,7 @@ impl FuncCompiler {
     #[inline(never)]
     fn patch_gotos_cold(&mut self) {
         let patches = std::mem::take(&mut self.goto_patches);
-        for (label, sym, jump_idx, from_depth, goto_line, from_scope_path, from_constructs, dep_off) in patches {
+        for (label, sym, jump_idx, from_depth, goto_line, from_scope_path, from_constructs, dep_off, from_local_marks) in patches {
             let resolved = self.label_defs.get(&label).and_then(|defs| {
                 for k in (0..=from_scope_path.len()).rev() {
                     let prefix = &from_scope_path[..k];
@@ -259,7 +259,7 @@ impl FuncCompiler {
                 }
                 None
             });
-            if let Some((target, target_depth, _target_scope_path, target_constructs)) = resolved {
+            if let Some((target, target_depth, target_scope_path, target_constructs)) = resolved {
                 if let Some(&(_, bad_kind, bad_line)) = target_constructs
                     .iter()
                     .find(|tc| !from_constructs.iter().any(|fc| fc.0 == tc.0))
@@ -290,26 +290,40 @@ impl FuncCompiler {
                     self.sub.patch_jump(jump_idx, stub_ip);
                     continue;
                 }
-                if target_depth > from_depth && !dep_off {
+                let lcp = from_scope_path
+                    .iter()
+                    .zip(target_scope_path.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let local_pops = from_local_marks
+                    .get(lcp..)
+                    .map(|sl| sl.iter().filter(|&&b| b).count())
+                    .unwrap_or(0);
+                if (target_depth > from_depth && !dep_off) || local_pops > 0 {
                     let stub_ip = self.sub.ops.len() as u32;
-                    let r = self.alloc_reg();
-                    let msg_idx = self.sub.add_const_str(
-                        "Use of \"goto\" to jump into a construct is deprecated".to_owned(),
-                    );
-                    self.sub.emit(Op::LoadStr { dst: r, idx: msg_idx }, goto_line);
-                    self.sub.emit(Op::ClearList, goto_line);
-                    self.sub.emit(Op::PushList { src: r }, goto_line);
-                    self.sub.emit(
-                        Op::CallBuiltin {
-                            dst: r,
-                            id: BuiltinId::Warn as u16,
-                            fh_reg: u16::MAX,
-                            ctx: Context::Void,
-                        },
-                        goto_line,
-                    );
+                    for _ in 0..local_pops {
+                        self.sub.emit(Op::PopLocalMark, goto_line);
+                    }
+                    if target_depth > from_depth && !dep_off {
+                        let r = self.alloc_reg();
+                        let msg_idx = self.sub.add_const_str(
+                            "Use of \"goto\" to jump into a construct is deprecated".to_owned(),
+                        );
+                        self.sub.emit(Op::LoadStr { dst: r, idx: msg_idx }, goto_line);
+                        self.sub.emit(Op::ClearList, goto_line);
+                        self.sub.emit(Op::PushList { src: r }, goto_line);
+                        self.sub.emit(
+                            Op::CallBuiltin {
+                                dst: r,
+                                id: BuiltinId::Warn as u16,
+                                fh_reg: u16::MAX,
+                                ctx: Context::Void,
+                            },
+                            goto_line,
+                        );
+                        self.free_to(r);
+                    }
                     self.sub.emit(Op::Jump { target }, goto_line);
-                    self.free_to(r);
                     self.sub.patch_jump(jump_idx, stub_ip);
                 } else {
                     self.sub.patch_jump(jump_idx, target);
@@ -4177,11 +4191,15 @@ impl<'a> Compiler<'a> {
                     || expr_contains_regex(cond)
                     || continue_block.as_deref().is_some_and(stmts_contain_regex_in_scope);
                 if wrap_match {
+                    self.push_scope();
                     self.cur().sub.emit(Op::PushLocalMark, line);
+                    if let Some(top) = self.cur().scope_stack.last_mut() {
+                        top.has_local_mark = true;
+                    }
                 }
                 self.compile_while(cond, body, continue_block.as_deref(), *negated, label.clone(), ctx, dst, line)?;
                 if wrap_match {
-                    self.cur().sub.emit(Op::PopLocalMark, line);
+                    self.pop_scope(line);
                 }
                 Ok(())
             }
@@ -4199,7 +4217,11 @@ impl<'a> Compiler<'a> {
                     || step.as_deref().is_some_and(expr_contains_regex)
                     || continue_block.as_deref().is_some_and(stmts_contain_regex_in_scope);
                 if wrap_match {
+                    self.push_scope();
                     self.cur().sub.emit(Op::PushLocalMark, line);
+                    if let Some(top) = self.cur().scope_stack.last_mut() {
+                        top.has_local_mark = true;
+                    }
                 }
                 self.compile_c_for(
                     init.as_deref(),
@@ -4213,7 +4235,7 @@ impl<'a> Compiler<'a> {
                     line,
                 )?;
                 if wrap_match {
-                    self.cur().sub.emit(Op::PopLocalMark, line);
+                    self.pop_scope(line);
                 }
                 Ok(())
             }
@@ -4229,7 +4251,11 @@ impl<'a> Compiler<'a> {
                     || expr_contains_regex(list)
                     || continue_block.as_deref().is_some_and(stmts_contain_regex_in_scope);
                 if wrap_match {
+                    self.push_scope();
                     self.cur().sub.emit(Op::PushLocalMark, line);
+                    if let Some(top) = self.cur().scope_stack.last_mut() {
+                        top.has_local_mark = true;
+                    }
                 }
                 self.compile_foreach(
                     var.as_deref(),
@@ -4241,7 +4267,7 @@ impl<'a> Compiler<'a> {
                     line,
                 )?;
                 if wrap_match {
-                    self.cur().sub.emit(Op::PopLocalMark, line);
+                    self.pop_scope(line);
                 }
                 if ctx != Context::Void {
                     let eidx = self.cur().sub.add_const_str(String::new());
@@ -6415,9 +6441,12 @@ impl<'a> Compiler<'a> {
                 },
                 eline,
             );
+            let saved_our_len = self.cur().our_vars.len();
+            let saved_locals_len = self.cur().locals.len();
             let j_nonlist = self.cur().sub.emit(Op::JumpIfFalse { cond: wr, target: 0 }, eline);
             self.cur().sub.emit(Op::ClearList, eline);
             self.compile_stmt(branch_stmt, Context::List, dst)?;
+            let saved_warn_len = self.compile_warnings.len();
             if self.cur().warn_undef_return {
                 self.emit_warn_undef_return_if_needed(dst, eline);
             }
@@ -6427,12 +6456,18 @@ impl<'a> Compiler<'a> {
             self.cur().sub.patch_jump(j_nonlist, pc_nonlist);
             let j_scalar = self.cur().sub.emit(Op::JumpIfDefined { cond: wr, target: 0 }, eline);
             self.cur().free_to(wr);
+            self.cur().our_vars.truncate(saved_our_len);
+            self.cur().locals.truncate(saved_locals_len);
             self.compile_stmt(branch_stmt, Context::Void, dst)?;
+            self.compile_warnings.truncate(saved_warn_len);
             self.cur().sub.emit(Op::DrainDestroys, eline);
             self.cur().sub.emit(Op::Return { src: dst, has_val: false, from_list: false }, eline);
             let pc_scalar = self.cur().sub.ops.len() as u32;
             self.cur().sub.patch_jump(j_scalar, pc_scalar);
+            self.cur().our_vars.truncate(saved_our_len);
+            self.cur().locals.truncate(saved_locals_len);
             self.compile_stmt(branch_stmt, Context::Scalar, dst)?;
+            self.compile_warnings.truncate(saved_warn_len);
             if self.cur().warn_undef_return {
                 self.emit_warn_undef_return_if_needed(dst, eline);
             }
@@ -16685,6 +16720,7 @@ impl<'a> Compiler<'a> {
                         } else {
                             (self.cur().package, self.interner.intern(name))
                         };
+                        self.record_global_mention(operand as *const Expr as usize, VarSigil::Glob, pkg, sym, line);
                         let g = self.cur().alloc_reg();
                         self.cur().sub.emit(
                             Op::GetGlobalContainer {
@@ -28912,6 +28948,7 @@ impl<'a> Compiler<'a> {
                         let from_scope_path = self.cur().scope_path.clone();
                         let from_constructs = self.cur().construct_stack.clone();
                         let dep_off = self.cur().deprecated_warn_off;
+                        let from_local_marks: Vec<bool> = self.cur().scope_stack.iter().map(|s| s.has_local_mark).collect();
                         let lsym = self.interner.intern(label);
                         let j = self.cur().sub.emit(Op::Jump { target: 0 }, line);
                         self.cur().goto_patches.push((
@@ -28923,6 +28960,7 @@ impl<'a> Compiler<'a> {
                             from_scope_path,
                             from_constructs,
                             dep_off,
+                            from_local_marks,
                         ));
                         return Ok(());
                     } else {
@@ -30099,6 +30137,9 @@ impl<'a> Compiler<'a> {
                                     | BuiltinId::Shift
                                     | BuiltinId::Unshift
                                     | BuiltinId::Splice
+                                    | BuiltinId::Keys
+                                    | BuiltinId::Values
+                                    | BuiltinId::Each
                             ) {
                                 self.compile_lvalue_container(
                                     operand,
@@ -31462,6 +31503,7 @@ impl<'a> Compiler<'a> {
             {
                 true
             }
+            ExprKind::Deref { sigil: VarSigil::Scalar, .. } => true,
             ExprKind::Undef => true,
             ExprKind::Binary { op: BinOp::Assign, lhs, .. } if matches!(lhs.kind, ExprKind::List(_)) => true,
             ExprKind::List(xs)
@@ -31637,6 +31679,21 @@ impl<'a> Compiler<'a> {
                     }
                     continue;
                 }
+            }
+            if let ExprKind::Deref { sigil: VarSigil::Scalar, operand } = &a.kind {
+                let cr = self.cur().alloc_reg();
+                self.compile_expr(operand, Context::Scalar, cr)?;
+                self.cur().sub.emit(
+                    Op::PushLvalueElem {
+                        target: cr,
+                        key: Reg::MAX,
+                        is_hash: true,
+                        for_sub_call: true,
+                    },
+                    line,
+                );
+                self.cur().free_to(cr);
+                continue;
             }
             if matches!(a.kind, ExprKind::Undef) {
                 let cr = self.cur().alloc_reg();
@@ -33108,7 +33165,7 @@ impl<'a> Compiler<'a> {
                     self.cur().sub.emit(Op::ClearList, line);
                     if let ExprKind::Deref { sigil: VarSigil::Array, operand } = &list[0].kind {
                         let tmp = self.cur().alloc_reg();
-                        self.compile_expr(operand, Context::Scalar, tmp)?;
+                        self.compile_lvalue_container(operand, false, tmp, line)?;
                         let ar = self.cur().alloc_reg();
                         self.cur().sub.emit(Op::Deref { dst: ar, src: tmp, sigil: GlobalSigil::Array }, line);
                         self.emit_array_elem_lvalues_cold(ar, line);
@@ -33132,7 +33189,7 @@ impl<'a> Compiler<'a> {
                     }
                     ExprKind::Deref { sigil: VarSigil::Array, operand } => {
                         let tmp = self.cur().alloc_reg();
-                        self.compile_expr(operand, Context::Scalar, tmp)?;
+                        self.compile_lvalue_container(operand, false, tmp, line)?;
                         let ar = self.cur().alloc_reg();
                         self.cur().sub.emit(
                             Op::Deref { dst: ar, src: tmp, sigil: GlobalSigil::Array },
@@ -38754,7 +38811,7 @@ fn subst_replace_needs_per_match_eval(subst: &SubstLit) -> bool {
                 !is_simple_cap && expr_refs_regex_capture(e)
             }
             InterpPart::Lit(s) => subst_str_has_literal_cap(s),
-            _ => false,
+            InterpPart::CaseMode(_) => true,
         })
     } else {
         subst.replace.contains('\\') && subst_str_has_literal_cap(&subst.replace)

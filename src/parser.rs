@@ -5001,6 +5001,7 @@ impl<'a> Parser<'a> {
             Some(b?)
         } else {
             self.eat(&TokenKind::Semi);
+            self.flush_cur_block_strict_checks();
             self.current_package = name.clone();
             None
         };
@@ -5432,6 +5433,8 @@ impl<'a> Parser<'a> {
 
     fn parse_expr_rest_inner(&mut self, mut lhs: Expr, min_bp: u8) -> Result<Expr, String> {
         let mut flat_bin_ops: usize = 0;
+        let mut flat_comma_ops: usize = 0;
+        let mut flat_comma_list = false;
 
         loop {
             let line = self.line();
@@ -6072,7 +6075,15 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 self.bump();
-                autoquote_fat_arrow_lhs(&mut lhs);
+                if flat_comma_list {
+                    if let ExprKind::List(ref mut items) = lhs.kind {
+                        if let Some(last) = items.last_mut() {
+                            autoquote_fat_arrow_lhs(last);
+                        }
+                    }
+                } else {
+                    autoquote_fat_arrow_lhs(&mut lhs);
+                }
                 if self.at(&TokenKind::Arrow) {
                     break;
                 }
@@ -6103,15 +6114,33 @@ impl<'a> Parser<'a> {
                     self.check_expr_strict_if_needed(&lhs, line);
                     self.parse_expr(r_bp)?
                 };
-                self.bump_expr_depth()?;
-                lhs = Expr {
-                    kind: ExprKind::Binary {
-                        op: BinOp::Comma,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                    },
-                    line,
-                };
+                flat_comma_ops += 1;
+                if flat_comma_ops > 4_096 {
+                    return Err(self.expr_depth_overflow_err());
+                }
+                if flat_comma_list {
+                    if let ExprKind::List(ref mut items) = lhs.kind {
+                        items.push(rhs);
+                    }
+                } else if flat_comma_ops >= 32 {
+                    let mut items = Vec::with_capacity(34);
+                    flatten_comma_into(lhs, &mut items);
+                    items.push(rhs);
+                    lhs = Expr {
+                        kind: ExprKind::List(items),
+                        line,
+                    };
+                    flat_comma_list = true;
+                } else {
+                    lhs = Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Comma,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        },
+                        line,
+                    };
+                }
                 continue;
             }
 
@@ -6186,6 +6215,11 @@ impl<'a> Parser<'a> {
             ) {
                 flat_bin_ops += 1;
                 if self.expr_depth + flat_bin_ops > 450 {
+                    return Err(self.expr_depth_overflow_err());
+                }
+            } else if op == BinOp::Comma {
+                flat_comma_ops += 1;
+                if flat_comma_ops > 4_096 {
                     return Err(self.expr_depth_overflow_err());
                 }
             } else {
@@ -6312,14 +6346,41 @@ impl<'a> Parser<'a> {
                     line,
                 ));
             }
-            lhs = Expr {
-                kind: ExprKind::Binary {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                line,
-            };
+            if op == BinOp::Comma {
+                if flat_comma_list {
+                    if let ExprKind::List(ref mut items) = lhs.kind {
+                        items.push(rhs);
+                    }
+                } else if flat_comma_ops >= 32 {
+                    let mut items = Vec::with_capacity(34);
+                    flatten_comma_into(lhs, &mut items);
+                    items.push(rhs);
+                    lhs = Expr {
+                        kind: ExprKind::List(items),
+                        line,
+                    };
+                    flat_comma_list = true;
+                } else {
+                    lhs = Expr {
+                        kind: ExprKind::Binary {
+                            op,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        },
+                        line,
+                    };
+                }
+            } else {
+                flat_comma_list = false;
+                lhs = Expr {
+                    kind: ExprKind::Binary {
+                        op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    line,
+                };
+            }
         }
 
         Ok(lhs)
@@ -17288,9 +17349,7 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) => s.clone(),
             _ => return None,
         };
-        if self.is_declared_sub(&w)
-            || self.lex_subs.contains_key(&w)
-            || is_zero_arg_builtin(&w)
+        if is_zero_arg_builtin(&w)
             || is_bare_zero_arg_builtin(&w)
             || is_unparen_unary_op(&w)
             || is_unparen_list_op(&w)
@@ -17327,6 +17386,7 @@ impl<'a> Parser<'a> {
             return None;
         }
         self.bump();
+        Rc::make_mut(&mut self.declared_packages).insert(w.clone());
         if w == "File::Spec::Functions" {
             self.register_file_spec_functions_subs_cold(true);
         }

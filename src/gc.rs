@@ -2567,31 +2567,23 @@ impl IoObj {
             }
             return Ok(out);
         }
+        let mut out = Vec::new();
         if self.raw_pos < self.raw_buf.len() {
             let avail = &self.raw_buf[self.raw_pos..];
             let take = avail.len().min(max);
-            let out = avail[..take].to_vec();
+            out.try_reserve(take).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::OutOfMemory, "read allocation failed")
+            })?;
+            out.extend_from_slice(&avail[..take]);
             self.raw_pos += take;
             if self.raw_pos == self.raw_buf.len() {
                 self.raw_buf.clear();
                 self.raw_pos = 0;
                 self.raw_is_ascii = false;
             }
-            return Ok(out);
-        }
-        const IO_READ_CHUNK: usize = 64 * 1024;
-        let first_chunk = max.min(IO_READ_CHUNK);
-        let mut out = Vec::new();
-        out.try_reserve(first_chunk).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "read allocation failed")
-        })?;
-        out.resize(first_chunk, 0);
-        let n = self.read_inner_retry(&mut out)?;
-        out.truncate(n);
-        if n == 0 {
-            self.eof = true;
-            self.is_eof_reached = true;
-            return Ok(out);
+            if out.len() >= max {
+                return Ok(out);
+            }
         }
         let is_regular = matches!(
             self.inner,
@@ -2600,19 +2592,38 @@ impl IoObj {
                 | IoInner::InMemoryRead(_)
                 | IoInner::InMemoryRw(_, _)
         );
-        if is_regular && n == first_chunk {
-            let mut scratch = [0u8; 8192];
-            while out.len() < max {
-                let want = (max - out.len()).min(scratch.len());
-                let got = self.read_inner_retry(&mut scratch[..want])?;
-                if got == 0 {
-                    break;
-                }
-                out.try_reserve(got).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::OutOfMemory, "read allocation failed")
-                })?;
-                out.extend_from_slice(&scratch[..got]);
+        if out.is_empty() {
+            const IO_READ_CHUNK: usize = 64 * 1024;
+            let first_chunk = max.min(IO_READ_CHUNK);
+            out.try_reserve(first_chunk).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::OutOfMemory, "read allocation failed")
+            })?;
+            out.resize(first_chunk, 0);
+            let n = self.read_inner_retry(&mut out)?;
+            out.truncate(n);
+            if n == 0 {
+                self.eof = true;
+                self.is_eof_reached = true;
+                return Ok(out);
             }
+            if !is_regular || out.len() >= max {
+                return Ok(out);
+            }
+        } else if !is_regular {
+            return Ok(out);
+        }
+        let mut scratch = [0u8; 8192];
+        while out.len() < max {
+            let want = (max - out.len()).min(scratch.len());
+            let got = self.read_inner_retry(&mut scratch[..want])?;
+            if got == 0 {
+                self.is_eof_reached = true;
+                break;
+            }
+            out.try_reserve(got).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::OutOfMemory, "read allocation failed")
+            })?;
+            out.extend_from_slice(&scratch[..got]);
         }
         Ok(out)
     }
@@ -2929,7 +2940,16 @@ impl IoObj {
             return Ok(Some(self.decode_bytes_vec(all)));
         };
 
-        let sep_bytes = sep.as_bytes();
+        let sep_owned: Vec<u8>;
+        let sep_bytes: &[u8] = if self.is_raw_layer()
+            && !sep.is_ascii()
+            && sep.chars().all(|c| (c as u32) <= 0xFF)
+        {
+            sep_owned = sep.chars().map(|c| c as u8).collect();
+            &sep_owned
+        } else {
+            sep.as_bytes()
+        };
         let mut out = Vec::new();
 
         // Fast path for the 99% case: $/ = "\n"
